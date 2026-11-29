@@ -62,10 +62,26 @@ export interface NativeVlcPlayResult {
   visitedEpisodes?: NativeVlcVisitedEpisode[];
 }
 
+export interface NativeVlcEpisodeChangedEvent {
+  episodeUrl: string;
+  seriesTitle?: string;
+  seriesUrl?: string;
+  title?: string;
+  isMovie?: boolean;
+}
+
 export interface NativeVlcPlayerPlugin {
   play(options: NativeVlcPlayOptions): Promise<NativeVlcPlayResult>;
   setVideoScale(options: { videoScale: VideoScaleMode }): Promise<void>;
+  updateServerOptions(options: {
+    episodeUrl: string;
+    options: readonly PlayerOption[];
+  }): Promise<{ updated: boolean }>;
   consumePendingSession(): Promise<{ session: NativeVlcPlayResult | null }>;
+  addListener(
+    eventName: 'episodeChanged',
+    listenerFunc: (event: NativeVlcEpisodeChangedEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
 }
 
 const NativeVlcPlayer = registerPlugin<NativeVlcPlayerPlugin>('NativeVlcPlayer');
@@ -234,6 +250,33 @@ export async function setNativeVlcVideoScale(videoScale: VideoScaleMode): Promis
     await NativeVlcPlayer.setVideoScale({ videoScale });
   } catch {
     // ignore if native plugin method is unavailable
+  }
+}
+
+export async function updateNativeVlcServerOptions(
+  episodeUrl: string,
+  options: readonly PlayerOption[]
+): Promise<boolean> {
+  if (!isAndroidNativeVlcSupported() || !episodeUrl || !options.length) return false;
+  try {
+    const res = await NativeVlcPlayer.updateServerOptions({ episodeUrl, options });
+    return Boolean(res?.updated);
+  } catch {
+    return false;
+  }
+}
+
+export async function addNativeVlcEpisodeChangedListener(
+  listener: (event: NativeVlcEpisodeChangedEvent) => void
+): Promise<() => Promise<void>> {
+  if (!isAndroidNativeVlcSupported()) {
+    return async () => {};
+  }
+  try {
+    const handle = await NativeVlcPlayer.addListener('episodeChanged', listener);
+    return () => handle.remove();
+  } catch {
+    return async () => {};
   }
 }
 

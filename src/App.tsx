@@ -83,10 +83,12 @@ import {
   toSeriesFavoriteItem,
 } from './lib/favoriteAlerts';
 import {
+  addNativeVlcEpisodeChangedListener,
   consumeNativeVlcPendingSession,
   isSameEpisodeUrl,
   resolveSeriesEpisodesForEpisode,
   setNativeVlcVideoScale,
+  updateNativeVlcServerOptions,
   type NativeVlcPlayResult,
 } from './lib/nativeVlcPlayer';
 import {
@@ -164,6 +166,7 @@ import {
   fetchSearchPageCached,
   getCachedAnimeDetailsFull,
   getCachedEpisodeDetails,
+  isNavigatingWithinSameSeries,
   isSwrDataFresh,
   loadPersistedSwrSnapshot,
   persistSwrHome,
@@ -240,6 +243,7 @@ import {
   saveMutedFavoriteUrls,
   setEpisodesWatched,
 } from './lib/storage';
+import { isHinataSoulUrl } from './lib/urlSafety';
 import type {
   AnimeDetails,
   CalendarDaySection,
@@ -2266,6 +2270,9 @@ export default function App() {
             setCastEpisodeDetailsFallback((prev) =>
               prev && isSameEpisodeUrl(prev.url, ep.url) ? mergeEpisode(prev) : prev
             );
+            if (extraOpts.length > 0) {
+              void updateNativeVlcServerOptions(ep.url, extraOpts);
+            }
           }
         )
         .catch(() => {
@@ -2626,6 +2633,94 @@ export default function App() {
     }
   }, [loadAnimeDetailsForRoute, loadEpisodeDetailsForRoute]);
 
+  // Resolve secondary integrated servers (e.g., Hinata Soul / TopAnimes) whenever the user
+  // advances episodes directly inside the fullscreen Android LibVLC player so all servers
+  // remain visible in the server picker and available for automatic failover.
+  useEffect(() => {
+    let active = true;
+    let removeListener: (() => Promise<void>) | null = null;
+    void addNativeVlcEpisodeChangedListener((event) => {
+      if (!active || !event?.episodeUrl) return;
+      const targetUrl = event.episodeUrl;
+      const cachedEp = getCachedEpisodeDetails(targetUrl);
+      if (cachedEp?.options?.length) {
+        void updateNativeVlcServerOptions(targetUrl, cachedEp.options);
+      }
+      const isHinata = isHinataSoulUrl(targetUrl);
+      const excludeSourceIds = [isHinata ? 'hinatasoul' : 'topanimes'];
+      const enabledSecondary = settingsRef.current.episodeSources.filter(
+        (s) => s.enabled && !excludeSourceIds.includes(s.id)
+      );
+      if (!enabledSecondary.length) return;
+
+      const known = resolveKnownEpisodeMeta(targetUrl);
+      const currentEp = episodeDetailsRef.current;
+      const resolvedSeriesTitle =
+        event.seriesTitle?.trim() ||
+        cachedEp?.seriesTitle ||
+        known?.seriesTitle ||
+        currentEp?.seriesTitle ||
+        event.title?.trim() ||
+        '';
+      if (!resolvedSeriesTitle) return;
+
+      const seasonMatch = (event.title || targetUrl).match(
+        /(?:temporada|season|\bT|\bS)\s*0?(\d{1,2})\b/i
+      );
+      const epMatch =
+        targetUrl.match(/(?:episodio|episode|ep)[-_]?0?(\d{1,4})\b/i) ||
+        (event.title || '').match(/(?:epis[oó]dio|ep\.?)\s*0?(\d{1,4})\b/i);
+      const seasonNumber =
+        cachedEp?.seasonNumber ||
+        (seasonMatch ? Number.parseInt(seasonMatch[1], 10) : 1) ||
+        1;
+      const episodeNumber =
+        cachedEp?.episodeNumber ||
+        (epMatch ? Number.parseInt(epMatch[1], 10) : 1) ||
+        1;
+
+      void apiFetch('/api/sources/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          excludeSourceIds,
+          query: {
+            title: resolvedSeriesTitle,
+            originalTitle: cachedEp?.originalTitle || currentEp?.originalTitle,
+            alternativeTitles: cachedEp?.alternativeTitles || currentEp?.alternativeTitles,
+            seriesUrl: event.seriesUrl || cachedEp?.seriesUrl || known?.seriesUrl || '',
+            mediaType: event.isMovie ? 'movie' : cachedEp?.mediaType || 'anime',
+            seasonNumber,
+            episodeNumber,
+            audioPreference: settingsRef.current.defaultAudioFilter,
+          },
+        }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { options?: EpisodeDetails['options'] } | null) => {
+          const extraOpts = Array.isArray(data?.options) ? data.options : [];
+          if (!active || !extraOpts.length) return;
+          void updateNativeVlcServerOptions(targetUrl, extraOpts);
+        })
+        .catch(() => {
+          // Best-effort secondary server augmentation inside fullscreen native player
+        });
+    }).then((unsub) => {
+      if (!active) {
+        void unsub();
+      } else {
+        removeListener = unsub;
+      }
+    });
+
+    return () => {
+      active = false;
+      if (removeListener) {
+        void removeListener();
+      }
+    };
+  }, [resolveKnownEpisodeMeta]);
+
   // Consume any persisted native VLC session on startup or foreground return
   useEffect(() => {
     const syncPending = async () => {
@@ -2766,7 +2861,9 @@ export default function App() {
         return;
       }
 
-      const preserveExisting = routeRef.current.view === 'episode';
+      const preserveExisting =
+        routeRef.current.view === 'episode' &&
+        isNavigatingWithinSameSeries(episodeDetailsRef.current, url, seed);
       await loadEpisodeDetailsForRoute(url, reqGen, { preserveExisting, seed });
     },
     [loadAnimeDetailsForRoute, loadEpisodeDetailsForRoute, pushBrowserHistoryIfNeeded]
@@ -5005,8 +5102,14 @@ export default function App() {
                         normalizeTopAnimesUrl(animeDetails.url) ===
                           normalizeTopAnimesUrl(episodeDetails.seriesUrl)
                     );
+                  const workspaceSeriesKey =
+                    normalizeTopAnimesUrl(episodeDetails.seriesUrl || '') ||
+                    episodeDetails.seriesUrl ||
+                    normalizeTopAnimesUrl(episodeDetails.url) ||
+                    episodeDetails.url;
                   return (
                     <EpisodeWorkspace
+                      key={workspaceSeriesKey}
                       episode={episodeDetails}
                       metadataPriorityKey={metadataPriorityKey}
                       isFavorite={isItemFavorited(

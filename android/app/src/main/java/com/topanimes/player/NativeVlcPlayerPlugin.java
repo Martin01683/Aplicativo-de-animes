@@ -16,8 +16,35 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
+
 @CapacitorPlugin(name = "NativeVlcPlayer")
 public class NativeVlcPlayerPlugin extends Plugin {
+    private static volatile WeakReference<NativeVlcPlayerPlugin> activePluginRef = new WeakReference<>(null);
+
+    @Override
+    public void load() {
+        super.load();
+        activePluginRef = new WeakReference<>(this);
+    }
+
+    static void notifyEpisodeChanged(
+        String episodeUrl,
+        String seriesTitle,
+        String seriesUrl,
+        String title,
+        boolean isMovie
+    ) {
+        NativeVlcPlayerPlugin plugin = activePluginRef.get();
+        if (plugin == null) return;
+        JSObject data = new JSObject();
+        data.put("episodeUrl", episodeUrl != null ? episodeUrl : "");
+        data.put("seriesTitle", seriesTitle != null ? seriesTitle : "");
+        data.put("seriesUrl", seriesUrl != null ? seriesUrl : "");
+        data.put("title", title != null ? title : "");
+        data.put("isMovie", isMovie);
+        plugin.notifyListeners("episodeChanged", data);
+    }
 
     private static long readLongParam(PluginCall call, String key, long defaultValue) {
         if (call == null || call.getData() == null) return defaultValue;
@@ -36,6 +63,7 @@ public class NativeVlcPlayerPlugin extends Plugin {
 
     @PluginMethod
     public void play(PluginCall call) {
+        activePluginRef = new WeakReference<>(this);
         JSArray streams = call.getArray("streams");
         if (streams == null || streams.length() == 0) {
             call.reject("Nenhum stream disponível.");
@@ -115,6 +143,19 @@ public class NativeVlcPlayerPlugin extends Plugin {
         String videoScale = call.getString("videoScale", "best-fit");
         VlcPlayerActivity.saveVideoScalePreference(getContext(), videoScale);
         call.resolve();
+    }
+
+    @PluginMethod
+    public void updateServerOptions(PluginCall call) {
+        String episodeUrl = call.getString("episodeUrl", "");
+        JSArray options = call.getArray("options");
+        boolean merged = false;
+        if (options != null && options.length() > 0) {
+            merged = VlcPlayerActivity.mergeExternalServerOptions(episodeUrl, options.toString());
+        }
+        JSObject ret = new JSObject();
+        ret.put("updated", merged);
+        call.resolve(ret);
     }
 
     @PluginMethod

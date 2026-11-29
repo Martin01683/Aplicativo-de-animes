@@ -76,6 +76,7 @@ import {
   isSameEpisodeUrl,
   playWithNativeVlc,
   setNativeVlcVideoScale,
+  updateNativeVlcServerOptions,
   type NativeVlcPlayResult,
 } from '../lib/nativeVlcPlayer';
 import {
@@ -1236,6 +1237,13 @@ export function AnimePlayer({
       pendingSeekSecRef.current = target;
     }
   }, []);
+
+  // Keep an open Android LibVLC player synced when background secondary servers (e.g. Hinata Soul)
+  // finish resolving after the user already entered fullscreen playback.
+  useEffect(() => {
+    if (!nativeLaunching || !episodeUrl || !playerOptions || playerOptions.length === 0) return;
+    void updateNativeVlcServerOptions(episodeUrl, playerOptions);
+  }, [episodeUrl, nativeLaunching, playerOptions]);
 
   const launchNativeVlc = useCallback(
     async (startMs?: number) => {

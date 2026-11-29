@@ -1152,44 +1152,161 @@ export function buildOptimisticAnimeDetails(
   };
 }
 
+function normalizeMediaLookupUrl(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (isHinataSoulUrl(trimmed)) {
+    return (normalizeHinataSoulUrl(trimmed) || trimmed).toLowerCase();
+  }
+  return (normalizeTopAnimesUrl(trimmed) || trimmed).toLowerCase();
+}
+
+function extractMediaSeriesSlug(raw?: string | null): string {
+  const norm = normalizeMediaLookupUrl(raw);
+  if (!norm) return '';
+  try {
+    const parsed = new URL(norm);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const slug = (parts[parts.length - 1] || '').toLowerCase();
+    return slug
+      .replace(/-episodio-\d+(?:[-a-z0-9]*)?$/i, '')
+      .replace(/-ep-\d+(?:[-a-z0-9]*)?$/i, '')
+      .replace(/-(?:dublado|legendado|online|hd)$/i, '')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+function isMatchingEpisodeUrlKey(a?: string | null, b?: string | null): boolean {
+  const na = normalizeMediaLookupUrl(a);
+  const nb = normalizeMediaLookupUrl(b);
+  return Boolean(na && nb && na === nb);
+}
+
+/**
+ * Checks whether a previously loaded `parentAnime` actually owns `episodeUrl` (or matches
+ * `seedSeriesUrl`), preventing unrelated anime metadata (e.g., TVDB ID, cover, genres,
+ * alternative titles) from leaking into an optimistic episode view when jumping from
+ * notifications, alerts, or global lists.
+ */
+export function doesParentAnimeMatchEpisode(
+  parentAnime: AnimeDetails | null | undefined,
+  episodeUrl: string,
+  seedSeriesUrl?: string | null
+): boolean {
+  if (!parentAnime) return false;
+
+  const normParentUrl = normalizeMediaLookupUrl(parentAnime.url);
+  const normSeedSeries = normalizeMediaLookupUrl(seedSeriesUrl);
+  if (normSeedSeries) {
+    if (normParentUrl && normParentUrl === normSeedSeries) return true;
+    const trackUrls = [
+      parentAnime.audioTracks?.DUB?.sourceUrl,
+      parentAnime.audioTracks?.LEG?.sourceUrl,
+    ].map(normalizeMediaLookupUrl);
+    if (trackUrls.some((u) => Boolean(u && u === normSeedSeries))) return true;
+  }
+
+  const allEpisodes: AnimeEpisodeLink[] = [
+    ...(parentAnime.episodes || []),
+    ...(parentAnime.audioTracks?.DUB?.episodes || []),
+    ...(parentAnime.audioTracks?.LEG?.episodes || []),
+  ];
+  if (allEpisodes.some((ep) => isMatchingEpisodeUrlKey(ep.url, episodeUrl))) {
+    return true;
+  }
+
+  // If the seed explicitly points to a different series URL, reject fallback slug heuristics
+  if (normSeedSeries && normParentUrl && normSeedSeries !== normParentUrl) {
+    return false;
+  }
+
+  const parentSlug = extractMediaSeriesSlug(parentAnime.url);
+  const epSlug = extractMediaSeriesSlug(episodeUrl);
+  if (parentSlug && epSlug && parentSlug === epSlug) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Determines whether navigating from `currentEpisode` to `nextEpisodeUrl` stays within
+ * the same anime/series (e.g., Prev/Next episode) versus jumping to a different anime
+ * (e.g., clicking a notification for another series while watching an episode).
+ */
+export function isNavigatingWithinSameSeries(
+  currentEpisode: EpisodeDetails | null | undefined,
+  nextEpisodeUrl: string,
+  nextSeed?: MediaNavigationSeed | null
+): boolean {
+  if (!currentEpisode || !nextEpisodeUrl) return false;
+  if (isMatchingEpisodeUrlKey(currentEpisode.url, nextEpisodeUrl)) return true;
+
+  if (
+    (currentEpisode.prevUrl && isMatchingEpisodeUrlKey(currentEpisode.prevUrl, nextEpisodeUrl)) ||
+    (currentEpisode.nextUrl && isMatchingEpisodeUrlKey(currentEpisode.nextUrl, nextEpisodeUrl))
+  ) {
+    return true;
+  }
+
+  const currentSeriesUrl = normalizeMediaLookupUrl(currentEpisode.seriesUrl);
+  const nextSeriesUrl = normalizeMediaLookupUrl(nextSeed?.seriesUrl);
+  if (currentSeriesUrl && nextSeriesUrl) {
+    return currentSeriesUrl === nextSeriesUrl;
+  }
+
+  const currentSlug = extractMediaSeriesSlug(currentEpisode.seriesUrl || currentEpisode.url);
+  const nextSlug = extractMediaSeriesSlug(nextSeed?.seriesUrl || nextEpisodeUrl);
+  if (currentSlug && nextSlug) {
+    return currentSlug === nextSlug;
+  }
+
+  return false;
+}
+
 export function buildOptimisticEpisodeDetails(
   url: string,
   seed?: MediaNavigationSeed | null,
   parentAnime?: AnimeDetails | null
 ): EpisodeDetails | null {
+  const matchedParent = doesParentAnimeMatchEpisode(parentAnime, url, seed?.seriesUrl)
+    ? parentAnime
+    : null;
   const title = seed?.title?.trim();
-  const seriesTitle = seed?.seriesTitle?.trim() || parentAnime?.title || title || '';
+  const seriesTitle = seed?.seriesTitle?.trim() || matchedParent?.title || title || '';
   if (!title && !seriesTitle) return null;
 
   const isMovie = Boolean(
-    seed?.isMovie ?? (seed?.kind === 'movie' || parentAnime?.kind === 'movie' || /\/filmes?\//i.test(url))
+    seed?.isMovie ?? (seed?.kind === 'movie' || matchedParent?.kind === 'movie' || /\/filmes?\//i.test(url))
   );
-  const poster = seed?.poster || parentAnime?.poster || '';
-  const backdrop = seed?.backdrop || seed?.poster || parentAnime?.backdrop || parentAnime?.poster || '';
+  const poster = seed?.poster || matchedParent?.poster || '';
+  const backdrop = seed?.backdrop || seed?.poster || matchedParent?.backdrop || matchedParent?.poster || '';
 
   return {
     title: title || seriesTitle,
     seriesTitle: seriesTitle || title || 'Episódio',
-    seriesUrl: seed?.seriesUrl || parentAnime?.url || '',
+    seriesUrl: seed?.seriesUrl || matchedParent?.url || '',
     url,
     episodeLabel: seed?.episodeLabel || (isMovie ? 'Filme' : undefined),
     mediaType:
-      parentAnime?.kind === 'series'
+      matchedParent?.kind === 'series'
         ? 'series'
         : isMovie
           ? 'movie'
           : 'anime',
     seasonNumber: seed?.seasonNumber,
     episodeNumber: seed?.episodeNumber,
-    originalTitle: parentAnime?.originalTitle,
-    alternativeTitles: parentAnime?.alternativeTitles,
-    year: seed?.year || parentAnime?.year,
-    catalogSource: seed?.catalogSource || parentAnime?.catalogSource,
-    externalIds: seed?.externalIds || parentAnime?.externalIds,
+    originalTitle: matchedParent?.originalTitle,
+    alternativeTitles: matchedParent?.alternativeTitles,
+    year: seed?.year || matchedParent?.year,
+    catalogSource: seed?.catalogSource || matchedParent?.catalogSource,
+    externalIds: seed?.externalIds || matchedParent?.externalIds,
     poster,
     backdrop,
     synopsis: seed?.synopsis || '',
-    genres: seed?.genres || parentAnime?.genres || [],
+    genres: seed?.genres || matchedParent?.genres || [],
     prevUrl: seed?.prevUrl,
     nextUrl: seed?.nextUrl,
     options: [],

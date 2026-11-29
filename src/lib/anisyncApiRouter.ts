@@ -57,6 +57,7 @@ import {
 } from './catalog/idCodec.ts';
 import {
   buildFastMetadataDetailsFromTvdbProfile,
+  doesPreloadedTvdbMatchServerTitles,
   findBestTheTvdbMatch,
   preloadTheTvdbProfileFromHints,
   resolveLocalizedEpisodeTitlesByIds,
@@ -1399,8 +1400,20 @@ export async function dispatchAnisyncApiRequest(
         ]);
 
         // 1. TheTVDB base (+ AniList/MAL enrichment governed by activePriorityRules)
-        if (preloadedTvdb) {
-          const baseMeta = buildFastMetadataDetailsFromTvdbProfile(preloadedTvdb, target, {
+        const targetTitleTerms = isAnisyncUri(target)
+          ? []
+          : [effectiveTitleHint, deriveTitleHintFromMediaTarget(target)].filter(
+              (t): t is string => Boolean(t && t.trim())
+            );
+        const safePreloadedTvdb =
+          preloadedTvdb &&
+          (isAnisyncUri(target) ||
+            doesPreloadedTvdbMatchServerTitles(targetTitleTerms, preloadedTvdb))
+            ? preloadedTvdb
+            : null;
+
+        if (safePreloadedTvdb) {
+          const baseMeta = buildFastMetadataDetailsFromTvdbProfile(safePreloadedTvdb, target, {
             kind: hintMediaType,
             titleHint: effectiveTitleHint,
           });

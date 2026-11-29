@@ -12,10 +12,12 @@ import {
   scoreTitleSimilarity,
 } from './catalog/idCodec.ts';
 import {
+  doesPreloadedTvdbMatchServerTitles,
   fetchTheTvdbDetails,
   parseTvdbAllSeasonsHtml,
   parseTvdbPublicHtml,
   searchTheTvdb,
+  type PreloadedTvdbProfile,
 } from './catalog/providers/thetvdbProvider.ts';
 import {
   applyXemMappingsToEpisodes,
@@ -456,5 +458,59 @@ describe('TheTVDB and TheXEM metadata enhancements', () => {
     assert.equal(eps.length, 1);
     assert.equal(eps[0].seasonNumber, 1);
     assert.equal(eps[0].thumb, undefined);
+  });
+
+  it('rejects mismatched preloaded TheTVDB profiles while accepting legitimate title variants', () => {
+    const frierenPreload: PreloadedTvdbProfile = {
+      bestMatch: {
+        tvdbId: 424536,
+        mediaType: 'anime',
+        title: 'Frieren e a Jornada para o Além',
+        originalTitle: '葬送のフリーレン',
+        englishTitle: "Frieren: Beyond Journey's End",
+        alternativeTitles: ['Sousou no Frieren'],
+        synopsis: '',
+        poster: '',
+        backdrop: '',
+        genres: [],
+        externalIds: { tvdbId: 424536 },
+        score: 1000,
+      },
+      fullTvdb: null,
+    };
+
+    const devilsCrestPreload: PreloadedTvdbProfile = {
+      bestMatch: {
+        tvdbId: 471128,
+        mediaType: 'anime',
+        title: "Devils' Crest",
+        originalTitle: 'デモンズ・クレスト',
+        englishTitle: "Devils' Crest",
+        alternativeTitles: ['Demons Crest'],
+        synopsis: '',
+        poster: '',
+        backdrop: '',
+        genres: [],
+        externalIds: { tvdbId: 471128 },
+        score: 1000,
+      },
+      fullTvdb: null,
+    };
+
+    assert.equal(
+      doesPreloadedTvdbMatchServerTitles(["Demons' Crest"], frierenPreload),
+      false,
+      'must reject stale Frieren TVDB preload when resolving Demons Crest'
+    );
+    assert.equal(
+      doesPreloadedTvdbMatchServerTitles(["Demons' Crest"], devilsCrestPreload),
+      true,
+      'must accept matching Devils Crest / Demons Crest TVDB preload'
+    );
+    assert.equal(
+      doesPreloadedTvdbMatchServerTitles(['Sousou no Frieren 2nd Season'], frierenPreload),
+      true,
+      'must accept season-suffixed romaji title matching TVDB alias'
+    );
   });
 });

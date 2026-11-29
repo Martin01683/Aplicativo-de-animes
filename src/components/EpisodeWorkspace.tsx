@@ -328,14 +328,39 @@ export function EpisodeWorkspace({
     new Map()
   );
   const lastMetadataPriorityKeyRef = useRef(metadataPriorityKey);
-  const [seriesEpisodes, setSeriesEpisodes] = useState<AnimeEpisodeLink[]>(
-    initialSeriesEpisodes || []
+  const activeSeriesKey = episode.seriesUrl
+    ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+    : '';
+  const [seriesEpisodesState, setSeriesEpisodesState] = useState<{
+    seriesKey: string;
+    items: AnimeEpisodeLink[];
+  }>(() => ({
+    seriesKey: activeSeriesKey,
+    items: initialSeriesEpisodes || [],
+  }));
+  const [seriesExternalIdsState, setSeriesExternalIdsState] = useState<{
+    seriesKey: string;
+    ids?: ExternalMediaIds;
+  }>(() => ({
+    seriesKey: activeSeriesKey,
+    ids: episode.externalIds || initialSeriesExternalIds,
+  }));
+  const [seriesArtworkState, setSeriesArtworkState] = useState<{
+    seriesKey: string;
+    artwork: { poster?: string; backdrop?: string };
+  }>(() => ({
+    seriesKey: activeSeriesKey,
+    artwork: initialSeriesArtwork || {},
+  }));
+  const seriesEpisodes = useMemo(
+    () => (seriesEpisodesState.seriesKey === activeSeriesKey ? seriesEpisodesState.items : []),
+    [activeSeriesKey, seriesEpisodesState]
   );
-  const [seriesExternalIds, setSeriesExternalIds] = useState<ExternalMediaIds | undefined>(
-    episode.externalIds || initialSeriesExternalIds
-  );
-  const [seriesArtwork, setSeriesArtwork] = useState<{ poster?: string; backdrop?: string }>(
-    initialSeriesArtwork || {}
+  const seriesExternalIds =
+    seriesExternalIdsState.seriesKey === activeSeriesKey ? seriesExternalIdsState.ids : undefined;
+  const seriesArtwork = useMemo(
+    () => (seriesArtworkState.seriesKey === activeSeriesKey ? seriesArtworkState.artwork : {}),
+    [activeSeriesKey, seriesArtworkState]
   );
   const [seriesGenresState, setSeriesGenresState] = useState<{
     seriesKey: string;
@@ -563,9 +588,12 @@ export function EpisodeWorkspace({
       : '';
 
     if (episode.isMovie || !episode.seriesUrl) {
-      setSeriesEpisodes([]);
-      setSeriesExternalIds(episode.externalIds || initialSeriesExternalIds);
-      setSeriesArtwork(initialSeriesArtwork || {});
+      setSeriesEpisodesState({ seriesKey, items: [] });
+      setSeriesExternalIdsState({
+        seriesKey,
+        ids: episode.externalIds || initialSeriesExternalIds,
+      });
+      setSeriesArtworkState({ seriesKey, artwork: initialSeriesArtwork || {} });
       const movieCached = episode.seriesUrl
         ? getCachedAnimeDetailsFull(episode.seriesUrl)
         : undefined;
@@ -621,12 +649,16 @@ export function EpisodeWorkspace({
         initialSeriesEpisodes.some((ep) => Boolean(ep.tvdbEpisodeId || ep.titleLocalized))
     );
     if (hasEnrichedInitialEpisodes && initialSeriesEpisodes) {
-      setSeriesEpisodes(initialSeriesEpisodes);
+      setSeriesEpisodesState({ seriesKey, items: initialSeriesEpisodes });
       const cachedIds = seriesExternalIdsCacheRef.current.get(seriesKey);
-      setSeriesExternalIds(episode.externalIds || initialSeriesExternalIds || cachedIds);
-      setSeriesArtwork(
-        initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {}
-      );
+      setSeriesExternalIdsState({
+        seriesKey,
+        ids: episode.externalIds || initialSeriesExternalIds || cachedIds,
+      });
+      setSeriesArtworkState({
+        seriesKey,
+        artwork: initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {},
+      });
       const cachedGenres =
         initialSeriesGenres?.length
           ? initialSeriesGenres
@@ -662,7 +694,7 @@ export function EpisodeWorkspace({
         resolveSeriesEpisodesForEpisode(cachedDetails, episode.url, seriesUrl) ||
         cachedDetails.episodes;
       if (resolvedTrackEps.length > 0) {
-        setSeriesEpisodes(resolvedTrackEps);
+        setSeriesEpisodesState({ seriesKey, items: resolvedTrackEps });
         if (cachedDetails.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, cachedDetails.externalIds);
         }
@@ -672,17 +704,21 @@ export function EpisodeWorkspace({
             backdrop: cachedDetails.backdrop || undefined,
           });
         }
-        setSeriesExternalIds(
-          episode.externalIds ||
+        setSeriesExternalIdsState({
+          seriesKey,
+          ids:
+            episode.externalIds ||
             initialSeriesExternalIds ||
             cachedDetails.externalIds ||
-            seriesExternalIdsCacheRef.current.get(seriesKey)
-        );
-        setSeriesArtwork(
-          initialSeriesArtwork ||
+            seriesExternalIdsCacheRef.current.get(seriesKey),
+        });
+        setSeriesArtworkState({
+          seriesKey,
+          artwork:
+            initialSeriesArtwork ||
             seriesArtworkCacheRef.current.get(seriesKey) ||
-            {}
-        );
+            {},
+        });
         setSeriesGenresState({
           seriesKey,
           priorityKey: metadataPriorityKey,
@@ -723,11 +759,17 @@ export function EpisodeWorkspace({
         if (data && Array.isArray(data.episodes)) {
           const resolvedTrackEps =
             resolveSeriesEpisodesForEpisode(data, episode.url, seriesUrl) || data.episodes;
-          setSeriesEpisodes(resolvedTrackEps);
+          setSeriesEpisodesState({ seriesKey, items: resolvedTrackEps });
         }
         if (data?.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, data.externalIds);
-          setSeriesExternalIds((prev) => ({ ...prev, ...data.externalIds }));
+          setSeriesExternalIdsState((prev) => ({
+            seriesKey,
+            ids:
+              prev.seriesKey === seriesKey
+                ? { ...prev.ids, ...data.externalIds }
+                : { ...episode.externalIds, ...data.externalIds },
+          }));
         }
         if (data?.poster || data?.backdrop) {
           const art = {
@@ -735,7 +777,7 @@ export function EpisodeWorkspace({
             backdrop: data.backdrop || undefined,
           };
           seriesArtworkCacheRef.current.set(seriesKey, art);
-          setSeriesArtwork(art);
+          setSeriesArtworkState({ seriesKey, artwork: art });
         }
         if (data?.genres?.length) {
           seriesGenresCacheRef.current.set(seriesKey, data.genres);
@@ -760,7 +802,7 @@ export function EpisodeWorkspace({
       .catch(() => {
         if (!cancelled) {
           if (initialSeriesEpisodes && initialSeriesEpisodes.length > 0) {
-            setSeriesEpisodes(initialSeriesEpisodes);
+            setSeriesEpisodesState({ seriesKey, items: initialSeriesEpisodes });
           }
           if (initialSeriesGenres?.length) {
             setSeriesGenresState({
@@ -1140,9 +1182,16 @@ export function EpisodeWorkspace({
             : null;
           setCachedEpisodeSynopsis(synopsisCacheKey, mapped);
           if (movieRes?.poster || movieRes?.backdrop) {
-            setSeriesArtwork((prev) => ({
-              poster: movieRes.poster || prev.poster,
-              backdrop: movieRes.backdrop || prev.backdrop,
+            setSeriesArtworkState((prev) => ({
+              seriesKey: activeSeriesKey,
+              artwork: {
+                poster:
+                  movieRes.poster ||
+                  (prev.seriesKey === activeSeriesKey ? prev.artwork.poster : undefined),
+                backdrop:
+                  movieRes.backdrop ||
+                  (prev.seriesKey === activeSeriesKey ? prev.artwork.backdrop : undefined),
+              },
             }));
           }
           setLocalizedSynopsisState({
@@ -1265,6 +1314,7 @@ export function EpisodeWorkspace({
       cancelled = true;
     };
   }, [
+    activeSeriesKey,
     episode.episodeLabel,
     episode.episodeNumber,
     episode.externalIds?.malId,
