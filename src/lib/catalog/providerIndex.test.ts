@@ -167,3 +167,84 @@ test('ProviderIndexStore passively indexes HinataSoul anime titles while ignorin
   assert.equal(match.dubUrl, 'https://www.hinatasoul.com/animes/dandadan-dublado');
   assert.deepEqual(match.providerNames, ['Hinata Soul']);
 });
+
+test('ProviderIndexStore matches romaji word-spacing drift, apostrophe slugs, and -sem-censura suffixes without false positives', () => {
+  const store = createProviderIndexStore();
+
+  const entries = [
+    'https://topanimes.net/animes/tensei-shita-daiseijo-wa-seijo-de-aru-koto-wo-hitakakusu/',
+    'https://topanimes.net/animes/frieren-beyond-journeys-end/',
+    'https://topanimes.net/animes/steinsgate/',
+    'https://topanimes.net/animes/harem-anime-sem-censura/',
+    'https://topanimes.net/filmes/chainsaw-man-the-movie-reze-arc/',
+  ];
+  for (const loc of entries) {
+    const parsed = parseTopAnimesSitemapUrl(loc);
+    assert.ok(parsed, `Expected ${loc} to parse`);
+    store.upsertEntry({ ...parsed, origin: 'sitemap' });
+  }
+
+  // Exact real-world bug: AniList "Dai Seijo ... Hita Kakusu" vs TopAnimes "Daiseijo ... Hitakakusu"
+  const seijo = store.matchTitles({
+    titles: [
+      'Tensei shita Dai Seijo wa, Seijo de Aru Koto wo Hita Kakusu',
+      'A Tale of the Secret Saint',
+    ],
+    mediaKind: 'anime',
+  });
+  assert.equal(seijo.available, true);
+  assert.equal(seijo.hasLeg, true);
+  assert.equal(
+    seijo.legUrl,
+    'https://topanimes.net/animes/tensei-shita-daiseijo-wa-seijo-de-aru-koto-wo-hitakakusu/'
+  );
+
+  // Apostrophe drift: "Journey's" -> "journey s" vs slug "journeys"
+  const frieren = store.matchTitles({
+    titles: ["Frieren: Beyond Journey's End"],
+    mediaKind: 'anime',
+  });
+  assert.equal(frieren.available, true);
+  assert.equal(frieren.legUrl, 'https://topanimes.net/animes/frieren-beyond-journeys-end/');
+
+  // Semicolon / spacing collapse: "Steins;Gate" vs "steinsgate"
+  const steins = store.matchTitles({
+    titles: ['Steins;Gate'],
+    mediaKind: 'anime',
+  });
+  assert.equal(steins.available, true);
+  assert.equal(steins.legUrl, 'https://topanimes.net/animes/steinsgate/');
+
+  // -sem-censura suffix stripped cleanly
+  const uncensored = store.matchTitles({
+    titles: ['Harem Anime'],
+    mediaKind: 'anime',
+  });
+  assert.equal(uncensored.available, true);
+  assert.equal(uncensored.legUrl, 'https://topanimes.net/animes/harem-anime-sem-censura/');
+
+  // Movie must NOT falsely make the TV anime appear available
+  const csmTv = store.matchTitles({
+    titles: ['Chainsaw Man'],
+    mediaKind: 'anime',
+  });
+  assert.equal(csmTv.available, false);
+
+  // Alias registration binds alternate AniList titles to discovered provider page
+  store.registerPassiveItems([
+    {
+      title: 'Kono Subarashii Sekai ni Shukufuku wo!',
+      aliases: ['KonoSuba: God’s Blessing on This Wonderful World!'],
+      url: 'https://www.hinatasoul.com/animes/konosuba',
+      kind: 'anime',
+      audioType: 'LEG',
+      sourceServerName: 'Hinata Soul',
+    },
+  ]);
+  const konosuba = store.matchTitles({
+    titles: ["KonoSuba: God's Blessing on This Wonderful World!"],
+    mediaKind: 'anime',
+  });
+  assert.equal(konosuba.available, true);
+  assert.equal(konosuba.legUrl, 'https://www.hinatasoul.com/animes/konosuba');
+});

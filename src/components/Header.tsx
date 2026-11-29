@@ -44,7 +44,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
   { id: 'releases', label: 'Início' },
   { id: 'calendar', label: 'Calendário' },
   { id: 'catalog', label: 'Catálogo' },
-  { id: 'library', label: 'Minha Lista' },
+  { id: 'library', label: 'Listas' },
 ];
 
 export function Header({

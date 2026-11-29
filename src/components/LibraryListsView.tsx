@@ -1,0 +1,1160 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  ArrowUpDown,
+  Bell,
+  BellOff,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Download,
+  ExternalLink,
+  HardDrive,
+  Heart,
+  Loader2,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { formatBytes } from '../lib/appUpdater';
+import {
+  buildPendingListItems,
+  filterFavoriteItems,
+  groupOfflineDownloadsByAnime,
+  type LibraryTabId,
+  type PendingFilterId,
+  type PendingSortId,
+} from '../lib/libraryLists';
+import type { NotificationPermissionStatus } from '../lib/notifications';
+import {
+  formatDownloadSpeed,
+  type OfflineDownloadRecord,
+} from '../lib/offlineDownloads';
+import {
+  formatHistoryWatchedDate,
+  formatPlaybackTimestamp,
+} from '../lib/playbackProgress';
+import type { MediaNavigationSeed } from '../lib/prefetchCache';
+import { formatRelativeTimestamp } from '../lib/settings';
+import type {
+  CatalogMediaItem,
+  FavoriteAlertEntry,
+  MediaKind,
+  WatchHistoryEntry,
+} from '../lib/types';
+import type { NavSection } from './Header';
+import { MediaPoster } from './MediaPoster';
+
+interface LibraryListsViewProps {
+  activeTab: LibraryTabId;
+  onChangeTab: (tab: LibraryTabId) => void;
+  favorites: CatalogMediaItem[];
+  history: WatchHistoryEntry[];
+  alerts: FavoriteAlertEntry[];
+  offlineDownloads: OfflineDownloadRecord[];
+  checkingAlerts: boolean;
+  lastEpisodeCheckAt: string | null;
+  notificationPermission: NotificationPermissionStatus;
+  onCheckFavoriteUpdates: () => void;
+  onMarkAllAlertsRead: () => void;
+  onMarkAlertRead: (alertId: string) => void;
+  onDismissAlert: (alertId: string) => void;
+  onClearReadAlerts: () => void;
+  onOpenAlert: (alert: FavoriteAlertEntry) => void;
+  onRequestPushNotifications: () => void;
+  onOpenNotificationSettings: () => void;
+  onOpenDownloadSettings: () => void;
+  onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
+  onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
+  onClearHistory: () => void;
+  onRemoveHistoryEntry: (entry: WatchHistoryEntry) => void;
+  onOpenOfflineEpisode: (record: OfflineDownloadRecord) => void;
+  onCancelOfflineDownload: (idOrUrl: string) => void;
+  onDeleteOfflineDownload: (idOrUrl: string) => void;
+  onDeleteOfflineDownloadsBatch: (ids: string[], label: string) => void;
+  onClearOfflineQueue: () => void;
+  onDeleteAllOfflineDownloads: () => void;
+  onSelectSection: (section: NavSection) => void;
+  renderFavoriteCard: (fav: CatalogMediaItem, idx: number) => ReactNode;
+  renderHistoryCard: (entry: WatchHistoryEntry) => ReactNode;
+}
+
+export function LibraryListsView({
+  activeTab,
+  onChangeTab,
+  favorites,
+  history,
+  alerts,
+  offlineDownloads,
+  checkingAlerts,
+  lastEpisodeCheckAt,
+  notificationPermission,
+  onCheckFavoriteUpdates,
+  onMarkAllAlertsRead,
+  onMarkAlertRead,
+  onDismissAlert,
+  onClearReadAlerts,
+  onOpenAlert,
+  onRequestPushNotifications,
+  onOpenNotificationSettings,
+  onOpenDownloadSettings,
+  onOpenItem,
+  onPrefetchItem,
+  onClearHistory,
+  onRemoveHistoryEntry,
+  onOpenOfflineEpisode,
+  onCancelOfflineDownload,
+  onDeleteOfflineDownload,
+  onDeleteOfflineDownloadsBatch,
+  onClearOfflineQueue,
+  onDeleteAllOfflineDownloads,
+  onSelectSection,
+  renderFavoriteCard,
+  renderHistoryCard,
+}: LibraryListsViewProps) {
+  const [pendingFilter, setPendingFilter] = useState<PendingFilterId>('all');
+  const [pendingSort, setPendingSort] = useState<PendingSortId>('recent');
+  const [favoriteSearch, setFavoriteSearch] = useState('');
+  const [expandedAnimeKeys, setExpandedAnimeKeys] = useState<Record<string, boolean>>({});
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmKey) return;
+    const timer = window.setTimeout(() => setConfirmKey(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmKey]);
+
+  const pendingModel = useMemo(
+    () =>
+      buildPendingListItems({
+        alerts,
+        history,
+        filter: pendingFilter,
+        sort: pendingSort,
+      }),
+    [alerts, history, pendingFilter, pendingSort]
+  );
+
+  const filteredFavorites = useMemo(
+    () => filterFavoriteItems(favorites, favoriteSearch),
+    [favorites, favoriteSearch]
+  );
+
+  const downloadsModel = useMemo(
+    () => groupOfflineDownloadsByAnime(offlineDownloads),
+    [offlineDownloads]
+  );
+
+  const readAlertsCount = alerts.length - pendingModel.counts.unreadAlerts;
+
+  const tabs: Array<{ id: LibraryTabId; label: string; count: number; highlightCount?: boolean }> = [
+    {
+      id: 'pending',
+      label: 'Pendentes',
+      count: pendingModel.counts.all,
+      highlightCount: pendingModel.counts.unreadAlerts > 0,
+    },
+    { id: 'favorites', label: 'Favoritos', count: favorites.length },
+    { id: 'history', label: 'Histórico', count: history.length },
+    {
+      id: 'downloads',
+      label: 'Downloads',
+      count: downloadsModel.completedCount + downloadsModel.activeQueue.length,
+    },
+  ];
+
+  const toggleAnimeExpanded = (seriesKey: string) => {
+    setExpandedAnimeKeys((prev) => ({ ...prev, [seriesKey]: !prev[seriesKey] }));
+  };
+
+  return (
+    <div className="space-y-6" data-library-view="true">
+      {/* Page Title & Sub-tabs */}
+      <div className="space-y-3 border-b border-white/10">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h1 className="font-['Outfit'] text-2xl font-bold tracking-tight text-white">
+            Listas
+          </h1>
+          <span className="text-xs tabular-nums text-slate-400">
+            {activeTab === 'pending' &&
+              `Última verificação: ${formatRelativeTimestamp(lastEpisodeCheckAt)}`}
+            {activeTab === 'favorites' &&
+              `${favorites.length} ${favorites.length === 1 ? 'título salvo' : 'títulos salvos'}`}
+            {activeTab === 'history' &&
+              `${history.length} ${history.length === 1 ? 'item recente' : 'itens recentes'}`}
+            {activeTab === 'downloads' &&
+              (downloadsModel.completedCount > 0
+                ? `${downloadsModel.completedCount} ${
+                    downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'
+                  } · ${formatBytes(downloadsModel.totalCompletedBytes)}`
+                : 'Nenhum vídeo salvo offline')}
+          </span>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Seções de Listas"
+          className="-mb-px grid grid-cols-4 gap-0.5 sm:flex sm:items-center sm:gap-2"
+        >
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                data-library-tab={tab.id}
+                aria-selected={active}
+                onClick={() => onChangeTab(tab.id)}
+                className={`relative inline-flex min-h-[44px] items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1 py-2.5 text-xs font-medium transition-colors sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
+                  active
+                    ? 'border-[#f97316] text-white'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <span className="truncate">{tab.label}</span>
+                {tab.count > 0 && (
+                  <span
+                    className={`shrink-0 font-mono text-[11px] tabular-nums sm:text-xs ${
+                      active
+                        ? 'text-[#fb923c]'
+                        : tab.highlightCount
+                          ? 'text-[#f97316]'
+                          : 'text-slate-500'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* TAB 1: PENDENTES (Continuar Assistindo + Novos Episódios dos Favoritos) */}
+      {activeTab === 'pending' && (
+        <section aria-label="Pendentes" className="space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div
+              role="group"
+              aria-label="Filtrar pendentes"
+              className="grid grid-cols-3 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:flex sm:items-center"
+            >
+              {(
+                [
+                  { id: 'all', label: 'Todos', mobileLabel: 'Todos', count: pendingModel.counts.all },
+                  {
+                    id: 'new_episode',
+                    label: 'Novos episódios',
+                    mobileLabel: 'Novos',
+                    count: pendingModel.counts.newEpisodes,
+                  },
+                  {
+                    id: 'continue_watching',
+                    label: 'Continuar assistindo',
+                    mobileLabel: 'Em andamento',
+                    count: pendingModel.counts.continueWatching,
+                  },
+                ] as Array<{ id: PendingFilterId; label: string; mobileLabel: string; count: number }>
+              ).map((opt) => {
+                const selected = pendingFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-pending-filter={opt.id}
+                    aria-pressed={selected}
+                    onClick={() => setPendingFilter(opt.id)}
+                    className={`inline-flex min-h-[36px] items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tabular-nums transition-colors sm:shrink-0 sm:gap-1.5 sm:px-3 sm:text-xs ${
+                      selected
+                        ? 'bg-[#f97316] text-[#0d0f12]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <span className="truncate sm:hidden">{opt.mobileLabel}</span>
+                    <span className="hidden sm:inline">{opt.label}</span>
+                    <span className={`shrink-0 ${selected ? 'text-[#0d0f12]/80' : 'text-slate-500'}`}>
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-pending-sort-toggle="true"
+                onClick={() =>
+                  setPendingSort((prev) => (prev === 'recent' ? 'alpha' : 'recent'))
+                }
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
+              >
+                <ArrowUpDown className="h-3.5 w-3.5 text-[#f97316]" />
+                <span>{pendingSort === 'recent' ? 'Atividade recente' : 'Ordem A–Z'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={checkingAlerts || favorites.length === 0}
+                onClick={onCheckFavoriteUpdates}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-45"
+              >
+                {checkingAlerts ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
+                )}
+                <span>{checkingAlerts ? 'Verificando...' : 'Verificar agora'}</span>
+              </button>
+
+              {pendingModel.counts.unreadAlerts > 0 && (
+                <button
+                  type="button"
+                  onClick={onMarkAllAlertsRead}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/50"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  <span>Marcar lidas</span>
+                </button>
+              )}
+
+              {readAlertsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearReadAlerts}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Limpar lidas</span>
+                </button>
+              )}
+
+              {notificationPermission === 'default' && (
+                <button
+                  type="button"
+                  onClick={onRequestPushNotifications}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#f97316]/40 bg-[#f97316]/12 px-3 py-1.5 text-xs font-medium text-[#fb923c] hover:bg-[#f97316]/20"
+                >
+                  <Bell className="h-3.5 w-3.5" />
+                  <span>Ativar alertas</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenNotificationSettings}
+                aria-label="Configurar notificações"
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
+                <span>Alertas</span>
+              </button>
+            </div>
+          </div>
+
+          {notificationPermission === 'denied' && (
+            <p className="flex items-center gap-2 text-xs text-slate-400">
+              <BellOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+              <span>Notificações do aparelho desativadas — novos episódios continuam aparecendo aqui.</span>
+            </p>
+          )}
+
+          {pendingModel.items.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <p className="text-sm font-medium text-slate-200">
+                {pendingFilter === 'new_episode'
+                  ? 'Nenhum episódio novo dos seus favoritos no momento.'
+                  : pendingFilter === 'continue_watching'
+                    ? 'Nenhum episódio em andamento para retomar.'
+                    : 'Tudo em dia por aqui.'}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                {favorites.length === 0
+                  ? 'Favorite seus animes para receber avisos de novos episódios ou comece a assistir para retomar de onde parou.'
+                  : 'Quando você pausar um episódio ou sair lançamento de um favorito, ele aparece aqui automaticamente.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => onSelectSection('catalog')}
+                className="mt-4 inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
+              >
+                <span>Explorar catálogo</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              {pendingModel.items.map((item) => {
+                if (item.sourceType === 'new_episode' && item.alert) {
+                  const alert = item.alert;
+                  const metaLine = [
+                    alert.audioType === 'DUB'
+                      ? 'Dublado'
+                      : alert.audioType === 'LEG'
+                        ? 'Legendado'
+                        : null,
+                    formatRelativeTimestamp(alert.detectedAt),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  return (
+                    <article
+                      key={item.id}
+                      data-pending-item="new_episode"
+                      className={`group flex flex-col gap-3 rounded-xl border p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5 ${
+                        alert.read
+                          ? 'border-white/10 bg-[#151921]'
+                          : 'border-[#f97316]/40 bg-[#151921]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onMouseEnter={() =>
+                          onPrefetchItem?.(alert.episodeUrl, 'episode', {
+                            title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
+                            seriesTitle: alert.animeTitle,
+                            seriesUrl: alert.animeUrl,
+                            poster: alert.poster,
+                            backdrop: alert.poster,
+                            episodeLabel: alert.episodeLabel,
+                            kind: 'episode',
+                          })
+                        }
+                        onClick={() => onOpenAlert(alert)}
+                        className="flex w-full min-w-0 flex-1 items-start gap-3.5 text-left"
+                      >
+                        <MediaPoster
+                          src={alert.poster}
+                          alt={alert.animeTitle}
+                          aspect="portrait"
+                          className="h-22 w-15 shrink-0 rounded-lg border border-white/10"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                alert.read ? 'text-slate-400' : 'text-[#fb923c]'
+                              }`}
+                            >
+                              {alert.read ? 'Novo episódio' : 'Novo episódio · Não visto'}
+                            </span>
+                          </div>
+                          <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
+                            {alert.animeTitle}
+                          </h2>
+                          <p className="truncate text-xs font-medium text-slate-300">
+                            Começar a assistir: {alert.episodeLabel}
+                          </p>
+                          {metaLine && (
+                            <p className="truncate text-xs tabular-nums text-slate-400">
+                              {metaLine}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+
+                      <div className="flex w-full items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenAlert(alert)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
+                        >
+                          <Play className="h-3 w-3 fill-current" />
+                          <span>Assistir</span>
+                        </button>
+                        <div className="flex items-center gap-1">
+                          {!alert.read && (
+                            <button
+                              type="button"
+                              onClick={() => onMarkAlertRead(alert.id)}
+                              aria-label={`Marcar ${alert.animeTitle} ${alert.episodeLabel} como lida`}
+                              title="Marcar como lida"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {alert.animeUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenItem(alert.animeUrl, 'anime', {
+                                  title: alert.animeTitle,
+                                  poster: alert.poster,
+                                  kind: 'anime',
+                                })
+                              }
+                              aria-label={`Abrir página de ${alert.animeTitle}`}
+                              title="Abrir página do anime"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onDismissAlert(alert.id)}
+                            aria-label={`Dispensar aviso de ${alert.animeTitle}`}
+                            title="Dispensar"
+                            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }
+
+                const entry = item.historyEntry!;
+                const pos = item.positionSec ?? 0;
+                const pct = item.progressPct ?? 15;
+                const dateLabel = formatHistoryWatchedDate(entry.watchedAt);
+
+                return (
+                  <article
+                    key={item.id}
+                    data-pending-item="continue_watching"
+                    className="group flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5"
+                  >
+                    <button
+                      type="button"
+                      onMouseEnter={() =>
+                        onPrefetchItem?.(entry.url, entry.kind, {
+                          title: entry.title,
+                          seriesTitle: entry.seriesTitle,
+                          seriesUrl: entry.seriesUrl,
+                          poster: entry.poster,
+                          backdrop: entry.poster,
+                          kind: entry.kind,
+                          isMovie: entry.kind === 'movie',
+                        })
+                      }
+                      onClick={() =>
+                        onOpenItem(entry.url, entry.kind, {
+                          title: entry.title,
+                          seriesTitle: entry.seriesTitle,
+                          seriesUrl: entry.seriesUrl,
+                          poster: entry.poster,
+                          backdrop: entry.poster,
+                          kind: entry.kind,
+                          isMovie: entry.kind === 'movie',
+                        })
+                      }
+                      className="flex w-full min-w-0 flex-1 items-start gap-3.5 text-left"
+                    >
+                      <MediaPoster
+                        src={entry.poster}
+                        alt={item.title}
+                        aspect="portrait"
+                        className="h-22 w-15 shrink-0 rounded-lg border border-white/10"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <span className="block text-[11px] font-medium text-slate-400">
+                          Em andamento · Parou em{' '}
+                          <span className="font-mono tabular-nums text-slate-200">
+                            {formatPlaybackTimestamp(pos)}
+                          </span>
+                        </span>
+                        <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
+                          {item.title}
+                        </h2>
+                        <p className="truncate text-xs text-slate-300">{item.subtitle}</p>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full rounded-full bg-[#f97316]"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        {dateLabel && (
+                          <p className="text-[11px] tabular-nums text-slate-500">{dateLabel}</p>
+                        )}
+                      </div>
+                    </button>
+
+                    <div className="flex w-full items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenItem(entry.url, entry.kind, {
+                            title: entry.title,
+                            seriesTitle: entry.seriesTitle,
+                            seriesUrl: entry.seriesUrl,
+                            poster: entry.poster,
+                            backdrop: entry.poster,
+                            kind: entry.kind,
+                            isMovie: entry.kind === 'movie',
+                          })
+                        }
+                        className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        <span>Continuar</span>
+                      </button>
+                      <div className="flex items-center gap-1">
+                        {entry.seriesUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenItem(entry.seriesUrl!, 'anime', {
+                                title: item.title,
+                                poster: entry.poster,
+                                kind: 'anime',
+                              })
+                            }
+                            aria-label={`Abrir página de ${item.title}`}
+                            title="Abrir página do anime"
+                            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onRemoveHistoryEntry(entry)}
+                          aria-label={`Remover ${entry.title} dos pendentes`}
+                          title="Remover do histórico"
+                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 2: FAVORITOS */}
+      {activeTab === 'favorites' && (
+        <section aria-label="Favoritos" className="space-y-4">
+          {favorites.length > 0 && (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="relative w-full sm:max-w-xs">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={favoriteSearch}
+                  onChange={(e) => setFavoriteSearch(e.target.value)}
+                  placeholder="Filtrar nos favoritos..."
+                  aria-label="Filtrar nos favoritos"
+                  className="min-h-[42px] w-full rounded-lg border border-white/12 bg-[#151921] py-2 pl-9 pr-9 text-sm text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
+                />
+                {favoriteSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setFavoriteSearch('')}
+                    aria-label="Limpar busca nos favoritos"
+                    className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">
+                Toque no sininho em cada card para silenciar ou ativar avisos daquele anime.
+              </p>
+            </div>
+          )}
+
+          {favorites.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <Heart className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
+              <p className="text-sm font-medium text-slate-200">
+                Você ainda não favoritou nenhum título.
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Toque no coração em qualquer anime para salvar aqui e receber avisos de novos episódios.
+              </p>
+              <button
+                type="button"
+                onClick={() => onSelectSection('catalog')}
+                className="mt-4 inline-flex min-h-[40px] items-center rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12] hover:bg-[#fb923c]"
+              >
+                Explorar catálogo
+              </button>
+            </div>
+          ) : filteredFavorites.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center text-sm text-slate-400">
+              Nenhum favorito encontrado para &ldquo;{favoriteSearch}&rdquo;.
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {filteredFavorites.map((fav, idx) => renderFavoriteCard(fav, idx))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 3: HISTÓRICO */}
+      {activeTab === 'history' && (
+        <section aria-label="Histórico" className="space-y-4">
+          {history.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-400">
+                Episódios e filmes assistidos recentemente, ordenados do mais novo para o mais antigo.
+              </p>
+              <button
+                type="button"
+                onClick={onClearHistory}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Limpar histórico</span>
+              </button>
+            </div>
+          )}
+
+          {history.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <Clock className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
+              <p className="text-sm font-medium text-slate-200">
+                Seu histórico está vazio.
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Os episódios e filmes que você abrir aparecerão aqui para retomar rapidamente.
+              </p>
+              <button
+                type="button"
+                onClick={() => onSelectSection('releases')}
+                className="mt-4 inline-flex min-h-[40px] items-center rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12] hover:bg-[#fb923c]"
+              >
+                Explorar início
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {history.map((entry) => renderHistoryCard(entry))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 4: DOWNLOADS (Agrupados por Anime -> Temporada -> Episódios) */}
+      {activeTab === 'downloads' && (
+        <section aria-label="Downloads offline" className="space-y-5" data-downloads-tab="true">
+          {/* Storage summary & top controls */}
+          <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-emerald-400">
+                <HardDrive className="h-4.5 w-4.5" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white">
+                  Armazenamento offline
+                </p>
+                <p className="mt-0.5 text-xs tabular-nums text-slate-400">
+                  {downloadsModel.completedCount > 0 ? (
+                    <>
+                      {downloadsModel.completedGroups.length}{' '}
+                      {downloadsModel.completedGroups.length === 1 ? 'anime' : 'animes'} ·{' '}
+                      {downloadsModel.completedCount}{' '}
+                      {downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'} ·{' '}
+                      <span className="font-mono font-medium text-emerald-300">
+                        {formatBytes(downloadsModel.totalCompletedBytes)}
+                      </span>
+                    </>
+                  ) : (
+                    'Nenhum episódio concluído salvo no dispositivo.'
+                  )}
+                  {downloadsModel.activeQueue.length > 0 && (
+                    <>
+                      {' '}
+                      ·{' '}
+                      <span className="font-medium text-[#fb923c]">
+                        {downloadsModel.activeQueue.length} na fila/em andamento
+                      </span>
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenDownloadSettings}
+                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
+                <span>Ajustes</span>
+              </button>
+
+              {downloadsModel.completedCount > 0 && (
+                <button
+                  type="button"
+                  data-downloads-delete-all="true"
+                  onClick={() => {
+                    if (confirmKey === 'all') {
+                      setConfirmKey(null);
+                      onDeleteAllOfflineDownloads();
+                    } else {
+                      setConfirmKey('all');
+                    }
+                  }}
+                  className={`inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    confirmKey === 'all'
+                      ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                      : 'border-white/12 bg-[#0d0f12] text-slate-300 hover:border-rose-500/45 hover:text-rose-200'
+                  }`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{confirmKey === 'all' ? 'Confirmar exclusão?' : 'Apagar todos'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Active queue / Downloading now */}
+          {downloadsModel.activeQueue.length > 0 && (
+            <div className="space-y-3 rounded-xl border border-white/10 bg-[#151921] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Download className="h-4 w-4 text-[#f97316]" />
+                  <h2 className="text-sm font-semibold text-white">
+                    Em andamento e na fila
+                  </h2>
+                  <span className="font-mono text-xs tabular-nums text-slate-400">
+                    · {downloadsModel.activeQueue.length}
+                  </span>
+                </div>
+                {downloadsModel.queuedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearOfflineQueue}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Limpar fila ({downloadsModel.queuedCount})</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                {downloadsModel.activeQueue.map((item) => {
+                  const isBusy =
+                    item.status === 'downloading' || item.status === 'resolving';
+                  const isQueued = item.status === 'queued';
+                  const isError = item.status === 'error';
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-[#0d0f12]/80 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="truncate text-xs font-semibold text-white">
+                          {item.seriesTitle || item.title}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                          <span className="truncate">
+                            {item.episodeLabel ? `${item.episodeLabel} · ` : ''}
+                            {item.title}
+                          </span>
+                          {isQueued && (
+                            <span className="font-mono tabular-nums text-amber-300">
+                              · {item.queuePosition ? `Na fila (#${item.queuePosition})` : 'Na fila'}
+                            </span>
+                          )}
+                          {isBusy && (
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[#fb923c]">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              {item.status === 'resolving'
+                                ? 'Preparando...'
+                                : `${item.progress}%${
+                                    item.speedBytesPerSec
+                                      ? ` · ${formatDownloadSpeed(item.speedBytesPerSec)}`
+                                      : ''
+                                  }`}
+                            </span>
+                          )}
+                          {isError && (
+                            <span className="text-rose-300">
+                              · {item.errorMessage || 'Falha no download'}
+                            </span>
+                          )}
+                        </div>
+                        {isBusy && (
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full rounded-full bg-[#f97316] transition-all"
+                              style={{ width: `${Math.max(4, Math.min(100, item.progress || 0))}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isError
+                            ? onDeleteOfflineDownload(item.id)
+                            : onCancelOfflineDownload(item.id)
+                        }
+                        aria-label={
+                          isError
+                            ? `Remover download com erro de ${item.title}`
+                            : `Cancelar download de ${item.title}`
+                        }
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#151921] text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+                      >
+                        {isError ? <Trash2 className="h-4 w-4" /> : <X className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Grouped completed downloads by Anime -> Season -> Episodes */}
+          {downloadsModel.completedGroups.length === 0 ? (
+            downloadsModel.activeQueue.length === 0 && (
+              <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+                <Download className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
+                <p className="text-sm font-medium text-slate-200">
+                  Nenhum episódio baixado ainda.
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Abra qualquer anime ou episódio e toque em <strong className="text-slate-200">Baixar</strong> para assistir offline sem gastar internet.
+                </p>
+              </div>
+            )
+          ) : (
+            <div className="space-y-3">
+              {downloadsModel.completedGroups.map((group) => {
+                const isExpanded = Boolean(expandedAnimeKeys[group.seriesKey]);
+                const animeConfirmId = `anime:${group.seriesKey}`;
+                const seasonSummary = group.hasMultipleSeasons
+                  ? `${group.seasons.length} temporadas`
+                  : group.isMovie
+                    ? 'Filme'
+                    : group.seasons[0]?.seasonNumber
+                      ? group.seasons[0].seasonLabel
+                      : null;
+                const metaLine = [
+                  seasonSummary,
+                  `${group.totalCount} ${group.totalCount === 1 ? 'episódio' : 'episódios'}`,
+                  group.totalBytes > 0 ? formatBytes(group.totalBytes) : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+
+                return (
+                  <div
+                    key={group.seriesKey}
+                    data-download-anime-group={group.seriesKey}
+                    className="overflow-hidden rounded-xl border border-white/10 bg-[#151921]"
+                  >
+                    {/* Expandable Anime Header */}
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      data-download-anime-toggle={group.seriesKey}
+                      onClick={() => toggleAnimeExpanded(group.seriesKey)}
+                      className="flex min-h-[76px] w-full items-center gap-3.5 px-4 py-3 text-left transition-colors hover:bg-white/[0.03]"
+                    >
+                      <MediaPoster
+                        src={group.poster || ''}
+                        alt={group.seriesTitle}
+                        aspect="portrait"
+                        className="h-16 w-11 shrink-0 rounded-lg border border-white/10"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <h2 className="truncate text-sm font-semibold text-white">
+                          {group.seriesTitle}
+                        </h2>
+                        <p className="mt-1 truncate text-xs tabular-nums text-slate-400">
+                          {metaLine}
+                        </p>
+                      </div>
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400">
+                        {isExpanded ? (
+                          <ChevronDown className="h-4.5 w-4.5 text-[#f97316]" />
+                        ) : (
+                          <ChevronRight className="h-4.5 w-4.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {/* Expanded Seasons & Episodes */}
+                    {isExpanded && (
+                      <div className="space-y-4 border-t border-white/8 bg-[#0d0f12]/55 px-4 py-3.5">
+                        {/* Anime-level actions */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            {group.seriesUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenItem(group.seriesUrl!, group.isMovie ? 'movie' : 'anime', {
+                                    title: group.seriesTitle,
+                                    poster: group.poster,
+                                    kind: group.isMovie ? 'movie' : 'anime',
+                                  })
+                                }
+                                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5 text-[#f97316]" />
+                                <span>Página do anime</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            data-delete-anime-downloads={group.seriesKey}
+                            onClick={() => {
+                              if (confirmKey === animeConfirmId) {
+                                setConfirmKey(null);
+                                onDeleteOfflineDownloadsBatch(
+                                  group.allIds,
+                                  `Todos os downloads de ${group.seriesTitle}`
+                                );
+                              } else {
+                                setConfirmKey(animeConfirmId);
+                              }
+                            }}
+                            className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                              confirmKey === animeConfirmId
+                                ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                                : 'border-white/12 bg-[#151921] text-slate-300 hover:border-rose-500/45 hover:text-rose-200'
+                            }`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>
+                              {confirmKey === animeConfirmId
+                                ? `Confirmar exclusão (${group.totalCount})?`
+                                : 'Apagar anime inteiro'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {/* Season Sub-groups */}
+                        <div className="space-y-3">
+                          {group.seasons.map((season) => {
+                            const seasonConfirmId = `season:${group.seriesKey}:${season.seasonKey}`;
+                            const showSeasonDelete =
+                              group.hasMultipleSeasons || season.seasonNumber !== null;
+
+                            return (
+                              <div
+                                key={season.seasonKey}
+                                data-download-season-group={`${group.seriesKey}:${season.seasonKey}`}
+                                className="space-y-2"
+                              >
+                                {(group.hasMultipleSeasons ||
+                                  season.seasonNumber !== null ||
+                                  group.seasons.length === 1) && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2">
+                                    <div className="flex flex-wrap items-baseline gap-2">
+                                      <h3 className="text-xs font-semibold text-slate-200">
+                                        {season.seasonLabel}
+                                      </h3>
+                                      <span className="text-[11px] tabular-nums text-slate-400">
+                                        {season.episodes.length}{' '}
+                                        {season.episodes.length === 1 ? 'episódio' : 'episódios'}
+                                        {season.totalBytes > 0
+                                          ? ` · ${formatBytes(season.totalBytes)}`
+                                          : ''}
+                                      </span>
+                                    </div>
+
+                                    {showSeasonDelete && (
+                                      <button
+                                        type="button"
+                                        data-delete-season-downloads={`${group.seriesKey}:${season.seasonKey}`}
+                                        onClick={() => {
+                                          if (confirmKey === seasonConfirmId) {
+                                            setConfirmKey(null);
+                                            onDeleteOfflineDownloadsBatch(
+                                              season.episodeIds,
+                                              `${season.seasonLabel} de ${group.seriesTitle}`
+                                            );
+                                          } else {
+                                            setConfirmKey(seasonConfirmId);
+                                          }
+                                        }}
+                                        className={`inline-flex min-h-[32px] items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                          confirmKey === seasonConfirmId
+                                            ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                                            : 'border-white/10 bg-[#151921] text-slate-300 hover:border-rose-500/45 hover:text-rose-200'
+                                        }`}
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        <span>
+                                          {confirmKey === seasonConfirmId
+                                            ? `Confirmar (${season.episodes.length})?`
+                                            : `Apagar ${season.seasonLabel.toLowerCase()}`}
+                                        </span>
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="divide-y divide-white/6 rounded-lg border border-white/8 bg-[#151921]/90">
+                                  {season.episodes.map((ep) => (
+                                    <div
+                                      key={ep.id}
+                                      data-download-episode-row={ep.id}
+                                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <p className="truncate text-xs font-medium text-white">
+                                          {ep.episodeLabel && !ep.title.includes(ep.episodeLabel)
+                                            ? `${ep.episodeLabel} · ${ep.title}`
+                                            : ep.title}
+                                        </p>
+                                        <p className="mt-0.5 text-[11px] tabular-nums text-slate-400">
+                                          {ep.sizeBytes > 0 ? formatBytes(ep.sizeBytes) : 'Salvo offline'}
+                                          {ep.qualityLabel ? ` · ${ep.qualityLabel}` : ''}
+                                        </p>
+                                      </div>
+
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenOfflineEpisode(ep)}
+                                          aria-label={`Assistir ${ep.title} offline`}
+                                          className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                                        >
+                                          <Play className="h-3 w-3 fill-current" />
+                                          <span>Assistir</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => onDeleteOfflineDownload(ep.id)}
+                                          aria-label={`Apagar episódio ${ep.title}`}
+                                          title="Apagar episódio"
+                                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

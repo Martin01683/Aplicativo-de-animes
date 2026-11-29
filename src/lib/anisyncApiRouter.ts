@@ -1505,6 +1505,9 @@ export async function dispatchAnisyncApiRequest(
         if (!details) {
           return { status: 404, body: { error: 'Título não encontrado no TheTVDB.' } };
         }
+        if (details.url && !isAnisyncUri(details.url)) {
+          discoverCache.clear();
+        }
         return { status: 200, body: details };
       } catch (err) {
         return {

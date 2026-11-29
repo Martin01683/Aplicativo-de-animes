@@ -10,26 +10,23 @@ import {
   ChevronDown,
   Bell,
   BellOff,
-  Check,
-  CheckCheck,
-  ExternalLink,
-  Play,
+  SlidersHorizontal,
   Shuffle,
   Sparkles,
   Film,
   Star,
   Tv,
   ArrowRight,
-  SlidersHorizontal,
   Compass,
   Server,
 } from 'lucide-react';
 import { isItemFavorited } from '../lib/favoriteAlerts';
+import type { LibraryTabId } from '../lib/libraryLists';
 import {
-  filterFavoriteAlerts,
   isFavoriteMuted,
   type NotificationPermissionStatus,
 } from '../lib/notifications';
+import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
 import {
   countAnimeTrackedEpisodes,
   formatHistoryWatchedDate,
@@ -44,7 +41,6 @@ import {
   fetchSearchSuggestCached,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
-import { formatRelativeTimestamp } from '../lib/settings';
 import type {
   AudioType,
   CalendarDaySection,
@@ -62,6 +58,7 @@ import type {
 } from '../lib/types';
 import type { NavSection } from './Header';
 import { AniListDiscoverPanel } from './AniListDiscoverPanel';
+import { LibraryListsView } from './LibraryListsView';
 import { LiveChartCalendar } from './LiveChartCalendar';
 import { MediaPoster } from './MediaPoster';
 
@@ -176,12 +173,22 @@ interface CatalogViewProps {
   onClearReadAlerts: () => void;
   onOpenAlert: (alert: FavoriteAlertEntry) => void;
   onRequestPushNotifications: () => void;
-  onSendTestNotification: () => void;
   onOpenNotificationSettings: () => void;
+  onOpenDownloadSettings: () => void;
   onClearHistory: () => void;
   onRemoveHistoryEntry: (entry: WatchHistoryEntry) => void;
   onRemoveHistoryAnime: (entry: WatchHistoryEntry) => void;
   onSelectSection: (section: NavSection) => void;
+  libraryTab: LibraryTabId;
+  onChangeLibraryTab: (tab: LibraryTabId) => void;
+  onOpenLibraryTab: (tab: LibraryTabId) => void;
+  offlineDownloads: OfflineDownloadRecord[];
+  onOpenOfflineEpisode: (record: OfflineDownloadRecord) => void;
+  onCancelOfflineDownload: (idOrUrl: string) => void;
+  onDeleteOfflineDownload: (idOrUrl: string) => void;
+  onDeleteOfflineDownloadsBatch: (ids: string[], label: string) => void;
+  onClearOfflineQueue: () => void;
+  onDeleteAllOfflineDownloads: () => void;
   defaultAudioFilter: 'ALL' | 'DUB' | 'LEG';
   watchedEpisodeKeys?: Set<string>;
   progressMap?: EpisodeProgressMap;
@@ -313,19 +320,28 @@ export function CatalogView({
   onClearReadAlerts,
   onOpenAlert,
   onRequestPushNotifications,
-  onSendTestNotification,
   onOpenNotificationSettings,
+  onOpenDownloadSettings,
   onClearHistory,
   onRemoveHistoryEntry,
   onRemoveHistoryAnime,
   onSelectSection,
+  libraryTab,
+  onChangeLibraryTab,
+  onOpenLibraryTab,
+  offlineDownloads,
+  onOpenOfflineEpisode,
+  onCancelOfflineDownload,
+  onDeleteOfflineDownload,
+  onDeleteOfflineDownloadsBatch,
+  onClearOfflineQueue,
+  onDeleteAllOfflineDownloads,
   defaultAudioFilter,
   watchedEpisodeKeys,
   progressMap,
 }: CatalogViewProps) {
   const [searchInput, setSearchInput] = useState(searchQuery);
   const [audioFilter, setAudioFilter] = useState<'ALL' | 'DUB' | 'LEG'>(defaultAudioFilter);
-  const [libraryAlertFilter, setLibraryAlertFilter] = useState<'all' | 'unread'>('all');
   const [glossaryExpanded, setGlossaryExpanded] = useState(false);
   const [catalogMode, setCatalogMode] = useState<'discover' | 'providers'>('discover');
   const [suggestions, setSuggestions] = useState<SearchResultItem[]>([]);
@@ -1097,409 +1113,88 @@ export function CatalogView({
           onToggleFavorite={onToggleFavorite}
         />
       ) : activeSection === 'library' ? (
-        /* Library View (Notifications, Favorites, Watch History) */
-        <div className="space-y-10">
-          {(() => {
-            const unreadAlertsCount = alerts.filter((a) => !a.read).length;
-            const readAlertsCount = alerts.length - unreadAlertsCount;
-            const visibleAlerts = filterFavoriteAlerts(alerts, libraryAlertFilter);
-            return (
-              <section>
-                <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Bell className="h-4 w-4 text-[#f97316]" />
-                      <h1 className="text-xl font-bold text-white">Notificações dos Favoritos</h1>
-                      {unreadAlertsCount > 0 && (
-                        <span className="text-xs font-semibold tabular-nums text-[#fb923c]">
-                          · {unreadAlertsCount} nova{unreadAlertsCount === 1 ? '' : 's'}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-xs tabular-nums text-slate-400">
-                      Última verificação: {formatRelativeTimestamp(lastEpisodeCheckAt)}
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {notificationPermission !== 'unsupported' &&
-                      notificationPermission === 'default' && (
-                        <button
-                          type="button"
-                          onClick={onRequestPushNotifications}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#f97316]/40 bg-[#f97316]/12 px-3 py-1.5 text-xs font-medium text-[#fb923c] hover:bg-[#f97316]/20"
-                        >
-                          <Bell className="h-3.5 w-3.5" />
-                          <span>Ativar alertas no aparelho</span>
-                        </button>
-                      )}
-
-                    {notificationPermission === 'granted' && (
-                      <button
-                        type="button"
-                        onClick={onSendTestNotification}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 hover:text-white"
-                      >
-                        <Bell className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>Testar alerta</span>
-                      </button>
-                    )}
-
-                    {notificationPermission === 'denied' && (
-                      <span className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#151921] px-3 py-1.5 text-xs text-slate-400">
-                        <BellOff className="h-3.5 w-3.5 text-slate-500" />
-                        <span>Alertas apenas no app</span>
-                      </span>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={checkingAlerts || favorites.length === 0}
-                      onClick={onCheckFavoriteUpdates}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 disabled:opacity-50"
-                    >
-                      {checkingAlerts ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
-                      )}
-                      <span>{checkingAlerts ? 'Verificando...' : 'Verificar agora'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={onOpenNotificationSettings}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-[#f97316]/60 hover:text-white"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
-                      <span>Configurar</span>
-                    </button>
-                  </div>
-                </div>
-
-                {alerts.length > 0 && (
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <div
-                      role="tablist"
-                      aria-label="Filtrar avisos dos favoritos"
-                      className="inline-flex rounded-lg border border-white/10 bg-[#151921] p-1"
-                    >
-                      {(
-                        [
-                          { id: 'all', label: `Todas (${alerts.length})` },
-                          { id: 'unread', label: `Não lidas (${unreadAlertsCount})` },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={libraryAlertFilter === tab.id}
-                          onClick={() => setLibraryAlertFilter(tab.id)}
-                          className={`min-h-[32px] whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium tabular-nums transition-colors ${
-                            libraryAlertFilter === tab.id
-                              ? 'bg-[#f97316] text-[#0d0f12]'
-                              : 'text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {unreadAlertsCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={onMarkAllAlertsRead}
-                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-emerald-300 hover:border-emerald-500/50"
-                        >
-                          <CheckCheck className="h-3.5 w-3.5" />
-                          <span>Marcar todas como lidas</span>
-                        </button>
-                      )}
-                      {readAlertsCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={onClearReadAlerts}
-                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-rose-500/45 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>Limpar lidas</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {visibleAlerts.length === 0 ? (
-                  <div className="rounded-xl border border-white/10 bg-[#151921] px-4 py-4 text-xs leading-relaxed text-slate-400">
-                    {favorites.length === 0
-                      ? 'Favorite qualquer título pelo coração nos cards ou na página de detalhes para receber avisos de novos episódios.'
-                      : libraryAlertFilter === 'unread' && alerts.length > 0
-                        ? 'Você já leu todas as notificações recentes.'
-                        : 'Nenhum episódio novo detectado desde a última verificação.'}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {visibleAlerts.slice(0, 30).map((alert) => {
-                      const metaLine = [
-                        alert.episodeLabel,
-                        alert.audioType || null,
-                        formatRelativeTimestamp(alert.detectedAt),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ');
-
-                      return (
-                        <div
-                          key={alert.id}
-                          className={`group flex items-start gap-3 rounded-xl border p-3 transition-colors hover:border-[#f97316]/60 ${
-                            alert.read
-                              ? 'border-white/10 bg-[#151921] opacity-80'
-                              : 'border-[#f97316]/45 bg-[#f97316]/10'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onMouseEnter={() =>
-                              scheduleHoverPrefetch(alert.episodeUrl, 'episode', {
-                                title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
-                                seriesTitle: alert.animeTitle,
-                                seriesUrl: alert.animeUrl,
-                                poster: alert.poster,
-                                backdrop: alert.poster,
-                                episodeLabel: alert.episodeLabel,
-                                kind: 'episode',
-                              })
-                            }
-                            onMouseLeave={cancelHoverPrefetch}
-                            onFocus={() =>
-                              triggerImmediatePrefetch(alert.episodeUrl, 'episode', {
-                                title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
-                                seriesTitle: alert.animeTitle,
-                                seriesUrl: alert.animeUrl,
-                                poster: alert.poster,
-                                backdrop: alert.poster,
-                                episodeLabel: alert.episodeLabel,
-                                kind: 'episode',
-                              })
-                            }
-                            onTouchStart={() =>
-                              triggerImmediatePrefetch(alert.episodeUrl, 'episode', {
-                                title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
-                                seriesTitle: alert.animeTitle,
-                                seriesUrl: alert.animeUrl,
-                                poster: alert.poster,
-                                backdrop: alert.poster,
-                                episodeLabel: alert.episodeLabel,
-                                kind: 'episode',
-                              })
-                            }
-                            onClick={() => onOpenAlert(alert)}
-                            className="flex min-w-0 flex-1 items-start gap-3 text-left"
-                          >
-                            <MediaPoster
-                              src={alert.poster}
-                              alt={alert.animeTitle}
-                              aspect="portrait"
-                              className="h-16 w-12 shrink-0 rounded-lg border border-white/10"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <h3 className="truncate text-sm font-semibold text-white group-hover:text-[#fb923c]">
-                                  {alert.animeTitle}
-                                </h3>
-                                {!alert.read && (
-                                  <span className="shrink-0 text-[10px] font-semibold text-[#fb923c]">
-                                    · Novo
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-1 truncate text-xs font-medium tabular-nums text-slate-300">
-                                {metaLine}
-                              </p>
-                              <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#fb923c]">
-                                <Play className="h-3 w-3 fill-current" />
-                                <span>Assistir agora</span>
-                              </span>
-                            </div>
-                          </button>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            {!alert.read && (
-                              <button
-                                type="button"
-                                onClick={() => onMarkAlertRead(alert.id)}
-                                aria-label={`Marcar ${alert.animeTitle} ${alert.episodeLabel} como lida`}
-                                title="Marcar como lida"
-                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                            {alert.animeUrl && (
-                              <button
-                                type="button"
-                                onMouseEnter={() =>
-                                  scheduleHoverPrefetch(alert.animeUrl, 'anime', {
-                                    title: alert.animeTitle,
-                                    poster: alert.poster,
-                                    kind: 'anime',
-                                  })
-                                }
-                                onMouseLeave={cancelHoverPrefetch}
-                                onTouchStart={() =>
-                                  triggerImmediatePrefetch(alert.animeUrl, 'anime', {
-                                    title: alert.animeTitle,
-                                    poster: alert.poster,
-                                    kind: 'anime',
-                                  })
-                                }
-                                onClick={() =>
-                                  onOpenItem(alert.animeUrl, 'anime', {
-                                    title: alert.animeTitle,
-                                    poster: alert.poster,
-                                    kind: 'anime',
-                                  })
-                                }
-                                aria-label={`Abrir página de ${alert.animeTitle}`}
-                                title="Abrir página do anime"
-                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => onDismissAlert(alert.id)}
-                              aria-label={`Dispensar aviso de ${alert.animeTitle} ${alert.episodeLabel}`}
-                              title="Dispensar aviso"
-                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
+        <LibraryListsView
+          activeTab={libraryTab}
+          onChangeTab={onChangeLibraryTab}
+          favorites={favorites}
+          history={history}
+          alerts={alerts}
+          offlineDownloads={offlineDownloads}
+          checkingAlerts={checkingAlerts}
+          lastEpisodeCheckAt={lastEpisodeCheckAt}
+          notificationPermission={notificationPermission}
+          onCheckFavoriteUpdates={onCheckFavoriteUpdates}
+          onMarkAllAlertsRead={onMarkAllAlertsRead}
+          onMarkAlertRead={onMarkAlertRead}
+          onDismissAlert={onDismissAlert}
+          onClearReadAlerts={onClearReadAlerts}
+          onOpenAlert={onOpenAlert}
+          onRequestPushNotifications={onRequestPushNotifications}
+          onOpenNotificationSettings={onOpenNotificationSettings}
+          onOpenDownloadSettings={onOpenDownloadSettings}
+          onOpenItem={onOpenItem}
+          onPrefetchItem={onPrefetchItem}
+          onClearHistory={onClearHistory}
+          onRemoveHistoryEntry={onRemoveHistoryEntry}
+          onOpenOfflineEpisode={onOpenOfflineEpisode}
+          onCancelOfflineDownload={onCancelOfflineDownload}
+          onDeleteOfflineDownload={onDeleteOfflineDownload}
+          onDeleteOfflineDownloadsBatch={onDeleteOfflineDownloadsBatch}
+          onClearOfflineQueue={onClearOfflineQueue}
+          onDeleteAllOfflineDownloads={onDeleteAllOfflineDownloads}
+          onSelectSection={onSelectSection}
+          renderFavoriteCard={(fav, idx) =>
+            renderCard(fav, 'portrait', undefined, undefined, true, idx < 5)
+          }
+          renderHistoryCard={(entry) => {
+            const pos = entry.positionSec ?? 0;
+            const dur = entry.durationSec ?? 0;
+            const completed =
+              Boolean(entry.completed) ||
+              (dur > 0 && isEpisodeCompleted(pos, dur, false));
+            const hasIncompleteResume = !completed && pos >= 2;
+            const progressLabel = completed
+              ? 'Assistido'
+              : hasIncompleteResume
+                ? `Continuar em ${formatPlaybackTimestamp(pos)}`
+                : undefined;
+            const progressPct =
+              hasIncompleteResume && dur > 0 ? Math.min(99, (pos / dur) * 100) : undefined;
+            const watchedDateLabel = formatHistoryWatchedDate(entry.watchedAt) || undefined;
+            const watchedDateTitle = formatHistoryWatchedDateTime(entry.watchedAt) || undefined;
+            return renderCard(
+              {
+                id: entry.url,
+                title: entry.title,
+                url: entry.url,
+                kind: entry.kind,
+                poster: entry.poster,
+                audioType: null,
+              },
+              'landscape',
+              {
+                label: progressLabel,
+                pct: progressPct,
+                dateLabel: watchedDateLabel,
+                dateTitle: watchedDateTitle,
+              },
+              {
+                menuKey: `hist-${entry.url}`,
+                entry,
+                animeEpisodeCount: countAnimeTrackedEpisodes(history, progressMap, entry).totalCount,
+                animeName: getHistoryEntrySeriesName(entry),
+              },
+              false,
+              false,
+              {
+                seriesTitle: entry.seriesTitle,
+                seriesUrl: entry.seriesUrl,
+                backdrop: entry.poster,
+                isMovie: entry.kind === 'movie',
+              }
             );
-          })()}
-
-          <section>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-              <div className="flex items-center gap-2">
-                <Heart className="h-4 w-4 text-rose-400" />
-                <h2 className="text-xl font-bold text-white">Meus Favoritos</h2>
-              </div>
-              {favorites.length > 0 && (
-                <span className="text-xs text-slate-400">
-                  Use o sininho no card para silenciar ou ativar avisos por anime
-                </span>
-              )}
-            </div>
-
-            {favorites.length === 0 ? (
-              <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center text-sm text-slate-400">
-                Você ainda não favoritou nenhum título.
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {favorites.map((fav, idx) =>
-                  renderCard(fav, 'portrait', undefined, undefined, true, idx < 5)
-                )}
-              </div>
-            )}
-          </section>
-
-          <section>
-            <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
-              <div className="flex items-center gap-2">
-                <Clock className="h-4 w-4 text-[#f97316]" />
-                <h2 className="text-xl font-bold text-white">Histórico Recente</h2>
-              </div>
-              {history.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearHistory}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-rose-400"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Limpar histórico</span>
-                </button>
-              )}
-            </div>
-
-            {history.length === 0 ? (
-              <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
-                <p className="text-sm text-slate-400">
-                  Os episódios e filmes que você abrir aparecerão aqui para retomar rapidamente.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onSelectSection('releases')}
-                  className="mt-4 rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12]"
-                >
-                  Explorar início
-                </button>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {history.map((entry) => {
-                  const pos = entry.positionSec ?? 0;
-                  const dur = entry.durationSec ?? 0;
-                  const completed =
-                    Boolean(entry.completed) ||
-                    (dur > 0 && isEpisodeCompleted(pos, dur, false));
-                  const hasIncompleteResume = !completed && pos >= 2;
-                  const progressLabel = completed
-                    ? 'Assistido'
-                    : hasIncompleteResume
-                      ? `Continuar em ${formatPlaybackTimestamp(pos)}`
-                      : undefined;
-                  const progressPct =
-                    hasIncompleteResume && dur > 0 ? Math.min(99, (pos / dur) * 100) : undefined;
-                  const watchedDateLabel = formatHistoryWatchedDate(entry.watchedAt) || undefined;
-                  const watchedDateTitle = formatHistoryWatchedDateTime(entry.watchedAt) || undefined;
-                  return renderCard(
-                    {
-                      id: entry.url,
-                      title: entry.title,
-                      url: entry.url,
-                      kind: entry.kind,
-                      poster: entry.poster,
-                      audioType: null,
-                    },
-                    'landscape',
-                    {
-                      label: progressLabel,
-                      pct: progressPct,
-                      dateLabel: watchedDateLabel,
-                      dateTitle: watchedDateTitle,
-                    },
-                    {
-                      menuKey: `hist-${entry.url}`,
-                      entry,
-                      animeEpisodeCount: countAnimeTrackedEpisodes(history, progressMap, entry).totalCount,
-                      animeName: getHistoryEntrySeriesName(entry),
-                    },
-                    false,
-                    false,
-                    {
-                      seriesTitle: entry.seriesTitle,
-                      seriesUrl: entry.seriesUrl,
-                      backdrop: entry.poster,
-                      isMovie: entry.kind === 'movie',
-                    }
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
+          }}
+        />
       ) : loading && !catalog ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {Array.from({ length: 8 }).map((_, i) => (
@@ -1536,10 +1231,10 @@ export function CatalogView({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onSelectSection('library')}
+                      onClick={() => onOpenLibraryTab('pending')}
                       className="inline-flex items-center gap-1 text-xs font-medium text-[#fb923c] hover:underline"
                     >
-                      <span>Ver histórico</span>
+                      <span>Ver pendentes</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>

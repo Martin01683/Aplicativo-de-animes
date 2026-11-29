@@ -664,16 +664,26 @@ async function queryAniListPage(
   };
 }
 
+export type LiveAvailabilityVerifier = (query: {
+  aniListId: number;
+  titles: readonly string[];
+  mediaKind: 'anime' | 'movie';
+  audioFilter: DiscoverAudioFilter;
+}) => Promise<ProviderAvailabilityInfo | null>;
+
 export interface DiscoverAniListOptions {
   targetPageSize?: number;
   maxScanPages?: number;
   matcher?: typeof matchTitlesAgainstProviderIndex;
   ensureIndex?: (fetchHttp: HttpFetcher) => Promise<ProviderIndexStats>;
+  liveVerifier?: LiveAvailabilityVerifier;
+  maxLiveVerifications?: number;
 }
 
 /**
  * Discovers anime via AniList GraphQL and annotates/filters every title against the local
- * provider availability index (0 extra scraping requests per AniList item).
+ * provider availability index, with optional bounded live verification for unmatched released
+ * titles (e.g. titles present on Hinata Soul or recently added to providers).
  */
 export async function discoverAniListCatalog(
   fetchHttp: HttpFetcher,
@@ -689,6 +699,8 @@ export async function discoverAniListCatalog(
   const perPage = onlyAvailable ? 40 : targetPageSize;
   const matcher = options.matcher ?? matchTitlesAgainstProviderIndex;
   const loadIndex = options.ensureIndex ?? ((f: HttpFetcher) => ensureProviderIndexLoaded(f));
+  const liveVerifier = options.liveVerifier;
+  let remainingLiveBudget = options.maxLiveVerifications ?? 6;
 
   // Kick off provider index warmup and the first AniList GraphQL page in parallel
   const [indexStats, firstPageResult] = await Promise.all([
@@ -710,17 +722,61 @@ export async function discoverAniListCatalog(
   let lastPageResult = firstPageResult;
   let totalAniListItems = firstPageResult.total;
 
-  const processPage = (mediaList: RawAniListMedia[]) => {
-    for (const raw of mediaList) {
+  const processPage = async (mediaList: RawAniListMedia[]) => {
+    const preEvaluated = mediaList.map((raw) => {
       const { allTitles } = collectAniListTitles(raw);
-      const mediaKind = raw.format === 'MOVIE' ? 'movie' : 'anime';
+      const mediaKind: 'anime' | 'movie' = raw.format === 'MOVIE' ? 'movie' : 'anime';
       const availability = matcher({
         titles: allTitles,
         mediaKind,
         audioFilter,
       });
+      return { raw, allTitles, mediaKind, availability };
+    });
 
-      const mapped = mapRawAniListMediaToCatalogItem(raw, availability, audioFilter);
+    // Bounded live check for released items not matched in the static sitemap index
+    if (liveVerifier && remainingLiveBudget > 0) {
+      const candidates = preEvaluated
+        .filter(
+          (entry) =>
+            !entry.availability.available &&
+            entry.raw.status !== 'NOT_YET_RELEASED' &&
+            entry.allTitles.length > 0
+        )
+        .slice(0, remainingLiveBudget);
+
+      if (candidates.length > 0) {
+        remainingLiveBudget -= candidates.length;
+        const concurrency = 3;
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(concurrency, candidates.length) },
+          async () => {
+            while (cursor < candidates.length) {
+              const idx = cursor++;
+              const item = candidates[idx];
+              try {
+                const verified = await liveVerifier({
+                  aniListId: item.raw.id,
+                  titles: item.allTitles,
+                  mediaKind: item.mediaKind,
+                  audioFilter,
+                });
+                if (verified?.available) {
+                  item.availability = verified;
+                }
+              } catch {
+                // Keep static index result on verification error
+              }
+            }
+          }
+        );
+        await Promise.all(workers);
+      }
+    }
+
+    for (const entry of preEvaluated) {
+      const mapped = mapRawAniListMediaToCatalogItem(entry.raw, entry.availability, audioFilter);
 
       if (onlyAvailable && !mapped.providerAvailability?.available) {
         continue;
@@ -738,7 +794,7 @@ export async function discoverAniListCatalog(
     }
   };
 
-  processPage(lastPageResult.media);
+  await processPage(lastPageResult.media);
 
   // Backfill additional AniList pages when filtering strictly by provider availability
   let scannedPages = 1;
@@ -755,7 +811,7 @@ export async function discoverAniListCatalog(
       if (typeof lastPageResult.total === 'number') {
         totalAniListItems = lastPageResult.total;
       }
-      processPage(lastPageResult.media);
+      await processPage(lastPageResult.media);
     } catch {
       break;
     }

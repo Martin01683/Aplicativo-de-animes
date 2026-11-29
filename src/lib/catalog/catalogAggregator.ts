@@ -18,17 +18,26 @@ import type {
 import { mergeServerAndCatalogEpisodes } from '../episodeAvailability.ts';
 import {
   buildExternalDatabaseLinks,
+  expandTitleVariantsForMatch,
   isAnisyncUri,
+  normalizeTitleForMatch,
   parseAniListExternalId,
   parseAnisyncUri,
   parseDirectTvdbIdQuery,
   parseLiveChartExternalId,
+  scoreTitleSimilarity,
+  stripSeasonFromTitle,
   type CanonicalMediaType,
 } from './idCodec.ts';
+import {
+  matchTitlesAgainstProviderIndex,
+  registerProviderIndexItems,
+} from './providerIndex.ts';
 import {
   discoverAniListCatalog,
   fetchAniListMediaById,
   fetchAniListTaxonomy,
+  type LiveAvailabilityVerifier,
 } from './providers/anilistProvider.ts';
 import {
   fetchLiveChartWeeklySchedule,
@@ -113,14 +122,132 @@ export async function getAggregatedCatalogPage(
   return getServerCatalogPage(fetchHttp, params, options.snapshotReader);
 }
 
+const LIVE_VERIFY_NEGATIVE_TTL_MS = 20 * 60 * 1000;
+const liveVerifyNegativeCache = new Map<string, number>();
+
+function isLiveSearchCandidateTitleMatch(
+  queryTitles: readonly string[],
+  candidateTitle: string,
+  mediaKind: 'anime' | 'movie'
+): boolean {
+  const candVariants = expandTitleVariantsForMatch(candidateTitle);
+  const queryBases: Array<{ norm: string; compact: string }> = [];
+  for (const raw of queryTitles) {
+    for (const v of expandTitleVariantsForMatch(raw)) {
+      const base = normalizeTitleForMatch(stripSeasonFromTitle(v)) || normalizeTitleForMatch(v);
+      if (!base || base.length < 3) continue;
+      queryBases.push({ norm: base, compact: base.replace(/\s+/g, '') });
+    }
+  }
+  if (!queryBases.length) return false;
+
+  for (const cv of candVariants) {
+    const cNorm = normalizeTitleForMatch(cv);
+    const cBase = normalizeTitleForMatch(stripSeasonFromTitle(cv)) || cNorm;
+    if (!cBase || cBase.length < 3) continue;
+    const cCompact = cBase.replace(/\s+/g, '');
+
+    for (const qb of queryBases) {
+      if (qb.norm === cBase) return true;
+      if (qb.compact.length >= 6 && qb.compact === cCompact) return true;
+      const sim = scoreTitleSimilarity(qb.norm, cBase);
+      const minWords = Math.min(qb.norm.split(' ').length, cBase.split(' ').length);
+      const maxWords = Math.max(qb.norm.split(' ').length, cBase.split(' ').length);
+      // Avoid single-word partial collisions (e.g. "Monster" vs "Monster Musume")
+      if (minWords === 1 && maxWords >= 2 && sim < 0.94) continue;
+      if (mediaKind === 'movie' && sim < 0.88) continue;
+      if (sim >= 0.84) return true;
+    }
+  }
+
+  return false;
+}
+
+function createLiveDiscoverVerifier(fetchHttp: HttpFetcher): LiveAvailabilityVerifier {
+  return async ({ aniListId, titles, mediaKind, audioFilter }) => {
+    const negKey = `${aniListId}:${audioFilter}`;
+    const negExp = liveVerifyNegativeCache.get(negKey);
+    if (negExp && negExp > Date.now()) {
+      return null;
+    }
+
+    const latinQueries: string[] = [];
+    const seenQ = new Set<string>();
+    for (const raw of titles) {
+      if (!/[a-z]/i.test(raw)) continue;
+      const base = stripSeasonFromTitle(raw).replace(/\s+/g, ' ').trim() || raw.trim();
+      if (base.length < 3) continue;
+      const key = base.toLowerCase();
+      if (seenQ.has(key)) continue;
+      seenQ.add(key);
+      latinQueries.push(base);
+      if (latinQueries.length >= 2) break;
+    }
+    if (latinQueries.length === 0) return null;
+
+    const matchedItems: Array<{
+      title: string;
+      aliases: readonly string[];
+      url: string;
+      kind: MediaKind;
+      audioType?: 'LEG' | 'DUB' | null;
+      sourceServerName?: string;
+    }> = [];
+
+    for (const q of latinQueries) {
+      const suggest = await getServerSearchSuggest(fetchHttp, q).catch(() => null);
+      if (!suggest?.results?.length) continue;
+
+      for (const r of suggest.results) {
+        if (!r.url || r.kind === 'episode') continue;
+        if (mediaKind === 'movie' && r.kind !== 'movie') continue;
+        if (mediaKind !== 'movie' && r.kind === 'movie') continue;
+        if (!isLiveSearchCandidateTitleMatch(titles, r.title, mediaKind)) continue;
+        matchedItems.push({
+          title: r.title,
+          aliases: titles,
+          url: r.url,
+          kind: r.kind,
+          audioType: r.audioType,
+          sourceServerName: r.sourceServerName,
+        });
+      }
+
+      if (matchedItems.length > 0) break;
+    }
+
+    if (matchedItems.length > 0) {
+      registerProviderIndexItems(matchedItems);
+      const updated = matchTitlesAgainstProviderIndex({
+        titles,
+        mediaKind,
+        audioFilter,
+      });
+      if (updated.available) {
+        liveVerifyNegativeCache.delete(negKey);
+        return updated;
+      }
+    }
+
+    if (liveVerifyNegativeCache.size > 400) {
+      liveVerifyNegativeCache.clear();
+    }
+    liveVerifyNegativeCache.set(negKey, Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
+    return null;
+  };
+}
+
 /**
- * AniList-powered anime discovery filtered/annotated by the local provider availability index.
+ * AniList-powered anime discovery filtered/annotated by the local provider availability index,
+ * with bounded live provider fallback verification for unmatched released titles.
  */
 export async function getAggregatedDiscoverCatalog(
   fetchHttp: HttpFetcher,
   filters: AniListDiscoverFilters = {}
 ): Promise<DiscoverCatalogResponse> {
-  return discoverAniListCatalog(fetchHttp, filters);
+  return discoverAniListCatalog(fetchHttp, filters, {
+    liveVerifier: createLiveDiscoverVerifier(fetchHttp),
+  });
 }
 
 export async function getAggregatedDiscoverTaxonomy(
@@ -508,6 +635,19 @@ export async function getAggregatedMediaDetails(
     };
 
     if (serverMatch) {
+      // Feed this discovered provider match (and all AniList aliases) back into the
+      // provider availability index so the Catalog immediately reflects it as available.
+      registerProviderIndexItems([
+        {
+          title: serverMatch.details.title,
+          aliases: searchTerms,
+          url: serverMatch.details.url,
+          kind: serverMatch.details.kind,
+          audioType: serverMatch.details.audioType,
+          sourceServerName: serverMatch.serverName,
+        },
+      ]);
+
       const enriched = await enrichServerDetailsWithTheTvdb(
         fetchHttp,
         serverMatch.details,
