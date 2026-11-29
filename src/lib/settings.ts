@@ -9,6 +9,10 @@ import {
   sanitizeEpisodeSources,
   type EpisodeSourceConfig,
 } from './sources/types.ts';
+import {
+  sanitizeMetadataPriorityOverrides,
+  type MetadataPriorityOverrides,
+} from './catalog/metadataPriorities.ts';
 import type {
   CalendarLayout,
   CatalogSourceCredentials,
@@ -55,6 +59,7 @@ export interface AppSettings {
   maxConcurrentDownloads: MaxConcurrentDownloads;
   episodeSources: EpisodeSourceConfig[];
   catalogCredentials: CatalogSourceCredentials;
+  metadataPriorities: MetadataPriorityOverrides;
 }
 
 export interface AppSettingsMeta {
@@ -89,6 +94,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     supportsMedia: [...s.supportsMedia],
   })),
   catalogCredentials: {},
+  metadataPriorities: {},
 };
 
 export const DEFAULT_APP_SETTINGS_META: AppSettingsMeta = {
@@ -152,6 +158,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       ...DEFAULT_APP_SETTINGS,
       episodeSources: sanitizeEpisodeSources(undefined),
       catalogCredentials: {},
+      metadataPriorities: {},
     };
   }
   const input = raw as Record<string, unknown>;
@@ -257,6 +264,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
         enabled: true,
       })),
     catalogCredentials: sanitizeCatalogCredentials(input.catalogCredentials),
+    metadataPriorities: sanitizeMetadataPriorityOverrides(input.metadataPriorities),
   };
 }
 

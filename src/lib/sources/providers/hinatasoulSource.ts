@@ -854,6 +854,11 @@ export async function resolveHinataSoulEmbed(
           timeoutMs: 10000,
         });
         if (!pageRes.ok) {
+          const isCloudflareBlock =
+            (pageRes.status === 403 || pageRes.status === 503) &&
+            /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-browser-verification|_cf_chl_opt|\/cdn-cgi\/challenge-platform|Cloudflare Ray ID/i.test(
+              pageRes.body || ''
+            );
           return {
             embedUrl: cleanUrl,
             provider: 'Hinata Soul',
@@ -861,7 +866,9 @@ export async function resolveHinataSoulEmbed(
             streams: [],
             subtitles: [],
             referer: baseReferer,
-            errorMessage: `Hinata Soul respondeu com HTTP ${pageRes.status}.`,
+            errorMessage: isCloudflareBlock
+              ? `Bloqueado pelo Cloudflare (HTTP ${pageRes.status}).`
+              : `Hinata Soul respondeu com HTTP ${pageRes.status}.`,
           };
         }
 

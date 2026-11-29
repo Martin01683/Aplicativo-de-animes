@@ -92,6 +92,12 @@ export interface CatalogSourceCredentials {
 
 export interface CatalogPreferences {
   credentials?: CatalogSourceCredentials;
+  metadataPriorities?: Partial<
+    Record<
+      'generalInfo' | 'genres' | 'ratings' | 'tags' | 'catalogDiscover' | 'calendar',
+      Array<'thetvdb' | 'anilist' | 'myanimelist' | 'livechart' | 'providers'>
+    >
+  >;
 }
 
 export interface ScheduleReleaseInfo {
@@ -447,7 +453,14 @@ export type EpisodeSynopsisSource =
   | 'thetvdb-pt-br'
   | 'thetvdb-deepl'
   | 'thetvdb-google-translate'
-  | 'thetvdb-en';
+  | 'thetvdb-en'
+  | 'anilist-deepl'
+  | 'anilist-google-translate'
+  | 'anilist-en'
+  | 'myanimelist-deepl'
+  | 'myanimelist-google-translate'
+  | 'myanimelist-en'
+  | 'provider';
 
 export interface EpisodeSynopsisResult {
   synopsis: string;

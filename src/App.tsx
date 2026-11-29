@@ -822,6 +822,9 @@ export default function App() {
     if (patch.episodeSources || patch.defaultAudioFilter) {
       clearPrefetchCaches('episodes');
     }
+    if (patch.metadataPriorities !== undefined) {
+      clearPrefetchCaches('all');
+    }
     if (patch.catalogCredentials || patch.episodeSources) {
       clearPrefetchCaches('catalog');
       setArchiveState((prev) => ({

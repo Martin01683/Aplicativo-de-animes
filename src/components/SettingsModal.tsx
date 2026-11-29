@@ -3,12 +3,14 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Database,
   Download,
   ExternalLink,
   Film,
   Globe,
+  GripVertical,
   HardDrive,
   KeyRound,
   Loader2,
@@ -38,6 +40,12 @@ import {
   type BackupImportSummary,
 } from '../lib/backup';
 import { parseReleaseChangelog } from '../lib/changelogParser';
+import {
+  buildLivePriorityViewModel,
+  reorderPriorityChain,
+  type MetadataPriorityDomainId,
+  type MetadataSourceId,
+} from '../lib/catalog/metadataPriorities';
 import type { NotificationPermissionStatus } from '../lib/notifications';
 import {
   computeTotalOfflineBytes,
@@ -198,6 +206,19 @@ export function SettingsModal({
   const [testResults, setTestResults] = useState<Record<string, SourceTestResult>>({});
   const [testingCatalogId, setTestingCatalogId] = useState<string | null>(null);
   const [catalogTestResults, setCatalogTestResults] = useState<Record<string, SourceTestResult>>({});
+  const [highlightedPrioritySource, setHighlightedPrioritySource] =
+    useState<MetadataSourceId | null>(null);
+  const [draggingPriorityStep, setDraggingPriorityStep] = useState<{
+    chainId: MetadataPriorityDomainId;
+    sourceId: MetadataSourceId;
+  } | null>(null);
+  const priorityListRefs = useRef<
+    Partial<Record<MetadataPriorityDomainId, HTMLOListElement | null>>
+  >({});
+  const metadataPrioritiesRef = useRef(settings.metadataPriorities);
+  metadataPrioritiesRef.current = settings.metadataPriorities;
+  const suppressPriorityClickRef = useRef(false);
+  const cleanupPriorityDragRef = useRef<(() => void) | null>(null);
   const [exportingBackup, setExportingBackup] = useState<'downloads' | 'share' | null>(null);
   const [backupError, setBackupError] = useState('');
   const [confirmClearAllOffline, setConfirmClearAllOffline] = useState(false);
@@ -222,6 +243,129 @@ export function SettingsModal({
     () => computeTotalOfflineBytes(offlineDownloads),
     [offlineDownloads]
   );
+
+  const livePriorityVm = useMemo(
+    () =>
+      buildLivePriorityViewModel({
+        enabledProviderNames: settings.episodeSources
+          .filter((src) => src.enabled)
+          .map((src) => src.name),
+        hasCustomTvdbKey: Boolean(settings.catalogCredentials.tvdbApiKey?.trim()),
+        serviceTestResults: catalogTestResults,
+        priorityOverrides: settings.metadataPriorities,
+      }),
+    [
+      settings.episodeSources,
+      settings.catalogCredentials.tvdbApiKey,
+      settings.metadataPriorities,
+      catalogTestResults,
+    ]
+  );
+
+  useEffect(() => {
+    return () => {
+      cleanupPriorityDragRef.current?.();
+      cleanupPriorityDragRef.current = null;
+    };
+  }, []);
+
+  const commitPriorityReorder = (
+    chainId: MetadataPriorityDomainId,
+    fromIndex: number,
+    toIndex: number
+  ) => {
+    const nextOverrides = reorderPriorityChain(
+      metadataPrioritiesRef.current,
+      chainId,
+      fromIndex,
+      toIndex
+    );
+    metadataPrioritiesRef.current = nextOverrides;
+    onUpdateSettings({ metadataPriorities: nextOverrides });
+  };
+
+  const handlePriorityStepPointerDown = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    chainId: MetadataPriorityDomainId,
+    sourceId: MetadataSourceId,
+    isReorderable: boolean
+  ) => {
+    if (!isReorderable || event.button !== 0) return;
+
+    cleanupPriorityDragRef.current?.();
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let hasDragged = false;
+
+    const handlePointerMove = (moveEv: PointerEvent) => {
+      if (moveEv.pointerId !== pointerId) return;
+      if (!hasDragged) {
+        if (Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) < 6) {
+          return;
+        }
+        hasDragged = true;
+        suppressPriorityClickRef.current = true;
+        setDraggingPriorityStep({ chainId, sourceId });
+      }
+
+      moveEv.preventDefault();
+      const listEl = priorityListRefs.current[chainId];
+      if (!listEl) return;
+
+      const stepEls = Array.from(
+        listEl.querySelectorAll<HTMLButtonElement>('[data-priority-step]')
+      );
+      const fromIdx = stepEls.findIndex(
+        (el) => el.getAttribute('data-priority-source') === sourceId
+      );
+      if (fromIdx < 0) return;
+
+      let targetIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < stepEls.length; i += 1) {
+        const rect = stepEls[i].getBoundingClientRect();
+        if (
+          moveEv.clientX >= rect.left &&
+          moveEv.clientX <= rect.right &&
+          moveEv.clientY >= rect.top &&
+          moveEv.clientY <= rect.bottom
+        ) {
+          targetIdx = i;
+          break;
+        }
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const dist = Math.hypot(moveEv.clientX - cx, moveEv.clientY - cy);
+        if (dist < bestDist) {
+          bestDist = dist;
+          targetIdx = i;
+        }
+      }
+
+      if (targetIdx >= 0 && targetIdx !== fromIdx) {
+        commitPriorityReorder(chainId, fromIdx, targetIdx);
+      }
+    };
+
+    const stopDrag = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+      cleanupPriorityDragRef.current = null;
+      setDraggingPriorityStep(null);
+      if (hasDragged) {
+        window.setTimeout(() => {
+          suppressPriorityClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    cleanupPriorityDragRef.current = stopDrag;
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+  };
 
   useEffect(() => {
     if (!confirmClearAllOffline) return;
@@ -507,6 +651,7 @@ export function SettingsModal({
                       <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
+                          data-test-source={src.id}
                           disabled={testingSourceId === src.id}
                           onClick={() => void handleTestSource(src)}
                           className="rounded-md border border-white/10 bg-[#151921] px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-[#f97316]/50 hover:text-white disabled:opacity-50"
@@ -522,7 +667,8 @@ export function SettingsModal({
 
                     {testResult && (
                       <p
-                        className={`text-[11px] font-medium ${
+                        data-source-test-result={src.id}
+                        className={`text-[11px] leading-relaxed font-medium ${
                           testResult.ok ? 'text-emerald-300' : 'text-amber-300'
                         }`}
                       >
@@ -555,45 +701,248 @@ export function SettingsModal({
             </div>
 
             <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#0d0f12]/70">
-              {[
-                {
-                  id: 'thetvdb',
-                  name: 'TheTVDB',
-                  description:
-                    'Prioridade para sinopses em PT-BR, títulos de episódios, capas, estúdios, redes, classificação, temporadas e datas oficiais (2º fallback de gêneros).',
-                },
-                {
-                  id: 'anilist',
-                  name: 'AniList',
-                  description:
-                    'Catálogo de descoberta (rankings e filtros), prioridade para gêneros de animes, tags com relevância/spoilers e 2º fallback de informações.',
-                },
-                {
-                  id: 'myanimelist',
-                  name: 'MyAnimeList',
-                  description:
-                    'Prioridade para notas da comunidade nos animes e 3º fallback de informações e gêneros.',
-                },
-                {
-                  id: 'livechart',
-                  name: 'LiveChart.me',
-                  description:
-                    'Calendário semanal, horários oficiais de estreia, contagem regressiva, Dub/Sub e plataformas de streaming.',
-                },
-              ].map((svc) => {
+              {/* Live Priority Flow derived directly from active runtime rules */}
+              <div
+                data-testid="live-priority-matrix"
+                className="space-y-3 bg-white/[0.015] px-4 py-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="block text-xs font-semibold text-slate-200">
+                      Ordem de prioridade atual
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      Segure e arraste para reorganizar e testar · clique em uma fonte para destacar
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {livePriorityVm.hasCustomPriorities && (
+                      <button
+                        type="button"
+                        data-testid="reset-priority-order"
+                        onClick={() => onUpdateSettings({ metadataPriorities: {} })}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#f97316]/35 bg-[#f97316]/10 px-2 py-0.5 text-[11px] font-medium text-[#fdba74] transition-colors hover:border-[#f97316]/65 hover:bg-[#f97316]/20 hover:text-white"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Restaurar padrão</span>
+                      </button>
+                    )}
+                    {highlightedPrioritySource && (
+                      <button
+                        type="button"
+                        onClick={() => setHighlightedPrioritySource(null)}
+                        className="rounded-md border border-white/10 bg-[#151921] px-2 py-0.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
+                      >
+                        Limpar destaque
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {livePriorityVm.chains.map((chain) => {
+                    const isCompactInline = chain.steps.length <= 2;
+                    const isDenseRow = chain.steps.length >= 4;
+                    return (
+                      <div
+                        key={chain.id}
+                        data-priority-chain={chain.id}
+                        className={`flex flex-col gap-1.5 rounded-lg border border-white/6 bg-[#0d0f12]/80 px-2.5 py-2 ${
+                          isCompactInline
+                            ? 'sm:flex-row sm:items-center sm:justify-between sm:gap-3'
+                            : ''
+                        }`}
+                      >
+                        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                            <span>{chain.label}</span>
+                            {chain.isCustomized && (
+                              <span
+                                data-priority-customized={chain.id}
+                                className="rounded border border-[#f97316]/30 bg-[#f97316]/10 px-1 py-[1px] text-[9.5px] font-medium text-[#fdba74]"
+                              >
+                                Personalizado
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[10.5px] leading-snug text-slate-500">
+                            {chain.fieldsSummary}
+                          </span>
+                        </div>
+
+                        <ol
+                          ref={(el) => {
+                            priorityListRefs.current[chain.id] = el;
+                          }}
+                          aria-label={`Ordem de prioridade para ${chain.label}`}
+                          className={`flex flex-wrap items-center ${
+                            isCompactInline
+                              ? 'gap-1 sm:shrink-0 sm:justify-end'
+                              : isDenseRow
+                                ? 'w-full gap-x-0.5 gap-y-1 sm:flex-nowrap'
+                                : 'w-full gap-1'
+                          }`}
+                        >
+                          {chain.steps.map((step, idx) => {
+                            const isPrimary = step.rank === 1;
+                            const isDragging =
+                              draggingPriorityStep?.chainId === chain.id &&
+                              draggingPriorityStep?.sourceId === step.sourceId;
+                            const isHighlighted = highlightedPrioritySource === step.sourceId;
+                            const isDimmed =
+                              highlightedPrioritySource !== null && !isHighlighted && !isDragging;
+                            return (
+                              <li
+                                key={`${chain.id}-${step.sourceId}`}
+                                className={`inline-flex min-w-0 items-center ${
+                                  isCompactInline
+                                    ? 'gap-1'
+                                    : isDenseRow
+                                      ? 'flex-auto gap-0.5'
+                                      : 'flex-auto gap-1'
+                                }`}
+                              >
+                                {idx > 0 && (
+                                  <ChevronRight
+                                    aria-hidden="true"
+                                    className="h-2.5 w-2.5 shrink-0 text-slate-600"
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  data-priority-step={`${chain.id}:${step.sourceId}`}
+                                  data-priority-source={step.sourceId}
+                                  data-priority-dragging={isDragging ? 'true' : undefined}
+                                  aria-pressed={isHighlighted}
+                                  title={
+                                    chain.isReorderable
+                                      ? `${step.rank}º (${step.roleLabel}): ${step.label}${step.detail ? ` (${step.detail})` : ''} · Arraste ou use ←/→ para reordenar`
+                                      : `${step.rank}º (${step.roleLabel}): ${step.label}`
+                                  }
+                                  onPointerDown={(e) =>
+                                    handlePriorityStepPointerDown(
+                                      e,
+                                      chain.id,
+                                      step.sourceId,
+                                      chain.isReorderable
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (!chain.isReorderable) return;
+                                    if (e.key === 'ArrowLeft' && idx > 0) {
+                                      e.preventDefault();
+                                      commitPriorityReorder(chain.id, idx, idx - 1);
+                                    } else if (
+                                      e.key === 'ArrowRight' &&
+                                      idx < chain.steps.length - 1
+                                    ) {
+                                      e.preventDefault();
+                                      commitPriorityReorder(chain.id, idx, idx + 1);
+                                    }
+                                  }}
+                                  onClick={() => {
+                                    if (suppressPriorityClickRef.current) return;
+                                    setHighlightedPrioritySource((prev) =>
+                                      prev === step.sourceId ? null : step.sourceId
+                                    );
+                                  }}
+                                  className={`inline-flex min-w-0 select-none items-center whitespace-nowrap rounded-md border py-1 font-medium transition-all ${
+                                    isCompactInline
+                                      ? 'justify-center gap-1 px-2 text-[11px]'
+                                      : isDenseRow
+                                        ? 'flex-1 justify-start gap-1 px-1.5 text-[10.5px]'
+                                        : 'flex-1 justify-start gap-1.5 px-2 text-[11px]'
+                                  } ${
+                                    chain.isReorderable
+                                      ? 'touch-none cursor-grab active:cursor-grabbing'
+                                      : 'cursor-pointer'
+                                  } ${
+                                    isDragging
+                                      ? 'z-10 scale-[1.03] border-[#f97316] bg-[#f97316]/25 text-white shadow-lg shadow-[#f97316]/20 ring-2 ring-[#f97316]/50'
+                                      : isHighlighted
+                                        ? 'border-[#f97316] bg-[#f97316]/20 text-white ring-1 ring-[#f97316]/40'
+                                        : step.inactive
+                                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                                          : isPrimary
+                                            ? 'border-[#f97316]/35 bg-[#f97316]/12 text-[#fdba74] hover:border-[#f97316]/60'
+                                            : 'border-white/10 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
+                                  } ${isDimmed ? 'opacity-40' : ''}`}
+                                >
+                                  {chain.isReorderable && (
+                                    <GripVertical
+                                      aria-hidden="true"
+                                      className="h-2.5 w-2.5 shrink-0 opacity-45"
+                                    />
+                                  )}
+                                  <span className="shrink-0 font-mono text-[10px] opacity-75">
+                                    {step.rank}º
+                                  </span>
+                                  <span className="truncate">{step.label}</span>
+                                  {step.detail && (
+                                    <span className="shrink-0 text-[10px] opacity-75">
+                                      ({step.detail})
+                                    </span>
+                                  )}
+                                  {step.testStatus && (
+                                    <span
+                                      aria-label={
+                                        step.testStatus === 'ok'
+                                          ? 'Serviço testado com sucesso'
+                                          : 'Falha no último teste'
+                                      }
+                                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                        step.testStatus === 'ok'
+                                          ? 'bg-emerald-400'
+                                          : 'bg-amber-400'
+                                      }`}
+                                    />
+                                  )}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Service rows with descriptions derived directly from active priority rules */}
+              {livePriorityVm.services.map((svc) => {
                 const testResult = catalogTestResults[svc.id];
                 const isTesting = testingCatalogId === svc.id;
+                const isHighlighted = highlightedPrioritySource === svc.id;
                 return (
-                  <div key={svc.id} className="space-y-2 px-4 py-3">
+                  <div
+                    key={svc.id}
+                    data-catalog-service-row={svc.id}
+                    className={`space-y-2 px-4 py-3 transition-colors ${
+                      isHighlighted ? 'bg-[#f97316]/[0.06]' : ''
+                    }`}
+                  >
                     <div className="flex items-start justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <span className="block text-sm font-medium text-slate-200">
-                          {svc.name}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHighlightedPrioritySource((prev) =>
+                            prev === svc.id ? null : svc.id
+                          )
+                        }
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <span className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-200">
+                          <span>{svc.name}</span>
+                          {svc.extraStatus && (
+                            <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                              {svc.extraStatus}
+                            </span>
+                          )}
                         </span>
                         <span className="mt-0.5 block text-xs leading-relaxed text-slate-400">
-                          {svc.description}
+                          {svc.summary}
                         </span>
-                      </div>
+                      </button>
                       <button
                         type="button"
                         data-test-catalog-service={svc.id}

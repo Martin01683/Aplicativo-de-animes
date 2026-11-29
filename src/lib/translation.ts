@@ -42,7 +42,16 @@ export interface TranslatedText {
 }
 
 /** Maps the engine that translated a synopsis to the source tag the UI shows. */
-export function synopsisSourceForEngine(engine: TranslationEngine): EpisodeSynopsisSource {
+export function synopsisSourceForEngine(
+  engine: TranslationEngine,
+  provider: 'thetvdb' | 'anilist' | 'myanimelist' = 'thetvdb'
+): EpisodeSynopsisSource {
+  if (provider === 'anilist') {
+    return engine === 'deepl' ? 'anilist-deepl' : 'anilist-google-translate';
+  }
+  if (provider === 'myanimelist') {
+    return engine === 'deepl' ? 'myanimelist-deepl' : 'myanimelist-google-translate';
+  }
   return engine === 'deepl' ? 'thetvdb-deepl' : 'thetvdb-google-translate';
 }
 

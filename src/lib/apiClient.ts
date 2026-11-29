@@ -367,6 +367,9 @@ function getStoredRuntimePreferences(): {
     return {
       catalogPrefs: {
         credentials: settings.catalogCredentials,
+        ...(settings.metadataPriorities && Object.keys(settings.metadataPriorities).length > 0
+          ? { metadataPriorities: settings.metadataPriorities }
+          : {}),
       },
     };
   } catch {
@@ -394,7 +397,9 @@ function encodeBase64Json(value: unknown): string | null {
 function encodeCatalogConfigHeader(prefs?: CatalogPreferences): string | null {
   if (!prefs) return null;
   const hasCreds = Object.values(prefs.credentials || {}).some((v) => Boolean(v));
-  if (!hasCreds) return null;
+  const hasPriorities =
+    Boolean(prefs.metadataPriorities) && Object.keys(prefs.metadataPriorities || {}).length > 0;
+  if (!hasCreds && !hasPriorities) return null;
   return encodeBase64Json(prefs);
 }
 
