@@ -441,7 +441,7 @@ export function NotificationCenter({
           }}
           className="min-h-[32px] whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-slate-300 transition-colors hover:text-[#f97316]"
         >
-          Ver em Minha Lista
+          Ver em Listas
         </button>
       </div>
     </div>

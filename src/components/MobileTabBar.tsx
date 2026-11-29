@@ -12,7 +12,7 @@ const MOBILE_TABS: Array<{ id: NavSection; label: string; icon: typeof Flame }> 
   { id: 'releases', label: 'Início', icon: Flame },
   { id: 'calendar', label: 'Calendário', icon: Calendar },
   { id: 'catalog', label: 'Catálogo', icon: Film },
-  { id: 'library', label: 'Lista', icon: Bookmark },
+  { id: 'library', label: 'Listas', icon: Bookmark },
 ];
 
 export function MobileTabBar({

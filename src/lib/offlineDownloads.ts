@@ -1695,6 +1695,46 @@ export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
   resolveNativeCompletionWaiter(id);
 }
 
+export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): Promise<number> {
+  const uniqueIds = new Set<string>();
+  for (const raw of idsOrEpisodeUrls) {
+    if (!raw) continue;
+    const rec = recordsById.get(raw) || getOfflineDownloadByUrl(raw);
+    const id = rec?.id || buildOfflineDownloadId(raw);
+    if (recordsById.has(id)) {
+      uniqueIds.add(id);
+    }
+  }
+
+  if (uniqueIds.size === 0) return 0;
+
+  for (const id of uniqueIds) {
+    offlineDownloadQueue.removePending(id);
+    const webCtrl = webAbortControllers.get(id);
+    if (webCtrl) {
+      webCtrl.abort();
+      webAbortControllers.delete(id);
+    }
+    revokeWebObjectUrls(id);
+
+    if (isNativeAndroidApp()) {
+      try {
+        await OfflineDownloadsNative.deleteDownload({ id });
+      } catch {
+        // ignore
+      }
+    } else {
+      await deleteWebVideoBlob(id);
+    }
+
+    recordsById.delete(id);
+    resolveNativeCompletionWaiter(id);
+  }
+
+  rebuildSnapshotAndNotify();
+  return uniqueIds.size;
+}
+
 export async function deleteAllOfflineDownloads(): Promise<void> {
   offlineDownloadQueue.clearPending();
   for (const ctrl of webAbortControllers.values()) {

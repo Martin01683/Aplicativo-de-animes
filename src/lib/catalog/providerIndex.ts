@@ -9,6 +9,7 @@ import type {
 import { isHinataSoulUrl, normalizeHinataSoulUrl, normalizeTopAnimesUrl } from '../urlSafety.ts';
 import {
   expandTitleVariantsForMatch,
+  levenshteinDistance,
   normalizeTitleForMatch,
   scoreTitleSimilarity,
   stripSeasonFromTitle,
@@ -34,6 +35,8 @@ export interface ProviderIndexRecord {
   key: string;
   normalizedTitle: string;
   baseNormalizedTitle: string;
+  compactTitle: string;
+  baseCompactTitle: string;
   displayTitle: string;
   kind: 'anime' | 'movie' | 'series';
   legUrl?: string;
@@ -178,7 +181,10 @@ export function parseTopAnimesSitemapUrl(
     cleanSlug = cleanSlug.replace(/(?:-dub-japones|-legendado|-leg)+$/i, '');
   }
 
-  cleanSlug = cleanSlug.replace(/-+/g, '-').replace(/^-|-$/g, '');
+  cleanSlug = cleanSlug
+    .replace(/(?:-(?:versao-)?sem-censura|-uncensored|-todos-os-episodios|-assistir-online|-online)+$/i, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
   if (!cleanSlug || cleanSlug.length < 2) return null;
 
   const displayTitle = cleanSlug
@@ -237,10 +243,16 @@ interface PersistedIndexPayload {
   }>;
 }
 
+function toCompactTitleKey(normalizedTitle: string): string {
+  return normalizedTitle.replace(/\s+/g, '');
+}
+
 class ProviderAvailabilityIndexStore {
   private readonly recordsByKey = new Map<string, ProviderIndexRecord>();
   private readonly exactLookup = new Map<string, string[]>();
   private readonly baseLookup = new Map<string, string[]>();
+  private readonly compactExactLookup = new Map<string, string[]>();
+  private readonly compactBaseLookup = new Map<string, string[]>();
   private readonly tokenLookup = new Map<string, Set<string>>();
 
   private loadedAtMs = 0;
@@ -264,6 +276,7 @@ class ProviderAvailabilityIndexStore {
 
   upsertEntry(entry: {
     displayTitle: string;
+    aliases?: readonly string[];
     url: string;
     kind: 'anime' | 'movie' | 'series';
     audioType: 'LEG' | 'DUB';
@@ -275,6 +288,8 @@ class ProviderAvailabilityIndexStore {
 
     const stripped = stripSeasonFromTitle(entry.displayTitle);
     const baseNormalizedTitle = normalizeTitleForMatch(stripped) || normalizedTitle;
+    const compactTitle = toCompactTitleKey(normalizedTitle);
+    const baseCompactTitle = toCompactTitleKey(baseNormalizedTitle);
     const recordKey = `${entry.kind}:${normalizedTitle}`;
 
     let rec = this.recordsByKey.get(recordKey);
@@ -286,6 +301,8 @@ class ProviderAvailabilityIndexStore {
         key: recordKey,
         normalizedTitle,
         baseNormalizedTitle,
+        compactTitle,
+        baseCompactTitle,
         displayTitle: entry.displayTitle.trim(),
         kind: entry.kind,
         providerNames: [],
@@ -293,8 +310,14 @@ class ProviderAvailabilityIndexStore {
       };
       this.recordsByKey.set(recordKey, rec);
       this.addToMultiMap(this.exactLookup, normalizedTitle, recordKey);
+      if (compactTitle.length >= 5) {
+        this.addToMultiMap(this.compactExactLookup, compactTitle, recordKey);
+      }
       if (baseNormalizedTitle.length >= 4) {
         this.addToMultiMap(this.baseLookup, baseNormalizedTitle, recordKey);
+      }
+      if (baseCompactTitle.length >= 6) {
+        this.addToMultiMap(this.compactBaseLookup, baseCompactTitle, recordKey);
       }
       for (const token of tokens) {
         let bucket = this.tokenLookup.get(token);
@@ -303,6 +326,26 @@ class ProviderAvailabilityIndexStore {
           this.tokenLookup.set(token, bucket);
         }
         bucket.add(recordKey);
+      }
+    }
+
+    if (entry.aliases?.length) {
+      for (const alias of entry.aliases) {
+        const aliasNorm = normalizeTitleForMatch(alias);
+        if (!aliasNorm || aliasNorm.length < 2) continue;
+        this.addToMultiMap(this.exactLookup, aliasNorm, recordKey);
+        const aliasCompact = toCompactTitleKey(aliasNorm);
+        if (aliasCompact.length >= 5) {
+          this.addToMultiMap(this.compactExactLookup, aliasCompact, recordKey);
+        }
+        const aliasBase = normalizeTitleForMatch(stripSeasonFromTitle(alias));
+        if (aliasBase && aliasBase.length >= 4) {
+          this.addToMultiMap(this.baseLookup, aliasBase, recordKey);
+          const aliasBaseCompact = toCompactTitleKey(aliasBase);
+          if (aliasBaseCompact.length >= 6) {
+            this.addToMultiMap(this.compactBaseLookup, aliasBaseCompact, recordKey);
+          }
+        }
       }
     }
 
@@ -561,6 +604,7 @@ class ProviderAvailabilityIndexStore {
   registerPassiveItems(
     items: ReadonlyArray<{
       title: string;
+      aliases?: readonly string[];
       url: string;
       kind?: MediaKind;
       audioType?: AudioType;
@@ -597,11 +641,11 @@ class ProviderAvailabilityIndexStore {
           ? 'DUB'
           : 'LEG';
 
-      // Clean trailing "(Dublado)" / "Dublado" from display title before indexing
+      // Clean trailing "(Dublado)" / "Dublado" / "Sem Censura" from display title before indexing
       const displayTitle = item.title
-        .replace(/\s*\((?:dublado|legendado|dub|leg)\)\s*/gi, ' ')
-        .replace(/\s*[-–—]\s*(?:dublado|legendado)\s*$/i, '')
-        .replace(/\s+\b(?:dublado|legendado)\b$/i, '')
+        .replace(/\s*\((?:dublado|legendado|dub|leg|sem\s+censura|uncensored)\)\s*/gi, ' ')
+        .replace(/\s*[-–—]\s*(?:dublado|legendado|sem\s+censura|uncensored)\s*$/i, '')
+        .replace(/\s+\b(?:dublado|legendado|sem\s+censura|uncensored)\b$/i, '')
         .replace(/\s+/g, ' ')
         .trim();
 
@@ -610,6 +654,7 @@ class ProviderAvailabilityIndexStore {
       if (
         this.upsertEntry({
           displayTitle,
+          aliases: item.aliases,
           url: cleanUrl,
           kind: inferredKind,
           audioType: inferredAudio,
@@ -725,37 +770,55 @@ class ProviderAvailabilityIndexStore {
       };
     };
 
-    // Pass 1: Exact normalized title match (O(1))
+    // Pass 1: Exact normalized title match + exact spaceless compact match (O(1))
+    // Handles romaji spacing drift ("dai seijo" vs "daiseijo", "hita kakusu" vs "hitakakusu",
+    // "journey s" vs "journeys", "dan da dan" vs "dandadan", "steins gate" vs "steinsgate").
     const exactHits: ProviderIndexRecord[] = [];
     for (const norm of normalizedCandidates) {
       exactHits.push(...collectRecords(this.exactLookup.get(norm)));
+      const compact = toCompactTitleKey(norm);
+      if (compact.length >= 5) {
+        exactHits.push(...collectRecords(this.compactExactLookup.get(compact)));
+      }
     }
     if (exactHits.length > 0) {
-      return buildResult(exactHits);
+      const usableExact =
+        preferredKind === 'movie'
+          ? exactHits.filter((r) => r.kind === 'movie')
+          : exactHits.filter((r) => r.kind !== 'movie');
+      return buildResult(usableExact.length > 0 ? usableExact : exactHits);
     }
 
-    // Pass 2: Season-stripped base title match (matches AniList sequel seasons to unified series pages)
+    // Pass 2: Season-stripped base title match (normalized + compact spaceless)
     if (allowSeasonFallback) {
       const baseHits: ProviderIndexRecord[] = [];
       for (const base of baseCandidates) {
         baseHits.push(...collectRecords(this.exactLookup.get(base)));
         baseHits.push(...collectRecords(this.baseLookup.get(base)));
+        const baseCompact = toCompactTitleKey(base);
+        if (baseCompact.length >= 6) {
+          baseHits.push(...collectRecords(this.compactExactLookup.get(baseCompact)));
+          baseHits.push(...collectRecords(this.compactBaseLookup.get(baseCompact)));
+        }
       }
       if (baseHits.length > 0) {
-        // For movies, do NOT loosely match a movie title to an anime TV series unless exact
+        // Keep movies strictly separated from TV anime in loose/base fallback
         const usable =
           preferredKind === 'movie'
             ? baseHits.filter((r) => r.kind === 'movie')
-            : baseHits;
+            : baseHits.filter((r) => r.kind !== 'movie');
         if (usable.length > 0) {
           return buildResult(usable);
         }
       }
     }
 
-    // Pass 3: High-precision token-indexed similarity match (catches punctuation/romanization drift like "Frieren" vs "Sousou no Frieren")
+    // Pass 3: High-precision token-indexed similarity match (catches punctuation/romanization/spacing drift)
     const candidateKeys = new Set<string>();
-    for (const norm of normalizedCandidates) {
+    const tokenSearchPool = allowSeasonFallback
+      ? Array.from(new Set([...normalizedCandidates, ...baseCandidates]))
+      : normalizedCandidates;
+    for (const norm of tokenSearchPool) {
       const tokens = extractSignificantTokens(norm);
       for (const tok of tokens) {
         const bucket = this.tokenLookup.get(tok);
@@ -771,30 +834,60 @@ class ProviderAvailabilityIndexStore {
     let bestScore = 0;
     let bestRecord: ProviderIndexRecord | null = null;
 
+    const evaluatePair = (
+      queryNorm: string,
+      recNorm: string,
+      recCompact: string,
+      rec: ProviderIndexRecord
+    ) => {
+      if (queryNorm.length < 4 || recNorm.length < 4) return;
+      const queryCompact = toCompactTitleKey(queryNorm);
+      const minCompactLen = Math.min(queryCompact.length, recCompact.length);
+      const maxCompactLen = Math.max(queryCompact.length, recCompact.length);
+
+      // Compact Levenshtein similarity catches romaji spacing splits + minor vowel/spelling drift
+      let compactSim = 0;
+      if (minCompactLen >= 8 && maxCompactLen - minCompactLen <= Math.max(3, Math.floor(maxCompactLen * 0.14))) {
+        const dist = levenshteinDistance(queryCompact, recCompact);
+        compactSim = 1 - dist / maxCompactLen;
+      }
+
+      const tokenSim = scoreTitleSimilarity(queryNorm, recNorm);
+      const effectiveSim = Math.max(tokenSim, compactSim >= 0.9 ? compactSim : 0);
+      if (effectiveSim < 0.87) return;
+
+      // Guard against short single-token substring collisions (e.g. "monster" vs "monster rancher")
+      // Skip strict space-delimited token count guard when compactSim >= 0.90 proves near-identical string
+      if (compactSim < 0.9) {
+        const aToks = extractSignificantTokens(queryNorm);
+        const bToks = extractSignificantTokens(recNorm);
+        const shared = aToks.filter((t) => bToks.includes(t)).length;
+        const minToks = Math.min(aToks.length, bToks.length);
+        const maxToks = Math.max(aToks.length, bToks.length);
+        if (minToks === 1 && maxToks >= 2 && effectiveSim < 0.94) return;
+        if (minToks >= 2 && shared < Math.ceil(minToks * 0.75)) return;
+      }
+
+      const kindBonus = rec.kind === preferredKind ? 0.02 : 0;
+      const finalScore = effectiveSim + kindBonus;
+      if (finalScore > bestScore) {
+        bestScore = finalScore;
+        bestRecord = rec;
+      }
+    };
+
     for (const rk of candidateKeys) {
       const rec = this.recordsByKey.get(rk);
       if (!rec) continue;
       if (preferredKind === 'movie' && rec.kind !== 'movie') continue;
+      if (preferredKind !== 'movie' && rec.kind === 'movie') continue;
 
       for (const norm of normalizedCandidates) {
-        if (norm.length < 4 || rec.normalizedTitle.length < 4) continue;
-        const sim = scoreTitleSimilarity(norm, rec.normalizedTitle);
-        if (sim < 0.87) continue;
-
-        // Guard against short single-token substring collisions (e.g. "monster" vs "monster rancher")
-        const aToks = extractSignificantTokens(norm);
-        const bToks = rec.tokens;
-        const shared = aToks.filter((t) => bToks.includes(t)).length;
-        const minToks = Math.min(aToks.length, bToks.length);
-        const maxToks = Math.max(aToks.length, bToks.length);
-        if (minToks === 1 && maxToks >= 2 && sim < 0.94) continue;
-        if (minToks >= 2 && shared < Math.ceil(minToks * 0.75)) continue;
-
-        const kindBonus = rec.kind === preferredKind ? 0.02 : 0;
-        const finalScore = sim + kindBonus;
-        if (finalScore > bestScore) {
-          bestScore = finalScore;
-          bestRecord = rec;
+        evaluatePair(norm, rec.normalizedTitle, rec.compactTitle, rec);
+      }
+      if (allowSeasonFallback) {
+        for (const base of baseCandidates) {
+          evaluatePair(base, rec.baseNormalizedTitle, rec.baseCompactTitle, rec);
         }
       }
     }
@@ -815,6 +908,8 @@ class ProviderAvailabilityIndexStore {
     this.recordsByKey.clear();
     this.exactLookup.clear();
     this.baseLookup.clear();
+    this.compactExactLookup.clear();
+    this.compactBaseLookup.clear();
     this.tokenLookup.clear();
     this.loadedAtMs = 0;
     this.sitemapEntriesCount = 0;
@@ -853,6 +948,7 @@ export function ensureProviderIndexLoaded(
 export function registerProviderIndexItems(
   items: ReadonlyArray<{
     title: string;
+    aliases?: readonly string[];
     url: string;
     kind?: MediaKind;
     audioType?: AudioType;

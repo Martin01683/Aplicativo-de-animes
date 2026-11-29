@@ -116,6 +116,7 @@ import {
   clearOfflineDownloadQueue,
   deleteAllOfflineDownloads,
   deleteEpisodeOfflineDownload,
+  deleteOfflineDownloadsBatch,
   ensureOfflinePlaybackSource,
   getCompletedOfflineDownload,
   getOfflineDownloadsSnapshot,
@@ -129,6 +130,7 @@ import {
   type OfflineDownloadInput,
   type OfflineDownloadRecord,
 } from './lib/offlineDownloads';
+import type { LibraryTabId, SettingsFocusTarget } from './lib/libraryLists';
 import {
   canonicalEpisodeProgressKey,
   countAnimeTrackedEpisodes,
@@ -336,9 +338,9 @@ export default function App() {
     loadAcknowledgedReleaseKey()
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsFocusSection, setSettingsFocusSection] = useState<
-    'sources' | 'catalog' | 'notifications' | 'updates' | 'general'
-  >('general');
+  const [settingsFocusSection, setSettingsFocusSection] = useState<SettingsFocusTarget>('general');
+  const [settingsOpenToCategory, setSettingsOpenToCategory] = useState(false);
+  const [libraryTab, setLibraryTab] = useState<LibraryTabId>('pending');
   const [tvCastState, setTvCastState] = useState<TvCastStateSnapshot>(() => ({
     ...IDLE_TV_CAST_STATE,
   }));
@@ -804,6 +806,18 @@ export default function App() {
     async (idOrUrl: string) => {
       await deleteEpisodeOfflineDownload(idOrUrl);
       showToast('Vídeo salvo removido do dispositivo.');
+    },
+    [showToast]
+  );
+
+  const handleDeleteOfflineDownloadsBatch = useCallback(
+    async (ids: string[], label: string) => {
+      const removed = await deleteOfflineDownloadsBatch(ids);
+      if (removed > 0) {
+        showToast(
+          `Removido: ${label} (${removed} ${removed === 1 ? 'episódio' : 'episódios'}).`
+        );
+      }
     },
     [showToast]
   );
@@ -4529,7 +4543,7 @@ export default function App() {
   const settingsSnapshotOnOpenRef = useRef<{ catalog: string; sources: string } | null>(null);
 
   const openSettingsModal = useCallback(
-    (section: 'sources' | 'catalog' | 'notifications' | 'updates' | 'general' = 'general') => {
+    (section: SettingsFocusTarget = 'general', openToCategory = false) => {
       settingsSnapshotOnOpenRef.current = {
         catalog: JSON.stringify({
           creds: settingsRef.current.catalogCredentials,
@@ -4537,6 +4551,7 @@ export default function App() {
         sources: JSON.stringify(settingsRef.current.episodeSources),
       };
       setSettingsFocusSection(section);
+      setSettingsOpenToCategory(openToCategory);
       setSettingsOpen(true);
     },
     []
@@ -4781,8 +4796,8 @@ export default function App() {
             onClearReadAlerts={handleClearReadAlerts}
             onOpenAlert={handleOpenAlert}
             onRequestPushNotifications={() => void handleRequestPushNotifications()}
-            onSendTestNotification={() => void handleSendTestNotification()}
-            onOpenNotificationSettings={() => openSettingsModal('notifications')}
+            onOpenNotificationSettings={() => openSettingsModal('notifications', true)}
+            onOpenDownloadSettings={() => openSettingsModal('downloads', true)}
             onClearHistory={requestClearAllHistory}
             onRemoveHistoryEntry={(entry) => {
               const res = removeHistoryEpisode(entry.url, entry);
@@ -4792,6 +4807,35 @@ export default function App() {
             }}
             onRemoveHistoryAnime={requestRemoveHistoryAnime}
             onSelectSection={handleSelectSection}
+            libraryTab={libraryTab}
+            onChangeLibraryTab={setLibraryTab}
+            onOpenLibraryTab={(tab) => {
+              setLibraryTab(tab);
+              handleSelectSection('library');
+            }}
+            offlineDownloads={offlineDownloads}
+            onOpenOfflineEpisode={(rec) => {
+              void openMediaUrl(rec.episodeUrl, 'episode', {
+                title: rec.title,
+                seriesTitle: rec.seriesTitle,
+                seriesUrl: rec.seriesUrl,
+                poster: rec.poster,
+                backdrop: rec.poster,
+                episodeLabel: rec.episodeLabel,
+                isMovie: rec.isMovie,
+                seasonNumber: rec.seasonNumber,
+                episodeNumber: rec.episodeNumber,
+                prevUrl: rec.prevUrl,
+                nextUrl: rec.nextUrl,
+              });
+            }}
+            onCancelOfflineDownload={(id) => void handleCancelOfflineDownload(id)}
+            onDeleteOfflineDownload={(id) => void handleDeleteOfflineDownload(id)}
+            onDeleteOfflineDownloadsBatch={(ids, label) =>
+              void handleDeleteOfflineDownloadsBatch(ids, label)
+            }
+            onClearOfflineQueue={handleClearOfflineQueue}
+            onDeleteAllOfflineDownloads={() => void handleDeleteAllOfflineDownloads()}
             defaultAudioFilter={settings.defaultAudioFilter}
             watchedEpisodeKeys={watchedEpisodeKeys}
             progressMap={progressMap}
@@ -5155,6 +5199,7 @@ export default function App() {
           <SettingsModal
             open={settingsOpen}
             focusSection={settingsFocusSection}
+            openToCategory={settingsOpenToCategory}
             onClose={closeSettingsModal}
             settings={settings}
             settingsMeta={settingsMeta}
@@ -5195,24 +5240,10 @@ export default function App() {
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
             offlineDownloads={offlineDownloads}
-            onOpenOfflineEpisode={(rec) => {
-              closeSettingsModal();
-              void openMediaUrl(rec.episodeUrl, 'episode', {
-                title: rec.title,
-                seriesTitle: rec.seriesTitle,
-                seriesUrl: rec.seriesUrl,
-                poster: rec.poster,
-                backdrop: rec.poster,
-                episodeLabel: rec.episodeLabel,
-                isMovie: rec.isMovie,
-                seasonNumber: rec.seasonNumber,
-                episodeNumber: rec.episodeNumber,
-                prevUrl: rec.prevUrl,
-                nextUrl: rec.nextUrl,
-              });
+            onOpenDownloadsTab={() => {
+              setLibraryTab('downloads');
+              handleSelectSection('library');
             }}
-            onCancelOfflineDownload={(id) => void handleCancelOfflineDownload(id)}
-            onDeleteOfflineDownload={(id) => void handleDeleteOfflineDownload(id)}
             onClearOfflineQueue={handleClearOfflineQueue}
             onDeleteAllOfflineDownloads={() => void handleDeleteAllOfflineDownloads()}
           />
