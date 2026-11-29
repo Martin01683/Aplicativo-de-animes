@@ -663,6 +663,7 @@ export function resolveLocalizedEpisodeDisplayTitle(params: {
     'title' | 'titleLocalized' | 'episodeNumber' | 'seasonNumber' | 'numberLabel'
   > | null;
   tvdbEpisodeTitle?: string | null;
+  preferSynopsisEpisodeTitle?: boolean;
 }): LocalizedEpisodeTitleResult {
   const {
     episodeTitle,
@@ -672,6 +673,7 @@ export function resolveLocalizedEpisodeDisplayTitle(params: {
     isMovie = false,
     matchedSeriesEpisode,
     tvdbEpisodeTitle,
+    preferSynopsisEpisodeTitle = false,
   } = params;
 
   const fallbackTitle = (episodeTitle || '').trim() || 'Episódio';
@@ -714,12 +716,17 @@ export function resolveLocalizedEpisodeDisplayTitle(params: {
     return formatted;
   };
 
-  const localizedName =
-    (matchedSeriesEpisode?.titleLocalized
-      ? pickNonGenericTitle(matchedSeriesEpisode.title)
-      : '') ||
-    pickNonGenericTitle(tvdbEpisodeTitle) ||
-    pickNonGenericTitle(matchedSeriesEpisode?.title);
+  const localizedName = preferSynopsisEpisodeTitle
+    ? pickNonGenericTitle(tvdbEpisodeTitle) ||
+      (matchedSeriesEpisode?.titleLocalized
+        ? pickNonGenericTitle(matchedSeriesEpisode.title)
+        : '') ||
+      pickNonGenericTitle(matchedSeriesEpisode?.title)
+    : (matchedSeriesEpisode?.titleLocalized
+        ? pickNonGenericTitle(matchedSeriesEpisode.title)
+        : '') ||
+      pickNonGenericTitle(tvdbEpisodeTitle) ||
+      pickNonGenericTitle(matchedSeriesEpisode?.title);
 
   if (localizedName) {
     const playerTitle =

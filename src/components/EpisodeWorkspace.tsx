@@ -82,6 +82,7 @@ import {
 import { pickBestFailoverServer } from '../lib/serverFailover';
 import { formatServerLabel } from '../lib/serverLabel';
 import { getEpisodeProgress, getEpisodeResumeSeconds } from '../lib/storage';
+import { formatSynopsisSourceCaption } from '../lib/translation';
 import {
   buildCastMediaPayload,
   type TvCastMediaPayload,
@@ -164,6 +165,7 @@ interface EpisodeWorkspaceProps {
   onCancelOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onDeleteOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onLoadingStateChange?: (loading: boolean) => void;
+  metadataPriorityKey?: string;
 }
 
 interface ScopedResolvedEmbed {
@@ -227,6 +229,7 @@ export function EpisodeWorkspace({
   onCancelOfflineDownload,
   onDeleteOfflineDownload,
   onLoadingStateChange,
+  metadataPriorityKey = '',
 }: EpisodeWorkspaceProps) {
   const desktopShortcutsEnabled = isDesktopShortcutsEnabled();
   const [confirmDeleteOffline, setConfirmDeleteOffline] = useState(false);
@@ -324,6 +327,7 @@ export function EpisodeWorkspace({
   const seriesMetaCacheRef = useRef<Map<string, { kind?: MediaKind; audioType?: AudioType }>>(
     new Map()
   );
+  const lastMetadataPriorityKeyRef = useRef(metadataPriorityKey);
   const [seriesEpisodes, setSeriesEpisodes] = useState<AnimeEpisodeLink[]>(
     initialSeriesEpisodes || []
   );
@@ -335,21 +339,22 @@ export function EpisodeWorkspace({
   );
   const [seriesGenresState, setSeriesGenresState] = useState<{
     seriesKey: string;
+    priorityKey: string;
     genres: string[];
   }>(() => {
     const initialKey = episode.seriesUrl
       ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
       : '';
     if (initialSeriesGenres?.length) {
-      return { seriesKey: initialKey, genres: initialSeriesGenres };
+      return { seriesKey: initialKey, priorityKey: metadataPriorityKey, genres: initialSeriesGenres };
     }
     if (episode.seriesUrl) {
       const cached = getCachedAnimeDetailsFull(episode.seriesUrl);
       if (cached?.genres?.length) {
-        return { seriesKey: initialKey, genres: cached.genres };
+        return { seriesKey: initialKey, priorityKey: metadataPriorityKey, genres: cached.genres };
       }
     }
-    return { seriesKey: initialKey, genres: [] };
+    return { seriesKey: initialKey, priorityKey: metadataPriorityKey, genres: [] };
   });
   const [seriesMediaTagsState, setSeriesMediaTagsState] = useState<{
     seriesKey: string;
@@ -397,18 +402,42 @@ export function EpisodeWorkspace({
     ids: new Set(),
   });
 
+  const synopsisCacheKey = metadataPriorityKey
+    ? `${episode.url}::p=${metadataPriorityKey}`
+    : episode.url;
   const [localizedSynopsisState, setLocalizedSynopsisState] = useState<{
     episodeUrl: string;
+    priorityKey: string;
     loading: boolean;
     result: EpisodeSynopsisResult | null;
   }>(() => {
-    const cached = getCachedEpisodeSynopsis(episode.url);
+    const cached = getCachedEpisodeSynopsis(synopsisCacheKey);
     return {
       episodeUrl: episode.url,
+      priorityKey: metadataPriorityKey,
       loading: false,
       result: cached.hit ? cached.value : null,
     };
   });
+
+  // Invalidate component-local series & synopsis caches immediately when metadata priority order changes
+  useEffect(() => {
+    if (lastMetadataPriorityKeyRef.current === metadataPriorityKey) return;
+    lastMetadataPriorityKeyRef.current = metadataPriorityKey;
+    seriesExternalIdsCacheRef.current.clear();
+    seriesArtworkCacheRef.current.clear();
+    seriesGenresCacheRef.current.clear();
+    seriesMetaCacheRef.current.clear();
+    settledSeriesTitleIdsRef.current = { scopeKey: '', ids: new Set() };
+    setSeriesMediaReadyForUrl('');
+    setSeriesGenresState({ seriesKey: '', priorityKey: metadataPriorityKey, genres: [] });
+    setLocalizedSynopsisState({
+      episodeUrl: '',
+      priorityKey: metadataPriorityKey,
+      loading: false,
+      result: null,
+    });
+  }, [metadataPriorityKey]);
 
   const resolved =
     resolvedState &&
@@ -542,6 +571,7 @@ export function EpisodeWorkspace({
         : undefined;
       setSeriesGenresState({
         seriesKey,
+        priorityKey: metadataPriorityKey,
         genres:
           initialSeriesGenres?.length
             ? initialSeriesGenres
@@ -583,8 +613,10 @@ export function EpisodeWorkspace({
         audioType: initialSeriesAudioType,
       });
     }
+    const cachedDetails = getCachedAnimeDetailsFull(seriesUrl);
     const hasEnrichedInitialEpisodes = Boolean(
-      initialSeriesEpisodes &&
+      cachedDetails &&
+        initialSeriesEpisodes &&
         initialSeriesEpisodes.length > 0 &&
         initialSeriesEpisodes.some((ep) => Boolean(ep.tvdbEpisodeId || ep.titleLocalized))
     );
@@ -595,29 +627,27 @@ export function EpisodeWorkspace({
       setSeriesArtwork(
         initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {}
       );
-      const cachedFull = getCachedAnimeDetailsFull(seriesUrl);
       const cachedGenres =
         initialSeriesGenres?.length
           ? initialSeriesGenres
-          : seriesGenresCacheRef.current.get(seriesKey) || cachedFull?.genres || [];
-      setSeriesGenresState({ seriesKey, genres: cachedGenres });
+          : seriesGenresCacheRef.current.get(seriesKey) || cachedDetails?.genres || [];
+      setSeriesGenresState({ seriesKey, priorityKey: metadataPriorityKey, genres: cachedGenres });
       setSeriesMediaTagsState({
         seriesKey,
         tags: initialSeriesMediaTags?.length
           ? initialSeriesMediaTags
-          : cachedFull?.mediaTags || [],
+          : cachedDetails?.mediaTags || [],
       });
       const cachedMeta = seriesMetaCacheRef.current.get(seriesKey);
       setSeriesMetaState({
         seriesKey,
-        kind: initialSeriesKind || cachedMeta?.kind || cachedFull?.kind,
-        audioType: initialSeriesAudioType ?? cachedMeta?.audioType ?? cachedFull?.audioType ?? null,
+        kind: initialSeriesKind || cachedMeta?.kind || cachedDetails?.kind,
+        audioType: initialSeriesAudioType ?? cachedMeta?.audioType ?? cachedDetails?.audioType ?? null,
       });
       setSeriesMediaReadyForUrl(seriesUrl);
       return;
     }
 
-    const cachedDetails = getCachedAnimeDetailsFull(seriesUrl);
     if (cachedDetails) {
       if (cachedDetails.genres?.length) {
         seriesGenresCacheRef.current.set(seriesKey, cachedDetails.genres);
@@ -655,6 +685,7 @@ export function EpisodeWorkspace({
         );
         setSeriesGenresState({
           seriesKey,
+          priorityKey: metadataPriorityKey,
           genres:
             initialSeriesGenres?.length
               ? initialSeriesGenres
@@ -696,7 +727,7 @@ export function EpisodeWorkspace({
         }
         if (data?.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, data.externalIds);
-          setSeriesExternalIds((prev) => ({ ...data.externalIds, ...prev }));
+          setSeriesExternalIds((prev) => ({ ...prev, ...data.externalIds }));
         }
         if (data?.poster || data?.backdrop) {
           const art = {
@@ -708,7 +739,7 @@ export function EpisodeWorkspace({
         }
         if (data?.genres?.length) {
           seriesGenresCacheRef.current.set(seriesKey, data.genres);
-          setSeriesGenresState({ seriesKey, genres: data.genres });
+          setSeriesGenresState({ seriesKey, priorityKey: metadataPriorityKey, genres: data.genres });
         }
         if (data?.mediaTags?.length) {
           setSeriesMediaTagsState({ seriesKey, tags: data.mediaTags });
@@ -732,7 +763,11 @@ export function EpisodeWorkspace({
             setSeriesEpisodes(initialSeriesEpisodes);
           }
           if (initialSeriesGenres?.length) {
-            setSeriesGenresState({ seriesKey, genres: initialSeriesGenres });
+            setSeriesGenresState({
+              seriesKey,
+              priorityKey: metadataPriorityKey,
+              genres: initialSeriesGenres,
+            });
           }
           if (initialSeriesKind || initialSeriesAudioType) {
             setSeriesMetaState({
@@ -763,12 +798,20 @@ export function EpisodeWorkspace({
     initialSeriesGenres,
     initialSeriesMediaTags,
     initialSeriesKind,
+    metadataPriorityKey,
   ]);
 
   const currentSeriesKey = episode.seriesUrl
     ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
     : '';
   const effectiveSeriesGenres = useMemo(() => {
+    if (
+      seriesGenresState.seriesKey === currentSeriesKey &&
+      seriesGenresState.priorityKey === metadataPriorityKey &&
+      seriesGenresState.genres.length > 0
+    ) {
+      return seriesGenresState.genres;
+    }
     if (initialSeriesGenres && initialSeriesGenres.length > 0) {
       return initialSeriesGenres;
     }
@@ -779,7 +822,7 @@ export function EpisodeWorkspace({
       return seriesGenresState.genres;
     }
     return undefined;
-  }, [currentSeriesKey, initialSeriesGenres, seriesGenresState]);
+  }, [currentSeriesKey, initialSeriesGenres, metadataPriorityKey, seriesGenresState]);
 
   const effectiveSeriesMediaTags = useMemo(() => {
     if (episode.mediaTags && episode.mediaTags.length > 0) {
@@ -1018,12 +1061,13 @@ export function EpisodeWorkspace({
     localizedSeriesEpisodes,
   ]);
 
-  // Fetch TheTVDB episode/movie synopsis & artwork (PT-BR -> DeepL -> Google Translate -> EN fallback) asynchronously
+  // Fetch episode/movie synopsis & artwork following active generalInfo metadata priorities
   useEffect(() => {
-    const cachedSynopsis = getCachedEpisodeSynopsis(episode.url);
+    const cachedSynopsis = getCachedEpisodeSynopsis(synopsisCacheKey);
     if (cachedSynopsis.hit) {
       setLocalizedSynopsisState({
         episodeUrl: episode.url,
+        priorityKey: metadataPriorityKey,
         loading: false,
         result: cachedSynopsis.value,
       });
@@ -1037,11 +1081,31 @@ export function EpisodeWorkspace({
 
     const tvdbId = episode.externalIds?.tvdbId || seriesExternalIds?.tvdbId;
     const tvdbSlug = episode.externalIds?.tvdbSlug || seriesExternalIds?.tvdbSlug;
+    const malId = episode.externalIds?.malId || seriesExternalIds?.malId;
 
     if (episode.isMovie) {
+      const hasPriorityMovieSynopsis =
+        Boolean(episode.synopsis && episode.synopsis.trim()) &&
+        Boolean(episode.synopsisSource) &&
+        episode.synopsisSource !== 'thetvdb-en';
+      if (hasPriorityMovieSynopsis) {
+        setLocalizedSynopsisState({
+          episodeUrl: episode.url,
+          priorityKey: metadataPriorityKey,
+          loading: false,
+          result: null,
+        });
+        return;
+      }
+
       const movieTitle = episode.seriesTitle || episode.title;
       if (!tvdbId && !tvdbSlug && !movieTitle) {
-        setLocalizedSynopsisState({ episodeUrl: episode.url, loading: false, result: null });
+        setLocalizedSynopsisState({
+          episodeUrl: episode.url,
+          priorityKey: metadataPriorityKey,
+          loading: false,
+          result: null,
+        });
         return;
       }
       const params = new URLSearchParams();
@@ -1053,7 +1117,12 @@ export function EpisodeWorkspace({
       if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
 
       let cancelled = false;
-      setLocalizedSynopsisState({ episodeUrl: episode.url, loading: true, result: null });
+      setLocalizedSynopsisState({
+        episodeUrl: episode.url,
+        priorityKey: metadataPriorityKey,
+        loading: true,
+        result: null,
+      });
 
       apiFetch(`/api/anime-synopsis?${params.toString()}`)
         .then((res) => (res.ok ? res.json() : null))
@@ -1069,7 +1138,7 @@ export function EpisodeWorkspace({
                 tvdbSeriesId: movieRes.tvdbId,
               }
             : null;
-          setCachedEpisodeSynopsis(episode.url, mapped);
+          setCachedEpisodeSynopsis(synopsisCacheKey, mapped);
           if (movieRes?.poster || movieRes?.backdrop) {
             setSeriesArtwork((prev) => ({
               poster: movieRes.poster || prev.poster,
@@ -1078,6 +1147,7 @@ export function EpisodeWorkspace({
           }
           setLocalizedSynopsisState({
             episodeUrl: episode.url,
+            priorityKey: metadataPriorityKey,
             loading: false,
             result: mapped,
           });
@@ -1086,6 +1156,7 @@ export function EpisodeWorkspace({
           if (!cancelled) {
             setLocalizedSynopsisState({
               episodeUrl: episode.url,
+              priorityKey: metadataPriorityKey,
               loading: false,
               result: null,
             });
@@ -1107,21 +1178,32 @@ export function EpisodeWorkspace({
       extractEpisodeNumber(episode.url) ??
       undefined;
 
-    // Wait for /api/media if we don't yet have TheTVDB identifiers so we avoid duplicate searches
+    // Wait for /api/media if we don't yet have catalog identifiers (TVDB/MAL) so we avoid duplicate searches
     const waitingForSeriesIds =
       Boolean(episode.seriesUrl) &&
       seriesMediaReadyForUrl !== episode.seriesUrl &&
       !tvdbEpisodeId &&
       !tvdbId &&
-      !tvdbSlug;
+      !tvdbSlug &&
+      !malId;
 
     if (waitingForSeriesIds) {
-      setLocalizedSynopsisState({ episodeUrl: episode.url, loading: true, result: null });
+      setLocalizedSynopsisState({
+        episodeUrl: episode.url,
+        priorityKey: metadataPriorityKey,
+        loading: true,
+        result: null,
+      });
       return;
     }
 
     if (!tvdbEpisodeId && !epNum) {
-      setLocalizedSynopsisState({ episodeUrl: episode.url, loading: false, result: null });
+      setLocalizedSynopsisState({
+        episodeUrl: episode.url,
+        priorityKey: metadataPriorityKey,
+        loading: false,
+        result: null,
+      });
       return;
     }
 
@@ -1135,21 +1217,35 @@ export function EpisodeWorkspace({
     if (tvdbId && tvdbId > 0) params.set('tvdbId', String(tvdbId));
     if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
     if (tvdbEpisodeId && tvdbEpisodeId > 0) params.set('tvdbEpisodeId', String(tvdbEpisodeId));
+    if (malId && malId > 0) params.set('malId', String(malId));
     if (matchedSeriesEpisode?.overview) {
       params.set('englishOverview', matchedSeriesEpisode.overview.slice(0, 1800));
     }
+    const providerSynopsisCandidate =
+      episode.synopsisSource === 'provider' && episode.synopsis?.trim()
+        ? episode.synopsis.trim()
+        : '';
+    if (providerSynopsisCandidate) {
+      params.set('providerSynopsis', providerSynopsisCandidate.slice(0, 1800));
+    }
 
     let cancelled = false;
-    setLocalizedSynopsisState({ episodeUrl: episode.url, loading: true, result: null });
+    setLocalizedSynopsisState({
+      episodeUrl: episode.url,
+      priorityKey: metadataPriorityKey,
+      loading: true,
+      result: null,
+    });
 
     apiFetch(`/api/episode-synopsis?${params.toString()}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((payload: { result?: EpisodeSynopsisResult | null } | null) => {
         if (cancelled) return;
         const resolvedResult = payload?.result ?? null;
-        setCachedEpisodeSynopsis(episode.url, resolvedResult);
+        setCachedEpisodeSynopsis(synopsisCacheKey, resolvedResult);
         setLocalizedSynopsisState({
           episodeUrl: episode.url,
+          priorityKey: metadataPriorityKey,
           loading: false,
           result: resolvedResult,
         });
@@ -1158,6 +1254,7 @@ export function EpisodeWorkspace({
         if (!cancelled) {
           setLocalizedSynopsisState({
             episodeUrl: episode.url,
+            priorityKey: metadataPriorityKey,
             loading: false,
             result: null,
           });
@@ -1170,6 +1267,7 @@ export function EpisodeWorkspace({
   }, [
     episode.episodeLabel,
     episode.episodeNumber,
+    episode.externalIds?.malId,
     episode.externalIds?.tvdbId,
     episode.externalIds?.tvdbSlug,
     episode.isMovie,
@@ -1179,6 +1277,8 @@ export function EpisodeWorkspace({
     episode.seasonNumber,
     episode.seriesTitle,
     episode.seriesUrl,
+    episode.synopsis,
+    episode.synopsisSource,
     episode.title,
     episode.url,
     episode.year,
@@ -1187,9 +1287,12 @@ export function EpisodeWorkspace({
     matchedSeriesEpisode?.overview,
     matchedSeriesEpisode?.seasonNumber,
     matchedSeriesEpisode?.tvdbEpisodeId,
+    metadataPriorityKey,
+    seriesExternalIds?.malId,
     seriesExternalIds?.tvdbId,
     seriesExternalIds?.tvdbSlug,
     seriesMediaReadyForUrl,
+    synopsisCacheKey,
   ]);
 
   const resolveEmbedCached = useCallback(async (opt: PlayerOption): Promise<ResolvedEmbed> => {
@@ -1479,10 +1582,11 @@ export function EpisodeWorkspace({
   );
 
   const scopedSynopsis =
-    localizedSynopsisState.episodeUrl === episode.url
+    localizedSynopsisState.episodeUrl === episode.url &&
+    localizedSynopsisState.priorityKey === metadataPriorityKey
       ? localizedSynopsisState
       : (() => {
-          const cached = getCachedEpisodeSynopsis(episode.url);
+          const cached = getCachedEpisodeSynopsis(synopsisCacheKey);
           return cached.hit
             ? { loading: false, result: cached.value }
             : { loading: false, result: null };
@@ -1494,9 +1598,10 @@ export function EpisodeWorkspace({
     seriesMediaReadyForUrl !== episode.seriesUrl;
   const isEpisodeSynopsisPending =
     scopedSynopsis.loading ||
-    (!getCachedEpisodeSynopsis(episode.url).hit &&
+    (!getCachedEpisodeSynopsis(synopsisCacheKey).hit &&
       !loadingEpisode &&
-      localizedSynopsisState.episodeUrl !== episode.url);
+      (localizedSynopsisState.episodeUrl !== episode.url ||
+        localizedSynopsisState.priorityKey !== metadataPriorityKey));
   const isEmbedPending =
     loadingEmbed ||
     (Boolean(selectedOption) &&
@@ -1523,6 +1628,9 @@ export function EpisodeWorkspace({
     };
   }, [onLoadingStateChange]);
   const tvdbSynopsis = scopedSynopsis.result;
+  const preferSynopsisEpisodeTitle = Boolean(
+    tvdbSynopsis?.source && !tvdbSynopsis.source.startsWith('thetvdb-')
+  );
   const resolvedEpisodeTitleInfo = useMemo(
     () =>
       resolveLocalizedEpisodeDisplayTitle({
@@ -1533,6 +1641,7 @@ export function EpisodeWorkspace({
         isMovie: episode.isMovie,
         matchedSeriesEpisode,
         tvdbEpisodeTitle: tvdbSynopsis?.episodeTitle,
+        preferSynopsisEpisodeTitle,
       }),
     [
       episode.episodeLabel,
@@ -1541,6 +1650,7 @@ export function EpisodeWorkspace({
       episode.seasonNumber,
       episode.title,
       matchedSeriesEpisode,
+      preferSynopsisEpisodeTitle,
       tvdbSynopsis?.episodeTitle,
     ]
   );
@@ -1553,16 +1663,8 @@ export function EpisodeWorkspace({
         resolvedEpisodeTitleInfo.headingTitle.trim().toLowerCase()
   );
   const displaySynopsis = tvdbSynopsis?.synopsis || episode.synopsis;
-  const synopsisSourceCaption =
-    tvdbSynopsis?.source === 'thetvdb-pt-br'
-      ? 'TheTVDB · PT-BR'
-      : tvdbSynopsis?.source === 'thetvdb-deepl'
-        ? 'TheTVDB · Traduzido via DeepL'
-        : tvdbSynopsis?.source === 'thetvdb-google-translate'
-          ? 'TheTVDB · Traduzido via Google Tradutor'
-          : tvdbSynopsis?.source === 'thetvdb-en'
-            ? 'TheTVDB · Original (EN)'
-            : null;
+  const activeSynopsisSource = tvdbSynopsis?.source || episode.synopsisSource;
+  const synopsisSourceCaption = formatSynopsisSourceCaption(activeSynopsisSource);
 
   const effectiveEpisodePoster =
     tvdbSynopsis?.episodeImage ||
@@ -2064,7 +2166,7 @@ export function EpisodeWorkspace({
             ) : displaySynopsis ? (
               <div
                 data-episode-synopsis="true"
-                data-synopsis-source={tvdbSynopsis?.source || 'fallback'}
+                data-synopsis-source={activeSynopsisSource || 'fallback'}
                 className="space-y-1.5"
               >
                 {showSynopsisSubtitle && tvdbSynopsis?.episodeTitle && (

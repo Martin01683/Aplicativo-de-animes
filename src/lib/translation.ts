@@ -55,6 +55,38 @@ export function synopsisSourceForEngine(
   return engine === 'deepl' ? 'thetvdb-deepl' : 'thetvdb-google-translate';
 }
 
+/** Formats a user-facing caption describing the source and translation engine of a synopsis. */
+export function formatSynopsisSourceCaption(
+  source?: EpisodeSynopsisSource | null
+): string | null {
+  switch (source) {
+    case 'thetvdb-pt-br':
+      return 'TheTVDB · PT-BR';
+    case 'thetvdb-deepl':
+      return 'TheTVDB · Traduzido via DeepL';
+    case 'thetvdb-google-translate':
+      return 'TheTVDB · Traduzido via Google Tradutor';
+    case 'thetvdb-en':
+      return 'TheTVDB · Original (EN)';
+    case 'anilist-deepl':
+      return 'AniList · Traduzido via DeepL';
+    case 'anilist-google-translate':
+      return 'AniList · Traduzido via Google Tradutor';
+    case 'anilist-en':
+      return 'AniList · Original (EN)';
+    case 'myanimelist-deepl':
+      return 'MyAnimeList · Traduzido via DeepL';
+    case 'myanimelist-google-translate':
+      return 'MyAnimeList · Traduzido via Google Tradutor';
+    case 'myanimelist-en':
+      return 'MyAnimeList · Original (EN)';
+    case 'provider':
+      return 'Provedor';
+    default:
+      return null;
+  }
+}
+
 /** Synopsis chunk size per DeepL request, comfortably below its 1500-unit anonymous cap. */
 const DEEPL_SYNOPSIS_CHUNK_CHARS = 1400;
 
