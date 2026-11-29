@@ -12,10 +12,12 @@ import {
   buildAniListDiscoverVariables,
   clearAniListTaxonomyCache,
   discoverAniListCatalog,
+  enrichDetailsWithAniListMetadata,
   fetchAniListTaxonomy,
   mapRawAniListMediaTags,
   sanitizeAniListTagName,
 } from './providers/anilistProvider';
+import { resolveActivePriorityRules } from './metadataPriorities';
 import { createProviderIndexStore } from './providerIndex';
 
 test('AniList URI codec roundtrips cleanly and emits AniList external link', () => {
@@ -879,5 +881,91 @@ test('POST /api/catalog/test verifies connectivity for TheTVDB, AniList, MyAnime
   );
   assert.equal(invalidRes.status, 400);
 });
+
+test('enrichDetailsWithAniListMetadata updates synopsisSource and translates synopsis when AniList leads generalInfo priority', async () => {
+  const baseTvdbDetails = {
+    title: 'Black Clover',
+    url: 'anisync://anime/thetvdb/331753',
+    kind: 'anime' as const,
+    catalogSource: 'thetvdb' as const,
+    enrichmentSources: ['thetvdb' as const],
+    poster: 'https://img/tvdb-bc.jpg',
+    backdrop: 'https://img/tvdb-bc-bg.jpg',
+    synopsis: 'Sinopse oficial do TheTVDB em português.',
+    synopsisSource: 'thetvdb-pt-br' as const,
+    synopsisLanguage: 'pt-BR' as const,
+    year: '2017',
+    studio: 'Studio Pierrot',
+    genres: ['Ação'],
+    genresSource: 'thetvdb' as const,
+    audioType: null,
+    episodes: [],
+  };
+
+  const preloadedAniList = {
+    aniListId: 97940,
+    malId: 34572,
+    kind: 'anime' as const,
+    title: 'Black Clover',
+    allTitles: ['Black Clover'],
+    poster: 'https://img/al-bc.jpg',
+    backdrop: 'https://img/al-bc-bg.jpg',
+    synopsis: 'As tyranny engulfs the Clover Kingdom, Asta and the Magic Knights launch a raid.',
+    genres: ['Ação', 'Fantasia'],
+    mediaTags: [],
+    year: '2017',
+    studio: 'Pierrot',
+  };
+
+  // 1. Default priority (TheTVDB 1st): keeps TheTVDB synopsis & synopsisSource
+  const defaultRes = await enrichDetailsWithAniListMetadata(
+    async (url) => ({ status: 404, ok: false, finalUrl: url, body: '' }),
+    baseTvdbDetails,
+    { preloadedAniList, priorityRules: resolveActivePriorityRules() }
+  );
+  assert.equal(defaultRes.synopsis, 'Sinopse oficial do TheTVDB em português.');
+  assert.equal(defaultRes.synopsisSource, 'thetvdb-pt-br');
+  assert.equal(defaultRes.synopsisLanguage, 'pt-BR');
+
+  // 2. Custom priority (AniList 1st, translation unavailable): switches to anilist-en (never stale thetvdb-pt-br)
+  const aniListFirstRules = resolveActivePriorityRules({
+    generalInfo: ['anilist', 'thetvdb', 'myanimelist', 'providers'],
+  });
+  const aniListEnRes = await enrichDetailsWithAniListMetadata(
+    async (url) => ({ status: 503, ok: false, finalUrl: url, body: '' }),
+    baseTvdbDetails,
+    { preloadedAniList, priorityRules: aniListFirstRules }
+  );
+  assert.equal(aniListEnRes.synopsis, preloadedAniList.synopsis);
+  assert.equal(aniListEnRes.synopsisSource, 'anilist-en');
+  assert.equal(aniListEnRes.synopsisLanguage, 'en');
+  assert.equal(aniListEnRes.studio, 'Pierrot');
+
+  // 3. Custom priority (AniList 1st, Google Translate succeeds): translates & tags anilist-google-translate
+  const aniListPtRes = await enrichDetailsWithAniListMetadata(
+    async (url) => {
+      if (url.includes('translate.googleapis.com') || url.includes('clients5.google.com')) {
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify([
+            [['Enquanto a tirania toma conta do Reino Clover, Asta e os Cavaleiros Mágicos lançam um ataque.']],
+          ]),
+        };
+      }
+      return { status: 503, ok: false, finalUrl: url, body: '' };
+    },
+    baseTvdbDetails,
+    { preloadedAniList, priorityRules: aniListFirstRules }
+  );
+  assert.equal(
+    aniListPtRes.synopsis,
+    'Enquanto a tirania toma conta do Reino Clover, Asta e os Cavaleiros Mágicos lançam um ataque.'
+  );
+  assert.equal(aniListPtRes.synopsisSource, 'anilist-google-translate');
+  assert.equal(aniListPtRes.synopsisLanguage, 'pt-BR');
+});
+
 
 

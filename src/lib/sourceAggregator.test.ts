@@ -10,6 +10,7 @@ import {
 } from './sources/types';
 import {
   aggregateEpisodeServers,
+  isCloudflareBlockResponse,
   resolveEmbedByUrl,
   resolveServerOptionToStreams,
   testEpisodeSource,
@@ -565,4 +566,53 @@ test('TopAnimes resolves Season 1 and Season 2 (LEG + DUB) when queried from Hin
     `Expected "Sousou no Frieren 2" search query, got: ${JSON.stringify(searchedKeywords)}`
   );
 });
+
+test('isCloudflareBlockResponse and testEpisodeSource report clear diagnostics for Cloudflare 403 blocks', async () => {
+  const cfBlockHtml = `<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><span>Cloudflare Ray ID: <strong>abc123</strong></span></body></html>`;
+  const plainForbiddenHtml = '<html><body><h1>403 Forbidden</h1></body></html>';
+
+  assert.equal(isCloudflareBlockResponse(403, cfBlockHtml), true);
+  assert.equal(isCloudflareBlockResponse(503, '<script src="/cdn-cgi/challenge-platform/h/b"></script>'), true);
+  assert.equal(isCloudflareBlockResponse(403, plainForbiddenHtml), false);
+  assert.equal(isCloudflareBlockResponse(200, cfBlockHtml), false);
+
+  const cfBlockedRes = await testEpisodeSource(
+    async (url) => ({
+      status: 403,
+      ok: false,
+      finalUrl: url,
+      body: cfBlockHtml,
+    }),
+    HINATASOUL_BUILTIN_SOURCE
+  );
+  assert.equal(cfBlockedRes.ok, false);
+  assert.equal(cfBlockedRes.statusCode, 403);
+  assert.equal(cfBlockedRes.message, 'Bloqueado pelo Cloudflare (HTTP 403).');
+
+  const generic403Res = await testEpisodeSource(
+    async (url) => ({
+      status: 403,
+      ok: false,
+      finalUrl: url,
+      body: plainForbiddenHtml,
+    }),
+    HINATASOUL_BUILTIN_SOURCE
+  );
+  assert.equal(generic403Res.ok, false);
+  assert.equal(generic403Res.message, 'Servidor respondeu com HTTP 403.');
+
+  clearHinataSoulCaches();
+  const embedRes = await resolveEmbedByUrl(
+    async (url) => ({
+      status: 403,
+      ok: false,
+      finalUrl: url,
+      body: cfBlockHtml,
+    }),
+    'https://www.hinatasoul.com/videos/538568'
+  );
+  assert.equal(embedRes.status, 'error');
+  assert.match(embedRes.errorMessage || '', /Cloudflare \(HTTP 403\)/i);
+});
+
 

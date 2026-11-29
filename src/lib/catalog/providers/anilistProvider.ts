@@ -30,6 +30,15 @@ import {
   type ProviderIndexStats,
 } from '../providerIndex.ts';
 import {
+  hasHigherPrioritySource,
+  shouldSourceOverrideDomain,
+  type MetadataPriorityRule,
+} from '../metadataPriorities.ts';
+import {
+  synopsisSourceForEngine,
+  translateSynopsisToPtBr,
+} from '../../translation.ts';
+import {
   translateAniListCategory,
   translateAniListTagDescription,
   translateAniListTagName,
@@ -1161,6 +1170,8 @@ export function buildFastMetadataDetailsFromAniList(
     poster: alInfo.poster,
     backdrop: alInfo.backdrop || alInfo.poster,
     synopsis: alInfo.synopsis,
+    synopsisSource: alInfo.synopsis ? 'anilist-en' : undefined,
+    synopsisLanguage: alInfo.synopsis ? 'en' : undefined,
     year: alInfo.year,
     rating: alInfo.rating,
     ratingSource: alInfo.rating ? 'anilist' : undefined,
@@ -1185,7 +1196,10 @@ export function buildFastMetadataDetailsFromAniList(
 export async function enrichDetailsWithAniListMetadata(
   fetchHttp: HttpFetcher,
   details: AnimeDetails,
-  options: { preloadedAniList?: AniListMediaLookupDetails | null } = {}
+  options: {
+    preloadedAniList?: AniListMediaLookupDetails | null;
+    priorityRules?: readonly MetadataPriorityRule[];
+  } = {}
 ): Promise<AnimeDetails> {
   if (
     details.kind === 'series' &&
@@ -1213,7 +1227,12 @@ export async function enrichDetailsWithAniListMetadata(
 
   if (!alInfo) return details;
 
-  const hasTvdb = Boolean(details.enrichmentSources?.includes('thetvdb'));
+  const hasHigherInfoSource = hasHigherPrioritySource(
+    'generalInfo',
+    'anilist',
+    details.enrichmentSources,
+    options.priorityRules
+  );
   const mediaType: CanonicalMediaType =
     details.kind === 'movie' ? 'movie' : details.kind === 'series' ? 'series' : 'anime';
 
@@ -1225,26 +1244,42 @@ export async function enrichDetailsWithAniListMetadata(
       : {}),
   };
 
-  // Genres: AniList > TVDB > MyAnimeList > Providers
-  const useAniListGenres = alInfo.genres.length > 0;
+  // Genres precedence governed by active priority rules
+  const useAniListGenres =
+    alInfo.genres.length > 0 &&
+    shouldSourceOverrideDomain('genres', 'anilist', details.genresSource, options.priorityRules);
   const resolvedGenres = useAniListGenres ? alInfo.genres : details.genres;
   const resolvedGenresSource = useAniListGenres ? 'anilist' : details.genresSource;
 
-  // General metadata: TVDB > AniList > MyAnimeList > Providers
-  const nextTitle = hasTvdb ? details.title : alInfo.title || details.title;
-  const nextPoster = hasTvdb
+  // General metadata precedence governed by active priority rules
+  const nextTitle = hasHigherInfoSource ? details.title : alInfo.title || details.title;
+  const nextPoster = hasHigherInfoSource
     ? details.poster || alInfo.poster || ''
     : alInfo.poster || details.poster || '';
   const nextFallbackPoster =
-    !hasTvdb && alInfo.poster && details.poster && details.poster !== alInfo.poster
+    !hasHigherInfoSource && alInfo.poster && details.poster && details.poster !== alInfo.poster
       ? details.fallbackPoster || details.poster
       : details.fallbackPoster || (alInfo.poster && alInfo.poster !== nextPoster ? alInfo.poster : undefined);
-  const nextBackdrop = hasTvdb
+  const nextBackdrop = hasHigherInfoSource
     ? details.backdrop || alInfo.backdrop || nextPoster
     : alInfo.backdrop || details.backdrop || nextPoster;
-  const nextSynopsis = hasTvdb
-    ? details.synopsis || alInfo.synopsis || ''
-    : alInfo.synopsis || details.synopsis || '';
+  const useAniListSynopsis =
+    Boolean(alInfo.synopsis) && (!hasHigherInfoSource || !details.synopsis);
+  let nextSynopsis = details.synopsis || '';
+  let nextSynopsisSource = details.synopsisSource;
+  let nextSynopsisLanguage = details.synopsisLanguage;
+  if (useAniListSynopsis && alInfo.synopsis) {
+    const translated = await translateSynopsisToPtBr(fetchHttp, alInfo.synopsis).catch(() => null);
+    if (translated) {
+      nextSynopsis = translated.text;
+      nextSynopsisSource = synopsisSourceForEngine(translated.engine, 'anilist');
+      nextSynopsisLanguage = 'pt-BR';
+    } else {
+      nextSynopsis = alInfo.synopsis;
+      nextSynopsisSource = 'anilist-en';
+      nextSynopsisLanguage = 'en';
+    }
+  }
 
   const mergedAltTitles = Array.from(
     new Set(
@@ -1256,12 +1291,12 @@ export async function enrichDetailsWithAniListMetadata(
     new Set([...(details.enrichmentSources || []), 'anilist' as const])
   );
 
-  const keepRating =
-    details.ratingSource === 'myanimelist'
-      ? { rating: details.rating, ratingSource: details.ratingSource }
-      : alInfo.rating
-        ? { rating: alInfo.rating, ratingSource: 'anilist' as const }
-        : { rating: details.rating, ratingSource: details.ratingSource };
+  const useAniListRating =
+    Boolean(alInfo.rating) &&
+    shouldSourceOverrideDomain('ratings', 'anilist', details.ratingSource, options.priorityRules);
+  const keepRating = useAniListRating
+    ? { rating: alInfo.rating, ratingSource: 'anilist' as const }
+    : { rating: details.rating, ratingSource: details.ratingSource };
 
   return {
     ...details,
@@ -1273,12 +1308,17 @@ export async function enrichDetailsWithAniListMetadata(
     fallbackPoster: nextFallbackPoster,
     backdrop: nextBackdrop,
     synopsis: nextSynopsis,
-    year: details.year || alInfo.year,
-    status: details.status || alInfo.status,
-    studio: details.studio || alInfo.studio,
-    averageDuration: details.averageDuration || alInfo.averageDuration,
-    episodesTotalCount:
-      details.episodesTotalCount || (alInfo.episodesCount ? String(alInfo.episodesCount) : undefined),
+    synopsisSource: nextSynopsisSource,
+    synopsisLanguage: nextSynopsisLanguage,
+    year: hasHigherInfoSource ? details.year || alInfo.year : alInfo.year || details.year,
+    status: hasHigherInfoSource ? details.status || alInfo.status : alInfo.status || details.status,
+    studio: hasHigherInfoSource ? details.studio || alInfo.studio : alInfo.studio || details.studio,
+    averageDuration: hasHigherInfoSource
+      ? details.averageDuration || alInfo.averageDuration
+      : alInfo.averageDuration || details.averageDuration,
+    episodesTotalCount: hasHigherInfoSource
+      ? details.episodesTotalCount || (alInfo.episodesCount ? String(alInfo.episodesCount) : undefined)
+      : (alInfo.episodesCount ? String(alInfo.episodesCount) : undefined) || details.episodesTotalCount,
     genres: resolvedGenres,
     genresSource: resolvedGenresSource,
     mediaTags: alInfo.mediaTags.length > 0 ? alInfo.mediaTags : details.mediaTags,

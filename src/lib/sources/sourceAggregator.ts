@@ -174,6 +174,19 @@ export async function resolveServerOptionToStreams(
   return resolveEmbedByUrl(fetchHttp, option.embedUrl, option.directReferer);
 }
 
+const CLOUDFLARE_BLOCK_BODY_RE =
+  /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-browser-verification|_cf_chl_opt|\/cdn-cgi\/challenge-platform|Cloudflare Ray ID/i;
+
+/**
+ * Detects Cloudflare WAF / Bot-Management challenge pages (typically HTTP 403 or 503),
+ * which commonly occur when a site blocks cloud/datacenter IP ranges.
+ */
+export function isCloudflareBlockResponse(status: number, body: string): boolean {
+  if (status !== 403 && status !== 503) return false;
+  if (!body) return false;
+  return CLOUDFLARE_BLOCK_BODY_RE.test(body);
+}
+
 /**
  * Tests connectivity for an integrated episode server on demand.
  */
@@ -196,6 +209,7 @@ export async function testEpisodeSource(
   try {
     const res = await fetchHttp(base, {
       method: 'GET',
+      referer: `${base}/`,
       timeoutMs: 8000,
     });
     const latencyMs = Date.now() - startedAt;
@@ -206,6 +220,16 @@ export async function testEpisodeSource(
         sourceName: source.name,
         statusCode: res.status,
         message: `Conexão OK (HTTP ${res.status}, ${latencyMs} ms).`,
+        latencyMs,
+      };
+    }
+    if (isCloudflareBlockResponse(res.status, res.body)) {
+      return {
+        ok: false,
+        sourceId: source.id,
+        sourceName: source.name,
+        statusCode: res.status,
+        message: `Bloqueado pelo Cloudflare (HTTP ${res.status}).`,
         latencyMs,
       };
     }

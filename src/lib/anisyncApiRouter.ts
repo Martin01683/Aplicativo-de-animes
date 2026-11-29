@@ -41,6 +41,11 @@ import {
   type AniListMediaLookupDetails,
 } from './catalog/providers/anilistProvider.ts';
 import {
+  resolveActivePriorityRules,
+  serializeMetadataPrioritiesKey,
+  type MetadataPriorityRule,
+} from './catalog/metadataPriorities.ts';
+import {
   buildEpisodeUri,
   buildExternalDatabaseLinks,
   buildMediaUri,
@@ -363,17 +368,25 @@ function findBuiltinSourceFromBody(rawBody: unknown): EpisodeSourceConfig {
 async function applyAniListAndMalMetadataEnrichment(
   fetchHttp: HttpFetcher,
   details: AnimeDetails,
-  options: { preloadedAniList?: AniListMediaLookupDetails | null } = {}
+  options: {
+    preloadedAniList?: AniListMediaLookupDetails | null;
+    priorityRules?: readonly MetadataPriorityRule[];
+  } = {}
 ): Promise<AnimeDetails> {
   const withAniList = await enrichDetailsWithAniListMetadata(fetchHttp, details, options).catch(
     () => details
   );
-  const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, withAniList).catch(
-    () => withAniList
-  );
-  return enrichDetailsWithMyAnimeListFallback(fetchHttp, withMalRating).catch(
-    () => withMalRating
-  );
+  const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, withAniList, {
+    priorityRules: options.priorityRules,
+  }).catch(() => withAniList);
+  return enrichDetailsWithMyAnimeListFallback(fetchHttp, withMalRating, {
+    priorityRules: options.priorityRules,
+  }).catch(() => withMalRating);
+}
+
+function buildPriorityScopedCacheKey(baseKey: string, prefs?: CatalogPreferences): string {
+  const priorityKey = serializeMetadataPrioritiesKey(prefs?.metadataPriorities);
+  return priorityKey ? `${baseKey}::p=${priorityKey}` : baseKey;
 }
 
 async function getCachedMediaDetails(
@@ -384,15 +397,17 @@ async function getCachedMediaDetails(
   skipEpisodePageHydration = false,
   hints?: Omit<MediaDetailsResolveOptions, 'skipEpisodePageHydration'>
 ): Promise<AnimeDetails | null> {
+  const priorityRules = resolveActivePriorityRules(prefs?.metadataPriorities);
+  const cacheKey = buildPriorityScopedCacheKey(uri, prefs);
   return mediaDetailsCache.getOrLoad(
-    uri,
+    cacheKey,
     async () => {
       const details = await getAggregatedMediaDetails(fetchHttp, uri, prefs, {
         skipEpisodePageHydration,
         ...hints,
       });
       if (!details) return null;
-      return applyAniListAndMalMetadataEnrichment(fetchHttp, details);
+      return applyAniListAndMalMetadataEnrichment(fetchHttp, details, { priorityRules });
     },
     {
       useCache,
@@ -1293,12 +1308,15 @@ export async function dispatchAnisyncApiRequest(
     // (genres: AniList > TVDB > MyAnimeList) WITHOUT touching slow video providers,
     // so the anime page renders immediately. Returns 404 if all 3 miss so Stage 2
     // uses the video providers as the last fallback.
+    const activePriorityRules = resolveActivePriorityRules(catalogPrefs?.metadataPriorities);
+
     if (stage === 'metadata') {
-      const cacheKey = isAnisyncUri(target)
+      const baseCacheKey = isAnisyncUri(target)
         ? target
         : isHinataSoulUrl(target)
           ? normalizeHinataSoulUrl(target) || target
           : normalizeTopAnimesUrl(target) || target;
+      const cacheKey = buildPriorityScopedCacheKey(baseCacheKey, catalogPrefs);
       if (useCache) {
         const cachedFull = mediaDetailsCache.get(cacheKey);
         if (cachedFull) {
@@ -1330,7 +1348,7 @@ export async function dispatchAnisyncApiRequest(
               }).catch(() => null),
         ]);
 
-        // 1. TheTVDB primary (+ AniList genres/tags/fallback + MAL rating/fallback)
+        // 1. TheTVDB base (+ AniList/MAL enrichment governed by activePriorityRules)
         if (preloadedTvdb) {
           const baseMeta = buildFastMetadataDetailsFromTvdbProfile(preloadedTvdb, target, {
             kind: hintMediaType,
@@ -1338,18 +1356,19 @@ export async function dispatchAnisyncApiRequest(
           });
           const enrichedMeta = await applyAniListAndMalMetadataEnrichment(fetchHttp, baseMeta, {
             preloadedAniList: preloadedAniList || undefined,
+            priorityRules: activePriorityRules,
           });
           return { status: 200, body: enrichedMeta };
         }
 
-        // 2. AniList 2nd priority fallback (+ MAL rating)
+        // 2. AniList fallback (+ MAL rating governed by activePriorityRules)
         if (preloadedAniList) {
           const baseAl = buildFastMetadataDetailsFromAniList(preloadedAniList, target, {
             kind: hintMediaType,
           });
-          const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl).catch(
-            () => baseAl
-          );
+          const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
+            priorityRules: activePriorityRules,
+          }).catch(() => baseAl);
           return { status: 200, body: withMal };
         }
 
@@ -1360,9 +1379,9 @@ export async function dispatchAnisyncApiRequest(
             const baseAl = buildFastMetadataDetailsFromAniList(alInfo, target, {
               kind: hintMediaType,
             });
-            const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl).catch(
-              () => baseAl
-            );
+            const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
+              priorityRules: activePriorityRules,
+            }).catch(() => baseAl);
             return { status: 200, body: withMal };
           }
         }
@@ -1454,8 +1473,9 @@ export async function dispatchAnisyncApiRequest(
       : normalizeTopAnimesUrl(target) || target;
 
     // Even in stage=quick, return the full enriched cached payload immediately if already warm
+    const scopedNormKey = buildPriorityScopedCacheKey(normKey, catalogPrefs);
     if (useCache) {
-      const cachedFull = mediaDetailsCache.get(normKey);
+      const cachedFull = mediaDetailsCache.get(scopedNormKey);
       if (cachedFull) {
         return { status: 200, body: cachedFull };
       }
@@ -1485,7 +1505,7 @@ export async function dispatchAnisyncApiRequest(
 
     try {
       const enriched = await mediaDetailsCache.getOrLoad(
-        normKey,
+        scopedNormKey,
         async () => {
           const [baseDetails, preloadedTvdb, preloadedAniList] = await Promise.all([
             fetchRawServerAnimeDetailsCoalesced(
@@ -1517,6 +1537,7 @@ export async function dispatchAnisyncApiRequest(
 
           return applyAniListAndMalMetadataEnrichment(fetchHttp, tvdbEnriched, {
             preloadedAniList: preloadedAniList || undefined,
+            priorityRules: activePriorityRules,
           });
         },
         {

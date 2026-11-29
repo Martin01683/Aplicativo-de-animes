@@ -39,7 +39,6 @@ import { apiFetch, isNativeAndroidApp, openExternalOrVlcUrl } from '../lib/apiCl
 import { formatBytes } from '../lib/appUpdater';
 import {
   buildAnimeInfoMetaItems,
-  formatSeasonDisplayHeading,
   isSynopsisTextOverflowing,
   resolveAnimeHeroAudioBadges,
   resolveVisibleGenres,
@@ -247,13 +246,12 @@ export function AnimeDetailView({
       return;
     }
 
-    const alreadyLocalizedFromTvdb =
+    const alreadyResolvedSynopsis =
       Boolean(anime.synopsis && anime.synopsis.trim()) &&
-      (anime.synopsisSource === 'thetvdb-pt-br' ||
-        anime.synopsisSource === 'thetvdb-deepl' ||
-        anime.synopsisSource === 'thetvdb-google-translate');
+      Boolean(anime.synopsisSource) &&
+      anime.synopsisSource !== 'thetvdb-en';
 
-    if (alreadyLocalizedFromTvdb) {
+    if (alreadyResolvedSynopsis) {
       const result: AnimeSynopsisResult = {
         synopsis: anime.synopsis,
         language: anime.synopsisLanguage || 'pt-BR',
@@ -674,9 +672,8 @@ export function AnimeDetailView({
 
   const alreadyLocalizedSynopsis =
     Boolean(anime.synopsis && anime.synopsis.trim()) &&
-    (anime.synopsisSource === 'thetvdb-pt-br' ||
-      anime.synopsisSource === 'thetvdb-deepl' ||
-      anime.synopsisSource === 'thetvdb-google-translate');
+    Boolean(anime.synopsisSource) &&
+    anime.synopsisSource !== 'thetvdb-en';
   const alreadyResolvedByTvdb =
     alreadyLocalizedSynopsis ||
     (Boolean(anime.enrichmentSources?.includes('thetvdb')) &&
@@ -918,7 +915,21 @@ export function AnimeDetailView({
           ? 'TheTVDB · Traduzido via Google Tradutor'
           : activeSynopsisSource === 'thetvdb-en'
             ? 'TheTVDB · Original (EN)'
-            : null;
+            : activeSynopsisSource === 'anilist-deepl'
+              ? 'AniList · Traduzido via DeepL'
+              : activeSynopsisSource === 'anilist-google-translate'
+                ? 'AniList · Traduzido via Google Tradutor'
+                : activeSynopsisSource === 'anilist-en'
+                  ? 'AniList · Original (EN)'
+                  : activeSynopsisSource === 'myanimelist-deepl'
+                    ? 'MyAnimeList · Traduzido via DeepL'
+                    : activeSynopsisSource === 'myanimelist-google-translate'
+                      ? 'MyAnimeList · Traduzido via Google Tradutor'
+                      : activeSynopsisSource === 'myanimelist-en'
+                        ? 'MyAnimeList · Original (EN)'
+                        : activeSynopsisSource === 'provider'
+                          ? 'Provedor'
+                          : null;
   const awaitingSynopsis =
     (scopedSynopsis.loading || loadingStage === 'seed' || loadingStage === 'quick') &&
     !displaySynopsis;
@@ -1746,12 +1757,6 @@ export function AnimeDetailView({
               const seasonPanelId = `season-panel-${group.seasonNumber}`;
               const canCollapseSeason =
                 !isMovie && !hasActiveEpisodeSearch && activeSeasonTab === 'all';
-              const seasonCustomName = !isMovie
-                ? anime.seasonNames?.[group.seasonNumber]?.trim() || ''
-                : '';
-              const seasonDisplayTitle = isMovie
-                ? group.label
-                : formatSeasonDisplayHeading(group.seasonNumber, group.label, anime.seasonNames);
               const canDownloadSeason =
                 !isMovie &&
                 seasonPlayableEpisodes.length > 0 &&
@@ -1855,21 +1860,12 @@ export function AnimeDetailView({
                         aria-expanded={seasonExpanded}
                         aria-controls={seasonPanelId}
                         onClick={() => toggleSeasonExpanded(group.seasonNumber)}
-                        title={seasonDisplayTitle}
+                        title={group.label}
                         className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
                       >
                         <span className="shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-white sm:text-sm sm:normal-case sm:tracking-normal">
                           {group.label}
                         </span>
-                        {seasonCustomName &&
-                          seasonCustomName.toLowerCase() !== group.label.toLowerCase() && (
-                            <span
-                              data-season-arc-name={group.seasonNumber}
-                              className="truncate text-xs font-medium text-slate-400 sm:text-[13px]"
-                            >
-                              · {seasonCustomName}
-                            </span>
-                          )}
                         <span
                           data-season-badge={group.seasonNumber}
                           className={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${seasonBadgeClass}`}
@@ -1885,21 +1881,12 @@ export function AnimeDetailView({
                       </button>
                     ) : (
                       <div
-                        title={seasonDisplayTitle}
+                        title={group.label}
                         className="flex min-w-0 flex-1 items-center gap-2"
                       >
                         <span className="shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-white sm:text-sm sm:normal-case sm:tracking-normal">
                           {group.label}
                         </span>
-                        {seasonCustomName &&
-                          seasonCustomName.toLowerCase() !== group.label.toLowerCase() && (
-                            <span
-                              data-season-arc-name={group.seasonNumber}
-                              className="truncate text-xs font-medium text-slate-400 sm:text-[13px]"
-                            >
-                              · {seasonCustomName}
-                            </span>
-                          )}
                         <span
                           data-season-badge={group.seasonNumber}
                           className={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${seasonBadgeClass}`}
