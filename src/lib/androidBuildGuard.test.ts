@@ -656,7 +656,11 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
 
     assert.match(detailTsx, /\/api\/anime-synopsis\?/);
     assert.match(detailTsx, /data-anime-synopsis="true"/);
-    assert.match(detailTsx, /TheTVDB · Traduzido via Google Tradutor/);
+    assert.match(detailTsx, /formatSynopsisSourceCaption\(/);
+    assert.match(
+      readRepoFile('src/lib/translation.ts'),
+      /TheTVDB · Traduzido via Google Tradutor/,
+    );
     assert.match(detailTsx, /effectivePoster\s*=\s*tvdbAnimeSynopsis\?\.poster\s*\|\|\s*anime\.poster/);
     assert.doesNotMatch(
       detailTsx,

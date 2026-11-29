@@ -23,6 +23,10 @@ import {
   resolveLocalizedEpisodeSynopsis,
   splitTextForTranslation,
 } from './episodeSynopsis.ts';
+import { parseMalEpisodePageHtml } from './catalog/providers/malProvider.ts';
+import { resolveActivePriorityRules } from './catalog/metadataPriorities.ts';
+import { formatSynopsisSourceCaption } from './translation.ts';
+import { resolveLocalizedEpisodeDisplayTitle } from './episodeAvailability.ts';
 
 test('parseTvdbEpisodePageHtml extracts strictly PT-BR (pt) and EN (eng), ignoring PT-PT (por) as PT-BR', () => {
   const html = `
@@ -697,5 +701,166 @@ test('localizeTvdbEpisodeListTitles directly fetches native TheTVDB PT-BR titles
   assert.equal(ep2005PageFetches, 1);
   assert.deepEqual(byIds, { 2002: 'O Pacto', 2005: 'As Exceções' });
 });
+
+test('parseMalEpisodePageHtml extracts title and synopsis while stripping source attributions and placeholders', () => {
+  const html = `
+    <html><body>
+      <h2 class="fs18 lh11"><span class="fw-n">#1 - </span>The Journey&#039;s End</h2>
+      <h2 class="fw-b">Synopsis</h2>
+        Leaving the magic city of &Auml;u&szlig;erst&mdash;Himmel and his crew return triumphantly.<br /><br />(Source: Official site)
+      </div>
+    </body></html>
+  `;
+  const parsed = parseMalEpisodePageHtml(html, 52991, 1);
+  assert.ok(parsed);
+  assert.equal(parsed.title, "The Journey's End");
+  assert.equal(
+    parsed.synopsis,
+    'Leaving the magic city of Äußerst—Himmel and his crew return triumphantly.'
+  );
+
+  const placeholderHtml = `
+    <html><body>
+      <h2 class="fs18 lh11"><span class="fw-n">#2 - </span>Episode 2</h2>
+      <h2 class="fw-b">Synopsis</h2>
+        No synopsis information has been added to this title.
+      </div>
+    </body></html>
+  `;
+  assert.equal(parseMalEpisodePageHtml(placeholderHtml, 52991, 2), null);
+});
+
+test('resolveLocalizedEpisodeSynopsis honors generalInfo metadata priority order and caches per priority', async () => {
+  clearEpisodeSynopsisCache();
+  clearTvdbEpisodePageCache();
+  clearTitleTranslationCache();
+
+  const mockFetch: HttpFetcher = async (url) => {
+    if (url.includes('myanimelist.net/anime/52991/_/episode/1')) {
+      return {
+        ok: true,
+        status: 200,
+        finalUrl: url,
+        body: `
+          <html><body>
+            <h2 class="fs18 lh11"><span class="fw-n">#1 - </span>MAL Episode Title</h2>
+            <h2 class="fw-b">Synopsis</h2>
+              MAL synopsis describing the first episode journey.
+            </div>
+          </body></html>
+        `,
+      };
+    }
+    if (url.includes('thetvdb.com') && url.includes('/episodes/9901')) {
+      return {
+        ok: true,
+        status: 200,
+        finalUrl: url,
+        body: `
+          <html><body>
+            <div class="change_translation_text" data-language="pt" data-title="Título TVDB">
+              <p>Sinopse oficial do TheTVDB em português.</p>
+            </div>
+          </body></html>
+        `,
+      };
+    }
+    if (url.includes('translate.googleapis.com')) {
+      const q = new URL(url).searchParams.get('q') || '';
+      const out = q.includes('MAL Episode Title')
+        ? 'Título Episódio MAL'
+        : 'Sinopse do MAL traduzida para português.';
+      return {
+        ok: true,
+        status: 200,
+        finalUrl: url,
+        body: JSON.stringify([[[out, q]], null, 'en']),
+      };
+    }
+    return { ok: false, status: 404, finalUrl: url, body: '' };
+  };
+
+  // 1. Default priority (TheTVDB 1º) picks TheTVDB
+  const tvdbFirst = await resolveLocalizedEpisodeSynopsis(mockFetch, {
+    title: 'Frieren',
+    seasonNumber: 1,
+    episodeNumber: 1,
+    tvdbEpisodeId: 9901,
+    tvdbSlug: 'frieren',
+    malId: 52991,
+    providerSynopsis: 'Sinopse do provedor.',
+    priorityRules: resolveActivePriorityRules({}),
+    useCache: true,
+  });
+  assert.equal(tvdbFirst?.source, 'thetvdb-pt-br');
+  assert.equal(tvdbFirst?.synopsis, 'Sinopse oficial do TheTVDB em português.');
+
+  // 2. AniList 1º > MyAnimeList 2º > TheTVDB 3º: AniList has no per-episode synopsis,
+  // so it cleanly falls back to MyAnimeList (2º), NOT skipping straight to TheTVDB (3º)!
+  const anilistThenMal = await resolveLocalizedEpisodeSynopsis(mockFetch, {
+    title: 'Frieren',
+    seasonNumber: 1,
+    episodeNumber: 1,
+    tvdbEpisodeId: 9901,
+    tvdbSlug: 'frieren',
+    malId: 52991,
+    providerSynopsis: 'Sinopse do provedor.',
+    priorityRules: resolveActivePriorityRules({
+      generalInfo: ['anilist', 'myanimelist', 'thetvdb', 'providers'],
+    }),
+    useCache: true,
+  });
+  assert.ok(
+    anilistThenMal?.source === 'myanimelist-deepl' ||
+      anilistThenMal?.source === 'myanimelist-google-translate'
+  );
+  assert.equal(anilistThenMal?.synopsis, 'Sinopse do MAL traduzida para português.');
+  assert.equal(anilistThenMal?.episodeTitle, 'Título Episódio MAL');
+
+  // 3. Providers 1º picks provider synopsis immediately
+  const providerFirst = await resolveLocalizedEpisodeSynopsis(mockFetch, {
+    title: 'Frieren',
+    seasonNumber: 1,
+    episodeNumber: 1,
+    tvdbEpisodeId: 9901,
+    tvdbSlug: 'frieren',
+    malId: 52991,
+    providerSynopsis: 'Sinopse vinda do provedor integrado.',
+    priorityRules: resolveActivePriorityRules({
+      generalInfo: ['providers', 'thetvdb', 'anilist', 'myanimelist'],
+    }),
+    useCache: true,
+  });
+  assert.equal(providerFirst?.source, 'provider');
+  assert.equal(providerFirst?.synopsis, 'Sinopse vinda do provedor integrado.');
+});
+
+test('formatSynopsisSourceCaption and resolveLocalizedEpisodeDisplayTitle handle non-TVDB winning sources', () => {
+  assert.equal(formatSynopsisSourceCaption('thetvdb-pt-br'), 'TheTVDB · PT-BR');
+  assert.equal(formatSynopsisSourceCaption('anilist-deepl'), 'AniList · Traduzido via DeepL');
+  assert.equal(
+    formatSynopsisSourceCaption('myanimelist-google-translate'),
+    'MyAnimeList · Traduzido via Google Tradutor'
+  );
+  assert.equal(formatSynopsisSourceCaption('provider'), 'Provedor');
+  assert.equal(formatSynopsisSourceCaption(undefined), null);
+
+  const malTitleWins = resolveLocalizedEpisodeDisplayTitle({
+    episodeTitle: 'Frieren — Episódio 1',
+    episodeNumber: 1,
+    seasonNumber: 1,
+    matchedSeriesEpisode: {
+      title: 'Episódio 1 — Título TVDB',
+      titleLocalized: true,
+      episodeNumber: 1,
+      seasonNumber: 1,
+      numberLabel: 'Episódio 1',
+    },
+    tvdbEpisodeTitle: 'Título Episódio MAL',
+    preferSynopsisEpisodeTitle: true,
+  });
+  assert.equal(malTitleWins.headingTitle, 'Título Episódio MAL');
+});
+
 
 

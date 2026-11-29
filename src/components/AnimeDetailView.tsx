@@ -55,6 +55,7 @@ import {
   pickImageWithFallback,
 } from '../lib/episodeAvailability';
 import { pickLatestAnimeEpisode } from '../lib/favoriteAlerts';
+import { formatSynopsisSourceCaption } from '../lib/translation';
 import {
   canonicalOfflineEpisodeUrl,
   type OfflineDownloadInput,
@@ -906,30 +907,7 @@ export function AnimeDetailView({
   const isSynopsisExpanded = synopsisExpandedUrl === anime.url;
   const displaySynopsis = tvdbAnimeSynopsis?.synopsis || anime.synopsis;
   const activeSynopsisSource = tvdbAnimeSynopsis?.source || anime.synopsisSource;
-  const synopsisSourceCaption =
-    activeSynopsisSource === 'thetvdb-pt-br'
-      ? 'TheTVDB · PT-BR'
-      : activeSynopsisSource === 'thetvdb-deepl'
-        ? 'TheTVDB · Traduzido via DeepL'
-        : activeSynopsisSource === 'thetvdb-google-translate'
-          ? 'TheTVDB · Traduzido via Google Tradutor'
-          : activeSynopsisSource === 'thetvdb-en'
-            ? 'TheTVDB · Original (EN)'
-            : activeSynopsisSource === 'anilist-deepl'
-              ? 'AniList · Traduzido via DeepL'
-              : activeSynopsisSource === 'anilist-google-translate'
-                ? 'AniList · Traduzido via Google Tradutor'
-                : activeSynopsisSource === 'anilist-en'
-                  ? 'AniList · Original (EN)'
-                  : activeSynopsisSource === 'myanimelist-deepl'
-                    ? 'MyAnimeList · Traduzido via DeepL'
-                    : activeSynopsisSource === 'myanimelist-google-translate'
-                      ? 'MyAnimeList · Traduzido via Google Tradutor'
-                      : activeSynopsisSource === 'myanimelist-en'
-                        ? 'MyAnimeList · Original (EN)'
-                        : activeSynopsisSource === 'provider'
-                          ? 'Provedor'
-                          : null;
+  const synopsisSourceCaption = formatSynopsisSourceCaption(activeSynopsisSource);
   const awaitingSynopsis =
     (scopedSynopsis.loading || loadingStage === 'seed' || loadingStage === 'quick') &&
     !displaySynopsis;

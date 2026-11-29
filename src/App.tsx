@@ -71,6 +71,7 @@ import {
   type BackupImportMode,
 } from './lib/backup';
 import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './lib/catalog/idCodec';
+import { serializeMetadataPrioritiesKey } from './lib/catalog/metadataPriorities';
 import {
   advanceBaselineWithWatchedEpisodes,
   buildFavoriteBaseline,
@@ -2663,6 +2664,44 @@ export default function App() {
     };
   }, [loadEpisodeDetailsForRoute, syncNativeSessionResult]);
 
+  const metadataPriorityKey = useMemo(
+    () => serializeMetadataPrioritiesKey(settings.metadataPriorities),
+    [settings.metadataPriorities]
+  );
+  const prevMetadataPriorityKeyRef = useRef(metadataPriorityKey);
+
+  useEffect(() => {
+    if (prevMetadataPriorityKeyRef.current === metadataPriorityKey) return;
+    prevMetadataPriorityKeyRef.current = metadataPriorityKey;
+
+    const currentRoute = routeRef.current;
+    if (currentRoute.view === 'anime' && currentRoute.url) {
+      const reqGen = ++navRequestGenRef.current;
+      void loadAnimeDetailsForRoute(currentRoute.url, reqGen);
+      return;
+    }
+
+    if (currentRoute.view === 'episode' && currentRoute.url) {
+      const loadedSeriesUrl = animeDetailsRef.current?.url;
+      if (loadedSeriesUrl) {
+        void fetchAnimeDetailsFull(loadedSeriesUrl, { forceRefresh: true })
+          .then((freshSeries) => {
+            if (animeDetailsRef.current?.url === loadedSeriesUrl) {
+              setAnimeDetails(freshSeries);
+            }
+          })
+          .catch(() => {
+            // EpisodeWorkspace also hydrates series metadata directly when needed
+          });
+      }
+      const reqGen = ++navRequestGenRef.current;
+      void loadEpisodeDetailsForRoute(currentRoute.url, reqGen, {
+        bypassCache: true,
+        preserveExisting: true,
+      });
+    }
+  }, [loadAnimeDetailsForRoute, loadEpisodeDetailsForRoute, metadataPriorityKey]);
+
   const handleRefreshEpisodeSources = useCallback(() => {
     const currentRoute = routeRef.current;
     if (currentRoute.view !== 'episode' || !currentRoute.url) return;
@@ -4925,6 +4964,7 @@ export default function App() {
                   return (
                     <EpisodeWorkspace
                       episode={episodeDetails}
+                      metadataPriorityKey={metadataPriorityKey}
                       isFavorite={isItemFavorited(
                         episodeDetails.seriesUrl || episodeDetails.url,
                         favorites

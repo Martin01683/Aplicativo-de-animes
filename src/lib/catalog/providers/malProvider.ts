@@ -510,14 +510,91 @@ const MAL_GENRE_PT_MAP: Record<string, string> = {
   'girls love': 'Girls Love',
 };
 
+const MAL_NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  hellip: '…',
+  lsquo: '‘',
+  rsquo: '’',
+  ldquo: '“',
+  rdquo: '”',
+  laquo: '«',
+  raquo: '»',
+  Agrave: 'À',
+  Aacute: 'Á',
+  Acirc: 'Â',
+  Atilde: 'Ã',
+  Auml: 'Ä',
+  Aring: 'Å',
+  AElig: 'Æ',
+  Ccedil: 'Ç',
+  Egrave: 'È',
+  Eacute: 'É',
+  Ecirc: 'Ê',
+  Euml: 'Ë',
+  Igrave: 'Ì',
+  Iacute: 'Í',
+  Icirc: 'Î',
+  Iuml: 'Ï',
+  Ntilde: 'Ñ',
+  Ograve: 'Ò',
+  Oacute: 'Ó',
+  Ocirc: 'Ô',
+  Otilde: 'Õ',
+  Ouml: 'Ö',
+  Ugrave: 'Ù',
+  Uacute: 'Ú',
+  Ucirc: 'Û',
+  Uuml: 'Ü',
+  szlig: 'ß',
+  agrave: 'à',
+  aacute: 'á',
+  acirc: 'â',
+  atilde: 'ã',
+  auml: 'ä',
+  aring: 'å',
+  aelig: 'æ',
+  ccedil: 'ç',
+  egrave: 'è',
+  eacute: 'é',
+  ecirc: 'ê',
+  euml: 'ë',
+  igrave: 'ì',
+  iacute: 'í',
+  icirc: 'î',
+  iuml: 'ï',
+  ntilde: 'ñ',
+  ograve: 'ò',
+  oacute: 'ó',
+  ocirc: 'ô',
+  otilde: 'õ',
+  ouml: 'ö',
+  ugrave: 'ù',
+  uacute: 'ú',
+  ucirc: 'û',
+  uuml: 'ü',
+  yuml: 'ÿ',
+  oelig: 'œ',
+  OElig: 'Œ',
+};
+
 function decodeHtmlEntitiesBasic(input: string): string {
   return input
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#039;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&([a-zA-Z]+);/g, (full, name) => MAL_NAMED_HTML_ENTITIES[name] ?? full)
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -775,4 +852,227 @@ export async function enrichDetailsWithMyAnimeListFallback(
     externalLinks: buildExternalDatabaseLinks(mergedIds, { mediaType }),
   };
 }
+
+export interface MalEpisodeMetadata {
+  malId: number;
+  episodeNumber: number;
+  title?: string;
+  synopsis?: string;
+}
+
+interface MalEpisodeCacheEntry {
+  value: MalEpisodeMetadata | null;
+  expiresAt: number;
+}
+
+const malEpisodeCacheByFetcher = new WeakMap<HttpFetcher, Map<string, MalEpisodeCacheEntry>>();
+
+function getMalEpisodeCache(fetchHttp: HttpFetcher): Map<string, MalEpisodeCacheEntry> {
+  let cache = malEpisodeCacheByFetcher.get(fetchHttp);
+  if (!cache) {
+    cache = new Map();
+    malEpisodeCacheByFetcher.set(fetchHttp, cache);
+  }
+  return cache;
+}
+
+function titleMentionsSeasonNumber(raw: string | undefined, seasonNumber: number): boolean {
+  if (!raw || seasonNumber <= 1) return false;
+  const s = raw.toLowerCase();
+  const ordinal =
+    seasonNumber === 2
+      ? '2nd'
+      : seasonNumber === 3
+        ? '3rd'
+        : `${seasonNumber}th`;
+  const romanMap: Record<number, string> = { 2: 'ii', 3: 'iii', 4: 'iv', 5: 'v', 6: 'vi' };
+  const roman = romanMap[seasonNumber];
+  if (
+    new RegExp(
+      `\\b(?:season\\s*${seasonNumber}|${ordinal}\\s*season|${seasonNumber}[ªa°]?\\s*temporada|temporada\\s*${seasonNumber}|s0?${seasonNumber}|part\\s*${seasonNumber})\\b`,
+      'i'
+    ).test(s)
+  ) {
+    return true;
+  }
+  if (roman && new RegExp(`(?:^|\\s)${roman}$`, 'i').test(s.trim())) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses episode title and synopsis from `https://myanimelist.net/anime/{id}/_/episode/{num}` HTML.
+ */
+export function parseMalEpisodePageHtml(
+  html: string,
+  malId: number,
+  episodeNumber: number
+): MalEpisodeMetadata | null {
+  if (!html) return null;
+
+  let title: string | undefined;
+  const titleMatch = html.match(
+    /<h2[^>]*class=["'][^"']*\bfs18\b[^"']*["'][^>]*>([\s\S]*?)<\/h2>/i
+  );
+  if (titleMatch?.[1]) {
+    const cleaned = decodeHtmlEntitiesBasic(
+      titleMatch[1]
+        .replace(/<span[^>]*class=["'][^"']*\bfw-n\b[^"']*["'][^>]*>[\s\S]*?<\/span>/gi, '')
+        .replace(/<[^>]+>/g, '')
+    )
+      .replace(/^#?\d+\s*[-–—:]\s*/, '')
+      .trim();
+    if (cleaned && !/^(?:episode|epis[oó]dio)\s*\d+$/i.test(cleaned)) {
+      title = cleaned;
+    }
+  }
+
+  let synopsis: string | undefined;
+  const synopsisMatch = html.match(
+    /<h2[^>]*class=["'][^"']*\bfw-b\b[^"']*["'][^>]*>\s*Synopsis\s*<\/h2>([\s\S]*?)<\/div>/i
+  );
+  if (synopsisMatch?.[1]) {
+    const rawSynopsis = decodeHtmlEntitiesBasic(
+      synopsisMatch[1]
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/\(Source:\s*[^)]+\)/gi, '')
+        .replace(/\[Written by MAL Rewrite\]/gi, '')
+    )
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (
+      rawSynopsis &&
+      !/^No synopsis information has been added/i.test(rawSynopsis) &&
+      !/^Sorry,\s*it looks like we don't have a synopsis/i.test(rawSynopsis)
+    ) {
+      synopsis = rawSynopsis;
+    }
+  }
+
+  if (!title && !synopsis) return null;
+  return {
+    malId,
+    episodeNumber,
+    title,
+    synopsis,
+  };
+}
+
+/**
+ * Fetches per-episode title and synopsis directly from MyAnimeList (`https://myanimelist.net/anime/{malId}/_/episode/{epNum}`).
+ */
+export async function fetchMyAnimeListEpisodeMetadata(
+  fetchHttp: HttpFetcher,
+  input: {
+    malId?: number;
+    title?: string;
+    originalTitle?: string;
+    alternativeTitles?: string[];
+    year?: string;
+    mediaType?: CanonicalMediaType;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    useCache?: boolean;
+  }
+): Promise<MalEpisodeMetadata | null> {
+  const episodeNumber = input.episodeNumber;
+  if (!episodeNumber || !Number.isFinite(episodeNumber) || episodeNumber <= 0) return null;
+  if (input.mediaType === 'movie') return null;
+  if (input.mediaType === 'series' && !input.malId) return null;
+
+  const seasonNumber =
+    input.seasonNumber && Number.isFinite(input.seasonNumber) && input.seasonNumber > 0
+      ? Math.trunc(input.seasonNumber)
+      : 1;
+  const epNum = Math.trunc(episodeNumber);
+  const useCache = input.useCache !== false;
+  const epCache = getMalEpisodeCache(fetchHttp);
+
+  let malId =
+    input.malId && Number.isFinite(input.malId) && input.malId > 0
+      ? Math.trunc(input.malId)
+      : null;
+
+  const titleCandidates = [
+    input.title,
+    input.originalTitle,
+    ...(input.alternativeTitles || []),
+  ].filter((t): t is string => Boolean(t && t.trim()));
+
+  if (seasonNumber > 1) {
+    const titleMatchesSeason = titleCandidates.some((t) =>
+      titleMentionsSeasonNumber(t, seasonNumber)
+    );
+    if (!titleMatchesSeason) {
+      // Avoid fetching Season 1's episode synopsis for Season N when malId belongs to Season 1.
+      const baseTitle = cleanMalSearchTitle(input.originalTitle || input.title || '');
+      if (!baseTitle) return null;
+      const ordinal =
+        seasonNumber === 2
+          ? '2nd Season'
+          : seasonNumber === 3
+            ? '3rd Season'
+            : `${seasonNumber}th Season`;
+      const seasonResolved = await resolveMyAnimeListRating(fetchHttp, {
+        title: `${baseTitle} Season ${seasonNumber}`,
+        originalTitle: `${baseTitle} ${ordinal}`,
+        alternativeTitles: [`${baseTitle} ${seasonNumber}`],
+        kind: 'anime',
+      }).catch(() => null);
+      if (
+        !seasonResolved?.malId ||
+        (malId && seasonResolved.malId === malId) ||
+        !titleMentionsSeasonNumber(seasonResolved.matchedTitle, seasonNumber)
+      ) {
+        return null;
+      }
+      malId = seasonResolved.malId;
+    }
+  } else if (!malId && titleCandidates.length > 0) {
+    const resolved = await resolveMyAnimeListRating(fetchHttp, {
+      title: input.title || titleCandidates[0],
+      originalTitle: input.originalTitle,
+      alternativeTitles: input.alternativeTitles,
+      year: input.year,
+      kind: 'anime',
+    }).catch(() => null);
+    malId = resolved?.malId ?? null;
+  }
+
+  if (!malId) return null;
+
+  const cacheKey = `${malId}:e${epNum}`;
+  if (useCache) {
+    const hit = epCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value;
+    }
+    if (hit) epCache.delete(cacheKey);
+  }
+
+  try {
+    const url = `${MAL_SITE_BASE_URL}/anime/${malId}/_/episode/${epNum}`;
+    const res = await fetchHttp(url, {
+      accept: 'text/html,application/xhtml+xml,*/*;q=0.9',
+      timeoutMs: MAL_PAGE_TIMEOUT_MS,
+    });
+    const parsed = res.ok && res.body ? parseMalEpisodePageHtml(res.body, malId, epNum) : null;
+    if (useCache) {
+      if (epCache.size >= MAL_MAX_CACHE_ENTRIES) {
+        const oldest = epCache.keys().next().value;
+        if (oldest) epCache.delete(oldest);
+      }
+      epCache.set(cacheKey, {
+        value: parsed,
+        expiresAt: Date.now() + (parsed ? MAL_HIT_TTL_MS : MAL_MISS_TTL_MS),
+      });
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 

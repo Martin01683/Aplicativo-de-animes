@@ -119,6 +119,7 @@ import type {
   AniListSortOption,
   AniListStatus,
   AnimeDetails,
+  AnimeMediaTag,
   CatalogArchiveCategory,
   CatalogPreferences,
   DiscoverAudioFilter,
@@ -126,10 +127,12 @@ import type {
   DiscoverTaxonomyResponse,
   EpisodeDetails,
   EpisodeSourceReportSummary,
+  ExternalMediaIds,
   FavoriteLatestInfo,
   GlossaryResponse,
   HomeCatalog,
   LiveChartScheduleMode,
+  MediaGenresSource,
   PaginatedCatalogResponse,
   PaginatedSearchResponse,
   PlayerOption,
@@ -527,17 +530,27 @@ async function resolveEmbedCachedInRouter(
   }
 }
 
-function getCachedSeriesMeta(seriesUrl?: string): {
+function getCachedSeriesMeta(
+  seriesUrl?: string,
+  prefs?: CatalogPreferences
+): {
   genres?: string[];
+  genresSource?: MediaGenresSource;
   originalTitle?: string;
   alternativeTitles?: string[];
+  externalIds?: ExternalMediaIds;
+  mediaTags?: AnimeMediaTag[];
 } {
   if (!seriesUrl) return {};
   const normSeries = isHinataSoulUrl(seriesUrl)
     ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
     : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
+  const scopedKey = buildPriorityScopedCacheKey(normSeries, prefs);
   const cachedMedia =
-    mediaDetailsCache.get(normSeries) || rawServerDetailsCache.get(normSeries) || null;
+    mediaDetailsCache.get(scopedKey) ||
+    (scopedKey === normSeries ? mediaDetailsCache.get(normSeries) : null) ||
+    rawServerDetailsCache.get(normSeries) ||
+    null;
   if (!cachedMedia) return {};
   const seen = new Set<string>();
   const alts: string[] = [];
@@ -558,13 +571,19 @@ function getCachedSeriesMeta(seriesUrl?: string): {
   }
   return {
     genres: cachedMedia.genres?.length ? cachedMedia.genres : undefined,
+    genresSource: cachedMedia.genresSource,
     originalTitle: cachedMedia.originalTitle?.trim() || undefined,
     alternativeTitles: alts.length ? alts : undefined,
+    externalIds: cachedMedia.externalIds,
+    mediaTags: cachedMedia.mediaTags?.length ? cachedMedia.mediaTags : undefined,
   };
 }
 
-function getCachedSeriesGenres(seriesUrl?: string): string[] | undefined {
-  return getCachedSeriesMeta(seriesUrl).genres;
+function getCachedSeriesGenres(
+  seriesUrl?: string,
+  prefs?: CatalogPreferences
+): string[] | undefined {
+  return getCachedSeriesMeta(seriesUrl, prefs).genres;
 }
 
 async function resolveCrossSourceAliasesForEpisode(
@@ -575,12 +594,24 @@ async function resolveCrossSourceAliasesForEpisode(
     mediaType: 'anime' | 'series' | 'movie';
     originalTitle?: string;
     alternativeTitles?: string[];
+    prefs?: CatalogPreferences;
   }
-): Promise<{ originalTitle?: string; alternativeTitles: string[]; genres?: string[] }> {
+): Promise<{
+  originalTitle?: string;
+  alternativeTitles: string[];
+  genres?: string[];
+  genresSource?: MediaGenresSource;
+  externalIds?: ExternalMediaIds;
+  mediaTags?: AnimeMediaTag[];
+}> {
   const seen = new Set<string>();
   const aliases: string[] = [];
   let resolvedOriginal = params.originalTitle?.trim() || undefined;
-  let resolvedGenres = getCachedSeriesGenres(params.seriesUrl);
+  const cachedMeta = getCachedSeriesMeta(params.seriesUrl, params.prefs);
+  let resolvedGenres = cachedMeta.genres;
+  const resolvedGenresSource = cachedMeta.genresSource;
+  const resolvedExternalIds = cachedMeta.externalIds;
+  const resolvedMediaTags = cachedMeta.mediaTags;
 
   const pushAlias = (raw: string | undefined) => {
     for (const part of splitAlternativeTitleString(raw)) {
@@ -602,8 +633,12 @@ async function resolveCrossSourceAliasesForEpisode(
     const normSeries = isHinataSoulUrl(params.seriesUrl)
       ? normalizeHinataSoulUrl(params.seriesUrl) || params.seriesUrl
       : normalizeTopAnimesUrl(params.seriesUrl) || params.seriesUrl;
+    const scopedKey = buildPriorityScopedCacheKey(normSeries, params.prefs);
     const cachedMedia =
-      mediaDetailsCache.get(normSeries) || rawServerDetailsCache.get(normSeries) || null;
+      mediaDetailsCache.get(scopedKey) ||
+      (scopedKey === normSeries ? mediaDetailsCache.get(normSeries) : null) ||
+      rawServerDetailsCache.get(normSeries) ||
+      null;
     if (cachedMedia) {
       if (!resolvedOriginal && cachedMedia.originalTitle) {
         resolvedOriginal = cachedMedia.originalTitle;
@@ -648,6 +683,9 @@ async function resolveCrossSourceAliasesForEpisode(
     originalTitle: resolvedOriginal,
     alternativeTitles: aliases.filter((a) => a.toLowerCase() !== baseLower),
     genres: resolvedGenres,
+    genresSource: resolvedGenresSource,
+    externalIds: resolvedExternalIds,
+    mediaTags: resolvedMediaTags,
   };
 }
 
@@ -719,8 +757,20 @@ async function resolveCanonicalEpisodeDetails(
     externalIds: details.externalIds,
     poster: details.poster,
     backdrop: matchedEp?.thumb || details.backdrop || details.poster,
-    synopsis: matchedEp?.overview || details.synopsis,
+    synopsis: isMovie ? details.synopsis : matchedEp?.overview || details.synopsis,
+    synopsisSource: isMovie
+      ? details.synopsisSource
+      : matchedEp?.overview
+        ? undefined
+        : details.synopsisSource,
+    synopsisLanguage: isMovie
+      ? details.synopsisLanguage
+      : matchedEp?.overview
+        ? undefined
+        : details.synopsisLanguage,
     genres: details.genres,
+    genresSource: details.genresSource,
+    mediaTags: details.mediaTags,
     prevUrl:
       (prevEp && prevEp.availableOnServer !== false ? prevEp.url : undefined) ||
       (!isMovie && !prevEp && parsed.episodeNumber > 1
@@ -1647,15 +1697,21 @@ export async function dispatchAnisyncApiRequest(
     const episodeRaw = Number.parseInt(url.searchParams.get('episode') || '', 10);
     const tvdbIdRaw = Number.parseInt(url.searchParams.get('tvdbId') || '', 10);
     const tvdbEpisodeIdRaw = Number.parseInt(url.searchParams.get('tvdbEpisodeId') || '', 10);
+    const malIdRaw = Number.parseInt(url.searchParams.get('malId') || '', 10);
     const tvdbSlug = (url.searchParams.get('tvdbSlug') || '').trim() || undefined;
     const fallbackEnglishOverview =
       (url.searchParams.get('englishOverview') || '').trim().slice(0, 2000) || undefined;
+    const providerSynopsis =
+      (url.searchParams.get('providerSynopsis') || '').trim().slice(0, 2000) || undefined;
+    const providerEpisodeTitle =
+      (url.searchParams.get('providerTitle') || '').trim().slice(0, 200) || undefined;
 
-    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug && !tvdbEpisodeIdRaw) {
+    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug && !tvdbEpisodeIdRaw && !malIdRaw && !providerSynopsis) {
       return { status: 400, body: { error: 'Parâmetros insuficientes para buscar sinopse do episódio.' } };
     }
 
     try {
+      const priorityRules = resolveActivePriorityRules(catalogPrefs?.metadataPriorities);
       const result = await resolveLocalizedEpisodeSynopsis(fetchHttp, {
         title: title || undefined,
         originalTitle,
@@ -1669,7 +1725,11 @@ export async function dispatchAnisyncApiRequest(
           Number.isFinite(tvdbEpisodeIdRaw) && tvdbEpisodeIdRaw > 0
             ? tvdbEpisodeIdRaw
             : undefined,
+        malId: Number.isFinite(malIdRaw) && malIdRaw > 0 ? malIdRaw : undefined,
         fallbackEnglishOverview,
+        providerSynopsis,
+        providerEpisodeTitle,
+        priorityRules,
         credentials: catalogPrefs?.credentials,
         useCache,
       });
@@ -1774,7 +1834,10 @@ export async function dispatchAnisyncApiRequest(
       : isAnisyncUri(target)
         ? target
         : normalizeTopAnimesUrl(target) || target;
-    const epCacheKey = `${normEpTarget}|a:${audioPref || 'ALL'}|d:${deferCrossSources ? 1 : 0}`;
+    const epCacheKey = buildPriorityScopedCacheKey(
+      `${normEpTarget}|a:${audioPref || 'ALL'}|d:${deferCrossSources ? 1 : 0}`,
+      catalogPrefs
+    );
 
     if (useCache && !forceRefresh) {
       const cachedEp = episodeDetailsRouterCache.get(epCacheKey);
@@ -1865,10 +1928,14 @@ export async function dispatchAnisyncApiRequest(
             };
 
             if (deferCrossSources && primaryOptions.length > 0) {
-              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl);
+              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl, catalogPrefs);
               return {
                 ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
                 genres: cachedMeta.genres?.length ? cachedMeta.genres : parsed.genres,
+                genresSource: cachedMeta.genres?.length ? cachedMeta.genresSource : parsed.genres.length ? 'provider' : undefined,
+                externalIds: parsed.externalIds || cachedMeta.externalIds,
+                mediaTags: parsed.mediaTags || cachedMeta.mediaTags,
                 originalTitle: parsed.originalTitle || cachedMeta.originalTitle,
                 alternativeTitles: parsed.alternativeTitles?.length
                   ? parsed.alternativeTitles
@@ -1886,11 +1953,15 @@ export async function dispatchAnisyncApiRequest(
                   mediaType: parsed.mediaType || 'anime',
                   originalTitle: parsed.originalTitle,
                   alternativeTitles: parsed.alternativeTitles,
+                  prefs: catalogPrefs,
                 })
               : {
                   originalTitle: undefined,
                   alternativeTitles: [] as string[],
                   genres: undefined as string[] | undefined,
+                  genresSource: undefined as MediaGenresSource | undefined,
+                  externalIds: undefined as ExternalMediaIds | undefined,
+                  mediaTags: undefined as AnimeMediaTag[] | undefined,
                 };
 
             const extra = parsed.seriesTitle
@@ -1911,7 +1982,11 @@ export async function dispatchAnisyncApiRequest(
 
             return {
               ...parsed,
+              synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
               genres: crossAliases.genres?.length ? crossAliases.genres : parsed.genres,
+              genresSource: crossAliases.genres?.length ? crossAliases.genresSource : parsed.genres.length ? 'provider' : undefined,
+              externalIds: parsed.externalIds || crossAliases.externalIds,
+              mediaTags: parsed.mediaTags || crossAliases.mediaTags,
               originalTitle: parsed.originalTitle || crossAliases.originalTitle,
               alternativeTitles:
                 parsed.alternativeTitles?.length
@@ -1989,10 +2064,14 @@ export async function dispatchAnisyncApiRequest(
             };
 
             if (primaryOptions.length > 0) {
-              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl);
+              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl, catalogPrefs);
               return {
                 ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
                 genres: cachedMeta.genres?.length ? cachedMeta.genres : parsed.genres,
+                genresSource: cachedMeta.genres?.length ? cachedMeta.genresSource : parsed.genres.length ? 'provider' : undefined,
+                externalIds: parsed.externalIds || cachedMeta.externalIds,
+                mediaTags: parsed.mediaTags || cachedMeta.mediaTags,
                 originalTitle: parsed.originalTitle || cachedMeta.originalTitle,
                 alternativeTitles: parsed.alternativeTitles?.length
                   ? parsed.alternativeTitles
@@ -2012,11 +2091,15 @@ export async function dispatchAnisyncApiRequest(
                   mediaType: parsed.isMovie ? 'movie' : 'anime',
                   originalTitle: parsed.originalTitle,
                   alternativeTitles: parsed.alternativeTitles,
+                  prefs: catalogPrefs,
                 })
               : {
                   originalTitle: undefined,
                   alternativeTitles: [] as string[],
                   genres: undefined as string[] | undefined,
+                  genresSource: undefined as MediaGenresSource | undefined,
+                  externalIds: undefined as ExternalMediaIds | undefined,
+                  mediaTags: undefined as AnimeMediaTag[] | undefined,
                 };
 
             const extra = parsed.seriesTitle
@@ -2037,7 +2120,11 @@ export async function dispatchAnisyncApiRequest(
 
             return {
               ...parsed,
+              synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
               genres: crossAliases.genres?.length ? crossAliases.genres : parsed.genres,
+              genresSource: crossAliases.genres?.length ? crossAliases.genresSource : parsed.genres.length ? 'provider' : undefined,
+              externalIds: parsed.externalIds || crossAliases.externalIds,
+              mediaTags: parsed.mediaTags || crossAliases.mediaTags,
               originalTitle: parsed.originalTitle || crossAliases.originalTitle,
               alternativeTitles:
                 parsed.alternativeTitles?.length
@@ -2063,6 +2150,7 @@ export async function dispatchAnisyncApiRequest(
                     mediaType: parsed.isMovie ? 'movie' : 'anime',
                     originalTitle: parsed.originalTitle,
                     alternativeTitles: parsed.alternativeTitles,
+                    prefs: catalogPrefs,
                   });
                   const extraRes = await aggregateEpisodeServers(
                     fetchHttp,
@@ -2086,6 +2174,9 @@ export async function dispatchAnisyncApiRequest(
                     originalTitle: undefined,
                     alternativeTitles: [] as string[],
                     genres: undefined as string[] | undefined,
+                    genresSource: undefined as MediaGenresSource | undefined,
+                    externalIds: undefined as ExternalMediaIds | undefined,
+                    mediaTags: undefined as AnimeMediaTag[] | undefined,
                   },
                 }),
           ]);
@@ -2109,9 +2200,17 @@ export async function dispatchAnisyncApiRequest(
 
           return {
             ...parsed,
+            synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
             genres: extraWithAliases.crossAliases.genres?.length
               ? extraWithAliases.crossAliases.genres
               : parsed.genres,
+            genresSource: extraWithAliases.crossAliases.genres?.length
+              ? extraWithAliases.crossAliases.genresSource
+              : parsed.genres.length
+                ? 'provider'
+                : undefined,
+            externalIds: parsed.externalIds || extraWithAliases.crossAliases.externalIds,
+            mediaTags: parsed.mediaTags || extraWithAliases.crossAliases.mediaTags,
             originalTitle: parsed.originalTitle || extraWithAliases.crossAliases.originalTitle,
             alternativeTitles:
               parsed.alternativeTitles?.length

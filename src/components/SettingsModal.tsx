@@ -795,11 +795,7 @@ export function SettingsModal({
                               <li
                                 key={`${chain.id}-${step.sourceId}`}
                                 className={`inline-flex min-w-0 items-center ${
-                                  isCompactInline
-                                    ? 'gap-1'
-                                    : isDenseRow
-                                      ? 'flex-auto gap-0.5'
-                                      : 'flex-auto gap-1'
+                                  isDenseRow ? 'gap-0.5' : 'gap-1'
                                 }`}
                               >
                                 {idx > 0 && (
@@ -846,12 +842,10 @@ export function SettingsModal({
                                       prev === step.sourceId ? null : step.sourceId
                                     );
                                   }}
-                                  className={`inline-flex min-w-0 select-none items-center whitespace-nowrap rounded-md border py-1 font-medium transition-all ${
-                                    isCompactInline
-                                      ? 'justify-center gap-1 px-2 text-[11px]'
-                                      : isDenseRow
-                                        ? 'flex-1 justify-start gap-1 px-1.5 text-[10.5px]'
-                                        : 'flex-1 justify-start gap-1.5 px-2 text-[11px]'
+                                  className={`inline-flex min-w-0 select-none items-center justify-center whitespace-nowrap rounded-md border py-1 font-medium transition-all ${
+                                    isDenseRow
+                                      ? 'gap-1 px-1.5 text-[10.5px]'
+                                      : 'gap-1 px-2 text-[11px]'
                                   } ${
                                     chain.isReorderable
                                       ? 'touch-none cursor-grab active:cursor-grabbing'

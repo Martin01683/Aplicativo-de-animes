@@ -439,7 +439,10 @@ export interface EpisodeDetails {
   poster: string;
   backdrop: string;
   synopsis: string;
+  synopsisSource?: EpisodeSynopsisSource;
+  synopsisLanguage?: 'pt-BR' | 'en';
   genres: string[];
+  genresSource?: MediaGenresSource;
   mediaTags?: AnimeMediaTag[];
   prevUrl?: string;
   nextUrl?: string;
