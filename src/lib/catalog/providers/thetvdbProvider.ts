@@ -2203,6 +2203,66 @@ export interface PreloadedTvdbProfile {
   fullTvdb: AnimeDetails | null;
 }
 
+function hasLatinLettersOrDigits(raw: string): boolean {
+  return /[a-z0-9]/i.test(raw);
+}
+
+/**
+ * Verifies that a preloaded TheTVDB profile plausibly belongs to the target server anime
+ * titles before merging. Prevents a stale or mismatched `tvdbId` navigation hint (e.g.,
+ * Frieren's TVDB ID leaked onto "Demons' Crest") from poisoning the anime page and cache.
+ */
+export function doesPreloadedTvdbMatchServerTitles(
+  queryTerms: readonly string[],
+  preloaded: PreloadedTvdbProfile | null | undefined
+): boolean {
+  if (!preloaded?.bestMatch) return false;
+  const cleanQueries = queryTerms.map((t) => cleanText(t)).filter((t) => t.length >= 2);
+  if (!cleanQueries.length) return true;
+
+  const candidateTitles = [
+    preloaded.bestMatch.title,
+    preloaded.bestMatch.originalTitle,
+    preloaded.bestMatch.englishTitle,
+    ...(preloaded.bestMatch.alternativeTitles || []),
+    preloaded.fullTvdb?.title,
+    preloaded.fullTvdb?.originalTitle,
+    preloaded.fullTvdb?.alternativeTitle,
+    ...(preloaded.fullTvdb?.alternativeTitles || []),
+  ]
+    .map((t) => cleanText(t))
+    .filter((t) => t.length >= 2);
+
+  if (!candidateTitles.length) return true;
+
+  // Only enforce Latin-script mismatch rejection when both sides have Latin-script titles
+  // so legitimate pure-CJK vs Romanized pairs are never falsely rejected.
+  const latinQueries = cleanQueries.filter(hasLatinLettersOrDigits);
+  const latinCandidates = candidateTitles.filter(hasLatinLettersOrDigits);
+  if (!latinQueries.length || !latinCandidates.length) return true;
+
+  let bestSimilarity = 0;
+  for (const q of cleanQueries) {
+    const qBase = stripSeasonFromTitle(q);
+    for (const c of candidateTitles) {
+      const cBase = stripSeasonFromTitle(c);
+      bestSimilarity = Math.max(bestSimilarity, scoreTitleSimilarity(q, c));
+      if (qBase && qBase !== q) {
+        bestSimilarity = Math.max(bestSimilarity, scoreTitleSimilarity(qBase, c));
+      }
+      if (cBase && cBase !== c) {
+        bestSimilarity = Math.max(bestSimilarity, scoreTitleSimilarity(q, cBase));
+      }
+      if (qBase && cBase) {
+        bestSimilarity = Math.max(bestSimilarity, scoreTitleSimilarity(qBase, cBase));
+      }
+      if (bestSimilarity >= 0.32) return true;
+    }
+  }
+
+  return bestSimilarity >= 0.32;
+}
+
 /**
  * Starts resolving the full TheTVDB profile & official episode guide directly from
  * lightweight navigation hints (tvdbId or title) so the router can run TheTVDB in
@@ -2391,7 +2451,13 @@ export async function enrichServerDetailsWithTheTvdb(
     primaryTitleInfo.isFinalSeason ||
     primaryTitleInfo.hasColonSubtitle;
 
-  const preloadedMatch = extra?.preloadedTvdb?.bestMatch || null;
+  const validatedPreloadedTvdb = doesPreloadedTvdbMatchServerTitles(
+    queryTerms,
+    extra?.preloadedTvdb
+  )
+    ? extra?.preloadedTvdb ?? null
+    : null;
+  const preloadedMatch = validatedPreloadedTvdb?.bestMatch || null;
   const [bestMatch, liveChartHint] = await Promise.all([
     preloadedMatch
       ? Promise.resolve(preloadedMatch)
@@ -2485,10 +2551,10 @@ export async function enrichServerDetailsWithTheTvdb(
 
   // Fetch full TheTVDB details page + official episodes guide for non-movies (reusing parallel preload when available)
   const fullTvdb =
-    extra?.preloadedTvdb &&
-    extra.preloadedTvdb.bestMatch.tvdbId === bestMatch.tvdbId &&
-    extra.preloadedTvdb.fullTvdb
-      ? extra.preloadedTvdb.fullTvdb
+    validatedPreloadedTvdb &&
+    validatedPreloadedTvdb.bestMatch.tvdbId === bestMatch.tvdbId &&
+    validatedPreloadedTvdb.fullTvdb
+      ? validatedPreloadedTvdb.fullTvdb
       : await fetchTheTvdbDetails(fetchHttp, bestMatch.tvdbId, {
           mediaType: bestMatch.mediaType,
           credentials,

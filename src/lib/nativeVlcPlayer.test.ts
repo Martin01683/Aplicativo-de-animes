@@ -616,6 +616,38 @@ describe('Android TopAnimesEpisodeResolver & LocalProxyPlugin improvements', () 
       /TopAnimesEpisodeResolver\.normalizeSupportedEpisodeUrl\(rawTargetUrl\)/
     );
   });
+
+  it('syncs late-arriving secondary servers live into VlcPlayerActivity and triggers failover on playback error', () => {
+    const activityJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
+      'utf8'
+    );
+    const pluginJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/NativeVlcPlayerPlugin.java'),
+      'utf8'
+    );
+    const playerTsx = readFileSync(resolve(ROOT, 'src/components/AnimePlayer.tsx'), 'utf8');
+    const appTsx = readFileSync(resolve(ROOT, 'src/App.tsx'), 'utf8');
+
+    // Native plugin exposes updateServerOptions and emits episodeChanged
+    assert.match(pluginJava, /public void updateServerOptions\(PluginCall call\)/);
+    assert.match(pluginJava, /VlcPlayerActivity\.mergeExternalServerOptions\(/);
+    assert.match(pluginJava, /static void notifyEpisodeChanged\(/);
+    assert.match(pluginJava, /plugin\.notifyListeners\("episodeChanged",\s*data\)/);
+
+    // VlcPlayerActivity tracks active instance, merges options safely on UI thread, refreshes settings sheet,
+    // and auto-fails over if playback had already failed
+    assert.match(activityJava, /activeInstance\s*=\s*new WeakReference<>\(this\)/);
+    assert.match(activityJava, /public static boolean mergeExternalServerOptions\(/);
+    assert.match(activityJava, /private void mergeExternalServerOptionsOnUi\(/);
+    assert.match(activityJava, /if\s*\(playbackFailed\s*&&\s*!loadingEpisode\)/);
+    assert.match(activityJava, /NativeVlcPlayerPlugin\.notifyEpisodeChanged\(/);
+
+    // Web/React layer pushes updated playerOptions and resolves secondary providers on fullscreen episode change
+    assert.match(playerTsx, /updateNativeVlcServerOptions\(episodeUrl,\s*playerOptions\)/);
+    assert.match(appTsx, /updateNativeVlcServerOptions\(ep\.url,\s*extraOpts\)/);
+    assert.match(appTsx, /addNativeVlcEpisodeChangedListener\(/);
+  });
 });
 
 

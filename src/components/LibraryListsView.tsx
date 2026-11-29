@@ -198,7 +198,7 @@ export function LibraryListsView({
         <div
           role="tablist"
           aria-label="Seções de Listas"
-          className="-mb-px grid grid-cols-4 gap-0.5 sm:flex sm:items-center sm:gap-2"
+          className="-mb-px flex items-center justify-between gap-1 overflow-x-auto sm:justify-start sm:gap-2"
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -210,13 +210,13 @@ export function LibraryListsView({
                 data-library-tab={tab.id}
                 aria-selected={active}
                 onClick={() => onChangeTab(tab.id)}
-                className={`relative inline-flex min-h-[44px] items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1 py-2.5 text-xs font-medium transition-colors sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
+                className={`relative inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 py-2.5 text-xs font-medium transition-colors sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
                   active
                     ? 'border-[#f97316] text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <span className="truncate">{tab.label}</span>
+                <span>{tab.label}</span>
                 {tab.count > 0 && (
                   <span
                     className={`shrink-0 font-mono text-[11px] tabular-nums sm:text-xs ${

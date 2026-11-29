@@ -10,8 +10,10 @@ import {
   canBackgroundPrefetch,
   clearPersistedSwrSnapshot,
   clearPrefetchCaches,
+  doesParentAnimeMatchEpisode,
   getCachedAnimeSynopsis,
   getCachedEpisodeSynopsis,
+  isNavigatingWithinSameSeries,
   isSwrDataFresh,
   loadPersistedSwrSnapshot,
   persistSwrArchive,
@@ -24,7 +26,7 @@ import {
   setCachedEpisodeSynopsis,
   writeCachedEpisodeTitles,
 } from './prefetchCache';
-import type { AnimeDetails, AnimeEpisodeLink, HomeCatalog } from './types';
+import type { AnimeDetails, AnimeEpisodeLink, EpisodeDetails, HomeCatalog } from './types';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../..');
@@ -324,6 +326,103 @@ describe('prefetchCache SWR persistence, queue, optimistic shells & shared cache
 
     clearPrefetchCaches('all');
     assert.equal(getCachedAnimeSynopsis('https://topanimes.net/animes/frieren/').hit, false);
+  });
+
+  it('prevents unrelated parentAnime metadata from leaking into optimistic episode views', () => {
+    const frierenAnime: AnimeDetails = {
+      title: 'Frieren e a Jornada para o Além',
+      originalTitle: '葬送のフリーレン',
+      alternativeTitles: ['Sousou no Frieren', "Frieren: Beyond Journey's End"],
+      url: 'https://topanimes.net/animes/sousou-no-frieren/',
+      kind: 'anime',
+      poster: 'https://img.example.org/frieren-poster.jpg',
+      backdrop: 'https://img.example.org/frieren-backdrop.jpg',
+      synopsis: 'Frieren synopsis',
+      year: '2023',
+      audioType: 'LEG',
+      genres: ['Aventura', 'Fantasia'],
+      externalIds: { tvdbId: 424536, malId: 52991 },
+      episodes: [
+        {
+          title: 'Logística no Planalto Norte',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-5/',
+          numberLabel: 'T2 · EP 5',
+          seasonNumber: 2,
+          episodeNumber: 5,
+          availableOnServer: true,
+        },
+      ],
+    };
+
+    assert.equal(
+      doesParentAnimeMatchEpisode(
+        frierenAnime,
+        'https://topanimes.net/episodio/demons-crest-episodio-5/',
+        'https://topanimes.net/animes/demons-crest/'
+      ),
+      false
+    );
+    assert.equal(
+      doesParentAnimeMatchEpisode(
+        frierenAnime,
+        'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-5/',
+        'https://topanimes.net/animes/sousou-no-frieren/'
+      ),
+      true
+    );
+
+    const optimisticDemonsCrest = buildOptimisticEpisodeDetails(
+      'https://topanimes.net/episodio/demons-crest-episodio-5/',
+      {
+        title: "Demons' Crest — EP 5",
+        seriesTitle: "Demons' Crest",
+        seriesUrl: 'https://topanimes.net/animes/demons-crest/',
+        poster: 'https://img.example.org/demons-crest.jpg',
+        episodeLabel: 'EP 5',
+        kind: 'episode',
+      },
+      frierenAnime
+    );
+    assert.ok(optimisticDemonsCrest);
+    assert.equal(optimisticDemonsCrest.seriesTitle, "Demons' Crest");
+    assert.equal(optimisticDemonsCrest.seriesUrl, 'https://topanimes.net/animes/demons-crest/');
+    assert.equal(optimisticDemonsCrest.externalIds, undefined);
+    assert.equal(optimisticDemonsCrest.originalTitle, undefined);
+    assert.deepEqual(optimisticDemonsCrest.genres, []);
+    assert.equal(optimisticDemonsCrest.poster, 'https://img.example.org/demons-crest.jpg');
+
+    const currentFrierenEp: EpisodeDetails = {
+      title: 'Sousou no Frieren 2 - Episódio 5',
+      seriesTitle: 'Frieren e a Jornada para o Além',
+      seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+      url: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-5/',
+      prevUrl: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-4/',
+      nextUrl: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-6/',
+      poster: 'https://img.example.org/frieren.jpg',
+      backdrop: 'https://img.example.org/frieren.jpg',
+      synopsis: '',
+      genres: [],
+      options: [],
+      isMovie: false,
+    };
+
+    assert.equal(
+      isNavigatingWithinSameSeries(
+        currentFrierenEp,
+        'https://topanimes.net/episodio/demons-crest-episodio-5/',
+        { seriesUrl: 'https://topanimes.net/animes/demons-crest/' }
+      ),
+      false,
+      'jumping from Frieren to a Demons Crest notification must not preserve existing episode state'
+    );
+    assert.equal(
+      isNavigatingWithinSameSeries(
+        currentFrierenEp,
+        'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-6/'
+      ),
+      true,
+      'advancing to next episode of the same series should preserve existing episode state'
+    );
   });
 
   it('keeps EpisodeWorkspace decoupled from cheerio/topanimesParser for small web bundles', () => {

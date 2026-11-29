@@ -68,6 +68,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -88,6 +89,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class VlcPlayerActivity extends AppCompatActivity {
     private static final String TAG = "TopAnimesLibVLC";
+    private static volatile WeakReference<VlcPlayerActivity> activeInstance = new WeakReference<>(null);
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
     private static final float[] SPEED_OPTIONS = new float[] { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
@@ -599,6 +601,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         });
         parseIntentExtras(getIntent());
+        activeInstance = new WeakReference<>(this);
         if (savedInstanceState != null) {
             restoreFromSavedInstanceState(savedInstanceState);
         }
@@ -924,6 +927,96 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed parsing options JSON", e);
+        }
+    }
+
+    public static boolean mergeExternalServerOptions(String targetEpisodeUrl, String optionsJson) {
+        VlcPlayerActivity active = activeInstance.get();
+        if (active == null || active.isFinishing() || active.isDestroyed()) {
+            return false;
+        }
+        if (optionsJson == null || optionsJson.trim().isEmpty()) {
+            return false;
+        }
+        active.uiHandler.post(() -> active.mergeExternalServerOptionsOnUi(targetEpisodeUrl, optionsJson));
+        return true;
+    }
+
+    private void mergeExternalServerOptionsOnUi(String targetEpisodeUrl, String optionsJson) {
+        if (isFinishing() || isDestroyed() || optionsJson == null || optionsJson.isEmpty()) return;
+        if (
+            targetEpisodeUrl != null &&
+            !targetEpisodeUrl.trim().isEmpty() &&
+            !episodeUrl.isEmpty() &&
+            !isSameEpisodeUrl(episodeUrl, targetEpisodeUrl)
+        ) {
+            return;
+        }
+
+        Set<String> existingNumes = new HashSet<>();
+        Set<String> existingEmbedKeys = new HashSet<>();
+        for (TopAnimesEpisodeResolver.ServerOption existing : serverOptions) {
+            if (existing.nume != null && !existing.nume.isEmpty()) {
+                existingNumes.add(existing.nume);
+            }
+            if (existing.embedUrl != null && !existing.embedUrl.isEmpty()) {
+                existingEmbedKeys.add(normalizeUrlKey(existing.embedUrl));
+            }
+        }
+
+        List<TopAnimesEpisodeResolver.ServerOption> newlyAdded = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(optionsJson);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                String nume = obj.optString("nume", "").trim();
+                String label = obj.optString("label", "Servidor " + nume).trim();
+                String embedUrl = obj.optString("embedUrl", "").trim();
+                if (embedUrl.isEmpty()) {
+                    embedUrl = obj.optString("directStreamUrl", "").trim();
+                }
+                String kind = obj.optString("providerKind", "other").trim();
+                if (nume.isEmpty() || embedUrl.isEmpty()) continue;
+                String embedKey = normalizeUrlKey(embedUrl);
+                if (existingNumes.contains(nume) || existingEmbedKeys.contains(embedKey)) {
+                    continue;
+                }
+                existingNumes.add(nume);
+                existingEmbedKeys.add(embedKey);
+                TopAnimesEpisodeResolver.ServerOption added =
+                    new TopAnimesEpisodeResolver.ServerOption(nume, label, embedUrl, kind);
+                serverOptions.add(added);
+                newlyAdded.add(added);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed merging external server options JSON", e);
+            return;
+        }
+
+        if (newlyAdded.isEmpty()) return;
+
+        if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
+            if (
+                "main".equals(settingsTab) ||
+                "servers".equals(settingsTab) ||
+                "cast".equals(settingsTab) ||
+                "cast_audio".equals(settingsTab)
+            ) {
+                renderSettingsTab(settingsTab);
+            }
+        }
+
+        if (playbackFailed && !loadingEpisode) {
+            List<TopAnimesEpisodeResolver.ServerOption> untried = new ArrayList<>();
+            for (TopAnimesEpisodeResolver.ServerOption opt : newlyAdded) {
+                if (!failedServerNumes.contains(opt.nume)) {
+                    untried.add(opt);
+                }
+            }
+            if (!untried.isEmpty()) {
+                triggerBestServerFailover(untried, Math.max(pendingSeekMs, lastKnownPositionMs));
+            }
         }
     }
 
@@ -3260,6 +3353,13 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
                     serverOptions.clear();
                     serverOptions.addAll(resolved.options);
+                    NativeVlcPlayerPlugin.notifyEpisodeChanged(
+                        episodeUrl,
+                        seriesTitle,
+                        seriesUrl,
+                        episodeTitle,
+                        isMovieFlag
+                    );
 
                     streams.clear();
                     for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
@@ -4968,6 +5068,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeInstance.get() == this) {
+            activeInstance = new WeakReference<>(null);
+        }
         TvCastService.removeStateListener(castStateListener);
         if (castDiscovery != null) {
             castDiscovery.shutdown();
