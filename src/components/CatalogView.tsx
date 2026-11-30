@@ -20,7 +20,7 @@ import {
   Compass,
   Server,
 } from 'lucide-react';
-import { isItemFavorited } from '../lib/favoriteAlerts';
+import { extractMediaSlug, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
 import type { LibraryTabId } from '../lib/libraryLists';
 import {
   isFavoriteMuted,
@@ -581,6 +581,18 @@ export function CatalogView({
       .slice(0, 4);
   }, [history]);
 
+  const favoriteLookup = useMemo(() => {
+    const urls = new Set<string>();
+    const slugs = new Set<string>();
+    for (const fav of favorites) {
+      const norm = normalizeTopAnimesUrl(fav.url);
+      if (norm) urls.add(norm);
+      const slug = extractMediaSlug(fav.url);
+      if (slug) slugs.add(slug);
+    }
+    return { urls, slugs };
+  }, [favorites]);
+
   const renderCard = (
     item: CatalogMediaItem,
     aspect: 'portrait' | 'landscape',
@@ -588,14 +600,19 @@ export function CatalogView({
     historyMenu?: {
       menuKey: string;
       entry: WatchHistoryEntry;
-      animeEpisodeCount: number;
+      animeEpisodeCount?: number;
       animeName: string;
     },
     showMuteButton = false,
     priority = false,
     seedOverride?: Partial<MediaNavigationSeed>
   ) => {
-    const favActive = isItemFavorited(item.url, favorites);
+    const normItemUrl = normalizeTopAnimesUrl(item.url);
+    const itemSlug = extractMediaSlug(item.url);
+    const favActive = Boolean(
+      (normItemUrl && favoriteLookup.urls.has(normItemUrl)) ||
+        (itemSlug && favoriteLookup.slugs.has(itemSlug))
+    );
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
     const navSeed: MediaNavigationSeed = {
       ...buildSeedFromCatalogItem(item),
@@ -609,11 +626,16 @@ export function CatalogView({
       metaParts.push(progressMeta.label);
     } else if (
       item.kind === 'episode' &&
-      isEpisodeMarkedWatched(item.url, progressMap, watchedEpisodeKeys, {
-        title: item.title,
-        numberLabel: item.episodeLabel,
-        kind: item.kind,
-      })
+      isEpisodeMarkedWatched(
+        item.url,
+        watchedEpisodeKeys ? undefined : progressMap,
+        watchedEpisodeKeys,
+        {
+          title: item.title,
+          numberLabel: item.episodeLabel,
+          kind: item.kind,
+        }
+      )
     ) {
       metaParts.push('Visto');
     }
@@ -630,6 +652,11 @@ export function CatalogView({
     const isHistoryMenuOpen = Boolean(
       historyMenu && openHistoryMenuKey === historyMenu.menuKey
     );
+    const openHistoryAnimeEpisodeCount =
+      isHistoryMenuOpen && historyMenu
+        ? (historyMenu.animeEpisodeCount ??
+            countAnimeTrackedEpisodes(history, progressMap, historyMenu.entry).totalCount)
+        : 0;
 
     return (
       <div
@@ -657,10 +684,10 @@ export function CatalogView({
             />
             {item.audioType && (
               <span
-                className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide backdrop-blur-md ${
+                className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
                   item.audioType === 'DUB'
-                    ? 'border-emerald-400/45 bg-emerald-500/80 text-[#052e16]'
-                    : 'border-white/15 bg-[#0d0f12]/80 text-slate-200'
+                    ? 'border-emerald-400/45 bg-emerald-500/90 text-[#052e16]'
+                    : 'border-white/15 bg-[#0d0f12]/85 text-slate-200'
                 }`}
               >
                 {item.audioType}
@@ -704,10 +731,10 @@ export function CatalogView({
               aria-haspopup="menu"
               aria-label={`Remover ${item.title} do histórico`}
               title="Remover do histórico"
-              className={`flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+              className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
                 isHistoryMenuOpen
-                  ? 'border-rose-500/70 bg-rose-500/85 text-white'
-                  : 'border-white/15 bg-[#0d0f12]/75 text-slate-200 hover:border-rose-400/70 hover:text-rose-300'
+                  ? 'border-rose-500/70 bg-rose-500/90 text-white'
+                  : 'border-white/15 bg-[#0d0f12]/85 text-slate-200 hover:border-rose-400/70 hover:text-rose-300'
               }`}
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -748,9 +775,9 @@ export function CatalogView({
                     <Trash2 className="h-3.5 w-3.5 shrink-0" />
                     <span>Todos deste anime</span>
                   </span>
-                  {historyMenu.animeEpisodeCount > 1 && (
+                  {openHistoryAnimeEpisodeCount > 1 && (
                     <span className="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-rose-200">
-                      {historyMenu.animeEpisodeCount}
+                      {openHistoryAnimeEpisodeCount}
                     </span>
                   )}
                 </button>
@@ -773,10 +800,10 @@ export function CatalogView({
                 : `Silenciar avisos de ${item.title}`
             }
             title={favMuted ? 'Ativar avisos deste anime' : 'Silenciar avisos deste anime'}
-            className={`absolute right-12 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+            className={`absolute right-12 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
               favMuted
                 ? 'border-white/20 bg-[#0d0f12]/90 text-slate-400 hover:border-[#f97316]/60 hover:text-white'
-                : 'border-[#f97316]/50 bg-[#0d0f12]/80 text-[#fb923c] hover:bg-[#f97316]/20'
+                : 'border-[#f97316]/50 bg-[#0d0f12]/85 text-[#fb923c] hover:bg-[#f97316]/20'
             }`}
           >
             {favMuted ? <BellOff className="h-3.5 w-3.5" /> : <Bell className="h-3.5 w-3.5" />}
@@ -795,9 +822,9 @@ export function CatalogView({
               ? `Remover ${item.title} dos favoritos`
               : `Favoritar ${item.title}`
           }
-          className={`absolute right-2 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
+          className={`absolute right-2 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
             favActive
-              ? 'border-rose-500/60 bg-rose-500/85 text-white'
+              ? 'border-rose-500/60 bg-rose-500/90 text-white'
               : 'border-white/15 bg-[#0d0f12]/75 text-slate-200 hover:border-rose-400/70 hover:text-rose-300'
           }`}
         >
@@ -1146,7 +1173,7 @@ export function CatalogView({
           renderFavoriteCard={(fav, idx) =>
             renderCard(fav, 'portrait', undefined, undefined, true, idx < 5)
           }
-          renderHistoryCard={(entry) => {
+          renderHistoryCard={(entry, idx) => {
             const pos = entry.positionSec ?? 0;
             const dur = entry.durationSec ?? 0;
             const completed =
@@ -1181,11 +1208,10 @@ export function CatalogView({
               {
                 menuKey: `hist-${entry.url}`,
                 entry,
-                animeEpisodeCount: countAnimeTrackedEpisodes(history, progressMap, entry).totalCount,
                 animeName: getHistoryEntrySeriesName(entry),
               },
               false,
-              false,
+              idx < 4,
               {
                 seriesTitle: entry.seriesTitle,
                 seriesUrl: entry.seriesUrl,
@@ -1264,7 +1290,6 @@ export function CatalogView({
                         {
                           menuKey: `cw-${entry.url}`,
                           entry,
-                          animeEpisodeCount: countAnimeTrackedEpisodes(history, progressMap, entry).totalCount,
                           animeName: getHistoryEntrySeriesName(entry),
                         },
                         false,

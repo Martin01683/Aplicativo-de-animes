@@ -20,6 +20,10 @@ import {
   DEFAULT_ANILIST_MIN_TAG_RANK,
   formatAniListTagLabel,
 } from '../lib/catalog/providers/anilistProvider';
+import {
+  loadCatalogTagSession,
+  saveCatalogTagSession,
+} from '../lib/catalogTagSession';
 import { isItemFavorited } from '../lib/favoriteAlerts';
 import {
   fetchDiscoverCatalogCached,
@@ -86,14 +90,28 @@ export function AniListDiscoverPanel({
   onPrefetchItem,
   onToggleFavorite,
 }: AniListDiscoverPanelProps) {
+  const initialTagSessionRef = useRef<ReturnType<typeof loadCatalogTagSession> | null>(null);
+  if (initialTagSessionRef.current === null) {
+    initialTagSessionRef.current = loadCatalogTagSession();
+  }
   const [sort, setSort] = useState<AniListSortOption>('TRENDING_DESC');
-  const [selectedGenres, setSelectedGenres] = useState<string[]>([]);
-  const [excludedGenres, setExcludedGenres] = useState<string[]>([]);
-  const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  const [excludedTags, setExcludedTags] = useState<string[]>([]);
-  const [minimumTagRank, setMinimumTagRank] = useState<number>(DEFAULT_ANILIST_MIN_TAG_RANK);
+  const [selectedGenres, setSelectedGenres] = useState<string[]>(
+    () => initialTagSessionRef.current!.selectedGenres
+  );
+  const [excludedGenres, setExcludedGenres] = useState<string[]>(
+    () => initialTagSessionRef.current!.excludedGenres
+  );
+  const [selectedTags, setSelectedTags] = useState<string[]>(
+    () => initialTagSessionRef.current!.selectedTags
+  );
+  const [excludedTags, setExcludedTags] = useState<string[]>(
+    () => initialTagSessionRef.current!.excludedTags
+  );
+  const [minimumTagRank, setMinimumTagRank] = useState<number>(
+    () => initialTagSessionRef.current!.minimumTagRank
+  );
   const [debouncedMinTagRank, setDebouncedMinTagRank] = useState<number>(
-    DEFAULT_ANILIST_MIN_TAG_RANK
+    () => initialTagSessionRef.current!.minimumTagRank
   );
   const [season, setSeason] = useState<AniListSeason | ''>('');
   const [year, setYear] = useState('');
@@ -145,6 +163,17 @@ export function AniListDiscoverPanel({
       cancelled = true;
     };
   }, [active]);
+
+  // Persist catalog tag selections across view/tab switches until manually cleared or app closes
+  useEffect(() => {
+    saveCatalogTagSession({
+      selectedGenres,
+      excludedGenres,
+      selectedTags,
+      excludedTags,
+      minimumTagRank,
+    });
+  }, [selectedGenres, excludedGenres, selectedTags, excludedTags, minimumTagRank]);
 
   // Debounce minimumTagRank commits so press-and-hold or dragging only fires 1 API call on release
   useEffect(() => {

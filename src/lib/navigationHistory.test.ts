@@ -54,10 +54,24 @@ test('popRouteFrame steps backwards until root catalog', () => {
   assert.deepEqual(step3.target, { view: 'catalog' });
 });
 
-test('resolveBackNavigationStep prioritizes settings, routes, search, filters, and default tab before root exit', () => {
+test('resolveBackNavigationStep prioritizes settings subpage, settings close, routes, search, filters, and default tab before root exit', () => {
   assert.equal(
     resolveBackNavigationStep({
       settingsOpen: true,
+      settingsMobileDetailOpen: true,
+      routeStack: [{ view: 'catalog' }, { view: 'episode', url: 'https://topanimes.net/ep/1' }],
+      hasSearchResults: true,
+      hasCatalogFilters: true,
+      activeSection: 'catalog',
+      defaultSection: 'releases',
+    }).type,
+    'settings-back-to-index'
+  );
+
+  assert.equal(
+    resolveBackNavigationStep({
+      settingsOpen: true,
+      settingsMobileDetailOpen: false,
       routeStack: [{ view: 'catalog' }, { view: 'episode', url: 'https://topanimes.net/ep/1' }],
       hasSearchResults: true,
       hasCatalogFilters: true,

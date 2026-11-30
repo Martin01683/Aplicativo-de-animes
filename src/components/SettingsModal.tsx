@@ -85,6 +85,7 @@ interface SettingsModalProps {
   focusSection?: SettingsFocusTarget;
   openToCategory?: boolean;
   onClose: () => void;
+  onMobileDetailStateChange?: (isDetailOpen: boolean, backToIndex: () => void) => void;
   settings: AppSettings;
   settingsMeta: AppSettingsMeta;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
@@ -177,6 +178,7 @@ export function SettingsModal({
   focusSection = 'general',
   openToCategory = false,
   onClose,
+  onMobileDetailStateChange,
   settings,
   settingsMeta,
   onUpdateSettings,
@@ -215,6 +217,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const backupFileInputRef = useRef<HTMLInputElement>(null);
   const rootScrollRef = useRef<HTMLDivElement>(null);
+  const indexScrollRef = useRef<HTMLDivElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
 
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>(() =>
@@ -290,8 +293,28 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     rootScrollRef.current?.scrollTo({ top: 0 });
+    indexScrollRef.current?.scrollTo({ top: 0 });
     contentScrollRef.current?.scrollTo({ top: 0 });
   }, [open, activeCategory, mobileDetailOpen]);
+
+  const backToMobileIndexRef = useRef<() => void>(() => {
+    setMobileDetailOpen(false);
+  });
+  backToMobileIndexRef.current = () => {
+    setMobileDetailOpen(false);
+  };
+
+  useEffect(() => {
+    if (!onMobileDetailStateChange) return;
+    if (!open) {
+      onMobileDetailStateChange(false, () => {});
+      return;
+    }
+    onMobileDetailStateChange(mobileDetailOpen, () => backToMobileIndexRef.current());
+    return () => {
+      onMobileDetailStateChange(false, () => {});
+    };
+  }, [open, mobileDetailOpen, onMobileDetailStateChange]);
 
   const completedOfflineDownloads = useMemo(
     () => offlineDownloads.filter((d) => d.status === 'completed'),
@@ -562,12 +585,16 @@ export function SettingsModal({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (mobileDetailOpen && window.innerWidth < 768) {
+          setMobileDetailOpen(false);
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, mobileDetailOpen, onClose]);
 
   if (!open) return null;
 
@@ -985,7 +1012,7 @@ export function SettingsModal({
             {/* Live Priority Flow */}
             <div
               data-testid="live-priority-matrix"
-              className="space-y-3 bg-white/[0.015] px-4 py-4"
+              className="space-y-3 bg-white/[0.015] px-2.5 py-3.5 sm:px-4 sm:py-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1024,11 +1051,12 @@ export function SettingsModal({
                 {livePriorityVm.chains.map((chain) => {
                   const isCompactInline = chain.steps.length <= 2;
                   const isDenseRow = chain.steps.length >= 4;
+                  const expandMobileItems = chain.steps.length > 1;
                   return (
                     <div
                       key={chain.id}
                       data-priority-chain={chain.id}
-                      className={`flex flex-col gap-1.5 rounded-lg border border-white/6 bg-[#0d0f12]/80 px-3 py-2.5 ${
+                      className={`flex flex-col gap-1.5 rounded-lg border border-white/6 bg-[#0d0f12]/80 px-2.5 py-2.5 sm:px-3 ${
                         isCompactInline
                           ? 'sm:flex-row sm:items-center sm:justify-between sm:gap-3'
                           : ''
@@ -1056,12 +1084,12 @@ export function SettingsModal({
                           priorityListRefs.current[chain.id] = el;
                         }}
                         aria-label={`Ordem de prioridade para ${chain.label}`}
-                        className={`flex flex-wrap items-center ${
+                        className={`flex w-full flex-wrap items-center ${
                           isCompactInline
-                            ? 'gap-1 sm:shrink-0 sm:justify-end'
+                            ? 'gap-1.5 sm:w-auto sm:shrink-0 sm:justify-end sm:gap-1'
                             : isDenseRow
-                              ? 'w-full gap-x-0.5 gap-y-1.5 sm:flex-nowrap'
-                              : 'w-full gap-1'
+                              ? 'gap-1 sm:flex-nowrap sm:gap-x-0.5 sm:gap-y-1.5'
+                              : 'gap-1.5 sm:gap-1'
                         }`}
                       >
                         {chain.steps.map((step, idx) => {
@@ -1076,13 +1104,13 @@ export function SettingsModal({
                             <li
                               key={`${chain.id}-${step.sourceId}`}
                               className={`inline-flex min-w-0 items-center ${
-                                isDenseRow ? 'gap-0.5' : 'gap-1'
-                              }`}
+                                expandMobileItems ? 'flex-auto sm:flex-none' : 'flex-none'
+                              } ${isDenseRow ? 'sm:gap-0.5' : 'sm:gap-1'}`}
                             >
                               {idx > 0 && (
                                 <ChevronRight
                                   aria-hidden="true"
-                                  className="h-2.5 w-2.5 shrink-0 text-slate-600"
+                                  className="hidden h-2.5 w-2.5 shrink-0 text-slate-600 sm:block"
                                 />
                               )}
                               <button
@@ -1123,10 +1151,10 @@ export function SettingsModal({
                                     prev === step.sourceId ? null : step.sourceId
                                   );
                                 }}
-                                className={`inline-flex min-w-0 select-none items-center justify-center whitespace-nowrap rounded-md border py-1.5 font-medium transition-all ${
+                                className={`inline-flex min-h-[34px] w-full min-w-0 select-none items-center justify-center whitespace-nowrap rounded-md border py-1.5 font-medium transition-all sm:min-h-0 sm:w-auto ${
                                   isDenseRow
-                                    ? 'gap-1 px-2 text-[11px]'
-                                    : 'gap-1 px-2.5 text-[11px]'
+                                    ? 'gap-0.5 px-1.5 text-[10.5px] sm:gap-1 sm:px-2 sm:text-[11px]'
+                                    : 'gap-1 px-2 text-[11px] sm:px-2.5'
                                 } ${
                                   chain.isReorderable
                                     ? 'touch-none cursor-grab active:cursor-grabbing'
@@ -2209,7 +2237,7 @@ export function SettingsModal({
     <div
       ref={rootScrollRef}
       data-settings-root="true"
-      className="fixed inset-0 z-50 overflow-y-auto bg-[#0d0f12] md:flex md:items-center md:justify-center md:overflow-hidden md:bg-black/75 md:p-6 md:backdrop-blur-sm"
+      className="fixed inset-0 z-50 overflow-hidden bg-[#0d0f12] md:flex md:items-center md:justify-center md:bg-black/75 md:p-6 md:backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -2217,7 +2245,7 @@ export function SettingsModal({
         aria-modal="true"
         aria-labelledby="settings-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="flex min-h-full w-full flex-col bg-[#0d0f12] text-[#f1f5f9] md:h-[min(86dvh,780px)] md:min-h-0 md:max-w-5xl md:flex-row md:overflow-hidden md:rounded-2xl md:border md:border-white/12 md:bg-[#151921] md:shadow-2xl"
+        className="flex h-full w-full flex-col overflow-hidden bg-[#0d0f12] text-[#f1f5f9] md:h-[min(86dvh,780px)] md:min-h-0 md:max-w-5xl md:flex-row md:rounded-2xl md:border md:border-white/12 md:bg-[#151921] md:shadow-2xl"
         style={{
           paddingTop: 'env(safe-area-inset-top)',
           paddingBottom: 'env(safe-area-inset-bottom)',
@@ -2275,8 +2303,11 @@ export function SettingsModal({
           </nav>
         </aside>
 
-        {/* MOBILE TOP BAR (Full-screen native-style sticky header — single Back arrow, no redundant X) */}
-        <div className="sticky top-0 z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-[#0d0f12]/95 px-4 py-3 backdrop-blur-md md:hidden">
+        {/* MOBILE TOP BAR (Fixed outside scroll containers so Android scrollbar never crosses header) */}
+        <div
+          data-settings-mobile-header="true"
+          className="z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-[#0d0f12] px-4 py-3 md:hidden"
+        >
           <button
             type="button"
             data-settings-mobile-back="true"
@@ -2308,8 +2339,9 @@ export function SettingsModal({
         {/* MOBILE CATEGORY INDEX (Level 1) */}
         {!mobileDetailOpen && (
           <div
+            ref={indexScrollRef}
             data-settings-mobile-index="true"
-            className="flex-1 px-4 py-4 md:hidden"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 md:hidden"
           >
             <div className="divide-y divide-white/8 overflow-hidden rounded-2xl border border-white/10 bg-[#151921]">
               {categories.map((cat) => {
@@ -2349,7 +2381,7 @@ export function SettingsModal({
         <div
           className={`${
             mobileDetailOpen ? 'flex' : 'hidden md:flex'
-          } min-w-0 flex-1 flex-col md:overflow-hidden`}
+          } min-h-0 min-w-0 flex-1 flex-col overflow-hidden`}
         >
           {/* Desktop Category Header */}
           <div className="hidden shrink-0 items-center justify-between gap-4 border-b border-white/10 px-6 py-4 md:flex">
@@ -2373,7 +2405,8 @@ export function SettingsModal({
 
           <div
             ref={contentScrollRef}
-            className="flex-1 px-4 py-4 md:overflow-y-auto md:px-6 md:py-5"
+            data-settings-content-scroll="true"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-4 md:px-6 md:py-5"
           >
             {renderCategoryContent()}
           </div>

@@ -107,19 +107,13 @@ export type SettingsMobileBackAction = 'close' | 'index';
 
 /**
  * Decides what the mobile back button inside a Settings category subpage does:
- * - When Settings was opened directly to a specific category from another screen
- *   (e.g. "Alertas" in Listas → Pendentes), going back returns directly to that
- *   previous screen ('close').
- * - When the user entered the category via the Settings index, going back
- *   returns to the Settings index ('index').
+ * always returns to the Settings main menu ('index') so the user can browse
+ * other categories before closing Settings with a second back tap.
  */
-export function resolveSettingsMobileBackAction(params: {
+export function resolveSettingsMobileBackAction(_params: {
   openedDirectlyToCategory: boolean;
   navigatedViaIndex: boolean;
 }): SettingsMobileBackAction {
-  if (params.openedDirectlyToCategory && !params.navigatedViaIndex) {
-    return 'close';
-  }
   return 'index';
 }
 

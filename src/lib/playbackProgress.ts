@@ -1238,12 +1238,26 @@ export function countAnimeTrackedEpisodes(
   target: WatchHistoryEntry
 ): { historyCount: number; progressCount: number; totalCount: number } {
   const matchedHistory: WatchHistoryEntry[] = [];
-  const uniqueTracked: EpisodeIdentityInput[] = [];
+  const seenEpisodeKeys = new Set<string>();
+  let totalCount = 0;
 
   const registerUnique = (input: EpisodeIdentityInput) => {
-    if (!uniqueTracked.some((existing) => isSameUnifiedEpisode(existing, input))) {
-      uniqueTracked.push(input);
+    const keys = getEpisodeIdentityKeys(input);
+    if (keys.length === 0) {
+      const fallback = (input.url || '').trim();
+      if (!fallback || seenEpisodeKeys.has(fallback)) return;
+      seenEpisodeKeys.add(fallback);
+      totalCount += 1;
+      return;
     }
+    for (const k of keys) {
+      if (seenEpisodeKeys.has(k)) {
+        for (const keyToAdd of keys) seenEpisodeKeys.add(keyToAdd);
+        return;
+      }
+    }
+    for (const keyToAdd of keys) seenEpisodeKeys.add(keyToAdd);
+    totalCount += 1;
   };
 
   for (const item of history) {
@@ -1268,7 +1282,7 @@ export function countAnimeTrackedEpisodes(
   return {
     historyCount: matchedHistory.length,
     progressCount,
-    totalCount: uniqueTracked.length,
+    totalCount,
   };
 }
 
