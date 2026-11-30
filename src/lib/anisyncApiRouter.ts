@@ -42,6 +42,7 @@ import {
 } from './catalog/providers/anilistProvider.ts';
 import {
   getMetadataPriorityRule,
+  isSourceActiveForDomain,
   resolveActivePriorityRules,
   serializeMetadataPrioritiesKey,
   type MetadataPriorityRule,
@@ -390,7 +391,10 @@ async function applyAniListAndMalMetadataEnrichment(
 }
 
 function buildPriorityScopedCacheKey(baseKey: string, prefs?: CatalogPreferences): string {
-  const priorityKey = serializeMetadataPrioritiesKey(prefs?.metadataPriorities);
+  const priorityKey = serializeMetadataPrioritiesKey(
+    prefs?.metadataPriorities,
+    prefs?.metadataDisabledCapabilities
+  );
   return priorityKey ? `${baseKey}::p=${priorityKey}` : baseKey;
 }
 
@@ -402,7 +406,10 @@ async function getCachedMediaDetails(
   skipEpisodePageHydration = false,
   hints?: Omit<MediaDetailsResolveOptions, 'skipEpisodePageHydration'>
 ): Promise<AnimeDetails | null> {
-  const priorityRules = resolveActivePriorityRules(prefs?.metadataPriorities);
+  const priorityRules = resolveActivePriorityRules(
+    prefs?.metadataPriorities,
+    prefs?.metadataDisabledCapabilities
+  );
   const cacheKey = buildPriorityScopedCacheKey(uri, prefs);
   return mediaDetailsCache.getOrLoad(
     cacheKey,
@@ -980,7 +987,23 @@ export async function dispatchAnisyncApiRequest(
     const forceRefresh = url.searchParams.get('refresh') === '1';
 
     try {
-      const ck = `${mode}:${tzOffsetMinutes}`;
+      const calendarPriorityRules = resolveActivePriorityRules(
+        catalogPrefs?.metadataPriorities,
+        catalogPrefs?.metadataDisabledCapabilities
+      );
+      const calendarOrder = getMetadataPriorityRule('calendar', calendarPriorityRules).order;
+      if (calendarOrder.length === 0) {
+        return {
+          status: 200,
+          body: {
+            mode,
+            days: [],
+            sourceMode: 'live',
+            fetchedAt: new Date().toISOString(),
+          },
+        };
+      }
+      const ck = `${mode}:${tzOffsetMinutes}:${calendarOrder.join(',')}`;
       const calendar = await calendarCache.getOrLoad(
         ck,
         () =>
@@ -1362,7 +1385,10 @@ export async function dispatchAnisyncApiRequest(
     // (genres: AniList > TVDB > MyAnimeList) WITHOUT touching slow video providers,
     // so the anime page renders immediately. Returns 404 if all 3 miss so Stage 2
     // uses the video providers as the last fallback.
-    const activePriorityRules = resolveActivePriorityRules(catalogPrefs?.metadataPriorities);
+    const activePriorityRules = resolveActivePriorityRules(
+      catalogPrefs?.metadataPriorities,
+      catalogPrefs?.metadataDisabledCapabilities
+    );
 
     if (stage === 'metadata') {
       const baseCacheKey = isAnisyncUri(target)
@@ -1383,6 +1409,26 @@ export async function dispatchAnisyncApiRequest(
           'generalInfo',
           activePriorityRules
         ).order;
+        const tvdbInfoEnabled = isSourceActiveForDomain(
+          'generalInfo',
+          'thetvdb',
+          activePriorityRules
+        );
+        const anilistInfoEnabled = isSourceActiveForDomain(
+          'generalInfo',
+          'anilist',
+          activePriorityRules
+        );
+        const anilistAnyEnabled =
+          anilistInfoEnabled ||
+          isSourceActiveForDomain('genres', 'anilist', activePriorityRules) ||
+          isSourceActiveForDomain('ratings', 'anilist', activePriorityRules) ||
+          isSourceActiveForDomain('tags', 'anilist', activePriorityRules);
+        const malInfoEnabled = isSourceActiveForDomain(
+          'generalInfo',
+          'myanimelist',
+          activePriorityRules
+        );
 
         // If user explicitly placed Providers at #1 for General Info and target is a provider page,
         // resolve from the provider first so its title/poster lead.
@@ -1412,8 +1458,8 @@ export async function dispatchAnisyncApiRequest(
         }
 
         const [preloadedTvdb, preloadedAniList] = await Promise.all([
-          loadCoalescedTvdbPreload(),
-          hintMediaType === 'series' && !explicitAniListId
+          tvdbInfoEnabled ? loadCoalescedTvdbPreload() : Promise.resolve(null),
+          !anilistAnyEnabled || (hintMediaType === 'series' && !explicitAniListId)
             ? Promise.resolve(null)
             : fetchAniListMetadataForAnime(fetchHttp, {
                 aniListId: explicitAniListId,
@@ -1430,6 +1476,7 @@ export async function dispatchAnisyncApiRequest(
               (t): t is string => Boolean(t && t.trim())
             );
         const safePreloadedTvdb =
+          tvdbInfoEnabled &&
           preloadedTvdb &&
           (isAnisyncUri(target) ||
             doesPreloadedTvdbMatchServerTitles(targetTitleTerms, preloadedTvdb))
@@ -1440,6 +1487,7 @@ export async function dispatchAnisyncApiRequest(
           const baseMeta = buildFastMetadataDetailsFromTvdbProfile(safePreloadedTvdb, target, {
             kind: hintMediaType,
             titleHint: effectiveTitleHint,
+            priorityRules: activePriorityRules,
           });
           const enrichedMeta = await applyAniListAndMalMetadataEnrichment(fetchHttp, baseMeta, {
             preloadedAniList: preloadedAniList || undefined,
@@ -1449,9 +1497,10 @@ export async function dispatchAnisyncApiRequest(
         }
 
         // 2. AniList fallback (+ MAL rating & generalInfo override governed by activePriorityRules)
-        if (preloadedAniList) {
+        if (anilistInfoEnabled && preloadedAniList) {
           const baseAl = buildFastMetadataDetailsFromAniList(preloadedAniList, target, {
             kind: hintMediaType,
+            priorityRules: activePriorityRules,
           });
           const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
             priorityRules: activePriorityRules,
@@ -1463,11 +1512,12 @@ export async function dispatchAnisyncApiRequest(
         }
 
         // Explicit anisync://anime/anilist/<id> direct retry if search returned null
-        if (explicitAniListId) {
+        if (anilistInfoEnabled && explicitAniListId) {
           const alInfo = await fetchAniListMediaById(fetchHttp, explicitAniListId).catch(() => null);
           if (alInfo) {
             const baseAl = buildFastMetadataDetailsFromAniList(alInfo, target, {
               kind: hintMediaType,
+              priorityRules: activePriorityRules,
             });
             const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
               priorityRules: activePriorityRules,
@@ -1480,7 +1530,7 @@ export async function dispatchAnisyncApiRequest(
         }
 
         // 3. MyAnimeList 3rd priority fallback (before letting Stage 2 fall back to providers)
-        if (effectiveTitleHint && hintMediaType !== 'series') {
+        if (malInfoEnabled && effectiveTitleHint && hintMediaType !== 'series') {
           const malMeta = await fetchMyAnimeListFallbackDetails(fetchHttp, {
             title: effectiveTitleHint,
             year: hintYear,
@@ -1489,6 +1539,16 @@ export async function dispatchAnisyncApiRequest(
           if (malMeta) {
             const resolvedKind = hintMediaType || 'anime';
             const extIds = { malId: malMeta.malId };
+            const malGenresEnabled = isSourceActiveForDomain(
+              'genres',
+              'myanimelist',
+              activePriorityRules
+            );
+            const malRatingsEnabled = isSourceActiveForDomain(
+              'ratings',
+              'myanimelist',
+              activePriorityRules
+            );
             const baseMal: AnimeDetails = {
               title: malMeta.title || effectiveTitleHint,
               url: target,
@@ -1500,24 +1560,29 @@ export async function dispatchAnisyncApiRequest(
               backdrop: malMeta.poster || '',
               synopsis: malMeta.synopsis || '',
               year: malMeta.year,
-              rating: malMeta.rating,
-              ratingSource: malMeta.rating ? 'myanimelist' : undefined,
+              rating: malRatingsEnabled ? malMeta.rating : undefined,
+              ratingSource: malRatingsEnabled && malMeta.rating ? 'myanimelist' : undefined,
               myAnimeListUrl: malMeta.url,
-              genres: malMeta.genres,
-              genresSource: malMeta.genres.length > 0 ? 'myanimelist' : undefined,
+              genres: malGenresEnabled ? malMeta.genres : [],
+              genresSource:
+                malGenresEnabled && malMeta.genres.length > 0 ? 'myanimelist' : undefined,
               studio: malMeta.studio,
               status: malMeta.status,
               episodesTotalCount: malMeta.episodesTotalCount,
               audioType: null,
               episodes: [],
             };
-            return { status: 200, body: baseMal };
+            const enrichedMal = await applyAniListAndMalMetadataEnrichment(fetchHttp, baseMal, {
+              preloadedAniList: preloadedAniList || undefined,
+              priorityRules: activePriorityRules,
+            });
+            return { status: 200, body: enrichedMal };
           }
         }
 
         return {
           status: 404,
-          body: { error: 'Metadados rápidos não encontrados no TheTVDB/AniList/MAL.' },
+          body: { error: 'Metadados rápidos não encontrados nas fontes ativas.' },
         };
       } catch (err) {
         return {
@@ -1603,6 +1668,16 @@ export async function dispatchAnisyncApiRequest(
       const enriched = await mediaDetailsCache.getOrLoad(
         scopedNormKey,
         async () => {
+          const tvdbAnyEnabled =
+            isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules) ||
+            isSourceActiveForDomain('genres', 'thetvdb', activePriorityRules) ||
+            isSourceActiveForDomain('calendar', 'thetvdb', activePriorityRules);
+          const anilistAnyEnabled =
+            isSourceActiveForDomain('generalInfo', 'anilist', activePriorityRules) ||
+            isSourceActiveForDomain('genres', 'anilist', activePriorityRules) ||
+            isSourceActiveForDomain('ratings', 'anilist', activePriorityRules) ||
+            isSourceActiveForDomain('tags', 'anilist', activePriorityRules);
+
           const [baseDetails, preloadedTvdb, preloadedAniList] = await Promise.all([
             fetchRawServerAnimeDetailsCoalesced(
               fetchHttp,
@@ -1611,8 +1686,8 @@ export async function dispatchAnisyncApiRequest(
               isHinataSoul,
               useCache
             ),
-            loadCoalescedTvdbPreload(),
-            hintMediaType === 'series'
+            tvdbAnyEnabled ? loadCoalescedTvdbPreload() : Promise.resolve(null),
+            !anilistAnyEnabled || hintMediaType === 'series'
               ? Promise.resolve(null)
               : fetchAniListMetadataForAnime(fetchHttp, {
                   titles: [effectiveTitleHint],
@@ -1758,7 +1833,10 @@ export async function dispatchAnisyncApiRequest(
     }
 
     try {
-      const priorityRules = resolveActivePriorityRules(catalogPrefs?.metadataPriorities);
+      const priorityRules = resolveActivePriorityRules(
+        catalogPrefs?.metadataPriorities,
+        catalogPrefs?.metadataDisabledCapabilities
+      );
       const result = await resolveLocalizedEpisodeSynopsis(fetchHttp, {
         title: title || undefined,
         originalTitle,

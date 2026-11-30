@@ -117,10 +117,27 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
     [6, 24, 168]
   );
 
-  // SettingsModal omits removed options
+  // SettingsModal omits removed options and keeps metadata header copy generic
   const modalTsx = readFileSync(resolve(ROOT, 'src/components/SettingsModal.tsx'), 'utf8');
   assert.doesNotMatch(modalTsx, /Som discreto ao chegar episódio novo/);
   assert.doesNotMatch(modalTsx, /Horário silencioso \(Não perturbe\)/);
+  assert.doesNotMatch(
+    modalTsx,
+    /Ordem de prioridade entre TheTVDB, AniList, MyAnimeList e LiveChart/
+  );
+  assert.doesNotMatch(modalTsx, /Catálogo \(Descobrir\)/);
+
+  // Per-source disabled capabilities sanitize cleanly and strip unknown domains
+  const sanitizedCaps = sanitizeAppSettings({
+    metadataDisabledCapabilities: {
+      myanimelist: ['ratings', 'catalogDiscover'],
+      anilist: ['tags'],
+    },
+  });
+  assert.deepEqual(sanitizedCaps.metadataDisabledCapabilities, {
+    myanimelist: ['ratings'],
+    anilist: ['tags'],
+  });
 });
 
 test('getEpisodeCheckIntervalMs returns null for manual mode and ms otherwise', () => {

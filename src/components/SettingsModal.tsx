@@ -43,6 +43,7 @@ import { parseReleaseChangelog } from '../lib/changelogParser';
 import {
   buildLivePriorityViewModel,
   reorderPriorityChain,
+  toggleSourceCapability,
   type MetadataPriorityDomainId,
   type MetadataSourceId,
 } from '../lib/catalog/metadataPriorities';
@@ -244,6 +245,8 @@ export function SettingsModal({
   >({});
   const metadataPrioritiesRef = useRef(settings.metadataPriorities);
   metadataPrioritiesRef.current = settings.metadataPriorities;
+  const metadataDisabledCapabilitiesRef = useRef(settings.metadataDisabledCapabilities);
+  metadataDisabledCapabilitiesRef.current = settings.metadataDisabledCapabilities;
   const suppressPriorityClickRef = useRef(false);
   const cleanupPriorityDragRef = useRef<(() => void) | null>(null);
   const [exportingBackup, setExportingBackup] = useState<'downloads' | 'share' | null>(null);
@@ -338,11 +341,13 @@ export function SettingsModal({
         hasCustomTvdbKey: Boolean(settings.catalogCredentials.tvdbApiKey?.trim()),
         serviceTestResults: catalogTestResults,
         priorityOverrides: settings.metadataPriorities,
+        disabledCapabilities: settings.metadataDisabledCapabilities,
       }),
     [
       settings.episodeSources,
       settings.catalogCredentials.tvdbApiKey,
       settings.metadataPriorities,
+      settings.metadataDisabledCapabilities,
       catalogTestResults,
     ]
   );
@@ -363,10 +368,24 @@ export function SettingsModal({
       metadataPrioritiesRef.current,
       chainId,
       fromIndex,
-      toIndex
+      toIndex,
+      metadataDisabledCapabilitiesRef.current
     );
     metadataPrioritiesRef.current = nextOverrides;
     onUpdateSettings({ metadataPriorities: nextOverrides });
+  };
+
+  const handleToggleServiceCapability = (
+    sourceId: MetadataSourceId,
+    domainId: MetadataPriorityDomainId
+  ) => {
+    const nextDisabled = toggleSourceCapability(
+      metadataDisabledCapabilitiesRef.current,
+      sourceId,
+      domainId
+    );
+    metadataDisabledCapabilitiesRef.current = nextDisabled;
+    onUpdateSettings({ metadataDisabledCapabilities: nextDisabled });
   };
 
   const handlePriorityStepPointerDown = (
@@ -713,10 +732,12 @@ export function SettingsModal({
     {
       id: 'metadata',
       label: 'Metadados e Prioridades',
-      description: 'Ordem de prioridade entre TheTVDB, AniList, MyAnimeList e LiveChart.',
+      description: 'Defina a ordem de prioridade e os recursos ativos de cada fonte de metadados.',
       summary: livePriorityVm.hasCustomPriorities
-        ? 'Ordem personalizada ativa'
-        : 'Ordem padrão · TheTVDB, AniList, MAL',
+        ? 'Configuração personalizada ativa'
+        : `Ordem padrão · ${livePriorityVm.activeServicesCount} ${
+            livePriorityVm.activeServicesCount === 1 ? 'fonte ativa' : 'fontes ativas'
+          }`,
       icon: Database,
     },
     {
@@ -960,7 +981,7 @@ export function SettingsModal({
         <div className="space-y-4" data-settings-panel="metadata">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs leading-relaxed text-slate-400">
-              Arraste as fontes para testar qual serviço fornece sinopse, gêneros, notas e calendário primeiro.
+              Arraste as fontes para reorganizar a prioridade ou ative e desative cada recurso individualmente abaixo.
             </p>
             <button
               type="button"
@@ -1028,7 +1049,12 @@ export function SettingsModal({
                     <button
                       type="button"
                       data-testid="reset-priority-order"
-                      onClick={() => onUpdateSettings({ metadataPriorities: {} })}
+                      onClick={() =>
+                        onUpdateSettings({
+                          metadataPriorities: {},
+                          metadataDisabledCapabilities: {},
+                        })
+                      }
                       className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-[#f97316]/35 bg-[#f97316]/10 px-2.5 py-1 text-[11px] font-medium text-[#fdba74] transition-colors hover:border-[#f97316]/65 hover:bg-[#f97316]/20 hover:text-white"
                     >
                       <RotateCcw className="h-3 w-3" />
@@ -1079,19 +1105,27 @@ export function SettingsModal({
                         </span>
                       </div>
 
-                      <ol
-                        ref={(el) => {
-                          priorityListRefs.current[chain.id] = el;
-                        }}
-                        aria-label={`Ordem de prioridade para ${chain.label}`}
-                        className={`flex w-full flex-wrap items-center ${
-                          isCompactInline
-                            ? 'gap-1.5 sm:w-auto sm:shrink-0 sm:justify-end sm:gap-1'
-                            : isDenseRow
-                              ? 'gap-1 sm:flex-nowrap sm:gap-x-0.5 sm:gap-y-1.5'
-                              : 'gap-1.5 sm:gap-1'
-                        }`}
-                      >
+                      {chain.steps.length === 0 ? (
+                        <p
+                          data-priority-empty={chain.id}
+                          className="text-[11px] font-medium text-slate-500 sm:shrink-0"
+                        >
+                          Nenhuma fonte ativa
+                        </p>
+                      ) : (
+                        <ol
+                          ref={(el) => {
+                            priorityListRefs.current[chain.id] = el;
+                          }}
+                          aria-label={`Ordem de prioridade para ${chain.label}`}
+                          className={`flex w-full flex-wrap items-center ${
+                            isCompactInline
+                              ? 'gap-1.5 sm:w-auto sm:shrink-0 sm:justify-end sm:gap-1'
+                              : isDenseRow
+                                ? 'gap-1 sm:flex-nowrap sm:gap-x-0.5 sm:gap-y-1.5'
+                                : 'gap-1.5 sm:gap-1'
+                          }`}
+                        >
                         {chain.steps.map((step, idx) => {
                           const isPrimary = step.rank === 1;
                           const isDragging =
@@ -1204,27 +1238,32 @@ export function SettingsModal({
                             </li>
                           );
                         })}
-                      </ol>
+                        </ol>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            {/* Integrated Metadata Services */}
+            {/* Integrated Metadata Services (dynamic registry with per-capability switches) */}
             {livePriorityVm.services.map((svc) => {
               const testResult = catalogTestResults[svc.id];
               const isTesting = testingCatalogId === svc.id;
               const isHighlighted = highlightedPrioritySource === svc.id;
+              const allDisabled = svc.activeCapabilitiesCount === 0;
+              const partiallyDisabled =
+                svc.activeCapabilitiesCount > 0 &&
+                svc.activeCapabilitiesCount < svc.totalCapabilitiesCount;
               return (
                 <div
                   key={svc.id}
                   data-catalog-service-row={svc.id}
-                  className={`space-y-2 px-4 py-3.5 transition-colors ${
+                  className={`space-y-2.5 px-3.5 py-3.5 transition-colors sm:px-4 ${
                     isHighlighted ? 'bg-[#f97316]/[0.06]' : ''
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start justify-between gap-3">
                     <button
                       type="button"
                       onClick={() =>
@@ -1234,32 +1273,97 @@ export function SettingsModal({
                       }
                       className="min-w-0 flex-1 text-left"
                     >
-                      <span className="flex flex-wrap items-baseline gap-2 text-sm font-medium text-slate-100">
-                        <span>{svc.name}</span>
+                      <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm font-medium text-slate-100">
+                        <span className={allDisabled ? 'text-slate-400' : 'text-slate-100'}>
+                          {svc.name}
+                        </span>
+                        {allDisabled ? (
+                          <span className="text-[11px] font-medium text-slate-500">
+                            · Desativado
+                          </span>
+                        ) : partiallyDisabled ? (
+                          <span className="text-[11px] font-medium tabular-nums text-[#fb923c]">
+                            · {svc.activeCapabilitiesCount}/{svc.totalCapabilitiesCount} ativos
+                          </span>
+                        ) : null}
                         {svc.extraStatus && (
                           <span className="text-[11px] font-medium text-emerald-300">
                             · {svc.extraStatus}
                           </span>
                         )}
                       </span>
-                      <span className="mt-0.5 block text-xs leading-relaxed text-slate-400">
-                        {svc.summary}
+                      <span className="mt-0.5 block text-[11px] text-slate-400">
+                        Ative ou desative os recursos fornecidos por {svc.shortName}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      data-test-catalog-service={svc.id}
-                      disabled={isTesting}
-                      onClick={() => void handleTestCatalogService(svc.id, svc.name)}
-                      className="inline-flex min-h-[36px] shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:bg-[#151921]"
-                    >
-                      {isTesting ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                      ) : (
-                        'Testar'
-                      )}
-                    </button>
+                    {svc.supportsTest && (
+                      <button
+                        type="button"
+                        data-test-catalog-service={svc.id}
+                        disabled={isTesting}
+                        onClick={() => void handleTestCatalogService(svc.id, svc.name)}
+                        className="inline-flex min-h-[36px] shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:bg-[#151921]"
+                      >
+                        {isTesting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                        ) : (
+                          'Testar'
+                        )}
+                      </button>
+                    )}
                   </div>
+
+                  <div
+                    role="group"
+                    aria-label={`Recursos de ${svc.name}`}
+                    className="flex flex-wrap gap-2"
+                  >
+                    {svc.capabilities.map((cap) => (
+                      <button
+                        key={`${svc.id}-${cap.domainId}`}
+                        type="button"
+                        role="switch"
+                        aria-checked={cap.enabled}
+                        aria-label={`${svc.name}: ${cap.domainLabel}`}
+                        data-capability-toggle={`${svc.id}:${cap.domainId}`}
+                        onClick={() => handleToggleServiceCapability(svc.id, cap.domainId)}
+                        title={
+                          cap.enabled && cap.rank !== null
+                            ? `${cap.domainLabel} ativo (${cap.rank}º na fila) · Clique para desativar`
+                            : `${cap.domainLabel} desativado · Clique para ativar`
+                        }
+                        className={`inline-flex min-h-[40px] max-w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f97316] sm:min-h-[36px] sm:px-3 ${
+                          cap.enabled
+                            ? 'border-[#f97316]/35 bg-[#f97316]/[0.08] text-slate-100 hover:border-[#f97316]/60 hover:bg-[#f97316]/[0.14]'
+                            : 'border-white/10 bg-[#0d0f12]/70 text-slate-400 hover:border-white/20 hover:text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate">{cap.domainLabel}</span>
+                        {cap.enabled && cap.rank !== null && (
+                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#fdba74]/85">
+                            {cap.rank}º
+                          </span>
+                        )}
+                        <span
+                          aria-hidden="true"
+                          className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors ${
+                            cap.enabled
+                              ? 'border-[#f97316] bg-[#f97316]'
+                              : 'border-white/15 bg-[#151921]'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-2.5 w-2.5 transform rounded-full transition-transform ${
+                              cap.enabled
+                                ? 'translate-x-3.5 bg-[#0d0f12]'
+                                : 'translate-x-0.5 bg-slate-500'
+                            }`}
+                          />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
                   {testResult && (
                     <p
                       data-catalog-test-result={svc.id}

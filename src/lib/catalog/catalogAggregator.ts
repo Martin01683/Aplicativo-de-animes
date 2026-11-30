@@ -33,6 +33,7 @@ import {
   matchTitlesAgainstProviderIndex,
   registerProviderIndexItems,
 } from './providerIndex.ts';
+import { resolveActivePriorityRules } from './metadataPriorities.ts';
 import {
   discoverAniListCatalog,
   fetchAniListMediaById,
@@ -395,6 +396,10 @@ export async function getAggregatedMediaDetails(
   prefs?: CatalogPreferences,
   options?: MediaDetailsResolveOptions
 ): Promise<AnimeDetails | null> {
+  const priorityRules = resolveActivePriorityRules(
+    prefs?.metadataPriorities,
+    prefs?.metadataDisabledCapabilities
+  );
   const parsed = parseAnisyncUri(targetUri);
 
   // Normalize known media or episode URIs
@@ -510,6 +515,7 @@ export async function getAggregatedMediaDetails(
         {
           livechartId: lc.livechartId || undefined,
           skipEpisodePageHydration: options?.skipEpisodePageHydration,
+          priorityRules,
         }
       ).catch(() => resolvedServerMatch.details);
 
@@ -654,6 +660,7 @@ export async function getAggregatedMediaDetails(
         prefs?.credentials,
         {
           skipEpisodePageHydration: options?.skipEpisodePageHydration,
+          priorityRules,
         }
       ).catch(() => serverMatch.details);
 
@@ -781,6 +788,7 @@ export async function getAggregatedMediaDetails(
     if (serverMatch) {
       return enrichServerDetailsWithTheTvdb(fetchHttp, serverMatch.details, prefs?.credentials, {
         skipEpisodePageHydration: options?.skipEpisodePageHydration,
+        priorityRules,
       }).catch(() => serverMatch.details);
     }
 

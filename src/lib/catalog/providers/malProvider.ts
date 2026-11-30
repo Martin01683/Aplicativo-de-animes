@@ -8,6 +8,7 @@ import {
 } from '../idCodec.ts';
 import {
   hasHigherPrioritySource,
+  isSourceActiveForDomain,
   shouldSourceOverrideDomain,
   type MetadataPriorityRule,
 } from '../metadataPriorities.ts';
@@ -435,6 +436,18 @@ export async function enrichDetailsWithMyAnimeListRating(
   options: { priorityRules?: readonly MetadataPriorityRule[] } = {}
 ): Promise<AnimeDetails> {
   const providerFallbackRating = details.rating?.trim() || undefined;
+  const malRatingsEnabled = isSourceActiveForDomain('ratings', 'myanimelist', options.priorityRules);
+  if (!malRatingsEnabled) {
+    if (providerFallbackRating && !details.ratingSource) {
+      return {
+        ...details,
+        rating: providerFallbackRating,
+        ratingSource: 'provider',
+      };
+    }
+    return details;
+  }
+
   const resolved = await resolveMyAnimeListRating(fetchHttp, details).catch(() => null);
 
   if (!resolved) {
@@ -766,21 +779,38 @@ export async function enrichDetailsWithMyAnimeListFallback(
     return details;
   }
 
+  const malInfoEnabled = isSourceActiveForDomain('generalInfo', 'myanimelist', options.priorityRules);
+  const malGenresEnabled = isSourceActiveForDomain('genres', 'myanimelist', options.priorityRules);
+  const malRatingsEnabled = isSourceActiveForDomain('ratings', 'myanimelist', options.priorityRules);
+
+  if (!malInfoEnabled && !malGenresEnabled && !malRatingsEnabled) {
+    return details;
+  }
+
   const hasAuthoritativeGenres =
-    details.genres.length > 0 &&
-    !shouldSourceOverrideDomain('genres', 'myanimelist', details.genresSource, options.priorityRules);
-  const hasHigherInfoSource = hasHigherPrioritySource(
-    'generalInfo',
-    'myanimelist',
-    details.enrichmentSources,
-    options.priorityRules
-  );
+    !malGenresEnabled ||
+    (details.genres.length > 0 &&
+      !shouldSourceOverrideDomain('genres', 'myanimelist', details.genresSource, options.priorityRules));
+  const hasHigherInfoSource =
+    !malInfoEnabled ||
+    hasHigherPrioritySource(
+      'generalInfo',
+      'myanimelist',
+      details.enrichmentSources,
+      options.priorityRules
+    );
+  const needsRating =
+    malRatingsEnabled &&
+    (!details.rating ||
+      shouldSourceOverrideDomain('ratings', 'myanimelist', details.ratingSource, options.priorityRules));
   const needsFallback =
-    options.forceWhenMissingCoreInfo ||
-    !hasHigherInfoSource ||
+    (malInfoEnabled &&
+      (options.forceWhenMissingCoreInfo ||
+        !hasHigherInfoSource ||
+        !details.poster ||
+        !details.synopsis)) ||
     !hasAuthoritativeGenres ||
-    !details.poster ||
-    !details.synopsis;
+    needsRating;
 
   if (!needsFallback) {
     return details;
@@ -796,16 +826,17 @@ export async function enrichDetailsWithMyAnimeListFallback(
   const mediaType: CanonicalMediaType =
     details.kind === 'movie' ? 'movie' : details.kind === 'series' ? 'series' : 'anime';
 
-  const useMalGenres = !hasAuthoritativeGenres && malMeta.genres.length > 0;
+  const useMalGenres = malGenresEnabled && !hasAuthoritativeGenres && malMeta.genres.length > 0;
   const useMalRating =
+    malRatingsEnabled &&
     Boolean(malMeta.rating) &&
     shouldSourceOverrideDomain('ratings', 'myanimelist', details.ratingSource, options.priorityRules);
-  const nextEnrichmentSources = Array.from(
-    new Set([...(details.enrichmentSources || []), 'myanimelist' as const])
-  );
+  const nextEnrichmentSources = malInfoEnabled
+    ? Array.from(new Set([...(details.enrichmentSources || []), 'myanimelist' as const]))
+    : details.enrichmentSources;
 
   const useMalSynopsis =
-    Boolean(malMeta.synopsis) && (!hasHigherInfoSource || !details.synopsis);
+    malInfoEnabled && Boolean(malMeta.synopsis) && (!hasHigherInfoSource || !details.synopsis);
   let nextSynopsis = details.synopsis || '';
   let nextSynopsisSource = details.synopsisSource;
   let nextSynopsisLanguage = details.synopsisLanguage;
@@ -824,24 +855,47 @@ export async function enrichDetailsWithMyAnimeListFallback(
 
   return {
     ...details,
-    title: hasHigherInfoSource ? details.title : malMeta.title || details.title,
-    poster: hasHigherInfoSource ? details.poster || malMeta.poster || '' : malMeta.poster || details.poster,
+    title: !malInfoEnabled || hasHigherInfoSource ? details.title : malMeta.title || details.title,
+    poster: !malInfoEnabled
+      ? details.poster
+      : hasHigherInfoSource
+        ? details.poster || malMeta.poster || ''
+        : malMeta.poster || details.poster,
     fallbackPoster:
-      !hasHigherInfoSource && malMeta.poster && details.poster && details.poster !== malMeta.poster
+      malInfoEnabled &&
+      !hasHigherInfoSource &&
+      malMeta.poster &&
+      details.poster &&
+      details.poster !== malMeta.poster
         ? details.fallbackPoster || details.poster
         : details.fallbackPoster,
-    backdrop:
-      details.backdrop ||
-      (hasHigherInfoSource ? malMeta.poster || '' : malMeta.poster || details.poster),
+    backdrop: !malInfoEnabled
+      ? details.backdrop
+      : details.backdrop ||
+        (hasHigherInfoSource ? malMeta.poster || '' : malMeta.poster || details.poster),
     synopsis: nextSynopsis,
     synopsisSource: nextSynopsisSource,
     synopsisLanguage: nextSynopsisLanguage,
-    year: hasHigherInfoSource ? details.year || malMeta.year : malMeta.year || details.year,
-    status: hasHigherInfoSource ? details.status || malMeta.status : malMeta.status || details.status,
-    studio: hasHigherInfoSource ? details.studio || malMeta.studio : malMeta.studio || details.studio,
-    episodesTotalCount: hasHigherInfoSource
-      ? details.episodesTotalCount || malMeta.episodesTotalCount
-      : malMeta.episodesTotalCount || details.episodesTotalCount,
+    year: !malInfoEnabled
+      ? details.year
+      : hasHigherInfoSource
+        ? details.year || malMeta.year
+        : malMeta.year || details.year,
+    status: !malInfoEnabled
+      ? details.status
+      : hasHigherInfoSource
+        ? details.status || malMeta.status
+        : malMeta.status || details.status,
+    studio: !malInfoEnabled
+      ? details.studio
+      : hasHigherInfoSource
+        ? details.studio || malMeta.studio
+        : malMeta.studio || details.studio,
+    episodesTotalCount: !malInfoEnabled
+      ? details.episodesTotalCount
+      : hasHigherInfoSource
+        ? details.episodesTotalCount || malMeta.episodesTotalCount
+        : malMeta.episodesTotalCount || details.episodesTotalCount,
     genres: useMalGenres ? malMeta.genres : details.genres,
     genresSource: useMalGenres ? 'myanimelist' : details.genresSource,
     rating: useMalRating ? malMeta.rating : details.rating,
