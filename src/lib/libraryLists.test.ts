@@ -46,13 +46,13 @@ describe('libraryLists pure logic', () => {
     assert.equal(resolveSettingsCategory(undefined), 'general');
   });
 
-  it('resolveSettingsMobileBackAction returns to caller screen when opened directly to a category, and to index otherwise', () => {
+  it('resolveSettingsMobileBackAction always returns to the Settings index from any subpage', () => {
     assert.equal(
       resolveSettingsMobileBackAction({
         openedDirectlyToCategory: true,
         navigatedViaIndex: false,
       }),
-      'close'
+      'index'
     );
     assert.equal(
       resolveSettingsMobileBackAction({

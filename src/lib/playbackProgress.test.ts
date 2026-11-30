@@ -1089,3 +1089,57 @@ test('formatHistoryWatchedDate and formatHistoryWatchedDateTime format local DD/
   assert.equal(formatHistoryWatchedDateTime(null), '');
 });
 
+test('countAnimeTrackedEpisodes deduplicates accurately and runs fast on 30 history items and 1000 progress records', () => {
+  const history: WatchHistoryEntry[] = [];
+  const progressMap: EpisodeProgressMap = {};
+
+  for (let i = 1; i <= 30; i += 1) {
+    const epUrl = `anisync://episode/anime/thetvdb/424536/s1/e${i}`;
+    history.push({
+      url: epUrl,
+      title: `Sousou no Frieren — Episódio ${i}`,
+      seriesTitle: 'Sousou no Frieren',
+      seriesUrl: 'anisync://anime/thetvdb/424536',
+      poster: '',
+      kind: 'episode',
+      watchedAt: `2026-11-${String(Math.min(28, i)).padStart(2, '0')}T12:00:00.000Z`,
+      completed: true,
+    });
+  }
+
+  for (let ep = 1; ep <= 120; ep += 1) {
+    const uri = `anisync://episode/anime/thetvdb/424536/s1/e${ep}`;
+    progressMap[canonicalEpisodeProgressKey(uri)] = {
+      url: uri,
+      positionSec: 0,
+      durationSec: 1420,
+      completed: true,
+      updatedAt: '2026-11-28T12:00:00.000Z',
+      seriesTitle: 'Sousou no Frieren',
+      seriesUrl: 'anisync://anime/thetvdb/424536',
+    };
+  }
+  for (let other = 1; other <= 880; other += 1) {
+    const uri = `anisync://episode/anime/thetvdb/${500000 + Math.floor(other / 12)}/s1/e${(other % 12) + 1}`;
+    progressMap[canonicalEpisodeProgressKey(uri)] = {
+      url: uri,
+      positionSec: 0,
+      durationSec: 1420,
+      completed: true,
+      updatedAt: '2026-11-20T12:00:00.000Z',
+      seriesTitle: `Other Anime ${Math.floor(other / 12)}`,
+      seriesUrl: `anisync://anime/thetvdb/${500000 + Math.floor(other / 12)}`,
+    };
+  }
+
+  const startedAt = performance.now();
+  const counts = countAnimeTrackedEpisodes(history, progressMap, history[0]);
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.equal(counts.historyCount, 30);
+  assert.equal(counts.progressCount, 120);
+  assert.equal(counts.totalCount, 120);
+  assert.ok(elapsedMs < 250, `Expected fast execution (<250ms), got ${elapsedMs.toFixed(1)}ms`);
+});
+
+

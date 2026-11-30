@@ -3345,13 +3345,28 @@ export default function App() {
     setRouteStack([{ view: 'catalog' }]);
   };
 
+  const settingsMobileDetailOpenRef = useRef(false);
+  const settingsBackToIndexRef = useRef<(() => void) | null>(null);
+  const closeSettingsModalRef = useRef<() => void>(() => setSettingsOpen(false));
+
+  const handleSettingsMobileDetailStateChange = useCallback(
+    (isDetailOpen: boolean, backToIndex: () => void) => {
+      settingsMobileDetailOpenRef.current = isDetailOpen;
+      settingsBackToIndexRef.current = isDetailOpen ? backToIndex : null;
+    },
+    []
+  );
+
   const navigateBackStep = useCallback((): boolean => {
     if (pendingHistoryRemoval) {
       setPendingHistoryRemoval(null);
       return true;
     }
+    const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
     const step = resolveBackNavigationStep({
       settingsOpen,
+      settingsMobileDetailOpen:
+        settingsOpen && isMobileViewport && settingsMobileDetailOpenRef.current,
       routeStack: routeStackRef.current,
       hasSearchResults: searchResults !== null,
       hasCatalogFilters: Boolean(selectedGenre || selectedYear || selectedGlossary),
@@ -3360,8 +3375,11 @@ export default function App() {
     });
 
     switch (step.type) {
+      case 'settings-back-to-index':
+        settingsBackToIndexRef.current?.();
+        return true;
       case 'close-settings':
-        setSettingsOpen(false);
+        closeSettingsModalRef.current();
         return true;
       case 'pop-route': {
         const reqGen = ++navRequestGenRef.current;
@@ -4723,6 +4741,7 @@ export default function App() {
     handleDismissApkProgress,
     handleRefreshEpisodeSources,
   ]);
+  closeSettingsModalRef.current = closeSettingsModal;
 
   const pageScopeKey =
     route.view === 'catalog'
@@ -5304,6 +5323,7 @@ export default function App() {
             focusSection={settingsFocusSection}
             openToCategory={settingsOpenToCategory}
             onClose={closeSettingsModal}
+            onMobileDetailStateChange={handleSettingsMobileDetailStateChange}
             settings={settings}
             settingsMeta={settingsMeta}
             onUpdateSettings={updateSettings}

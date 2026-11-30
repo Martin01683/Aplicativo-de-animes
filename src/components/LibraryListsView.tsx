@@ -80,7 +80,7 @@ interface LibraryListsViewProps {
   onDeleteAllOfflineDownloads: () => void;
   onSelectSection: (section: NavSection) => void;
   renderFavoriteCard: (fav: CatalogMediaItem, idx: number) => ReactNode;
-  renderHistoryCard: (entry: WatchHistoryEntry) => ReactNode;
+  renderHistoryCard: (entry: WatchHistoryEntry, idx: number) => ReactNode;
 }
 
 export function LibraryListsView({
@@ -198,7 +198,7 @@ export function LibraryListsView({
         <div
           role="tablist"
           aria-label="Seções de Listas"
-          className="-mb-px flex items-center justify-between gap-1 overflow-x-auto sm:justify-start sm:gap-2"
+          className="-mb-px flex items-center justify-between gap-0.5 overflow-x-auto sm:justify-start sm:gap-2"
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -210,7 +210,7 @@ export function LibraryListsView({
                 data-library-tab={tab.id}
                 aria-selected={active}
                 onClick={() => onChangeTab(tab.id)}
-                className={`relative inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1.5 py-2.5 text-xs font-medium transition-colors sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
+                className={`relative inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1 py-2.5 text-[11.5px] font-medium transition-colors sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
                   active
                     ? 'border-[#f97316] text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -219,7 +219,7 @@ export function LibraryListsView({
                 <span>{tab.label}</span>
                 {tab.count > 0 && (
                   <span
-                    className={`shrink-0 font-mono text-[11px] tabular-nums sm:text-xs ${
+                    className={`shrink-0 font-mono text-[10.5px] tabular-nums sm:text-xs ${
                       active
                         ? 'text-[#fb923c]'
                         : tab.highlightCount
@@ -243,7 +243,7 @@ export function LibraryListsView({
             <div
               role="group"
               aria-label="Filtrar pendentes"
-              className="grid grid-cols-3 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:flex sm:items-center"
+              className="flex w-full items-center gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:w-auto"
             >
               {(
                 [
@@ -270,13 +270,13 @@ export function LibraryListsView({
                     data-pending-filter={opt.id}
                     aria-pressed={selected}
                     onClick={() => setPendingFilter(opt.id)}
-                    className={`inline-flex min-h-[36px] items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tabular-nums transition-colors sm:shrink-0 sm:gap-1.5 sm:px-3 sm:text-xs ${
+                    className={`inline-flex min-h-[36px] flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tabular-nums transition-colors sm:flex-none sm:shrink-0 sm:gap-1.5 sm:px-3 sm:text-xs ${
                       selected
                         ? 'bg-[#f97316] text-[#0d0f12]'
                         : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    <span className="truncate sm:hidden">{opt.mobileLabel}</span>
+                    <span className="sm:hidden">{opt.mobileLabel}</span>
                     <span className="hidden sm:inline">{opt.label}</span>
                     <span className={`shrink-0 ${selected ? 'text-[#0d0f12]/80' : 'text-slate-500'}`}>
                       {opt.count}
@@ -733,7 +733,7 @@ export function LibraryListsView({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {history.map((entry) => renderHistoryCard(entry))}
+              {history.map((entry, idx) => renderHistoryCard(entry, idx))}
             </div>
           )}
         </section>
