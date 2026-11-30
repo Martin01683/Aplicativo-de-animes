@@ -10,7 +10,9 @@ import {
   type EpisodeSourceConfig,
 } from './sources/types.ts';
 import {
+  sanitizeMetadataDisabledCapabilities,
   sanitizeMetadataPriorityOverrides,
+  type MetadataDisabledCapabilities,
   type MetadataPriorityOverrides,
 } from './catalog/metadataPriorities.ts';
 import type {
@@ -60,6 +62,7 @@ export interface AppSettings {
   episodeSources: EpisodeSourceConfig[];
   catalogCredentials: CatalogSourceCredentials;
   metadataPriorities: MetadataPriorityOverrides;
+  metadataDisabledCapabilities: MetadataDisabledCapabilities;
 }
 
 export interface AppSettingsMeta {
@@ -95,6 +98,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   })),
   catalogCredentials: {},
   metadataPriorities: {},
+  metadataDisabledCapabilities: {},
 };
 
 export const DEFAULT_APP_SETTINGS_META: AppSettingsMeta = {
@@ -159,6 +163,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       episodeSources: sanitizeEpisodeSources(undefined),
       catalogCredentials: {},
       metadataPriorities: {},
+      metadataDisabledCapabilities: {},
     };
   }
   const input = raw as Record<string, unknown>;
@@ -265,6 +270,9 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       })),
     catalogCredentials: sanitizeCatalogCredentials(input.catalogCredentials),
     metadataPriorities: sanitizeMetadataPriorityOverrides(input.metadataPriorities),
+    metadataDisabledCapabilities: sanitizeMetadataDisabledCapabilities(
+      input.metadataDisabledCapabilities
+    ),
   };
 }
 

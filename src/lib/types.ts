@@ -94,8 +94,14 @@ export interface CatalogPreferences {
   credentials?: CatalogSourceCredentials;
   metadataPriorities?: Partial<
     Record<
-      'generalInfo' | 'genres' | 'ratings' | 'tags' | 'catalogDiscover' | 'calendar',
+      'generalInfo' | 'genres' | 'ratings' | 'tags' | 'calendar',
       Array<'thetvdb' | 'anilist' | 'myanimelist' | 'livechart' | 'providers'>
+    >
+  >;
+  metadataDisabledCapabilities?: Partial<
+    Record<
+      'thetvdb' | 'anilist' | 'myanimelist' | 'livechart' | 'providers',
+      Array<'generalInfo' | 'genres' | 'ratings' | 'tags' | 'calendar'>
     >
   >;
 }

@@ -5,18 +5,21 @@ export type MetadataSourceId =
   | 'livechart'
   | 'providers';
 
-export type CatalogServiceId = 'thetvdb' | 'anilist' | 'myanimelist' | 'livechart';
+export type CatalogServiceId = Exclude<MetadataSourceId, 'providers'>;
 
 export type MetadataPriorityDomainId =
   | 'generalInfo'
   | 'genres'
   | 'ratings'
   | 'tags'
-  | 'catalogDiscover'
   | 'calendar';
 
 export type MetadataPriorityOverrides = Partial<
   Record<MetadataPriorityDomainId, MetadataSourceId[]>
+>;
+
+export type MetadataDisabledCapabilities = Partial<
+  Record<MetadataSourceId, MetadataPriorityDomainId[]>
 >;
 
 export interface MetadataPriorityRule {
@@ -30,40 +33,58 @@ export interface MetadataSourceDefinition {
   id: MetadataSourceId;
   label: string;
   shortLabel: string;
+  configurableService: boolean;
+  supportsTest?: boolean;
 }
 
+/**
+ * Dynamic registry of all metadata sources.
+ * Adding or removing a source here (and referencing it in METADATA_PRIORITY_RULES)
+ * automatically updates both runtime priority resolution and the Settings UI.
+ */
 export const METADATA_SOURCES: Record<MetadataSourceId, MetadataSourceDefinition> = {
   thetvdb: {
     id: 'thetvdb',
     label: 'TheTVDB',
     shortLabel: 'TheTVDB',
+    configurableService: true,
+    supportsTest: true,
   },
   anilist: {
     id: 'anilist',
     label: 'AniList',
     shortLabel: 'AniList',
+    configurableService: true,
+    supportsTest: true,
   },
   myanimelist: {
     id: 'myanimelist',
     label: 'MyAnimeList',
     shortLabel: 'MyAnimeList',
+    configurableService: true,
+    supportsTest: true,
   },
   livechart: {
     id: 'livechart',
     label: 'LiveChart.me',
     shortLabel: 'LiveChart',
+    configurableService: true,
+    supportsTest: true,
   },
   providers: {
     id: 'providers',
     label: 'Provedores com suporte',
     shortLabel: 'Provedores com suporte',
+    configurableService: false,
+    supportsTest: false,
   },
 };
 
 /**
- * Single Source of Truth for all metadata, discovery, and calendar priorities.
- * Runtime resolvers (anilistProvider, malProvider, anisyncApiRouter) and the
- * Settings UI both read directly from this table (plus any user overrides).
+ * Single Source of Truth for all metadata and calendar priorities.
+ * Runtime resolvers (thetvdbProvider, anilistProvider, malProvider, anisyncApiRouter)
+ * and the Settings UI both read dynamically from this registry (plus any user overrides
+ * and per-source capability toggles).
  */
 export const METADATA_PRIORITY_RULES: readonly MetadataPriorityRule[] = [
   {
@@ -91,12 +112,6 @@ export const METADATA_PRIORITY_RULES: readonly MetadataPriorityRule[] = [
     order: ['anilist'],
   },
   {
-    id: 'catalogDiscover',
-    label: 'Catálogo (Descobrir)',
-    fieldsSummary: 'Rankings, filtros por tags/gêneros e checagem de disponibilidade',
-    order: ['anilist', 'providers'],
-  },
-  {
     id: 'calendar',
     label: 'Calendário e estreias',
     fieldsSummary: 'Horários semanais, contagem regressiva e plataformas',
@@ -104,12 +119,11 @@ export const METADATA_PRIORITY_RULES: readonly MetadataPriorityRule[] = [
   },
 ] as const;
 
-export const CATALOG_SERVICE_ORDER: readonly CatalogServiceId[] = [
-  'thetvdb',
-  'anilist',
-  'myanimelist',
-  'livechart',
-] as const;
+export const CATALOG_SERVICE_ORDER: readonly CatalogServiceId[] = (
+  Object.values(METADATA_SOURCES) as MetadataSourceDefinition[]
+)
+  .filter((src): src is MetadataSourceDefinition & { id: CatalogServiceId } => src.configurableService)
+  .map((src) => src.id);
 
 function arraysEqual<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a.length !== b.length) return false;
@@ -120,18 +134,31 @@ function arraysEqual<T>(a: readonly T[], b: readonly T[]): boolean {
 }
 
 /**
- * Validates and normalizes user priority overrides against the default rules.
- * Strips unknown domains/sources, deduplicates, appends any missing default sources,
+ * Returns all metadata domains that include `sourceId` in `baseRules`.
+ */
+export function getSupportedDomainsForSource(
+  sourceId: MetadataSourceId,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataPriorityRule[] {
+  return baseRules.filter((rule) => rule.order.includes(sourceId));
+}
+
+/**
+ * Validates and normalizes user priority overrides against the active domain registry.
+ * Strips unknown/removed domains & sources, deduplicates, appends any missing default sources,
  * and omits domains whose order equals the default so storage stays minimal.
  */
-export function sanitizeMetadataPriorityOverrides(raw: unknown): MetadataPriorityOverrides {
+export function sanitizeMetadataPriorityOverrides(
+  raw: unknown,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataPriorityOverrides {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }
   const input = raw as Record<string, unknown>;
   const sanitized: MetadataPriorityOverrides = {};
 
-  for (const rule of METADATA_PRIORITY_RULES) {
+  for (const rule of baseRules) {
     const candidate = input[rule.id];
     if (!Array.isArray(candidate) || rule.order.length <= 1) continue;
 
@@ -158,68 +185,227 @@ export function sanitizeMetadataPriorityOverrides(raw: unknown): MetadataPriorit
   return sanitized;
 }
 
-export function resolveActivePriorityRules(
-  overrides?: MetadataPriorityOverrides | null
+/**
+ * Validates and normalizes per-source disabled capabilities against the domain registry.
+ * Only configurable metadata sources and domains they actually support are kept.
+ */
+export function sanitizeMetadataDisabledCapabilities(
+  raw: unknown,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataDisabledCapabilities {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const input = raw as Record<string, unknown>;
+  const sanitized: MetadataDisabledCapabilities = {};
+
+  for (const serviceId of CATALOG_SERVICE_ORDER) {
+    const candidate = input[serviceId];
+    if (!Array.isArray(candidate) || candidate.length === 0) continue;
+
+    const supportedDomains = new Set<MetadataPriorityDomainId>(
+      getSupportedDomainsForSource(serviceId, baseRules).map((r) => r.id)
+    );
+    const cleanDomains: MetadataPriorityDomainId[] = [];
+    for (const item of candidate) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim() as MetadataPriorityDomainId;
+      if (supportedDomains.has(trimmed) && !cleanDomains.includes(trimmed)) {
+        cleanDomains.push(trimmed);
+      }
+    }
+
+    // Preserve deterministic domain ordering matching `baseRules`
+    const orderedDomains = baseRules
+      .map((r) => r.id)
+      .filter((domainId) => cleanDomains.includes(domainId));
+
+    if (orderedDomains.length > 0) {
+      sanitized[serviceId] = orderedDomains;
+    }
+  }
+
+  return sanitized;
+}
+
+export function isCapabilityDisabled(
+  sourceId: MetadataSourceId,
+  domainId: MetadataPriorityDomainId,
+  disabledCapabilities?: MetadataDisabledCapabilities | null
+): boolean {
+  const list = disabledCapabilities?.[sourceId];
+  return Array.isArray(list) && list.includes(domainId);
+}
+
+export function setSourceCapabilityEnabled(
+  disabledCapabilities: MetadataDisabledCapabilities | undefined | null,
+  sourceId: MetadataSourceId,
+  domainId: MetadataPriorityDomainId,
+  enabled: boolean,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataDisabledCapabilities {
+  const clean = sanitizeMetadataDisabledCapabilities(disabledCapabilities, baseRules);
+  const current = new Set<MetadataPriorityDomainId>(clean[sourceId] || []);
+  if (enabled) {
+    current.delete(domainId);
+  } else {
+    current.add(domainId);
+  }
+  return sanitizeMetadataDisabledCapabilities(
+    {
+      ...clean,
+      [sourceId]: Array.from(current),
+    },
+    baseRules
+  );
+}
+
+export function toggleSourceCapability(
+  disabledCapabilities: MetadataDisabledCapabilities | undefined | null,
+  sourceId: MetadataSourceId,
+  domainId: MetadataPriorityDomainId,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataDisabledCapabilities {
+  const currentlyDisabled = isCapabilityDisabled(sourceId, domainId, disabledCapabilities);
+  return setSourceCapabilityEnabled(
+    disabledCapabilities,
+    sourceId,
+    domainId,
+    currentlyDisabled,
+    baseRules
+  );
+}
+
+/**
+ * Resolves the full priority order (including disabled sources, for preserving ranks when re-enabled).
+ */
+export function resolveFullPriorityRules(
+  overrides?: MetadataPriorityOverrides | null,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
 ): MetadataPriorityRule[] {
-  const clean = sanitizeMetadataPriorityOverrides(overrides);
-  return METADATA_PRIORITY_RULES.map((rule) => {
+  const clean = sanitizeMetadataPriorityOverrides(overrides, baseRules);
+  return baseRules.map((rule) => {
     const customOrder = clean[rule.id];
     return customOrder ? { ...rule, order: customOrder } : rule;
   });
 }
 
-export function hasCustomMetadataPriorities(
-  overrides?: MetadataPriorityOverrides | null
-): boolean {
-  return Object.keys(sanitizeMetadataPriorityOverrides(overrides)).length > 0;
+/**
+ * Resolves the effective runtime priority rules by applying user ordering overrides
+ * and filtering out any source whose capability is disabled for that domain.
+ */
+export function resolveActivePriorityRules(
+  overrides?: MetadataPriorityOverrides | null,
+  disabledCapabilities?: MetadataDisabledCapabilities | null,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): MetadataPriorityRule[] {
+  const fullRules = resolveFullPriorityRules(overrides, baseRules);
+  const cleanDisabled = sanitizeMetadataDisabledCapabilities(disabledCapabilities, baseRules);
+
+  return fullRules.map((rule) => {
+    const activeOrder = rule.order.filter(
+      (sourceId) => !isCapabilityDisabled(sourceId, rule.id, cleanDisabled)
+    );
+    return {
+      ...rule,
+      order: activeOrder,
+    };
+  });
 }
 
+export function hasCustomMetadataPriorities(
+  overrides?: MetadataPriorityOverrides | null,
+  disabledCapabilities?: MetadataDisabledCapabilities | null
+): boolean {
+  return (
+    Object.keys(sanitizeMetadataPriorityOverrides(overrides)).length > 0 ||
+    Object.keys(sanitizeMetadataDisabledCapabilities(disabledCapabilities)).length > 0
+  );
+}
+
+/**
+ * Reorders an active source within `domain` from `fromIndex` to `toIndex` (indices refer to
+ * the currently visible/active sources when `disabledCapabilities` is provided).
+ * Preserves the relative slot of any disabled sources so re-enabling them later keeps
+ * a natural position.
+ */
 export function reorderPriorityChain(
   overrides: MetadataPriorityOverrides | undefined,
   domain: MetadataPriorityDomainId,
   fromIndex: number,
-  toIndex: number
+  toIndex: number,
+  disabledCapabilities?: MetadataDisabledCapabilities | null,
+  baseRules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
 ): MetadataPriorityOverrides {
-  const clean = sanitizeMetadataPriorityOverrides(overrides);
-  const activeRules = resolveActivePriorityRules(clean);
-  const targetRule = activeRules.find((r) => r.id === domain);
+  const clean = sanitizeMetadataPriorityOverrides(overrides, baseRules);
+  const cleanDisabled = sanitizeMetadataDisabledCapabilities(disabledCapabilities, baseRules);
+  const fullRules = resolveFullPriorityRules(clean, baseRules);
+  const targetRule = fullRules.find((r) => r.id === domain);
   if (!targetRule || targetRule.order.length <= 1) {
     return clean;
   }
 
-  const len = targetRule.order.length;
+  const activePositions: number[] = [];
+  for (let i = 0; i < targetRule.order.length; i += 1) {
+    if (!isCapabilityDisabled(targetRule.order[i], domain, cleanDisabled)) {
+      activePositions.push(i);
+    }
+  }
+
+  const activeLen = activePositions.length;
   if (
+    activeLen <= 1 ||
     !Number.isInteger(fromIndex) ||
     !Number.isInteger(toIndex) ||
     fromIndex < 0 ||
-    fromIndex >= len ||
+    fromIndex >= activeLen ||
     toIndex < 0 ||
-    toIndex >= len ||
+    toIndex >= activeLen ||
     fromIndex === toIndex
   ) {
     return clean;
   }
 
-  const nextOrder = [...targetRule.order];
-  const [moved] = nextOrder.splice(fromIndex, 1);
-  nextOrder.splice(toIndex, 0, moved);
+  const activeSources = activePositions.map((pos) => targetRule.order[pos]);
+  const [moved] = activeSources.splice(fromIndex, 1);
+  activeSources.splice(toIndex, 0, moved);
 
-  return sanitizeMetadataPriorityOverrides({
-    ...clean,
-    [domain]: nextOrder,
-  });
+  const nextOrder = [...targetRule.order];
+  for (let i = 0; i < activePositions.length; i += 1) {
+    nextOrder[activePositions[i]] = activeSources[i];
+  }
+
+  return sanitizeMetadataPriorityOverrides(
+    {
+      ...clean,
+      [domain]: nextOrder,
+    },
+    baseRules
+  );
 }
 
 export function serializeMetadataPrioritiesKey(
-  overrides?: MetadataPriorityOverrides | null
+  overrides?: MetadataPriorityOverrides | null,
+  disabledCapabilities?: MetadataDisabledCapabilities | null
 ): string {
   const clean = sanitizeMetadataPriorityOverrides(overrides);
+  const cleanDisabled = sanitizeMetadataDisabledCapabilities(disabledCapabilities);
   const parts: string[] = [];
   for (const rule of METADATA_PRIORITY_RULES) {
     const custom = clean[rule.id];
     if (custom) {
       parts.push(`${rule.id}=${custom.join(',')}`);
     }
+  }
+  const disabledParts: string[] = [];
+  for (const serviceId of CATALOG_SERVICE_ORDER) {
+    const offList = cleanDisabled[serviceId];
+    if (offList && offList.length > 0) {
+      disabledParts.push(`${serviceId}=${offList.join(',')}`);
+    }
+  }
+  if (disabledParts.length > 0) {
+    parts.push(`off:${disabledParts.join('&')}`);
   }
   return parts.join(';');
 }
@@ -250,8 +436,21 @@ export function getSourcePriorityIndex(
 }
 
 /**
+ * Returns true if `source` is enabled and active in the priority chain for `domain`.
+ */
+export function isSourceActiveForDomain(
+  domain: MetadataPriorityDomainId,
+  source: MetadataSourceId,
+  rules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
+): boolean {
+  return getSourcePriorityIndex(domain, source, rules) >= 0;
+}
+
+/**
  * Returns true if any already-present source in `presentSources` outranks `candidate`
  * in the active priority rule for `domain`.
+ * If `candidate` is not active (disabled) in `domain`, returns true so it will not
+ * take precedence over active sources.
  */
 export function hasHigherPrioritySource(
   domain: MetadataPriorityDomainId,
@@ -260,7 +459,8 @@ export function hasHigherPrioritySource(
   rules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
 ): boolean {
   const candidateIdx = getSourcePriorityIndex(domain, candidate, rules);
-  if (candidateIdx <= 0) return false;
+  if (candidateIdx < 0) return true;
+  if (candidateIdx === 0) return false;
   for (const src of presentSources) {
     const idx = getSourcePriorityIndex(domain, src, rules);
     if (idx >= 0 && idx < candidateIdx) {
@@ -271,8 +471,8 @@ export function hasHigherPrioritySource(
 }
 
 /**
- * Returns true if `candidate` is allowed to override a field currently populated
- * by `currentSource` according to the active priority rule for `domain`.
+ * Returns true if `candidate` is active in `domain` and allowed to override a field
+ * currently populated by `currentSource` according to the active priority rule for `domain`.
  */
 export function shouldSourceOverrideDomain(
   domain: MetadataPriorityDomainId,
@@ -297,6 +497,7 @@ export interface LivePriorityInput {
   hasCustomTvdbKey?: boolean;
   serviceTestResults?: Readonly<Record<string, LivePriorityServiceTestStatus | undefined>>;
   priorityOverrides?: MetadataPriorityOverrides;
+  disabledCapabilities?: MetadataDisabledCapabilities;
   rules?: readonly MetadataPriorityRule[];
 }
 
@@ -316,6 +517,7 @@ export interface LivePriorityChainView {
   fieldsSummary: string;
   isReorderable: boolean;
   isCustomized: boolean;
+  disabledCount: number;
   steps: LivePriorityStepView[];
 }
 
@@ -327,11 +529,26 @@ export interface LiveServiceRoleTag {
   isPrimary: boolean;
 }
 
+export interface LiveServiceCapabilityView {
+  domainId: MetadataPriorityDomainId;
+  domainLabel: string;
+  fieldsSummary: string;
+  enabled: boolean;
+  rank: number | null;
+  roleLabel: string | null;
+  isPrimary: boolean;
+}
+
 export interface LiveCatalogServiceView {
   id: CatalogServiceId;
   name: string;
+  shortName: string;
+  supportsTest: boolean;
   summary: string;
   roles: LiveServiceRoleTag[];
+  capabilities: LiveServiceCapabilityView[];
+  activeCapabilitiesCount: number;
+  totalCapabilitiesCount: number;
   extraStatus?: string;
 }
 
@@ -340,6 +557,9 @@ export interface LivePriorityViewModel {
   services: LiveCatalogServiceView[];
   activeProvidersSummary: string;
   hasCustomPriorities: boolean;
+  activeServicesCount: number;
+  totalServicesCount: number;
+  disabledCapabilitiesCount: number;
 }
 
 export function formatPriorityRankRole(rankIndexZeroBased: number): string {
@@ -347,67 +567,111 @@ export function formatPriorityRankRole(rankIndexZeroBased: number): string {
   return `${rankIndexZeroBased}º fallback`;
 }
 
-function formatServiceSummaryFromRoles(roles: readonly LiveServiceRoleTag[]): string {
-  if (roles.length === 0) {
-    return 'Sem recursos ativos nas regras atuais.';
+function formatServiceSummaryFromCapabilities(
+  capabilities: readonly LiveServiceCapabilityView[]
+): string {
+  const active = capabilities.filter((c) => c.enabled);
+  if (capabilities.length === 0) {
+    return 'Sem recursos configuráveis nas regras atuais.';
   }
-  return `Suporte: ${roles.map((r) => r.domainLabel).join(' · ')}`;
+  if (active.length === 0) {
+    return 'Todos os recursos desta fonte estão desativados.';
+  }
+  return `Suporte ativo: ${active.map((c) => c.domainLabel).join(' · ')}`;
 }
 
 export function buildLivePriorityViewModel(input: LivePriorityInput): LivePriorityViewModel {
-  const cleanOverrides = sanitizeMetadataPriorityOverrides(input.priorityOverrides);
-  const rules = input.rules ?? resolveActivePriorityRules(cleanOverrides);
+  const baseRules = input.rules ?? METADATA_PRIORITY_RULES;
+  const cleanOverrides = sanitizeMetadataPriorityOverrides(input.priorityOverrides, baseRules);
+  const cleanDisabled = sanitizeMetadataDisabledCapabilities(input.disabledCapabilities, baseRules);
+  const activeRules = resolveActivePriorityRules(cleanOverrides, cleanDisabled, baseRules);
+
   const enabledProviders = input.enabledProviderNames
     .map((name) => name.trim())
     .filter(Boolean);
   const testResults = input.serviceTestResults ?? {};
 
   const activeProvidersSummary =
-    enabledProviders.length > 0
-      ? enabledProviders.join(', ')
-      : 'nenhum ativo';
+    enabledProviders.length > 0 ? enabledProviders.join(', ') : 'nenhum ativo';
 
-  const chains: LivePriorityChainView[] = rules.map((rule) => ({
-    id: rule.id,
-    label: rule.label,
-    fieldsSummary: rule.fieldsSummary,
-    isReorderable: rule.order.length > 1,
-    isCustomized: Boolean(cleanOverrides[rule.id]),
-    steps: rule.order.map((sourceId, index) => {
-      const def = METADATA_SOURCES[sourceId];
-      const test = testResults[sourceId];
-      const isProviders = sourceId === 'providers';
-      const detail = isProviders
-        ? enabledProviders.length === 0
-          ? 'nenhum ativo'
-          : undefined
-        : sourceId === 'thetvdb' && input.hasCustomTvdbKey
-          ? 'chave própria'
-          : undefined;
+  const chains: LivePriorityChainView[] = activeRules.map((rule) => {
+    const baseRule = baseRules.find((r) => r.id === rule.id);
+    const disabledCount = baseRule
+      ? baseRule.order.filter((src) => isCapabilityDisabled(src, rule.id, cleanDisabled)).length
+      : 0;
 
-      return {
-        sourceId,
-        label: def.shortLabel,
-        rank: index + 1,
-        roleLabel: formatPriorityRankRole(index),
-        detail,
-        inactive: isProviders && enabledProviders.length === 0,
-        testStatus: test ? (test.ok ? 'ok' : 'error') : undefined,
-      };
-    }),
-  }));
+    return {
+      id: rule.id,
+      label: rule.label,
+      fieldsSummary: rule.fieldsSummary,
+      isReorderable: rule.order.length > 1,
+      isCustomized: Boolean(cleanOverrides[rule.id]) || disabledCount > 0,
+      disabledCount,
+      steps: rule.order.map((sourceId, index) => {
+        const def = METADATA_SOURCES[sourceId];
+        const test = testResults[sourceId];
+        const isProviders = sourceId === 'providers';
+        const detail = isProviders
+          ? enabledProviders.length === 0
+            ? 'nenhum ativo'
+            : undefined
+          : sourceId === 'thetvdb' && input.hasCustomTvdbKey
+            ? 'chave própria'
+            : undefined;
 
-  const services: LiveCatalogServiceView[] = CATALOG_SERVICE_ORDER.map((serviceId) => {
+        return {
+          sourceId,
+          label: def.shortLabel,
+          rank: index + 1,
+          roleLabel: formatPriorityRankRole(index),
+          detail,
+          inactive: isProviders && enabledProviders.length === 0,
+          testStatus: test ? (test.ok ? 'ok' : 'error') : undefined,
+        };
+      }),
+    };
+  });
+
+  // Dynamically derive configurable services that participate in at least one rule in `baseRules`
+  const activeServiceIds = CATALOG_SERVICE_ORDER.filter((serviceId) =>
+    baseRules.some((rule) => rule.order.includes(serviceId))
+  );
+
+  let disabledCapabilitiesCount = 0;
+
+  const services: LiveCatalogServiceView[] = activeServiceIds.map((serviceId) => {
+    const def = METADATA_SOURCES[serviceId];
+    const capabilities: LiveServiceCapabilityView[] = [];
     const roles: LiveServiceRoleTag[] = [];
-    for (const rule of rules) {
-      const idx = rule.order.indexOf(serviceId);
-      if (idx >= 0) {
+
+    for (const baseRule of baseRules) {
+      if (!baseRule.order.includes(serviceId)) continue;
+      const enabled = !isCapabilityDisabled(serviceId, baseRule.id, cleanDisabled);
+      if (!enabled) disabledCapabilitiesCount += 1;
+
+      const activeRule = activeRules.find((r) => r.id === baseRule.id);
+      const activeIdx = enabled && activeRule ? activeRule.order.indexOf(serviceId) : -1;
+      const rank = activeIdx >= 0 ? activeIdx + 1 : null;
+      const roleLabel = activeIdx >= 0 ? formatPriorityRankRole(activeIdx) : null;
+      const isPrimary = activeIdx === 0;
+
+      capabilities.push({
+        domainId: baseRule.id,
+        domainLabel: baseRule.label,
+        fieldsSummary: baseRule.fieldsSummary,
+        enabled,
+        rank,
+        roleLabel,
+        isPrimary,
+      });
+
+      if (enabled && rank !== null && roleLabel !== null) {
         roles.push({
-          domainId: rule.id,
-          domainLabel: rule.label,
-          rank: idx + 1,
-          roleLabel: formatPriorityRankRole(idx),
-          isPrimary: idx === 0,
+          domainId: baseRule.id,
+          domainLabel: baseRule.label,
+          rank,
+          roleLabel,
+          isPrimary,
         });
       }
     }
@@ -419,17 +683,28 @@ export function buildLivePriorityViewModel(input: LivePriorityInput): LivePriori
 
     return {
       id: serviceId,
-      name: METADATA_SOURCES[serviceId].label,
-      summary: formatServiceSummaryFromRoles(roles),
+      name: def.label,
+      shortName: def.shortLabel,
+      supportsTest: Boolean(def.supportsTest),
+      summary: formatServiceSummaryFromCapabilities(capabilities),
       roles,
+      capabilities,
+      activeCapabilitiesCount: roles.length,
+      totalCapabilitiesCount: capabilities.length,
       extraStatus,
     };
   });
+
+  const activeServicesCount = services.filter((svc) => svc.activeCapabilitiesCount > 0).length;
 
   return {
     chains,
     services,
     activeProvidersSummary,
-    hasCustomPriorities: Object.keys(cleanOverrides).length > 0,
+    hasCustomPriorities:
+      Object.keys(cleanOverrides).length > 0 || Object.keys(cleanDisabled).length > 0,
+    activeServicesCount,
+    totalServicesCount: services.length,
+    disabledCapabilitiesCount,
   };
 }

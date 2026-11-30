@@ -854,7 +854,10 @@ export default function App() {
     if (patch.episodeSources || patch.defaultAudioFilter) {
       clearPrefetchCaches('episodes');
     }
-    if (patch.metadataPriorities !== undefined) {
+    if (
+      patch.metadataPriorities !== undefined ||
+      patch.metadataDisabledCapabilities !== undefined
+    ) {
       clearPrefetchCaches('all');
     }
     if (patch.catalogCredentials || patch.episodeSources) {
@@ -2787,12 +2790,20 @@ export default function App() {
   }, [loadEpisodeDetailsForRoute, syncNativeSessionResult]);
 
   const metadataPriorityKey = useMemo(
-    () => serializeMetadataPrioritiesKey(settings.metadataPriorities),
-    [settings.metadataPriorities]
+    () =>
+      serializeMetadataPrioritiesKey(
+        settings.metadataPriorities,
+        settings.metadataDisabledCapabilities
+      ),
+    [settings.metadataPriorities, settings.metadataDisabledCapabilities]
   );
   const generalInfoPrioritySignature = useMemo(
-    () => getGeneralInfoPrioritySignature(settings.metadataPriorities),
-    [settings.metadataPriorities]
+    () =>
+      getGeneralInfoPrioritySignature(
+        settings.metadataPriorities,
+        settings.metadataDisabledCapabilities
+      ),
+    [settings.metadataPriorities, settings.metadataDisabledCapabilities]
   );
   const prevMetadataPriorityKeyRef = useRef(metadataPriorityKey);
 
@@ -3189,7 +3200,10 @@ export default function App() {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
     let cancelled = false;
-    const primarySource = getPrimaryGeneralInfoSource(settingsRef.current.metadataPriorities);
+    const primarySource = getPrimaryGeneralInfoSource(
+      settingsRef.current.metadataPriorities,
+      settingsRef.current.metadataDisabledCapabilities
+    );
     const pendingFavs = favoritesRef.current.filter((fav) =>
       needsFavoriteMetadataSync(fav, generalInfoPrioritySignature)
     );

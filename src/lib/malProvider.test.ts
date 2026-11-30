@@ -176,6 +176,11 @@ describe('MyAnimeList rating provider with provider fallback', () => {
       path.resolve(process.cwd(), 'src/components/SettingsModal.tsx'),
       'utf8'
     );
-    assert.match(settings, /MyAnimeList/);
+    assert.match(settings, /buildLivePriorityViewModel/);
+    const priorities = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/catalog/metadataPriorities.ts'),
+      'utf8'
+    );
+    assert.match(priorities, /MyAnimeList/);
   });
 });

@@ -2,6 +2,7 @@ import { isAnisyncUri } from './catalog/idCodec.ts';
 import {
   getMetadataPriorityRule,
   resolveActivePriorityRules,
+  type MetadataDisabledCapabilities,
   type MetadataPriorityOverrides,
   type MetadataSourceId,
 } from './catalog/metadataPriorities.ts';
@@ -27,17 +28,19 @@ export type ResolvedFavoriteMetadataPatch = Pick<
 >;
 
 export function getGeneralInfoPrioritySignature(
-  overrides?: MetadataPriorityOverrides | null
+  overrides?: MetadataPriorityOverrides | null,
+  disabledCapabilities?: MetadataDisabledCapabilities | null
 ): string {
-  const activeRules = resolveActivePriorityRules(overrides);
+  const activeRules = resolveActivePriorityRules(overrides, disabledCapabilities);
   return getMetadataPriorityRule('generalInfo', activeRules).order.join(',');
 }
 
 export function getPrimaryGeneralInfoSource(
-  overrides?: MetadataPriorityOverrides | null
+  overrides?: MetadataPriorityOverrides | null,
+  disabledCapabilities?: MetadataDisabledCapabilities | null
 ): MetadataSourceId {
-  const activeRules = resolveActivePriorityRules(overrides);
-  return getMetadataPriorityRule('generalInfo', activeRules).order[0];
+  const activeRules = resolveActivePriorityRules(overrides, disabledCapabilities);
+  return getMetadataPriorityRule('generalInfo', activeRules).order[0] || 'providers';
 }
 
 export function needsFavoriteMetadataSync(

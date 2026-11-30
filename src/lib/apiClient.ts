@@ -364,11 +364,18 @@ function getStoredRuntimePreferences(): {
   if (typeof localStorage === 'undefined') return {};
   try {
     const settings = loadAppSettings();
+    const hasPriorities =
+      Boolean(settings.metadataPriorities) &&
+      Object.keys(settings.metadataPriorities).length > 0;
+    const hasDisabledCapabilities =
+      Boolean(settings.metadataDisabledCapabilities) &&
+      Object.keys(settings.metadataDisabledCapabilities).length > 0;
     return {
       catalogPrefs: {
         credentials: settings.catalogCredentials,
-        ...(settings.metadataPriorities && Object.keys(settings.metadataPriorities).length > 0
-          ? { metadataPriorities: settings.metadataPriorities }
+        ...(hasPriorities ? { metadataPriorities: settings.metadataPriorities } : {}),
+        ...(hasDisabledCapabilities
+          ? { metadataDisabledCapabilities: settings.metadataDisabledCapabilities }
           : {}),
       },
     };
@@ -399,7 +406,10 @@ function encodeCatalogConfigHeader(prefs?: CatalogPreferences): string | null {
   const hasCreds = Object.values(prefs.credentials || {}).some((v) => Boolean(v));
   const hasPriorities =
     Boolean(prefs.metadataPriorities) && Object.keys(prefs.metadataPriorities || {}).length > 0;
-  if (!hasCreds && !hasPriorities) return null;
+  const hasDisabled =
+    Boolean(prefs.metadataDisabledCapabilities) &&
+    Object.keys(prefs.metadataDisabledCapabilities || {}).length > 0;
+  if (!hasCreds && !hasPriorities && !hasDisabled) return null;
   return encodeBase64Json(prefs);
 }
 
