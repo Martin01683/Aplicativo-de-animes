@@ -140,6 +140,9 @@ export interface CatalogMediaItem {
   anilistStatus?: AniListStatus;
   episodesCount?: number;
   providerAvailability?: ProviderAvailabilityInfo;
+  providerTitle?: string;
+  providerPoster?: string;
+  metadataPriorityKey?: string;
 }
 
 export interface DiscoverCatalogResponse {
@@ -317,7 +320,7 @@ export interface AnimeDetails {
   catalogSource?: CatalogSourceId;
   sourceServerName?: string;
   externalIds?: ExternalMediaIds;
-  enrichmentSources?: Array<CatalogSourceId | 'myanimelist'>;
+  enrichmentSources?: Array<CatalogSourceId | 'myanimelist' | 'providers'>;
   externalLinks?: ExternalDatabaseLinkItem[];
   poster: string;
   fallbackPoster?: string;
@@ -527,6 +530,13 @@ export interface FavoriteAlertEntry {
 export interface FavoriteEpisodeBaseline {
   lastEpisodeUrl: string;
   lastEpisodeNumber: number | null;
+  lastEpisodeLabel?: string;
+  lastEpisodeTitle?: string;
+  poster?: string;
+  audioType?: AudioType;
+  sourceServerName?: string;
+  totalEpisodesCount?: number;
+  lastDetectedNewEpisodeAt?: string;
   updatedAt: string;
 }
 

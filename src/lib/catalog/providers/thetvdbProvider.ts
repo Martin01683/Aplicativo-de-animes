@@ -41,6 +41,11 @@ import {
   stripSeasonFromTitle,
   type CanonicalMediaType,
 } from '../idCodec.ts';
+import {
+  hasHigherPrioritySource,
+  shouldSourceOverrideDomain,
+  type MetadataPriorityRule,
+} from '../metadataPriorities.ts';
 import { findLiveChartScheduleHint } from './livechartProvider.ts';
 import {
   applyXemMappingsToEpisodes,
@@ -2428,6 +2433,7 @@ export async function enrichServerDetailsWithTheTvdb(
     livechartId?: number;
     skipEpisodePageHydration?: boolean;
     preloadedTvdb?: PreloadedTvdbProfile | null;
+    priorityRules?: readonly MetadataPriorityRule[];
   }
 ): Promise<AnimeDetails> {
   const queryTerms = [
@@ -2624,11 +2630,17 @@ export async function enrichServerDetailsWithTheTvdb(
       : {}),
   };
 
-  const resolvedTitle =
-    cleanText(tvdb?.title) ||
-    cleanText(bestMatch.title) ||
-    unifiedSeasons?.unifiedTitle ||
-    serverDetails.title;
+  const hasHigherInfoSource = hasHigherPrioritySource(
+    'generalInfo',
+    'thetvdb',
+    serverDetails.enrichmentSources,
+    extra?.priorityRules
+  );
+
+  const tvdbTitle = cleanText(tvdb?.title) || cleanText(bestMatch.title);
+  const resolvedTitle = hasHigherInfoSource
+    ? cleanText(serverDetails.title) || unifiedSeasons?.unifiedTitle || tvdbTitle || serverDetails.title
+    : tvdbTitle || unifiedSeasons?.unifiedTitle || serverDetails.title;
 
   const altTitles = Array.from(
     new Set(
@@ -2670,21 +2682,27 @@ export async function enrichServerDetailsWithTheTvdb(
     }
   }
 
-  const resolvedPoster = tvdb?.poster || bestMatch.poster || serverDetails.poster;
-  const fallbackPoster =
-    serverDetails.poster && serverDetails.poster !== resolvedPoster
+  const tvdbPoster = tvdb?.poster || bestMatch.poster;
+  const resolvedPoster = hasHigherInfoSource
+    ? serverDetails.poster || tvdbPoster || ''
+    : tvdbPoster || serverDetails.poster;
+  const fallbackPoster = hasHigherInfoSource
+    ? tvdbPoster && tvdbPoster !== resolvedPoster
+      ? tvdbPoster
+      : undefined
+    : serverDetails.poster && serverDetails.poster !== resolvedPoster
       ? serverDetails.poster
       : undefined;
-  const resolvedBackdrop =
-    tvdb?.backdrop ||
-    bestMatch.backdrop ||
-    tvdb?.poster ||
-    bestMatch.poster ||
-    serverDetails.backdrop ||
-    serverDetails.poster;
+  const tvdbBackdrop = tvdb?.backdrop || bestMatch.backdrop || tvdb?.poster || bestMatch.poster;
+  const resolvedBackdrop = hasHigherInfoSource
+    ? serverDetails.backdrop || serverDetails.poster || tvdbBackdrop || ''
+    : tvdbBackdrop || serverDetails.backdrop || serverDetails.poster;
   const providerBackdropCandidate = serverDetails.backdrop || serverDetails.poster;
-  const fallbackBackdrop =
-    providerBackdropCandidate && providerBackdropCandidate !== resolvedBackdrop
+  const fallbackBackdrop = hasHigherInfoSource
+    ? tvdbBackdrop && tvdbBackdrop !== resolvedBackdrop
+      ? tvdbBackdrop
+      : undefined
+    : providerBackdropCandidate && providerBackdropCandidate !== resolvedBackdrop
       ? providerBackdropCandidate
       : undefined;
 
@@ -2755,13 +2773,23 @@ export async function enrichServerDetailsWithTheTvdb(
       ? new Set(finalMergedEpisodes.map((ep) => ep.seasonNumber || 1)).size
       : 0;
 
+  const useTvdbSynopsis = Boolean(tvdbSynopsis) && (!hasHigherInfoSource || !serverDetails.synopsis);
+  const currentGenresSource =
+    serverDetails.genresSource || (serverDetails.genres.length > 0 ? 'provider' : undefined);
+  const useTvdbGenres =
+    tvdbGenres.length > 0 &&
+    shouldSourceOverrideDomain('genres', 'thetvdb', currentGenresSource, extra?.priorityRules);
+  const nextEnrichmentSources = Array.from(
+    new Set([...(serverDetails.enrichmentSources || []), 'thetvdb' as const])
+  );
+
   return {
     ...serverDetails,
     title: resolvedTitle,
     kind: resolvedKind,
     catalogSource: 'thetvdb',
     externalIds: mergedIds,
-    enrichmentSources: ['thetvdb'],
+    enrichmentSources: nextEnrichmentSources,
     externalLinks: buildExternalDatabaseLinks(mergedIds, { mediaType: resolvedKind }),
     originalTitle: tvdb?.originalTitle || bestMatch.originalTitle || serverDetails.originalTitle,
     alternativeTitle:
@@ -2773,10 +2801,12 @@ export async function enrichServerDetailsWithTheTvdb(
     ...(fallbackPoster ? { fallbackPoster } : {}),
     backdrop: resolvedBackdrop,
     ...(fallbackBackdrop ? { fallbackBackdrop } : {}),
-    synopsis: tvdbSynopsis || serverDetails.synopsis,
-    synopsisSource: tvdbSynopsis ? tvdbSynopsisSource : serverDetails.synopsisSource,
-    synopsisLanguage: tvdbSynopsis ? tvdbSynopsisLanguage : serverDetails.synopsisLanguage,
-    year: tvdb?.year || bestMatch.year || serverDetails.year,
+    synopsis: useTvdbSynopsis ? tvdbSynopsis : serverDetails.synopsis || tvdbSynopsis,
+    synopsisSource: useTvdbSynopsis ? tvdbSynopsisSource : serverDetails.synopsisSource,
+    synopsisLanguage: useTvdbSynopsis ? tvdbSynopsisLanguage : serverDetails.synopsisLanguage,
+    year: hasHigherInfoSource
+      ? serverDetails.year || tvdb?.year || bestMatch.year
+      : tvdb?.year || bestMatch.year || serverDetails.year,
     rating: tvdb?.rating || serverDetails.rating,
     firstAirDate: resolvedFirstAirDate,
     lastAirDate: tvdb?.lastAirDate || serverDetails.lastAirDate,
@@ -2785,7 +2815,9 @@ export async function enrichServerDetailsWithTheTvdb(
       mergedSeasonCount > 0
         ? String(mergedSeasonCount)
         : tvdb?.seasonsCount || serverDetails.seasonsCount,
-    status: resolvedStatus,
+    status: hasHigherInfoSource
+      ? serverDetails.status || resolvedStatus
+      : resolvedStatus,
     ...(tvdb?.contentRating || serverDetails.contentRating
       ? { contentRating: tvdb?.contentRating || serverDetails.contentRating }
       : {}),
@@ -2797,17 +2829,16 @@ export async function enrichServerDetailsWithTheTvdb(
       : serverDetails.seasonNames
         ? { seasonNames: serverDetails.seasonNames }
         : {}),
-    studio: tvdb?.studio || bestMatch.studio || serverDetails.studio,
-    network: tvdb?.network || bestMatch.network || serverDetails.network,
+    studio: hasHigherInfoSource
+      ? serverDetails.studio || tvdb?.studio || bestMatch.studio
+      : tvdb?.studio || bestMatch.studio || serverDetails.studio,
+    network: hasHigherInfoSource
+      ? serverDetails.network || tvdb?.network || bestMatch.network
+      : tvdb?.network || bestMatch.network || serverDetails.network,
     originalCountry: tvdb?.originalCountry || bestMatch.originalCountry,
     originalLanguage: tvdb?.originalLanguage || bestMatch.originalLanguage,
-    genres: tvdbGenres.length > 0 ? tvdbGenres : serverDetails.genres,
-    genresSource:
-      tvdbGenres.length > 0
-        ? 'thetvdb'
-        : serverDetails.genres.length > 0
-          ? 'provider'
-          : undefined,
+    genres: useTvdbGenres ? tvdbGenres : serverDetails.genres,
+    genresSource: useTvdbGenres ? 'thetvdb' : currentGenresSource,
     episodes: finalMergedEpisodes,
     ...(audioTracks ? { audioTracks } : {}),
   };

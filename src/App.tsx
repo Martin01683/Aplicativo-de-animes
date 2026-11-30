@@ -80,8 +80,21 @@ import {
   findMatchingFavorite,
   isItemFavorited,
   normalizeTopAnimesUrl,
+  preserveAlertsInBaselines,
+  syncBaselineFromAnimeDetails,
   toSeriesFavoriteItem,
 } from './lib/favoriteAlerts';
+import {
+  applyResolvedMetadataToFavorite,
+  buildFavoriteMetadataLookupHints,
+  getGeneralInfoPrioritySignature,
+  getPrimaryGeneralInfoSource,
+  markFavoriteMetadataSyncedWithoutChanges,
+  needsFavoriteMetadataSync,
+  restoreProviderMetadataForFavorite,
+  syncAlertsWithResolvedMetadata,
+  syncBaselinesWithResolvedMetadata,
+} from './lib/favoriteMetadataSync';
 import {
   addNativeVlcEpisodeChangedListener,
   consumeNativeVlcPendingSession,
@@ -2777,6 +2790,10 @@ export default function App() {
     () => serializeMetadataPrioritiesKey(settings.metadataPriorities),
     [settings.metadataPriorities]
   );
+  const generalInfoPrioritySignature = useMemo(
+    () => getGeneralInfoPrioritySignature(settings.metadataPriorities),
+    [settings.metadataPriorities]
+  );
   const prevMetadataPriorityKeyRef = useRef(metadataPriorityKey);
 
   useEffect(() => {
@@ -3056,22 +3073,207 @@ export default function App() {
     });
   }, []);
 
-  const handleDismissAlert = useCallback((alertId: string) => {
-    setAlerts((prev) => {
-      const next = dismissSingleAlert(prev, alertId);
-      saveFavoriteAlerts(next);
-      return next;
-    });
-  }, []);
+  const preserveUnwatchedAlertsIntoBaselines = useCallback(
+    (removedAlerts: FavoriteAlertEntry[]) => {
+      if (!removedAlerts.length) return;
+      const nextBaselines = preserveAlertsInBaselines({
+        alertsToPreserve: removedAlerts,
+        baselines: baselinesRef.current,
+        watchedEpisodeKeys: watchedEpisodeKeysRef.current,
+      });
+      if (nextBaselines !== baselinesRef.current) {
+        setBaselines(nextBaselines);
+        saveFavoriteBaselines(nextBaselines);
+      }
+    },
+    []
+  );
+
+  const handleDismissAlert = useCallback(
+    (alertId: string) => {
+      const target = alertsRef.current.find((a) => a.id === alertId);
+      if (target) {
+        preserveUnwatchedAlertsIntoBaselines([target]);
+      }
+      setAlerts((prev) => {
+        const next = dismissSingleAlert(prev, alertId);
+        saveFavoriteAlerts(next);
+        return next;
+      });
+    },
+    [preserveUnwatchedAlertsIntoBaselines]
+  );
 
   const handleClearReadAlerts = useCallback(() => {
+    const readAlerts = alertsRef.current.filter((a) => a.read);
+    if (readAlerts.length > 0) {
+      preserveUnwatchedAlertsIntoBaselines(readAlerts);
+    }
     setAlerts((prev) => {
       const next = clearReadFavoriteAlerts(prev);
       saveFavoriteAlerts(next);
       return next;
     });
     showToast('Avisos lidos removidos.');
-  }, [showToast]);
+  }, [preserveUnwatchedAlertsIntoBaselines, showToast]);
+
+  useEffect(() => {
+    if (!animeDetails?.url) return;
+    const favMatch = findMatchingFavorite(animeDetails.url, favoritesRef.current);
+    if (!favMatch) return;
+
+    if (animeDetails.episodes?.length) {
+      const nextBaselines = syncBaselineFromAnimeDetails({
+        favorite: favMatch,
+        episodes: animeDetails.episodes,
+        seriesTitle: animeDetails.title || favMatch.title,
+        poster: animeDetails.poster || favMatch.poster,
+        audioType: animeDetails.audioType ?? favMatch.audioType ?? null,
+        sourceServerName: animeDetails.sourceServerName || favMatch.sourceServerName,
+        baselines: baselinesRef.current,
+      });
+      if (nextBaselines !== baselinesRef.current) {
+        setBaselines(nextBaselines);
+        saveFavoriteBaselines(nextBaselines);
+      }
+    }
+
+    if (animeDetailStage === 'ready') {
+      const updatedFav = applyResolvedMetadataToFavorite(
+        favMatch,
+        animeDetails,
+        generalInfoPrioritySignature
+      );
+      if (updatedFav !== favMatch) {
+        const nextFavs = favoritesRef.current.map((f) =>
+          f.url === favMatch.url ? updatedFav : f
+        );
+        setFavorites(nextFavs);
+        saveFavorites(nextFavs);
+      }
+
+      const nextAlerts = syncAlertsWithResolvedMetadata(alertsRef.current, favMatch.url, {
+        title: updatedFav.title,
+        poster: updatedFav.poster,
+      });
+      if (nextAlerts !== alertsRef.current) {
+        setAlerts(nextAlerts);
+        saveFavoriteAlerts(nextAlerts);
+      }
+
+      const nextBaselinesMeta = syncBaselinesWithResolvedMetadata(
+        baselinesRef.current,
+        favMatch.url,
+        { poster: updatedFav.poster }
+      );
+      if (nextBaselinesMeta !== baselinesRef.current) {
+        setBaselines(nextBaselinesMeta);
+        saveFavoriteBaselines(nextBaselinesMeta);
+      }
+    }
+  }, [animeDetails, animeDetailStage, generalInfoPrioritySignature]);
+
+  // Keep favorited anime titles/posters (used across Listas -> Pendentes, Favoritos, and Notificações)
+  // synchronized with the user's configured "Metadados e Prioridades" order for Informações gerais.
+  const staleFavoriteSyncKey = useMemo(
+    () =>
+      favorites
+        .filter((fav) => needsFavoriteMetadataSync(fav, generalInfoPrioritySignature))
+        .map((fav) => fav.url)
+        .join('|'),
+    [favorites, generalInfoPrioritySignature]
+  );
+
+  useEffect(() => {
+    if (!staleFavoriteSyncKey) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    let cancelled = false;
+    const primarySource = getPrimaryGeneralInfoSource(settingsRef.current.metadataPriorities);
+    const pendingFavs = favoritesRef.current.filter((fav) =>
+      needsFavoriteMetadataSync(fav, generalInfoPrioritySignature)
+    );
+    if (!pendingFavs.length) return;
+
+    const commitFavoriteUpdate = (targetUrl: string, updatedFav: CatalogMediaItem) => {
+      if (cancelled) return;
+      const current = favoritesRef.current;
+      const idx = current.findIndex((f) => f.url === targetUrl);
+      if (idx < 0) return;
+      if (current[idx] === updatedFav) return;
+      const nextFavs = [...current];
+      nextFavs[idx] = updatedFav;
+      setFavorites(nextFavs);
+      saveFavorites(nextFavs);
+
+      const nextAlerts = syncAlertsWithResolvedMetadata(alertsRef.current, targetUrl, {
+        title: updatedFav.title,
+        poster: updatedFav.poster,
+      });
+      if (nextAlerts !== alertsRef.current) {
+        setAlerts(nextAlerts);
+        saveFavoriteAlerts(nextAlerts);
+      }
+
+      const nextBaselines = syncBaselinesWithResolvedMetadata(baselinesRef.current, targetUrl, {
+        poster: updatedFav.poster,
+      });
+      if (nextBaselines !== baselinesRef.current) {
+        setBaselines(nextBaselines);
+        saveFavoriteBaselines(nextBaselines);
+      }
+    };
+
+    const toFetch: CatalogMediaItem[] = [];
+    for (const fav of pendingFavs) {
+      if (primarySource === 'providers') {
+        const restored = restoreProviderMetadataForFavorite(fav, generalInfoPrioritySignature);
+        if (restored) {
+          commitFavoriteUpdate(fav.url, restored);
+          continue;
+        }
+      }
+      toFetch.push(fav);
+    }
+
+    if (!toFetch.length) return;
+
+    const runSync = async () => {
+      const concurrency = 3;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!cancelled && cursor < toFetch.length) {
+          const fav = toFetch[cursor++];
+          if (!fav) break;
+          try {
+            const resolved = await fetchAnimeDetailsMetadata(fav.url, {
+              hints: buildFavoriteMetadataLookupHints(fav),
+            });
+            if (cancelled) return;
+            const latestFav =
+              favoritesRef.current.find((f) => f.url === fav.url) || fav;
+            const updatedFav = resolved
+              ? applyResolvedMetadataToFavorite(latestFav, resolved, generalInfoPrioritySignature)
+              : markFavoriteMetadataSyncedWithoutChanges(latestFav, generalInfoPrioritySignature);
+            commitFavoriteUpdate(fav.url, updatedFav);
+          } catch {
+            // Keep existing favorite untouched if offline/transient error so it can retry later
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, toFetch.length) }, () => worker())
+      );
+    };
+
+    void runSync();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [generalInfoPrioritySignature, staleFavoriteSyncKey]);
 
   const handleToggleMuteFavorite = useCallback(
     (animeUrl: string) => {
@@ -4870,6 +5072,7 @@ export default function App() {
             mutedFavoriteUrls={mutedFavoriteUrls}
             history={history}
             alerts={alerts}
+            baselines={baselines}
             checkingAlerts={checkingAlerts}
             lastEpisodeCheckAt={settingsMeta.lastEpisodeCheckAt}
             notificationPermission={notificationPermission}
@@ -4911,6 +5114,25 @@ export default function App() {
             onDismissAlert={handleDismissAlert}
             onClearReadAlerts={handleClearReadAlerts}
             onOpenAlert={handleOpenAlert}
+            onMarkEpisodeWatched={(ep) =>
+              handleToggleEpisodesWatched(
+                [
+                  {
+                    url: ep.url,
+                    title: ep.title,
+                    numberLabel: ep.numberLabel,
+                    episodeNumber: ep.episodeNumber,
+                    poster: ep.poster,
+                  },
+                ],
+                true,
+                {
+                  animeUrl: ep.animeUrl,
+                  animeTitle: ep.animeTitle,
+                  animePoster: ep.poster,
+                }
+              )
+            }
             onRequestPushNotifications={() => void handleRequestPushNotifications()}
             onOpenNotificationSettings={() => openSettingsModal('notifications', true)}
             onOpenDownloadSettings={() => openSettingsModal('downloads', true)}
@@ -5356,6 +5578,7 @@ export default function App() {
             alertsCount={alerts.length}
             onClearHistory={requestClearAllHistory}
             onClearAlerts={() => {
+              preserveUnwatchedAlertsIntoBaselines(alertsRef.current);
               clearFavoriteAlerts();
               setAlerts([]);
               showToast('Avisos limpos.');

@@ -1,18 +1,34 @@
-import { normalizeTopAnimesUrl } from './favoriteAlerts';
+import {
+  canonicalEpisodeKey,
+  extractEpisodeNumber,
+  extractMediaSlug,
+  normalizeTopAnimesUrl,
+} from './favoriteAlerts';
 import type { OfflineDownloadRecord } from './offlineDownloads';
 import {
+  getEpisodeIdentityKeys,
   getHistoryEntrySeriesName,
+  getUnifiedEpisodeKeys,
   isEpisodeCompleted,
+  normalizeAudioAgnosticSeriesUrlKey,
+  stripAudioTagsFromSlug,
   stripAudioTagsFromText,
+  type EpisodeProgressMap,
 } from './playbackProgress';
 import type {
   CatalogMediaItem,
   FavoriteAlertEntry,
+  FavoriteBaselineMap,
+  MediaKind,
   WatchHistoryEntry,
 } from './types';
 
 export type LibraryTabId = 'pending' | 'favorites' | 'history' | 'downloads';
-export type PendingFilterId = 'all' | 'new_episode' | 'continue_watching';
+export type PendingFilterId =
+  | 'all'
+  | 'new_episode'
+  | 'continue_watching'
+  | 'unwatched_favorite';
 export type PendingSortId = 'recent' | 'alpha';
 
 export type SettingsCategoryId =
@@ -31,20 +47,27 @@ export type SettingsFocusTarget =
 
 export interface PendingListItem {
   id: string;
-  sourceType: 'new_episode' | 'continue_watching';
+  sourceType: 'new_episode' | 'continue_watching' | 'unwatched_favorite';
   title: string;
   subtitle: string;
   url: string;
+  targetKind: MediaKind;
   animeUrl?: string;
   poster: string;
   timestamp: number;
   read?: boolean;
   audioType?: FavoriteAlertEntry['audioType'];
+  episodeLabel?: string;
+  episodeTitle?: string;
+  episodeNumber?: number | null;
+  unwatchedEpisodesCount?: number;
+  watchedEpisodesCount?: number;
   positionSec?: number;
   durationSec?: number;
   progressPct?: number;
   alert?: FavoriteAlertEntry;
   historyEntry?: WatchHistoryEntry;
+  favoriteItem?: CatalogMediaItem;
 }
 
 export interface OfflineDownloadSeasonGroup {
@@ -133,8 +156,9 @@ export function filterFavoriteItems(
   if (!needle) return favorites;
   return favorites.filter((item) => {
     const title = normalizeSearchFold(item.title);
+    const providerTitle = normalizeSearchFold(item.providerTitle || '');
     const year = normalizeSearchFold(item.year || '');
-    return title.includes(needle) || year.includes(needle);
+    return title.includes(needle) || providerTitle.includes(needle) || year.includes(needle);
   });
 }
 
@@ -144,9 +168,88 @@ function parseTimestampMs(iso?: string | null): number {
   return Number.isFinite(ts) ? ts : 0;
 }
 
+function cleanReleaseSeriesTitle(rawTitle: string): string {
+  return (rawTitle || '')
+    .replace(/\s*[-–—]\s*(?:EP|Epis[oó]dio)\s*\d+(?:\.\d+)?(?:\s*Final)?\s*$/i, '')
+    .replace(/\s+Epis[oó]dio\s+\d+(?:\.\d+)?(?:\s*Final)?\s*$/i, '')
+    .trim();
+}
+
+export function cleanDisplayTitle(rawTitle?: string | null): string {
+  const trimmed = (rawTitle || '').trim();
+  if (!trimmed) return '';
+  return stripAudioTagsFromText(trimmed) || trimmed;
+}
+
+export function inferAudioTypeFromText(rawTitle?: string | null): CatalogMediaItem['audioType'] {
+  const text = (rawTitle || '').trim();
+  if (!text) return null;
+  if (
+    /\b(?:dublad[oa]|dual\s*[aá]udio)\b/i.test(text) ||
+    /[([]\s*dub\s*[)\]]/i.test(text) ||
+    /[\s\-–—:|/]+dub$/i.test(text)
+  ) {
+    return 'DUB';
+  }
+  if (
+    /\blegendad[oa]\b/i.test(text) ||
+    /[([]\s*leg\s*[)\]]/i.test(text) ||
+    /[\s\-–—:|/]+leg$/i.test(text)
+  ) {
+    return 'LEG';
+  }
+  return null;
+}
+
+function collectSeriesLookupKeys(input: {
+  url?: string;
+  seriesUrl?: string;
+  title?: string;
+  seriesTitle?: string;
+  extraTitles?: Array<string | undefined>;
+}): string[] {
+  const keys = new Set<string>();
+  const urlCandidate = (input.seriesUrl || input.url || '').trim();
+  if (urlCandidate) {
+    const normUrl = normalizeAudioAgnosticSeriesUrlKey(urlCandidate);
+    if (normUrl) keys.add(`surl:${normUrl}`);
+    const slug = stripAudioTagsFromSlug(extractMediaSlug(urlCandidate));
+    if (slug && slug.length >= 2 && !/^\d+$/.test(slug)) {
+      keys.add(`slug:${slug}`);
+    }
+  }
+  const titleCandidates = [
+    input.seriesTitle || input.title || '',
+    ...(input.extraTitles || []),
+  ];
+  for (const candidate of titleCandidates) {
+    const rawTitle = (candidate || '').trim();
+    if (!rawTitle) continue;
+    const cleaned = normalizeSearchFold(
+      stripAudioTagsFromText(cleanReleaseSeriesTitle(rawTitle))
+    );
+    if (cleaned && cleaned.length >= 2) {
+      keys.add(`title:${cleaned}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+interface SeriesWatchStats {
+  completedTokens: Set<string>;
+  highestCompletedEp: number | null;
+  hasCompletedMovie: boolean;
+  lastActivityTs: number;
+}
+
 export function buildPendingListItems(params: {
   alerts: FavoriteAlertEntry[];
   history: WatchHistoryEntry[];
+  favorites?: CatalogMediaItem[];
+  baselines?: FavoriteBaselineMap;
+  releases?: CatalogMediaItem[];
+  progressMap?: EpisodeProgressMap;
+  watchedEpisodeKeys?: Set<string>;
   filter?: PendingFilterId;
   sort?: PendingSortId;
 }): {
@@ -156,25 +259,257 @@ export function buildPendingListItems(params: {
     newEpisodes: number;
     unreadAlerts: number;
     continueWatching: number;
+    unwatchedFavorites: number;
   };
 } {
-  const { alerts, history, filter = 'all', sort = 'recent' } = params;
+  const {
+    alerts,
+    history,
+    favorites = [],
+    baselines = {},
+    releases = [],
+    progressMap,
+    watchedEpisodeKeys,
+    filter = 'all',
+    sort = 'recent',
+  } = params;
 
-  const alertItems: PendingListItem[] = alerts.map((alert) => ({
-    id: `alert:${alert.id}`,
-    sourceType: 'new_episode',
-    title: alert.animeTitle,
-    subtitle: alert.episodeLabel || alert.episodeTitle || 'Novo episódio',
-    url: alert.episodeUrl,
-    animeUrl: alert.animeUrl || undefined,
-    poster: alert.poster || '',
-    timestamp: parseTimestampMs(alert.detectedAt),
-    read: alert.read,
-    audioType: alert.audioType,
-    alert,
-  }));
+  // 1. Build unified watched-episode lookup set (O(N))
+  const effectiveWatchedKeys = new Set<string>(watchedEpisodeKeys || []);
+  const addWatchedEntryKeys = (entry: {
+    url: string;
+    seriesUrl?: string;
+    seriesTitle?: string;
+    title?: string;
+    seasonNumber?: number;
+    episodeNumber?: number | null;
+    kind?: MediaKind;
+  }) => {
+    if (!entry.url) return;
+    effectiveWatchedKeys.add(entry.url);
+    const norm = normalizeTopAnimesUrl(entry.url);
+    if (norm) effectiveWatchedKeys.add(norm);
+    const canon = canonicalEpisodeKey(entry.url);
+    if (canon) effectiveWatchedKeys.add(canon);
+    for (const uk of getUnifiedEpisodeKeys(entry)) {
+      effectiveWatchedKeys.add(uk);
+    }
+  };
 
+  // 2. Build per-series watched stats in a single pass over progressMap + history (O(N))
+  const seriesStatsByKey = new Map<string, SeriesWatchStats>();
+  const recordCompletedForSeries = (entry: {
+    url: string;
+    seriesUrl?: string;
+    seriesTitle?: string;
+    title?: string;
+    seasonNumber?: number;
+    episodeNumber?: number | null;
+    kind?: MediaKind;
+    timestampMs: number;
+  }) => {
+    const inferredSeriesName =
+      entry.seriesTitle ||
+      (entry.title
+        ? getHistoryEntrySeriesName({ title: entry.title, seriesTitle: entry.seriesTitle })
+        : '');
+    const sKeys = collectSeriesLookupKeys({
+      seriesUrl: entry.seriesUrl,
+      url: !entry.seriesUrl ? entry.url : undefined,
+      seriesTitle: inferredSeriesName,
+      title: !inferredSeriesName ? entry.title : undefined,
+    });
+    if (sKeys.length === 0) return;
+
+    const epNum =
+      typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber)
+        ? entry.episodeNumber
+        : (extractEpisodeNumber(entry.url) ?? extractEpisodeNumber(entry.title || ''));
+    const token =
+      epNum !== null
+        ? `ep:${entry.seasonNumber ?? 1}:${epNum}`
+        : `url:${canonicalEpisodeKey(entry.url) || entry.url}`;
+    const isMovie = entry.kind === 'movie' || /\/filmes\//i.test(entry.url);
+
+    for (const key of sKeys) {
+      let bucket = seriesStatsByKey.get(key);
+      if (!bucket) {
+        bucket = {
+          completedTokens: new Set<string>(),
+          highestCompletedEp: null,
+          hasCompletedMovie: false,
+          lastActivityTs: 0,
+        };
+        seriesStatsByKey.set(key, bucket);
+      }
+      bucket.completedTokens.add(token);
+      if (epNum !== null && (bucket.highestCompletedEp === null || epNum > bucket.highestCompletedEp)) {
+        bucket.highestCompletedEp = epNum;
+      }
+      if (isMovie) {
+        bucket.hasCompletedMovie = true;
+      }
+      if (entry.timestampMs > bucket.lastActivityTs) {
+        bucket.lastActivityTs = entry.timestampMs;
+      }
+    }
+  };
+
+  if (progressMap) {
+    for (const entry of Object.values(progressMap)) {
+      if (!entry?.completed || !entry.url) continue;
+      if (!watchedEpisodeKeys) {
+        addWatchedEntryKeys(entry);
+      }
+      recordCompletedForSeries({
+        url: entry.url,
+        seriesUrl: entry.seriesUrl,
+        seriesTitle: entry.seriesTitle,
+        seasonNumber: entry.seasonNumber,
+        episodeNumber: entry.episodeNumber,
+        timestampMs: parseTimestampMs(entry.updatedAt),
+      });
+    }
+  }
+
+  for (const entry of history) {
+    const pos = entry.positionSec ?? 0;
+    const dur = entry.durationSec ?? 0;
+    const completed =
+      Boolean(entry.completed) || (dur > 0 && isEpisodeCompleted(pos, dur, false));
+    if (!completed || !entry.url) continue;
+    if (!watchedEpisodeKeys) {
+      addWatchedEntryKeys(entry);
+    }
+    recordCompletedForSeries({
+      url: entry.url,
+      seriesUrl: entry.seriesUrl,
+      seriesTitle: entry.seriesTitle,
+      title: entry.title,
+      seasonNumber: entry.seasonNumber,
+      episodeNumber: entry.episodeNumber,
+      kind: entry.kind,
+      timestampMs: parseTimestampMs(entry.watchedAt),
+    });
+  }
+
+  const getSeriesWatchStats = (fav: CatalogMediaItem): {
+    completedCount: number;
+    highestCompletedEp: number | null;
+    hasCompletedMovie: boolean;
+    lastActivityTs: number;
+  } => {
+    const sKeys = collectSeriesLookupKeys({
+      url: fav.url,
+      title: fav.title,
+      extraTitles: [fav.providerTitle],
+    });
+    const mergedTokens = new Set<string>();
+    let highestCompletedEp: number | null = null;
+    let hasCompletedMovie = false;
+    let lastActivityTs = 0;
+
+    for (const key of sKeys) {
+      const bucket = seriesStatsByKey.get(key);
+      if (!bucket) continue;
+      for (const tok of bucket.completedTokens) mergedTokens.add(tok);
+      if (
+        bucket.highestCompletedEp !== null &&
+        (highestCompletedEp === null || bucket.highestCompletedEp > highestCompletedEp)
+      ) {
+        highestCompletedEp = bucket.highestCompletedEp;
+      }
+      if (bucket.hasCompletedMovie) hasCompletedMovie = true;
+      if (bucket.lastActivityTs > lastActivityTs) lastActivityTs = bucket.lastActivityTs;
+    }
+
+    return {
+      completedCount: mergedTokens.size,
+      highestCompletedEp,
+      hasCompletedMovie,
+      lastActivityTs,
+    };
+  };
+
+  const isEpisodeAlreadyWatched = (ep: {
+    url: string;
+    seriesUrl?: string;
+    seriesTitle?: string;
+    title?: string;
+    numberLabel?: string;
+    episodeNumber?: number | null;
+    kind?: MediaKind;
+  }): boolean => {
+    if (!ep.url || effectiveWatchedKeys.size === 0) return false;
+    if (effectiveWatchedKeys.has(ep.url)) return true;
+    const norm = normalizeTopAnimesUrl(ep.url);
+    if (norm && effectiveWatchedKeys.has(norm)) return true;
+    const canon = canonicalEpisodeKey(ep.url);
+    if (canon && effectiveWatchedKeys.has(canon)) return true;
+    return getEpisodeIdentityKeys(ep).some((k) => effectiveWatchedKeys.has(k));
+  };
+
+  // 3. Index live releases by series lookup key (O(R))
+  const releaseBySeriesKey = new Map<
+    string,
+    {
+      episodeUrl: string;
+      episodeNumber: number | null;
+      episodeLabel: string;
+      episodeTitle: string;
+      poster: string;
+      audioType: CatalogMediaItem['audioType'];
+    }
+  >();
+
+  for (const rel of releases) {
+    if (!rel?.url) continue;
+    const epNum =
+      extractEpisodeNumber(rel.episodeLabel || '') ??
+      extractEpisodeNumber(rel.title) ??
+      extractEpisodeNumber(rel.url);
+    const relCandidate = {
+      episodeUrl: normalizeTopAnimesUrl(rel.url),
+      episodeNumber: epNum,
+      episodeLabel: rel.episodeLabel || (epNum !== null ? `EP ${epNum}` : 'Novo episódio'),
+      episodeTitle: rel.episodeLabel
+        ? `${cleanReleaseSeriesTitle(rel.title)} — ${rel.episodeLabel}`
+        : rel.title,
+      poster: rel.poster || '',
+      audioType: rel.audioType ?? null,
+    };
+    const rKeys = collectSeriesLookupKeys({ url: rel.url, title: rel.title });
+    for (const key of rKeys) {
+      const existing = releaseBySeriesKey.get(key);
+      if (
+        !existing ||
+        (relCandidate.episodeNumber !== null &&
+          (existing.episodeNumber === null || relCandidate.episodeNumber > existing.episodeNumber))
+      ) {
+        releaseBySeriesKey.set(key, relCandidate);
+      }
+    }
+  }
+
+  // 3b. Index favorites by series lookup key so continue_watching and alerts inherit priority-resolved titles/posters
+  const favoriteBySeriesKey = new Map<string, CatalogMediaItem>();
+  for (const fav of favorites) {
+    for (const key of collectSeriesLookupKeys({
+      url: fav.url,
+      title: fav.title,
+      extraTitles: [fav.providerTitle],
+    })) {
+      if (!favoriteBySeriesKey.has(key)) {
+        favoriteBySeriesKey.set(key, fav);
+      }
+    }
+  }
+
+  // 4. Continue watching items (episodes paused partway through)
   const continueItems: PendingListItem[] = [];
+  const continueEpisodeKeys = new Set<string>();
+  const continueSeriesKeys = new Set<string>();
+
   for (const entry of history) {
     const pos = entry.positionSec ?? 0;
     const dur = entry.durationSec ?? 0;
@@ -183,17 +518,43 @@ export function buildPendingListItems(params: {
     if (completed || pos < 2) continue;
 
     const seriesName = getHistoryEntrySeriesName(entry);
-    const cleanSeriesTitle = stripAudioTagsFromText(seriesName || entry.title) || entry.title;
+    const fallbackSeriesTitle = cleanDisplayTitle(seriesName || entry.title);
+    const entryKeys = collectSeriesLookupKeys({
+      seriesUrl: entry.seriesUrl,
+      url: !entry.seriesUrl ? entry.url : undefined,
+      seriesTitle: fallbackSeriesTitle,
+    });
+    const matchedFav = entryKeys.map((k) => favoriteBySeriesKey.get(k)).find(Boolean);
+    const cleanSeriesTitle = matchedFav
+      ? cleanDisplayTitle(matchedFav.title)
+      : fallbackSeriesTitle;
+    const cleanEntrySubtitle = cleanDisplayTitle(entry.title);
     const pct = dur > 0 ? Math.min(99, Math.max(4, (pos / dur) * 100)) : 15;
+
+    const epCanon = canonicalEpisodeKey(entry.url);
+    if (epCanon) continueEpisodeKeys.add(epCanon);
+    for (const k of entryKeys) {
+      continueSeriesKeys.add(k);
+    }
+    if (matchedFav) {
+      for (const k of collectSeriesLookupKeys({
+        url: matchedFav.url,
+        title: matchedFav.title,
+        extraTitles: [matchedFav.providerTitle],
+      })) {
+        continueSeriesKeys.add(k);
+      }
+    }
 
     continueItems.push({
       id: `continue:${entry.url}`,
       sourceType: 'continue_watching',
       title: cleanSeriesTitle,
-      subtitle: entry.title,
+      subtitle: cleanEntrySubtitle,
       url: entry.url,
-      animeUrl: entry.seriesUrl || undefined,
-      poster: entry.poster || '',
+      targetKind: entry.kind,
+      animeUrl: entry.seriesUrl || matchedFav?.url || undefined,
+      poster: matchedFav?.poster || entry.poster || '',
       timestamp: parseTimestampMs(entry.watchedAt),
       positionSec: pos,
       durationSec: dur,
@@ -202,13 +563,402 @@ export function buildPendingListItems(params: {
     });
   }
 
-  const allItems = [...alertItems, ...continueItems];
+  // 5. New episodes (active unwatched alerts + persisted unwatched baseline/release drops)
+  const newEpisodeItems: PendingListItem[] = [];
+  const seenNewEpisodeKeys = new Set<string>();
+  const newEpisodeSeriesKeys = new Set<string>();
+
+  for (const alert of alerts) {
+    const epCanon = canonicalEpisodeKey(alert.episodeUrl);
+    if (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) {
+      continue;
+    }
+    const epNum =
+      extractEpisodeNumber(alert.episodeLabel || '') ??
+      extractEpisodeNumber(alert.episodeTitle || '') ??
+      extractEpisodeNumber(alert.episodeUrl);
+    if (
+      isEpisodeAlreadyWatched({
+        url: alert.episodeUrl,
+        seriesUrl: alert.animeUrl,
+        seriesTitle: alert.animeTitle,
+        title: alert.episodeTitle,
+        numberLabel: alert.episodeLabel,
+        episodeNumber: epNum,
+      })
+    ) {
+      continue;
+    }
+
+    if (epCanon) seenNewEpisodeKeys.add(epCanon);
+    const alertKeys = collectSeriesLookupKeys({
+      seriesUrl: alert.animeUrl,
+      title: alert.animeTitle,
+    });
+    for (const k of alertKeys) {
+      newEpisodeSeriesKeys.add(k);
+    }
+    const matchedFav = alertKeys.map((k) => favoriteBySeriesKey.get(k)).find(Boolean);
+    if (matchedFav) {
+      for (const k of collectSeriesLookupKeys({
+        url: matchedFav.url,
+        title: matchedFav.title,
+        extraTitles: [matchedFav.providerTitle],
+      })) {
+        newEpisodeSeriesKeys.add(k);
+      }
+    }
+
+    const displayAlertTitle = matchedFav
+      ? cleanDisplayTitle(matchedFav.title)
+      : cleanDisplayTitle(alert.animeTitle);
+    const displayEpisodeTitle = alert.episodeTitle
+      ? cleanDisplayTitle(alert.episodeTitle)
+      : undefined;
+
+    newEpisodeItems.push({
+      id: `alert:${alert.id}`,
+      sourceType: 'new_episode',
+      title: displayAlertTitle,
+      subtitle: alert.episodeLabel || displayEpisodeTitle || 'Novo episódio',
+      url: alert.episodeUrl,
+      targetKind: 'episode',
+      animeUrl: alert.animeUrl || matchedFav?.url || undefined,
+      poster: matchedFav?.poster || alert.poster || '',
+      timestamp: parseTimestampMs(alert.detectedAt),
+      read: alert.read,
+      audioType:
+        alert.audioType ??
+        matchedFav?.audioType ??
+        inferAudioTypeFromText(alert.animeTitle) ??
+        inferAudioTypeFromText(alert.episodeTitle),
+      episodeLabel: alert.episodeLabel,
+      episodeTitle: displayEpisodeTitle,
+      episodeNumber: epNum,
+      alert,
+    });
+  }
+
+  for (const fav of favorites) {
+    const isMovie = fav.kind === 'movie' || /\/filmes\//i.test(fav.url);
+    if (isMovie) continue;
+
+    const favNormUrl = normalizeTopAnimesUrl(fav.url);
+    const baseline = baselines[favNormUrl] || baselines[fav.url];
+    const favSeriesKeys = collectSeriesLookupKeys({
+      url: fav.url,
+      title: fav.title,
+      extraTitles: [fav.providerTitle],
+    });
+
+    // Look for matching live release
+    let matchingRelease:
+      | {
+          episodeUrl: string;
+          episodeNumber: number | null;
+          episodeLabel: string;
+          episodeTitle: string;
+          poster: string;
+          audioType: CatalogMediaItem['audioType'];
+        }
+      | undefined;
+    for (const key of favSeriesKeys) {
+      const rel = releaseBySeriesKey.get(key);
+      if (
+        rel &&
+        (!matchingRelease ||
+          (rel.episodeNumber !== null &&
+            (matchingRelease.episodeNumber === null ||
+              rel.episodeNumber > matchingRelease.episodeNumber)))
+      ) {
+        matchingRelease = rel;
+      }
+    }
+
+    const stats = getSeriesWatchStats(fav);
+
+    // Build candidate if baseline recorded a newly detected episode (survives clearing notifications!)
+    // or if a live release matches a series the user is following (watched >= 1 ep or EP 1 just dropped).
+    const baselineIsDetectedDrop = Boolean(
+      baseline?.lastEpisodeUrl && baseline.lastDetectedNewEpisodeAt
+    );
+    const releaseQualifiesAsNewDrop = Boolean(
+      matchingRelease &&
+        (stats.completedCount > 0 ||
+          matchingRelease.episodeNumber === 1 ||
+          baselineIsDetectedDrop)
+    );
+
+    if (!baselineIsDetectedDrop && !releaseQualifiesAsNewDrop) {
+      continue;
+    }
+
+    let chosenUrl = '';
+    let chosenNumber: number | null = null;
+    let chosenLabel = '';
+    let chosenTitle = '';
+    let chosenPoster = fav.poster || '';
+    let chosenAudio: CatalogMediaItem['audioType'] = fav.audioType ?? null;
+    let chosenTs = 0;
+
+    if (baselineIsDetectedDrop && baseline) {
+      chosenUrl = normalizeTopAnimesUrl(baseline.lastEpisodeUrl);
+      chosenNumber =
+        baseline.lastEpisodeNumber ?? extractEpisodeNumber(baseline.lastEpisodeUrl);
+      chosenLabel =
+        baseline.lastEpisodeLabel ||
+        (chosenNumber !== null ? `EP ${chosenNumber}` : 'Novo episódio');
+      chosenTitle = baseline.lastEpisodeTitle || `${fav.title} — ${chosenLabel}`;
+      chosenPoster = baseline.poster || fav.poster || '';
+      chosenAudio = baseline.audioType ?? fav.audioType ?? null;
+      chosenTs = parseTimestampMs(baseline.lastDetectedNewEpisodeAt || baseline.updatedAt);
+    }
+
+    if (releaseQualifiesAsNewDrop && matchingRelease) {
+      const releaseIsNewer =
+        !chosenUrl ||
+        (matchingRelease.episodeNumber !== null &&
+          (chosenNumber === null || matchingRelease.episodeNumber > chosenNumber));
+      if (releaseIsNewer) {
+        chosenUrl = matchingRelease.episodeUrl;
+        chosenNumber = matchingRelease.episodeNumber;
+        chosenLabel = matchingRelease.episodeLabel;
+        chosenTitle = matchingRelease.episodeTitle;
+        chosenPoster = matchingRelease.poster || fav.poster || '';
+        chosenAudio = matchingRelease.audioType ?? fav.audioType ?? null;
+        if (chosenTs === 0) {
+          chosenTs = parseTimestampMs(baseline?.updatedAt);
+        }
+      }
+    }
+
+    if (!chosenUrl) continue;
+
+    const epCanon = canonicalEpisodeKey(chosenUrl);
+    if (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) {
+      continue;
+    }
+
+    if (
+      isEpisodeAlreadyWatched({
+        url: chosenUrl,
+        seriesUrl: fav.url,
+        seriesTitle: fav.title,
+        title: chosenTitle,
+        numberLabel: chosenLabel,
+        episodeNumber: chosenNumber,
+      })
+    ) {
+      continue;
+    }
+
+    if (
+      stats.highestCompletedEp !== null &&
+      chosenNumber !== null &&
+      stats.highestCompletedEp >= chosenNumber
+    ) {
+      continue;
+    }
+
+    if (epCanon) seenNewEpisodeKeys.add(epCanon);
+    for (const k of favSeriesKeys) newEpisodeSeriesKeys.add(k);
+
+    const displayFavTitle = cleanDisplayTitle(fav.title);
+    const displayChosenTitle = cleanDisplayTitle(chosenTitle);
+    const resolvedAudio =
+      chosenAudio ??
+      inferAudioTypeFromText(fav.title) ??
+      inferAudioTypeFromText(chosenTitle);
+
+    newEpisodeItems.push({
+      id: `pending-ep:${favNormUrl || fav.url}::${epCanon || chosenUrl}`,
+      sourceType: 'new_episode',
+      title: displayFavTitle,
+      subtitle: chosenLabel,
+      url: chosenUrl,
+      targetKind: 'episode',
+      animeUrl: fav.url,
+      poster: chosenPoster,
+      timestamp: chosenTs,
+      read: true,
+      audioType: resolvedAudio,
+      episodeLabel: chosenLabel,
+      episodeTitle: displayChosenTitle,
+      episodeNumber: chosenNumber,
+      favoriteItem: fav,
+    });
+  }
+
+  // 6. Unwatched favorited anime / movies (all remaining favorites that still have unwatched episodes)
+  const unwatchedFavoriteItems: PendingListItem[] = [];
+  const seenUnwatchedSeriesKeys = new Set<string>();
+
+  for (const fav of favorites) {
+    const favSeriesKeys = collectSeriesLookupKeys({
+      url: fav.url,
+      title: fav.title,
+      extraTitles: [fav.providerTitle],
+    });
+    const alreadyCovered = favSeriesKeys.some(
+      (k) =>
+        continueSeriesKeys.has(k) ||
+        newEpisodeSeriesKeys.has(k) ||
+        seenUnwatchedSeriesKeys.has(k)
+    );
+    if (alreadyCovered) continue;
+
+    const stats = getSeriesWatchStats(fav);
+    const favNormUrl = normalizeTopAnimesUrl(fav.url);
+    const baseline = baselines[favNormUrl] || baselines[fav.url];
+    const isMovie = fav.kind === 'movie' || /\/filmes\//i.test(fav.url);
+
+    if (isMovie) {
+      const movieWatched =
+        stats.hasCompletedMovie ||
+        stats.completedCount > 0 ||
+        isEpisodeAlreadyWatched({
+          url: fav.url,
+          seriesUrl: fav.url,
+          seriesTitle: fav.title,
+          kind: 'movie',
+        });
+      if (movieWatched) continue;
+
+      for (const k of favSeriesKeys) seenUnwatchedSeriesKeys.add(k);
+      unwatchedFavoriteItems.push({
+        id: `favorite-unwatched:${favNormUrl || fav.url}`,
+        sourceType: 'unwatched_favorite',
+        title: cleanDisplayTitle(fav.title),
+        subtitle: 'Filme favoritado · Não assistido',
+        url: fav.url,
+        targetKind: 'movie',
+        animeUrl: fav.url,
+        poster: fav.poster || '',
+        timestamp: Math.max(stats.lastActivityTs, parseTimestampMs(baseline?.updatedAt)),
+        audioType: fav.audioType ?? inferAudioTypeFromText(fav.title),
+        watchedEpisodesCount: 0,
+        favoriteItem: fav,
+      });
+      continue;
+    }
+
+    const isUnreleased =
+      (fav.anilistStatus === 'NOT_YET_RELEASED' || fav.providerAvailability?.unreleased === true) &&
+      !baseline &&
+      !(typeof fav.episodesCount === 'number' && fav.episodesCount > 0);
+    if (isUnreleased) continue;
+
+    const baselineEpNum =
+      baseline?.lastEpisodeNumber !== null && baseline?.lastEpisodeNumber !== undefined
+        ? baseline.lastEpisodeNumber
+        : baseline?.lastEpisodeUrl
+          ? extractEpisodeNumber(baseline.lastEpisodeUrl)
+          : null;
+    const baselineTotal =
+      typeof baseline?.totalEpisodesCount === 'number' && baseline.totalEpisodesCount > 0
+        ? baseline.totalEpisodesCount
+        : 0;
+    const favEpisodesTotal =
+      typeof fav.episodesCount === 'number' &&
+      fav.episodesCount > 0 &&
+      (fav.anilistStatus === 'FINISHED' || (!baseline && fav.anilistStatus !== 'NOT_YET_RELEASED'))
+        ? fav.episodesCount
+        : 0;
+    const knownAvailableEpisodes = Math.max(baselineEpNum ?? 0, baselineTotal, favEpisodesTotal);
+
+    if (stats.completedCount === 0) {
+      for (const k of favSeriesKeys) seenUnwatchedSeriesKeys.add(k);
+      const subtitle =
+        knownAvailableEpisodes > 0
+          ? `${knownAvailableEpisodes} ${
+              knownAvailableEpisodes === 1 ? 'episódio não assistido' : 'episódios não assistidos'
+            }`
+          : 'Favorito · Nenhum episódio assistido';
+
+      unwatchedFavoriteItems.push({
+        id: `favorite-unwatched:${favNormUrl || fav.url}`,
+        sourceType: 'unwatched_favorite',
+        title: cleanDisplayTitle(fav.title),
+        subtitle,
+        url: fav.url,
+        targetKind: fav.kind === 'series' ? 'series' : 'anime',
+        animeUrl: fav.url,
+        poster: fav.poster || baseline?.poster || '',
+        timestamp: parseTimestampMs(baseline?.updatedAt),
+        audioType: fav.audioType ?? baseline?.audioType ?? inferAudioTypeFromText(fav.title),
+        unwatchedEpisodesCount: knownAvailableEpisodes > 0 ? knownAvailableEpisodes : undefined,
+        watchedEpisodesCount: 0,
+        favoriteItem: fav,
+      });
+      continue;
+    }
+
+    // User watched some episodes — check if more episodes remain unwatched
+    const hasRemainingByCount =
+      knownAvailableEpisodes > 0 &&
+      stats.highestCompletedEp !== null &&
+      stats.highestCompletedEp < knownAvailableEpisodes;
+
+    const hasUnwatchedBaselineEpisode = Boolean(
+      baseline?.lastEpisodeUrl &&
+        !isEpisodeAlreadyWatched({
+          url: baseline.lastEpisodeUrl,
+          seriesUrl: fav.url,
+          seriesTitle: fav.title,
+          title: baseline.lastEpisodeTitle,
+          numberLabel: baseline.lastEpisodeLabel,
+          episodeNumber: baselineEpNum,
+        }) &&
+        (baselineEpNum === null ||
+          stats.highestCompletedEp === null ||
+          baselineEpNum > stats.highestCompletedEp)
+    );
+
+    if (!hasRemainingByCount && !hasUnwatchedBaselineEpisode) {
+      continue;
+    }
+
+    for (const k of favSeriesKeys) seenUnwatchedSeriesKeys.add(k);
+    const remainingCount =
+      hasRemainingByCount && stats.highestCompletedEp !== null
+        ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
+        : undefined;
+
+    const subtitle =
+      remainingCount !== undefined && stats.highestCompletedEp !== null
+        ? `Viu até o EP ${stats.highestCompletedEp} · ${remainingCount} ${
+            remainingCount === 1 ? 'episódio restante' : 'episódios restantes'
+          }`
+        : baseline?.lastEpisodeLabel
+          ? `Disponível até ${baseline.lastEpisodeLabel}`
+          : 'Episódios pendentes para assistir';
+
+    unwatchedFavoriteItems.push({
+      id: `favorite-unwatched:${favNormUrl || fav.url}`,
+      sourceType: 'unwatched_favorite',
+      title: cleanDisplayTitle(fav.title),
+      subtitle,
+      url: fav.url,
+      targetKind: fav.kind === 'series' ? 'series' : 'anime',
+      animeUrl: fav.url,
+      poster: fav.poster || baseline?.poster || '',
+      timestamp: Math.max(stats.lastActivityTs, parseTimestampMs(baseline?.updatedAt)),
+      audioType: fav.audioType ?? baseline?.audioType ?? inferAudioTypeFromText(fav.title),
+      unwatchedEpisodesCount: remainingCount,
+      watchedEpisodesCount: stats.completedCount,
+      favoriteItem: fav,
+    });
+  }
+
+  const allItems = [...newEpisodeItems, ...continueItems, ...unwatchedFavoriteItems];
   const filtered =
     filter === 'new_episode'
-      ? alertItems
+      ? newEpisodeItems
       : filter === 'continue_watching'
         ? continueItems
-        : allItems;
+        : filter === 'unwatched_favorite'
+          ? unwatchedFavoriteItems
+          : allItems;
 
   const sorted = [...filtered].sort((a, b) => {
     if (sort === 'alpha') {
@@ -217,6 +967,11 @@ export function buildPendingListItems(params: {
       return b.timestamp - a.timestamp;
     }
     if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+    // Prioritize active new episodes and continue watching over unwatched backlog when timestamps tie
+    const priority = (t: PendingListItem['sourceType']) =>
+      t === 'continue_watching' ? 0 : t === 'new_episode' ? 1 : 2;
+    const prioDiff = priority(a.sourceType) - priority(b.sourceType);
+    if (prioDiff !== 0) return prioDiff;
     return a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' });
   });
 
@@ -224,9 +979,10 @@ export function buildPendingListItems(params: {
     items: sorted,
     counts: {
       all: allItems.length,
-      newEpisodes: alertItems.length,
+      newEpisodes: newEpisodeItems.length,
       unreadAlerts: alerts.filter((a) => !a.read).length,
       continueWatching: continueItems.length,
+      unwatchedFavorites: unwatchedFavoriteItems.length,
     },
   };
 }

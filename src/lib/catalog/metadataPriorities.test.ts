@@ -31,6 +31,20 @@ test('runtime precedence helpers enforce current METADATA_PRIORITY_RULES accurat
   assert.equal(shouldSourceOverrideDomain('ratings', 'myanimelist', 'anilist'), true);
   assert.equal(shouldSourceOverrideDomain('ratings', 'anilist', 'myanimelist'), false);
   assert.equal(shouldSourceOverrideDomain('ratings', 'anilist', 'providers'), true);
+  assert.equal(shouldSourceOverrideDomain('ratings', 'anilist', 'provider'), true);
+
+  // Providers-first custom generalInfo order treats 'provider' and 'providers' identically
+  const providersFirst = resolveActivePriorityRules({
+    generalInfo: ['providers', 'thetvdb', 'anilist', 'myanimelist'],
+  });
+  assert.equal(
+    hasHigherPrioritySource('generalInfo', 'thetvdb', ['providers'], providersFirst),
+    true
+  );
+  assert.equal(
+    hasHigherPrioritySource('generalInfo', 'anilist', ['provider'], providersFirst),
+    true
+  );
 });
 
 test('buildLivePriorityViewModel reflects live providers, custom TVDB key, and test states', () => {

@@ -9,7 +9,13 @@ import {
   resolveSettingsMobileBackAction,
 } from './libraryLists';
 import type { OfflineDownloadRecord } from './offlineDownloads';
-import type { CatalogMediaItem, FavoriteAlertEntry, WatchHistoryEntry } from './types';
+import type { EpisodeProgressMap } from './playbackProgress';
+import type {
+  CatalogMediaItem,
+  FavoriteAlertEntry,
+  FavoriteBaselineMap,
+  WatchHistoryEntry,
+} from './types';
 
 function makeDownload(
   overrides: Partial<OfflineDownloadRecord> & { id: string; title: string }
@@ -140,6 +146,216 @@ describe('libraryLists pure logic', () => {
     assert.equal(alpha.items[1].title, 'Solo Leveling');
   });
 
+  it('buildPendingListItems retains pending new episodes after notifications are cleared and lists unwatched favorites', () => {
+    const favorites: CatalogMediaItem[] = [
+      {
+        id: 'fav-solo',
+        title: 'Solo Leveling',
+        url: 'https://topanimes.net/animes/solo-leveling/',
+        kind: 'anime',
+        poster: 'https://img/solo.jpg',
+        audioType: 'LEG',
+      },
+      {
+        id: 'fav-frieren',
+        title: 'Sousou no Frieren',
+        url: 'https://topanimes.net/animes/frieren/',
+        kind: 'anime',
+        poster: 'https://img/frieren.jpg',
+        audioType: 'LEG',
+        episodesCount: 28,
+        anilistStatus: 'FINISHED',
+      },
+      {
+        id: 'fav-jjk',
+        title: 'Jujutsu Kaisen',
+        url: 'https://topanimes.net/animes/jujutsu-kaisen/',
+        kind: 'anime',
+        poster: 'https://img/jjk.jpg',
+        audioType: 'DUB',
+        episodesCount: 24,
+        anilistStatus: 'FINISHED',
+      },
+      {
+        id: 'fav-dandadan',
+        title: 'Dandadan',
+        url: 'https://topanimes.net/animes/dandadan/',
+        kind: 'anime',
+        poster: 'https://img/dandadan.jpg',
+        audioType: 'LEG',
+        episodesCount: 12,
+        anilistStatus: 'FINISHED',
+      },
+      {
+        id: 'fav-partial',
+        title: 'Dungeon Meshi',
+        url: 'https://topanimes.net/animes/dungeon-meshi/',
+        kind: 'anime',
+        poster: 'https://img/meshi.jpg',
+        audioType: 'LEG',
+        episodesCount: 24,
+        anilistStatus: 'FINISHED',
+      },
+      {
+        id: 'fav-unreleased',
+        title: 'Future Anime',
+        url: 'https://topanimes.net/animes/future-anime/',
+        kind: 'anime',
+        poster: 'https://img/future.jpg',
+        audioType: 'LEG',
+        anilistStatus: 'NOT_YET_RELEASED',
+      },
+      {
+        id: 'fav-movie',
+        title: 'Your Name',
+        url: 'https://topanimes.net/filmes/your-name/',
+        kind: 'movie',
+        poster: 'https://img/your-name.jpg',
+        audioType: 'DUB',
+      },
+    ];
+
+    const baselines: FavoriteBaselineMap = {
+      'https://topanimes.net/animes/solo-leveling/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/solo-leveling-episodio-12/',
+        lastEpisodeNumber: 12,
+        lastEpisodeLabel: 'EP 12',
+        lastEpisodeTitle: 'Solo Leveling — Episódio 12',
+        lastDetectedNewEpisodeAt: '2026-11-29T18:00:00.000Z',
+        updatedAt: '2026-11-29T18:00:00.000Z',
+      },
+      'https://topanimes.net/animes/jujutsu-kaisen/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/jujutsu-kaisen-episodio-24/',
+        lastEpisodeNumber: 24,
+        lastEpisodeLabel: 'EP 24',
+        updatedAt: '2026-11-20T18:00:00.000Z',
+      },
+      'https://topanimes.net/animes/dungeon-meshi/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/dungeon-meshi-episodio-24/',
+        lastEpisodeNumber: 24,
+        lastEpisodeLabel: 'EP 24',
+        updatedAt: '2026-11-22T18:00:00.000Z',
+      },
+    };
+
+    const progressMap: EpisodeProgressMap = {
+      'topanimes.net/episodio/solo-leveling-episodio-11': {
+        url: 'https://topanimes.net/episodio/solo-leveling-episodio-11/',
+        seriesUrl: 'https://topanimes.net/animes/solo-leveling/',
+        seriesTitle: 'Solo Leveling',
+        episodeNumber: 11,
+        positionSec: 0,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-25T10:00:00.000Z',
+      },
+      'topanimes.net/episodio/jujutsu-kaisen-episodio-24': {
+        url: 'https://topanimes.net/episodio/jujutsu-kaisen-episodio-24/',
+        seriesUrl: 'https://topanimes.net/animes/jujutsu-kaisen/',
+        seriesTitle: 'Jujutsu Kaisen',
+        episodeNumber: 24,
+        positionSec: 0,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-21T10:00:00.000Z',
+      },
+      'topanimes.net/episodio/dungeon-meshi-episodio-6': {
+        url: 'https://topanimes.net/episodio/dungeon-meshi-episodio-6/',
+        seriesUrl: 'https://topanimes.net/animes/dungeon-meshi/',
+        seriesTitle: 'Dungeon Meshi',
+        episodeNumber: 6,
+        positionSec: 0,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-23T10:00:00.000Z',
+      },
+    };
+
+    const history: WatchHistoryEntry[] = [
+      {
+        url: 'https://topanimes.net/episodio/dandadan-episodio-4/',
+        title: 'Dandadan — Episódio 4',
+        seriesTitle: 'Dandadan',
+        seriesUrl: 'https://topanimes.net/animes/dandadan/',
+        episodeNumber: 4,
+        poster: 'https://img/dandadan.jpg',
+        kind: 'episode',
+        watchedAt: '2026-11-29T20:00:00.000Z',
+        positionSec: 500,
+        durationSec: 1440,
+        completed: false,
+      },
+    ];
+
+    // Alerts have been completely cleared (e.g. user clicked clear notifications in the bell popover)
+    const result = buildPendingListItems({
+      alerts: [],
+      history,
+      favorites,
+      baselines,
+      progressMap,
+      filter: 'all',
+      sort: 'recent',
+    });
+
+    assert.equal(result.counts.newEpisodes, 1);
+    assert.equal(result.counts.continueWatching, 1);
+    assert.equal(result.counts.unwatchedFavorites, 3); // Frieren (0 watched), Dungeon Meshi (6/24), Your Name (movie)
+    assert.equal(result.counts.all, 5);
+
+    const titles = result.items.map((item) => item.title);
+    assert.ok(titles.includes('Solo Leveling'), 'Cleared alert episode must stay in Pendentes');
+    assert.ok(titles.includes('Dandadan'), 'In-progress episode must stay in Pendentes');
+    assert.ok(titles.includes('Sousou no Frieren'), 'Unwatched favorite must appear in Pendentes');
+    assert.ok(titles.includes('Dungeon Meshi'), 'Partially watched favorite with remaining episodes must appear');
+    assert.ok(titles.includes('Your Name'), 'Unwatched favorite movie must appear');
+    assert.ok(!titles.includes('Jujutsu Kaisen'), 'Fully caught-up favorite must not appear');
+    assert.ok(!titles.includes('Future Anime'), 'Unreleased anime must not appear');
+
+    const meshiItem = result.items.find((item) => item.title === 'Dungeon Meshi');
+    assert.equal(meshiItem?.sourceType, 'unwatched_favorite');
+    assert.match(meshiItem?.subtitle || '', /Viu até o EP 6 · 18 episódios restantes/);
+
+    const onlyUnwatched = buildPendingListItems({
+      alerts: [],
+      history,
+      favorites,
+      baselines,
+      progressMap,
+      filter: 'unwatched_favorite',
+      sort: 'alpha',
+    });
+    assert.deepEqual(
+      onlyUnwatched.items.map((i) => i.title),
+      ['Dungeon Meshi', 'Sousou no Frieren', 'Your Name']
+    );
+
+    // Once Solo Leveling EP 12 is marked watched, it must automatically disappear from Pendentes
+    const afterWatchingSolo = buildPendingListItems({
+      alerts: [],
+      history,
+      favorites,
+      baselines,
+      progressMap: {
+        ...progressMap,
+        'topanimes.net/episodio/solo-leveling-episodio-12': {
+          url: 'https://topanimes.net/episodio/solo-leveling-episodio-12/',
+          seriesUrl: 'https://topanimes.net/animes/solo-leveling/',
+          seriesTitle: 'Solo Leveling',
+          episodeNumber: 12,
+          positionSec: 0,
+          durationSec: 1440,
+          completed: true,
+          updatedAt: '2026-11-30T10:00:00.000Z',
+        },
+      },
+      filter: 'all',
+      sort: 'recent',
+    });
+    assert.equal(afterWatchingSolo.counts.newEpisodes, 0);
+    assert.ok(!afterWatchingSolo.items.some((i) => i.title === 'Solo Leveling'));
+  });
+
   it('groupOfflineDownloadsByAnime groups by anime and season, computes totals, and separates active queue', () => {
     const records: OfflineDownloadRecord[] = [
       makeDownload({
@@ -239,5 +455,97 @@ describe('libraryLists pure logic', () => {
     assert.equal(filterFavoriteItems(favs, 'acao').length, 1);
     assert.equal(filterFavoriteItems(favs, '2025').length, 1);
     assert.equal(filterFavoriteItems(favs, '').length, 2);
+  });
+
+  it('buildPendingListItems strips redundant Dublado/Legendado suffixes from titles while preserving audioType', () => {
+    const favorites: CatalogMediaItem[] = [
+      {
+        id: 'fav-tempal',
+        title: 'Tempal: Item no Chikara Dublado',
+        url: 'https://topanimes.net/animes/tempal-item-no-chikara-dublado/',
+        kind: 'anime',
+        poster: 'https://img/tempal.jpg',
+        audioType: 'DUB',
+        episodesCount: 10,
+        anilistStatus: 'FINISHED',
+      },
+      {
+        id: 'fav-movie-dub',
+        title: 'Suzume (Dublado)',
+        url: 'https://topanimes.net/filmes/suzume-dublado/',
+        kind: 'movie',
+        poster: 'https://img/suzume.jpg',
+        audioType: null,
+      },
+      {
+        id: 'fav-legend-title',
+        title: 'Legend of Galactic Heroes',
+        url: 'https://topanimes.net/animes/legend-of-galactic-heroes/',
+        kind: 'anime',
+        poster: 'https://img/logh.jpg',
+        audioType: 'LEG',
+        episodesCount: 12,
+        anilistStatus: 'FINISHED',
+      },
+    ];
+
+    const alerts: FavoriteAlertEntry[] = [
+      {
+        id: 'alert-dub',
+        animeUrl: 'https://topanimes.net/animes/hotaru-no-yomeiri-dublado/',
+        animeTitle: 'Hotaru no Yomeiri Dublado',
+        episodeUrl: 'https://topanimes.net/episodio/hotaru-no-yomeiri-dublado-episodio-3/',
+        episodeTitle: 'Hotaru no Yomeiri Dublado — Episódio 3',
+        episodeLabel: 'EP 3',
+        poster: 'https://img/hotaru.jpg',
+        audioType: null,
+        detectedAt: '2026-11-30T10:00:00.000Z',
+        read: false,
+      },
+    ];
+
+    const history: WatchHistoryEntry[] = [
+      {
+        url: 'https://topanimes.net/episodio/dandadan-dublado-episodio-2/',
+        title: 'Dandadan Dublado — Episódio 2',
+        seriesTitle: 'Dandadan Dublado',
+        seriesUrl: 'https://topanimes.net/animes/dandadan-dublado/',
+        poster: 'https://img/dandadan.jpg',
+        kind: 'episode',
+        watchedAt: '2026-11-30T11:00:00.000Z',
+        positionSec: 320,
+        durationSec: 1440,
+        completed: false,
+      },
+    ];
+
+    const result = buildPendingListItems({
+      alerts,
+      history,
+      favorites,
+      filter: 'all',
+      sort: 'alpha',
+    });
+
+    const tempal = result.items.find((i) => i.id.includes('tempal'));
+    assert.equal(tempal?.title, 'Tempal: Item no Chikara');
+    assert.equal(tempal?.audioType, 'DUB');
+
+    const suzume = result.items.find((i) => i.id.includes('suzume'));
+    assert.equal(suzume?.title, 'Suzume');
+    assert.equal(suzume?.audioType, 'DUB');
+
+    const logh = result.items.find((i) => i.id.includes('legend-of-galactic-heroes'));
+    assert.equal(logh?.title, 'Legend of Galactic Heroes');
+    assert.equal(logh?.audioType, 'LEG');
+
+    const hotaru = result.items.find((i) => i.id === 'alert:alert-dub');
+    assert.equal(hotaru?.title, 'Hotaru no Yomeiri');
+    assert.equal(hotaru?.episodeTitle, 'Hotaru no Yomeiri — Episódio 3');
+    assert.equal(hotaru?.audioType, 'DUB');
+
+    const dandadan = result.items.find((i) => i.sourceType === 'continue_watching');
+    assert.equal(dandadan?.title, 'Dandadan');
+    assert.equal(dandadan?.subtitle, 'Dandadan — Episódio 2');
   });
 });
