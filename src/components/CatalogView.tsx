@@ -593,6 +593,14 @@ export function CatalogView({
     return { urls, slugs };
   }, [favorites]);
 
+  const isUrlFavorited = (url: string): boolean => {
+    const norm = normalizeTopAnimesUrl(url);
+    const slug = extractMediaSlug(url);
+    return Boolean(
+      (norm && favoriteLookup.urls.has(norm)) || (slug && favoriteLookup.slugs.has(slug))
+    );
+  };
+
   const renderCard = (
     item: CatalogMediaItem,
     aspect: 'portrait' | 'landscape',
@@ -607,12 +615,7 @@ export function CatalogView({
     priority = false,
     seedOverride?: Partial<MediaNavigationSeed>
   ) => {
-    const normItemUrl = normalizeTopAnimesUrl(item.url);
-    const itemSlug = extractMediaSlug(item.url);
-    const favActive = Boolean(
-      (normItemUrl && favoriteLookup.urls.has(normItemUrl)) ||
-        (itemSlug && favoriteLookup.slugs.has(itemSlug))
-    );
+    const favActive = isUrlFavorited(item.url);
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
     const navSeed: MediaNavigationSeed = {
       ...buildSeedFromCatalogItem(item),
@@ -1715,7 +1718,7 @@ export function CatalogView({
                           year: movie.year,
                           isMovie: true,
                         };
-                        const favActive = isItemFavorited(movie.url, favorites);
+                        const favActive = isUrlFavorited(movie.url);
                         return (
                           <div
                             key={movie.url}
