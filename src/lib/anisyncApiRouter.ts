@@ -41,6 +41,7 @@ import {
   type AniListMediaLookupDetails,
 } from './catalog/providers/anilistProvider.ts';
 import {
+  getMetadataPriorityRule,
   resolveActivePriorityRules,
   serializeMetadataPrioritiesKey,
   type MetadataPriorityRule,
@@ -451,6 +452,7 @@ async function fetchRawServerAnimeDetailsCoalesced(
       }
       return {
         ...fetched,
+        enrichmentSources: ['providers'],
         sourceServerName: HINATASOUL_BUILTIN_SOURCE.name,
       };
     }
@@ -472,6 +474,7 @@ async function fetchRawServerAnimeDetailsCoalesced(
     return {
       ...rawDetails,
       kind: inferMediaKindFromUrl(target),
+      enrichmentSources: ['providers'],
       sourceServerName: TOPANIMES_BUILTIN_SOURCE.name,
     };
   })();
@@ -1376,6 +1379,27 @@ export async function dispatchAnisyncApiRequest(
       }
 
       try {
+        const generalInfoOrder = getMetadataPriorityRule(
+          'generalInfo',
+          activePriorityRules
+        ).order;
+
+        // If user explicitly placed Providers at #1 for General Info and target is a provider page,
+        // resolve from the provider first so its title/poster lead.
+        if (generalInfoOrder[0] === 'providers' && !isAnisyncUri(target)) {
+          const isHinata = isHinataSoulUrl(target);
+          const providerBase = await fetchRawServerAnimeDetailsCoalesced(
+            fetchHttp,
+            target,
+            baseCacheKey,
+            isHinata,
+            useCache
+          ).catch(() => null);
+          if (providerBase) {
+            return { status: 200, body: providerBase };
+          }
+        }
+
         let explicitAniListId: number | undefined;
         let anilistUriTitles: string[] = [];
         if (isAnisyncUri(target)) {
@@ -1424,14 +1448,17 @@ export async function dispatchAnisyncApiRequest(
           return { status: 200, body: enrichedMeta };
         }
 
-        // 2. AniList fallback (+ MAL rating governed by activePriorityRules)
+        // 2. AniList fallback (+ MAL rating & generalInfo override governed by activePriorityRules)
         if (preloadedAniList) {
           const baseAl = buildFastMetadataDetailsFromAniList(preloadedAniList, target, {
             kind: hintMediaType,
           });
-          const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
+          const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
             priorityRules: activePriorityRules,
           }).catch(() => baseAl);
+          const withMal = await enrichDetailsWithMyAnimeListFallback(fetchHttp, withMalRating, {
+            priorityRules: activePriorityRules,
+          }).catch(() => withMalRating);
           return { status: 200, body: withMal };
         }
 
@@ -1442,9 +1469,12 @@ export async function dispatchAnisyncApiRequest(
             const baseAl = buildFastMetadataDetailsFromAniList(alInfo, target, {
               kind: hintMediaType,
             });
-            const withMal = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
+            const withMalRating = await enrichDetailsWithMyAnimeListRating(fetchHttp, baseAl, {
               priorityRules: activePriorityRules,
             }).catch(() => baseAl);
+            const withMal = await enrichDetailsWithMyAnimeListFallback(fetchHttp, withMalRating, {
+              priorityRules: activePriorityRules,
+            }).catch(() => withMalRating);
             return { status: 200, body: withMal };
           }
         }
@@ -1598,6 +1628,7 @@ export async function dispatchAnisyncApiRequest(
             {
               skipEpisodePageHydration: fastMode,
               preloadedTvdb,
+              priorityRules: activePriorityRules,
             }
           ).catch(() => baseDetails);
 

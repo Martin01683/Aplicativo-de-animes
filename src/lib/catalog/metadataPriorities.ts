@@ -241,7 +241,10 @@ export function getSourcePriorityIndex(
   rules: readonly MetadataPriorityRule[] = METADATA_PRIORITY_RULES
 ): number {
   if (!source) return -1;
-  const normalized = source.trim().toLowerCase() as MetadataSourceId;
+  const rawNormalized = source.trim().toLowerCase();
+  const normalized = (
+    rawNormalized === 'provider' ? 'providers' : rawNormalized
+  ) as MetadataSourceId;
   const rule = getMetadataPriorityRule(domain, rules);
   return rule.order.indexOf(normalized);
 }

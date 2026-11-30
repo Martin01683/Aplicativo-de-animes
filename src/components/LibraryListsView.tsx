@@ -4,7 +4,6 @@ import {
   Bell,
   BellOff,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -37,12 +36,14 @@ import {
 import {
   formatHistoryWatchedDate,
   formatPlaybackTimestamp,
+  type EpisodeProgressMap,
 } from '../lib/playbackProgress';
 import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import { formatRelativeTimestamp } from '../lib/settings';
 import type {
   CatalogMediaItem,
   FavoriteAlertEntry,
+  FavoriteBaselineMap,
   MediaKind,
   WatchHistoryEntry,
 } from '../lib/types';
@@ -55,6 +56,10 @@ interface LibraryListsViewProps {
   favorites: CatalogMediaItem[];
   history: WatchHistoryEntry[];
   alerts: FavoriteAlertEntry[];
+  baselines?: FavoriteBaselineMap;
+  releases?: CatalogMediaItem[];
+  progressMap?: EpisodeProgressMap;
+  watchedEpisodeKeys?: Set<string>;
   offlineDownloads: OfflineDownloadRecord[];
   checkingAlerts: boolean;
   lastEpisodeCheckAt: string | null;
@@ -65,6 +70,15 @@ interface LibraryListsViewProps {
   onDismissAlert: (alertId: string) => void;
   onClearReadAlerts: () => void;
   onOpenAlert: (alert: FavoriteAlertEntry) => void;
+  onMarkEpisodeWatched?: (episode: {
+    url: string;
+    title?: string;
+    numberLabel?: string;
+    episodeNumber?: number | null;
+    poster?: string;
+    animeUrl?: string;
+    animeTitle?: string;
+  }) => void;
   onRequestPushNotifications: () => void;
   onOpenNotificationSettings: () => void;
   onOpenDownloadSettings: () => void;
@@ -89,16 +103,17 @@ export function LibraryListsView({
   favorites,
   history,
   alerts,
+  baselines,
+  releases,
+  progressMap,
+  watchedEpisodeKeys,
   offlineDownloads,
   checkingAlerts,
   lastEpisodeCheckAt,
   notificationPermission,
   onCheckFavoriteUpdates,
-  onMarkAllAlertsRead,
-  onMarkAlertRead,
-  onDismissAlert,
-  onClearReadAlerts,
   onOpenAlert,
+  onMarkEpisodeWatched,
   onRequestPushNotifications,
   onOpenNotificationSettings,
   onOpenDownloadSettings,
@@ -133,10 +148,25 @@ export function LibraryListsView({
       buildPendingListItems({
         alerts,
         history,
+        favorites,
+        baselines,
+        releases,
+        progressMap,
+        watchedEpisodeKeys,
         filter: pendingFilter,
         sort: pendingSort,
       }),
-    [alerts, history, pendingFilter, pendingSort]
+    [
+      alerts,
+      history,
+      favorites,
+      baselines,
+      releases,
+      progressMap,
+      watchedEpisodeKeys,
+      pendingFilter,
+      pendingSort,
+    ]
   );
 
   const filteredFavorites = useMemo(
@@ -149,14 +179,12 @@ export function LibraryListsView({
     [offlineDownloads]
   );
 
-  const readAlertsCount = alerts.length - pendingModel.counts.unreadAlerts;
-
   const tabs: Array<{ id: LibraryTabId; label: string; count: number; highlightCount?: boolean }> = [
     {
       id: 'pending',
       label: 'Pendentes',
       count: pendingModel.counts.all,
-      highlightCount: pendingModel.counts.unreadAlerts > 0,
+      highlightCount: pendingModel.counts.newEpisodes > 0,
     },
     { id: 'favorites', label: 'Favoritos', count: favorites.length },
     { id: 'history', label: 'Histórico', count: history.length },
@@ -198,7 +226,7 @@ export function LibraryListsView({
         <div
           role="tablist"
           aria-label="Seções de Listas"
-          className="-mb-px flex items-center justify-between gap-0.5 overflow-x-auto sm:justify-start sm:gap-2"
+          className="grid grid-cols-2 gap-1.5 pb-3 sm:-mb-px sm:flex sm:items-center sm:justify-start sm:gap-2 sm:pb-0"
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -210,16 +238,16 @@ export function LibraryListsView({
                 data-library-tab={tab.id}
                 aria-selected={active}
                 onClick={() => onChangeTab(tab.id)}
-                className={`relative inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1 whitespace-nowrap border-b-2 px-1 py-2.5 text-[11.5px] font-medium transition-colors sm:justify-start sm:gap-1.5 sm:px-4 sm:text-sm ${
+                className={`relative inline-flex min-h-[42px] items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors sm:min-h-[44px] sm:justify-start sm:gap-1.5 sm:rounded-none sm:border-0 sm:border-b-2 sm:bg-transparent sm:px-4 sm:py-2.5 sm:text-sm ${
                   active
-                    ? 'border-[#f97316] text-white'
-                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                    ? 'border-[#f97316]/65 bg-[#f97316]/12 text-white sm:border-[#f97316] sm:bg-transparent'
+                    : 'border-white/10 bg-[#151921] text-slate-300 hover:border-white/20 hover:text-white sm:border-transparent sm:bg-transparent sm:text-slate-400 sm:hover:text-slate-200'
                 }`}
               >
                 <span>{tab.label}</span>
                 {tab.count > 0 && (
                   <span
-                    className={`shrink-0 font-mono text-[10.5px] tabular-nums sm:text-xs ${
+                    className={`shrink-0 font-mono text-xs tabular-nums ${
                       active
                         ? 'text-[#fb923c]'
                         : tab.highlightCount
@@ -236,14 +264,14 @@ export function LibraryListsView({
         </div>
       </div>
 
-      {/* TAB 1: PENDENTES (Continuar Assistindo + Novos Episódios dos Favoritos) */}
+      {/* TAB 1: PENDENTES (Novos Episódios + Em Andamento + Favoritos Não Assistidos) */}
       {activeTab === 'pending' && (
         <section aria-label="Pendentes" className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <div
               role="group"
               aria-label="Filtrar pendentes"
-              className="flex w-full items-center gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:w-auto"
+              className="grid w-full grid-cols-2 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:flex sm:w-auto sm:flex-wrap sm:items-center"
             >
               {(
                 [
@@ -256,9 +284,15 @@ export function LibraryListsView({
                   },
                   {
                     id: 'continue_watching',
-                    label: 'Continuar assistindo',
+                    label: 'Em andamento',
                     mobileLabel: 'Em andamento',
                     count: pendingModel.counts.continueWatching,
+                  },
+                  {
+                    id: 'unwatched_favorite',
+                    label: 'Não assistidos',
+                    mobileLabel: 'Não assistidos',
+                    count: pendingModel.counts.unwatchedFavorites,
                   },
                 ] as Array<{ id: PendingFilterId; label: string; mobileLabel: string; count: number }>
               ).map((opt) => {
@@ -270,7 +304,7 @@ export function LibraryListsView({
                     data-pending-filter={opt.id}
                     aria-pressed={selected}
                     onClick={() => setPendingFilter(opt.id)}
-                    className={`inline-flex min-h-[36px] flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tabular-nums transition-colors sm:flex-none sm:shrink-0 sm:gap-1.5 sm:px-3 sm:text-xs ${
+                    className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors sm:shrink-0 sm:px-3 ${
                       selected
                         ? 'bg-[#f97316] text-[#0d0f12]'
                         : 'text-slate-300 hover:text-white'
@@ -313,28 +347,6 @@ export function LibraryListsView({
                 <span>{checkingAlerts ? 'Verificando...' : 'Verificar agora'}</span>
               </button>
 
-              {pendingModel.counts.unreadAlerts > 0 && (
-                <button
-                  type="button"
-                  onClick={onMarkAllAlertsRead}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-500/50"
-                >
-                  <CheckCheck className="h-3.5 w-3.5" />
-                  <span>Marcar lidas</span>
-                </button>
-              )}
-
-              {readAlertsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearReadAlerts}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Limpar lidas</span>
-                </button>
-              )}
-
               {notificationPermission === 'default' && (
                 <button
                   type="button"
@@ -361,7 +373,7 @@ export function LibraryListsView({
           {notificationPermission === 'denied' && (
             <p className="flex items-center gap-2 text-xs text-slate-400">
               <BellOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-              <span>Notificações do aparelho desativadas — novos episódios continuam aparecendo aqui.</span>
+              <span>Notificações do aparelho desativadas — episódios pendentes continuam aparecendo aqui.</span>
             </p>
           )}
 
@@ -372,12 +384,14 @@ export function LibraryListsView({
                   ? 'Nenhum episódio novo dos seus favoritos no momento.'
                   : pendingFilter === 'continue_watching'
                     ? 'Nenhum episódio em andamento para retomar.'
-                    : 'Tudo em dia por aqui.'}
+                    : pendingFilter === 'unwatched_favorite'
+                      ? 'Todos os seus favoritos estão em dia.'
+                      : 'Tudo em dia por aqui.'}
               </p>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 {favorites.length === 0
-                  ? 'Favorite seus animes para receber avisos de novos episódios ou comece a assistir para retomar de onde parou.'
-                  : 'Quando você pausar um episódio ou sair lançamento de um favorito, ele aparece aqui automaticamente.'}
+                  ? 'Favorite seus animes para acompanhar episódios não assistidos, novos lançamentos e retomar de onde parou.'
+                  : 'Quando você favoritar um anime com episódios não assistidos, pausar um episódio ou sair um novo lançamento, ele aparece aqui automaticamente.'}
               </p>
               <button
                 type="button"
@@ -390,66 +404,81 @@ export function LibraryListsView({
           ) : (
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               {pendingModel.items.map((item) => {
-                if (item.sourceType === 'new_episode' && item.alert) {
+                if (item.sourceType === 'new_episode') {
                   const alert = item.alert;
+                  const episodeLabel = item.episodeLabel || item.subtitle || 'Novo episódio';
+                  const episodeTitle = item.episodeTitle || `${item.title} — ${episodeLabel}`;
+                  const detectedIso = alert?.detectedAt || (item.timestamp > 0 ? new Date(item.timestamp).toISOString() : null);
                   const metaLine = [
-                    alert.audioType === 'DUB'
+                    item.audioType === 'DUB'
                       ? 'Dublado'
-                      : alert.audioType === 'LEG'
+                      : item.audioType === 'LEG'
                         ? 'Legendado'
                         : null,
-                    formatRelativeTimestamp(alert.detectedAt),
+                    detectedIso ? formatRelativeTimestamp(detectedIso) : null,
                   ]
                     .filter(Boolean)
                     .join(' · ');
+
+                  const handlePlayEpisode = () => {
+                    if (alert) {
+                      onOpenAlert(alert);
+                    } else {
+                      onOpenItem(item.url, 'episode', {
+                        title: episodeTitle,
+                        seriesTitle: item.title,
+                        seriesUrl: item.animeUrl,
+                        poster: item.poster,
+                        backdrop: item.poster,
+                        episodeLabel,
+                        kind: 'episode',
+                      });
+                    }
+                  };
 
                   return (
                     <article
                       key={item.id}
                       data-pending-item="new_episode"
                       className={`group flex flex-col gap-3 rounded-xl border p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5 ${
-                        alert.read
-                          ? 'border-white/10 bg-[#151921]'
-                          : 'border-[#f97316]/40 bg-[#151921]'
+                        alert && !alert.read
+                          ? 'border-[#f97316]/40 bg-[#151921]'
+                          : 'border-white/10 bg-[#151921]'
                       }`}
                     >
                       <button
                         type="button"
                         onMouseEnter={() =>
-                          onPrefetchItem?.(alert.episodeUrl, 'episode', {
-                            title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
-                            seriesTitle: alert.animeTitle,
-                            seriesUrl: alert.animeUrl,
-                            poster: alert.poster,
-                            backdrop: alert.poster,
-                            episodeLabel: alert.episodeLabel,
+                          onPrefetchItem?.(item.url, 'episode', {
+                            title: episodeTitle,
+                            seriesTitle: item.title,
+                            seriesUrl: item.animeUrl,
+                            poster: item.poster,
+                            backdrop: item.poster,
+                            episodeLabel,
                             kind: 'episode',
                           })
                         }
-                        onClick={() => onOpenAlert(alert)}
+                        onClick={handlePlayEpisode}
                         className="flex w-full min-w-0 flex-1 items-start gap-3.5 text-left"
                       >
                         <MediaPoster
-                          src={alert.poster}
-                          alt={alert.animeTitle}
+                          src={item.poster}
+                          alt={item.title}
                           aspect="portrait"
                           className="h-22 w-15 shrink-0 rounded-lg border border-white/10"
                         />
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-center gap-2">
-                            <span
-                              className={`text-[11px] font-semibold ${
-                                alert.read ? 'text-slate-400' : 'text-[#fb923c]'
-                              }`}
-                            >
-                              {alert.read ? 'Novo episódio' : 'Novo episódio · Não visto'}
+                            <span className="text-[11px] font-semibold text-[#fb923c]">
+                              Novo episódio · Não assistido
                             </span>
                           </div>
                           <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
-                            {alert.animeTitle}
+                            {item.title}
                           </h2>
                           <p className="truncate text-xs font-medium text-slate-300">
-                            Começar a assistir: {alert.episodeLabel}
+                            Começar a assistir: {episodeLabel}
                           </p>
                           {metaLine && (
                             <p className="truncate text-xs tabular-nums text-slate-400">
@@ -462,51 +491,144 @@ export function LibraryListsView({
                       <div className="flex w-full items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
                         <button
                           type="button"
-                          onClick={() => onOpenAlert(alert)}
+                          onClick={handlePlayEpisode}
                           className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
                         >
                           <Play className="h-3 w-3 fill-current" />
                           <span>Assistir</span>
                         </button>
                         <div className="flex items-center gap-1">
-                          {!alert.read && (
+                          {onMarkEpisodeWatched && (
                             <button
                               type="button"
-                              onClick={() => onMarkAlertRead(alert.id)}
-                              aria-label={`Marcar ${alert.animeTitle} ${alert.episodeLabel} como lida`}
-                              title="Marcar como lida"
+                              onClick={() =>
+                                onMarkEpisodeWatched({
+                                  url: item.url,
+                                  title: episodeTitle,
+                                  numberLabel: episodeLabel,
+                                  episodeNumber: item.episodeNumber ?? null,
+                                  poster: item.poster,
+                                  animeUrl: item.animeUrl,
+                                  animeTitle: item.title,
+                                })
+                              }
+                              aria-label={`Marcar ${item.title} ${episodeLabel} como assistido`}
+                              title="Marcar como assistido"
                               className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
                             >
                               <Check className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          {alert.animeUrl && (
+                          {item.animeUrl && (
                             <button
                               type="button"
                               onClick={() =>
-                                onOpenItem(alert.animeUrl, 'anime', {
-                                  title: alert.animeTitle,
-                                  poster: alert.poster,
+                                onOpenItem(item.animeUrl!, 'anime', {
+                                  title: item.title,
+                                  poster: item.poster,
                                   kind: 'anime',
                                 })
                               }
-                              aria-label={`Abrir página de ${alert.animeTitle}`}
+                              aria-label={`Abrir página de ${item.title}`}
                               title="Abrir página do anime"
                               className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => onDismissAlert(alert.id)}
-                            aria-label={`Dispensar aviso de ${alert.animeTitle}`}
-                            title="Dispensar"
-                            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
                         </div>
+                      </div>
+                    </article>
+                  );
+                }
+
+                if (item.sourceType === 'unwatched_favorite') {
+                  const fav = item.favoriteItem;
+                  const metaLine = [
+                    item.audioType === 'DUB'
+                      ? 'Dublado'
+                      : item.audioType === 'LEG'
+                        ? 'Legendado'
+                        : null,
+                    fav?.year || null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  const openFavorite = () =>
+                    onOpenItem(item.url, item.targetKind, {
+                      title: item.title,
+                      poster: item.poster,
+                      kind: item.targetKind,
+                      audioType: item.audioType ?? fav?.audioType ?? null,
+                      year: fav?.year,
+                      rating: fav?.rating,
+                      sourceServerName: fav?.sourceServerName,
+                      catalogSource: fav?.catalogSource,
+                      externalIds: fav?.externalIds,
+                      isMovie: item.targetKind === 'movie',
+                    });
+
+                  return (
+                    <article
+                      key={item.id}
+                      data-pending-item="unwatched_favorite"
+                      className="group flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5"
+                    >
+                      <button
+                        type="button"
+                        onMouseEnter={() =>
+                          onPrefetchItem?.(item.url, item.targetKind, {
+                            title: item.title,
+                            poster: item.poster,
+                            kind: item.targetKind,
+                            audioType: item.audioType ?? fav?.audioType ?? null,
+                            year: fav?.year,
+                            rating: fav?.rating,
+                            sourceServerName: fav?.sourceServerName,
+                            catalogSource: fav?.catalogSource,
+                            externalIds: fav?.externalIds,
+                            isMovie: item.targetKind === 'movie',
+                          })
+                        }
+                        onClick={openFavorite}
+                        className="flex w-full min-w-0 flex-1 items-start gap-3.5 text-left"
+                      >
+                        <MediaPoster
+                          src={item.poster}
+                          alt={item.title}
+                          aspect="portrait"
+                          className="h-22 w-15 shrink-0 rounded-lg border border-white/10"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <span className="block text-[11px] font-semibold text-amber-300">
+                            {item.watchedEpisodesCount && item.watchedEpisodesCount > 0
+                              ? 'Favorito · Episódios restantes'
+                              : 'Favorito · Não assistido'}
+                          </span>
+                          <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
+                            {item.title}
+                          </h2>
+                          <p className="truncate text-xs font-medium text-slate-300">
+                            {item.subtitle}
+                          </p>
+                          {metaLine && (
+                            <p className="truncate text-xs tabular-nums text-slate-400">
+                              {metaLine}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+
+                      <div className="flex w-full items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
+                        <button
+                          type="button"
+                          onClick={openFavorite}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
+                        >
+                          <Play className="h-3 w-3 fill-current" />
+                          <span>{item.targetKind === 'movie' ? 'Assistir' : 'Ver episódios'}</span>
+                        </button>
                       </div>
                     </article>
                   );

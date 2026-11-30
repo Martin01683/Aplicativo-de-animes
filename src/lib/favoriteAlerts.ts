@@ -328,6 +328,11 @@ export function buildFavoriteBaseline(
   return {
     lastEpisodeUrl: normalizeTopAnimesUrl(chosen.episodeUrl),
     lastEpisodeNumber: chosen.episodeNumber,
+    lastEpisodeLabel: chosen.episodeLabel || undefined,
+    lastEpisodeTitle: chosen.episodeTitle || undefined,
+    poster: chosen.poster || favorite.poster || undefined,
+    audioType: chosen.audioType ?? favorite.audioType ?? null,
+    sourceServerName: chosen.sourceServerName || favorite.sourceServerName || undefined,
     updatedAt: nowIso,
   };
 }
@@ -382,7 +387,12 @@ export function advanceBaselineWithWatchedEpisodes(params: {
   if (!animeUrl || episodes.length === 0) return baselines;
 
   const baselineKey = normalizeTopAnimesUrl(animeUrl) || animeUrl;
-  let bestEp: { url: string; episodeNumber: number | null } | null = null;
+  let bestEp: {
+    url: string;
+    episodeNumber: number | null;
+    label?: string;
+    title?: string;
+  } | null = null;
   for (const ep of episodes) {
     if (!ep.url) continue;
     const epNum =
@@ -390,13 +400,19 @@ export function advanceBaselineWithWatchedEpisodes(params: {
       extractEpisodeNumber(ep.url) ??
       extractEpisodeNumber(ep.title || '') ??
       extractEpisodeNumber(ep.numberLabel || '');
+    const candidate = {
+      url: normalizeTopAnimesUrl(ep.url),
+      episodeNumber: epNum,
+      label: ep.numberLabel || (epNum !== null ? `EP ${epNum}` : undefined),
+      title: ep.title || undefined,
+    };
     if (!bestEp) {
-      bestEp = { url: normalizeTopAnimesUrl(ep.url), episodeNumber: epNum };
+      bestEp = candidate;
     } else if (
       epNum !== null &&
       (bestEp.episodeNumber === null || epNum >= bestEp.episodeNumber)
     ) {
-      bestEp = { url: normalizeTopAnimesUrl(ep.url), episodeNumber: epNum };
+      bestEp = candidate;
     }
   }
   if (!bestEp) return baselines;
@@ -414,10 +430,168 @@ export function advanceBaselineWithWatchedEpisodes(params: {
   return {
     ...baselines,
     [baselineKey]: {
+      ...current,
       lastEpisodeUrl: bestEp.url,
       lastEpisodeNumber: bestEp.episodeNumber ?? current?.lastEpisodeNumber ?? null,
+      lastEpisodeLabel: bestEp.label || current?.lastEpisodeLabel,
+      lastEpisodeTitle: bestEp.title || current?.lastEpisodeTitle,
       updatedAt: nowIso,
     },
+  };
+}
+
+export function preserveAlertsInBaselines(params: {
+  alertsToPreserve: FavoriteAlertEntry[];
+  baselines: FavoriteBaselineMap;
+  watchedEpisodeKeys?: Set<string>;
+  nowIso?: string;
+}): FavoriteBaselineMap {
+  const { alertsToPreserve, baselines, watchedEpisodeKeys, nowIso = new Date().toISOString() } =
+    params;
+  if (!alertsToPreserve.length) return baselines;
+
+  let changed = false;
+  const nextBaselines: FavoriteBaselineMap = { ...baselines };
+
+  for (const alert of alertsToPreserve) {
+    if (!alert.animeUrl || !alert.episodeUrl) continue;
+    const epNormUrl = normalizeTopAnimesUrl(alert.episodeUrl);
+    const epCanonical = canonicalEpisodeKey(alert.episodeUrl);
+    if (
+      watchedEpisodeKeys &&
+      (watchedEpisodeKeys.has(epCanonical) ||
+        watchedEpisodeKeys.has(epNormUrl) ||
+        watchedEpisodeKeys.has(alert.episodeUrl))
+    ) {
+      continue;
+    }
+
+    const baselineKey = normalizeTopAnimesUrl(alert.animeUrl) || alert.animeUrl;
+    const current = nextBaselines[baselineKey] || nextBaselines[alert.animeUrl];
+    const alertEpNum =
+      extractEpisodeNumber(alert.episodeLabel || '') ??
+      extractEpisodeNumber(alert.episodeTitle || '') ??
+      extractEpisodeNumber(alert.episodeUrl);
+
+    const isAlertOlder =
+      current &&
+      current.lastEpisodeNumber !== null &&
+      alertEpNum !== null &&
+      alertEpNum < current.lastEpisodeNumber;
+
+    if (isAlertOlder) continue;
+
+    const detectedIso = alert.detectedAt || current?.lastDetectedNewEpisodeAt || nowIso;
+    const nextEntry: FavoriteEpisodeBaseline = {
+      ...current,
+      lastEpisodeUrl: epNormUrl,
+      lastEpisodeNumber: alertEpNum ?? current?.lastEpisodeNumber ?? null,
+      lastEpisodeLabel:
+        alert.episodeLabel ||
+        current?.lastEpisodeLabel ||
+        (alertEpNum !== null ? `EP ${alertEpNum}` : undefined),
+      lastEpisodeTitle: alert.episodeTitle || current?.lastEpisodeTitle,
+      poster: alert.poster || current?.poster,
+      audioType: alert.audioType ?? current?.audioType ?? null,
+      sourceServerName: alert.sourceServerName || current?.sourceServerName,
+      lastDetectedNewEpisodeAt: detectedIso,
+      updatedAt: current?.updatedAt || detectedIso,
+    };
+
+    const sameAsCurrent =
+      current &&
+      normalizeTopAnimesUrl(current.lastEpisodeUrl) === normalizeTopAnimesUrl(nextEntry.lastEpisodeUrl) &&
+      current.lastEpisodeNumber === nextEntry.lastEpisodeNumber &&
+      current.lastEpisodeLabel === nextEntry.lastEpisodeLabel &&
+      current.lastDetectedNewEpisodeAt === nextEntry.lastDetectedNewEpisodeAt;
+
+    if (!sameAsCurrent) {
+      nextBaselines[baselineKey] = nextEntry;
+      changed = true;
+    }
+  }
+
+  return changed ? nextBaselines : baselines;
+}
+
+export function syncBaselineFromAnimeDetails(params: {
+  favorite: CatalogMediaItem;
+  episodes: Array<{
+    numberLabel: string;
+    episodeNumber: number | null;
+    seasonNumber?: number;
+    title: string;
+    url: string;
+    thumb?: string;
+    availableOnServer?: boolean;
+  }>;
+  seriesTitle: string;
+  poster?: string;
+  audioType?: CatalogMediaItem['audioType'];
+  sourceServerName?: string;
+  baselines: FavoriteBaselineMap;
+  nowIso?: string;
+}): FavoriteBaselineMap {
+  const {
+    favorite,
+    episodes,
+    seriesTitle,
+    poster,
+    audioType,
+    sourceServerName,
+    baselines,
+    nowIso = new Date().toISOString(),
+  } = params;
+  const playableEpisodes = episodes.filter((ep) => ep.availableOnServer !== false);
+  const latest = pickLatestAnimeEpisode(playableEpisodes, seriesTitle, poster || favorite.poster, {
+    audioType: audioType ?? favorite.audioType ?? null,
+    sourceServerName: sourceServerName || favorite.sourceServerName,
+  });
+  if (!latest) return baselines;
+
+  const baselineKey = normalizeTopAnimesUrl(favorite.url) || favorite.url;
+  const current = baselines[baselineKey] || baselines[favorite.url];
+  const latestUrl = normalizeTopAnimesUrl(latest.episodeUrl);
+  const playableCount = playableEpisodes.length;
+
+  const shouldKeepExistingNumber =
+    current &&
+    current.lastEpisodeNumber !== null &&
+    latest.episodeNumber !== null &&
+    latest.episodeNumber < current.lastEpisodeNumber;
+
+  const nextEntry: FavoriteEpisodeBaseline = shouldKeepExistingNumber
+    ? {
+        ...current,
+        totalEpisodesCount: Math.max(current.totalEpisodesCount ?? 0, playableCount) || undefined,
+      }
+    : {
+        ...current,
+        lastEpisodeUrl: latestUrl,
+        lastEpisodeNumber: latest.episodeNumber ?? current?.lastEpisodeNumber ?? null,
+        lastEpisodeLabel: latest.episodeLabel || current?.lastEpisodeLabel,
+        lastEpisodeTitle: latest.episodeTitle || current?.lastEpisodeTitle,
+        poster: latest.poster || current?.poster || favorite.poster || undefined,
+        audioType: latest.audioType ?? current?.audioType ?? favorite.audioType ?? null,
+        sourceServerName:
+          latest.sourceServerName || current?.sourceServerName || favorite.sourceServerName,
+        totalEpisodesCount: Math.max(current?.totalEpisodesCount ?? 0, playableCount) || undefined,
+        updatedAt: current?.updatedAt || nowIso,
+      };
+
+  const unchanged =
+    current &&
+    normalizeTopAnimesUrl(current.lastEpisodeUrl) ===
+      normalizeTopAnimesUrl(nextEntry.lastEpisodeUrl) &&
+    current.lastEpisodeNumber === nextEntry.lastEpisodeNumber &&
+    current.lastEpisodeLabel === nextEntry.lastEpisodeLabel &&
+    current.totalEpisodesCount === nextEntry.totalEpisodesCount;
+
+  if (unchanged) return baselines;
+
+  return {
+    ...baselines,
+    [baselineKey]: nextEntry,
   };
 }
 
@@ -510,13 +684,35 @@ export function detectNewFavoriteEpisodes(params: {
       nextBaselines[baselineKey] = {
         lastEpisodeUrl: latestEpUrl,
         lastEpisodeNumber: latest.episodeNumber,
+        lastEpisodeLabel: latest.episodeLabel || undefined,
+        lastEpisodeTitle: latest.episodeTitle || undefined,
+        poster: latest.poster || fav.poster || undefined,
+        audioType: latest.audioType ?? fav.audioType ?? null,
+        sourceServerName: latest.sourceServerName || fav.sourceServerName || undefined,
         updatedAt: nowIso,
       };
       continue;
     }
 
     const baselineUrl = normalizeTopAnimesUrl(existingBaseline.lastEpisodeUrl);
-    if (latestEpUrl === baselineUrl) continue;
+    if (latestEpUrl === baselineUrl) {
+      // Backfill optional metadata on legacy baselines without creating alerts
+      if (!existingBaseline.lastEpisodeLabel && latest.episodeLabel) {
+        nextBaselines[baselineKey] = {
+          ...existingBaseline,
+          lastEpisodeLabel: latest.episodeLabel,
+          lastEpisodeTitle: existingBaseline.lastEpisodeTitle || latest.episodeTitle,
+          poster: existingBaseline.poster || latest.poster || fav.poster || undefined,
+          audioType: existingBaseline.audioType ?? latest.audioType ?? fav.audioType ?? null,
+          sourceServerName:
+            existingBaseline.sourceServerName ||
+            latest.sourceServerName ||
+            fav.sourceServerName ||
+            undefined,
+        };
+      }
+      continue;
+    }
 
     const isLatestOlderOrEqual =
       latest.episodeNumber !== null &&
@@ -525,10 +721,21 @@ export function detectNewFavoriteEpisodes(params: {
 
     if (isLatestOlderOrEqual) continue;
 
-    // Advance baseline to the newest detected episode
+    // Advance baseline to the newest detected episode and mark detection timestamp
     nextBaselines[baselineKey] = {
+      ...existingBaseline,
       lastEpisodeUrl: latestEpUrl,
       lastEpisodeNumber: latest.episodeNumber,
+      lastEpisodeLabel: latest.episodeLabel || undefined,
+      lastEpisodeTitle: latest.episodeTitle || undefined,
+      poster: latest.poster || fav.poster || existingBaseline.poster || undefined,
+      audioType: latest.audioType ?? fav.audioType ?? existingBaseline.audioType ?? null,
+      sourceServerName:
+        latest.sourceServerName ||
+        fav.sourceServerName ||
+        existingBaseline.sourceServerName ||
+        undefined,
+      lastDetectedNewEpisodeAt: nowIso,
       updatedAt: nowIso,
     };
 

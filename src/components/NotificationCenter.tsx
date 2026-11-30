@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { RemoteAppRelease } from '../lib/appUpdater';
+import { cleanDisplayTitle, inferAudioTypeFromText } from '../lib/libraryLists';
 import {
   filterFavoriteAlerts,
   formatHourLabel,
@@ -131,66 +132,70 @@ export function NotificationCenter({
       </div>
 
       {/* Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
+      <div className="space-y-1.5 border-b border-white/10 px-4 py-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
             <h2 className="text-sm font-semibold text-white">Notificações</h2>
             {totalUnread > 0 && (
-              <span className="text-xs font-medium tabular-nums text-[#fb923c]">
+              <span className="whitespace-nowrap text-xs font-medium tabular-nums text-[#fb923c]">
                 · {totalUnread} nova{totalUnread === 1 ? '' : 's'}
               </span>
             )}
           </div>
-          <p className="mt-0.5 truncate text-[11px] tabular-nums text-slate-400">
-            Última checagem: {formatRelativeTimestamp(lastEpisodeCheckAt)}
-          </p>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={checkingAlerts}
+              onClick={onCheckAlerts}
+              aria-label="Verificar novos episódios agora"
+              className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
+            >
+              {checkingAlerts ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
+              )}
+              <span>Verificar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenNotificationSettings();
+              }}
+              aria-label="Configurar notificações"
+              title="Configurar notificações"
+              className="flex h-[34px] w-[34px] items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar central de notificações"
+              className="flex h-[34px] w-[34px] items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 transition-colors hover:border-white/25 hover:text-white sm:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            disabled={checkingAlerts}
-            onClick={onCheckAlerts}
-            aria-label="Verificar novos episódios agora"
-            className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
-          >
-            {checkingAlerts ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
-            )}
-            <span>Verificar</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenNotificationSettings();
-            }}
-            aria-label="Configurar notificações"
-            title="Configurar notificações"
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar central de notificações"
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 transition-colors hover:border-white/25 hover:text-white sm:hidden"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+        <p
+          data-notification-last-check="true"
+          className="text-[11px] leading-snug tabular-nums text-slate-400"
+        >
+          Última checagem: {formatRelativeTimestamp(lastEpisodeCheckAt)}
+        </p>
       </div>
 
       {/* Filter Tabs */}
       <div
         role="tablist"
         aria-label="Filtrar notificações"
-        className="grid grid-cols-4 gap-1 border-b border-white/8 bg-[#0d0f12]/55 p-1.5"
+        className="grid grid-cols-2 gap-1 border-b border-white/8 bg-[#0d0f12]/55 p-1.5 sm:grid-cols-4"
       >
         {tabs.map((tab) => {
           const active = activeTab === tab.id;
@@ -201,14 +206,18 @@ export function NotificationCenter({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[34px] whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium tabular-nums transition-colors ${
+              className={`inline-flex min-h-[34px] items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium tabular-nums transition-colors ${
                 active
                   ? 'bg-[#151921] text-white shadow-sm ring-1 ring-white/12'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {tab.label}
-              {typeof tab.count === 'number' && tab.count > 0 ? ` (${tab.count})` : ''}
+              <span>{tab.label}</span>
+              {typeof tab.count === 'number' && tab.count > 0 && (
+                <span className={active ? 'text-[#fb923c]' : 'text-slate-500'}>
+                  {tab.count}
+                </span>
+              )}
             </button>
           );
         })}
@@ -311,8 +320,10 @@ export function NotificationCenter({
           </div>
         ) : (
           filteredAlerts.slice(0, 20).map((alert) => {
+            const displayAnimeTitle = cleanDisplayTitle(alert.animeTitle);
+            const resolvedAudioType = alert.audioType ?? inferAudioTypeFromText(alert.animeTitle);
             const metaItems: string[] = [alert.episodeLabel];
-            if (alert.audioType) metaItems.push(alert.audioType);
+            if (resolvedAudioType) metaItems.push(resolvedAudioType);
             metaItems.push(formatRelativeTimestamp(alert.detectedAt));
 
             return (
@@ -333,7 +344,7 @@ export function NotificationCenter({
                   {alert.poster ? (
                     <img
                       src={alert.poster}
-                      alt={alert.animeTitle}
+                      alt={displayAnimeTitle}
                       referrerPolicy="no-referrer"
                       className="h-14 w-10 shrink-0 rounded-md border border-white/10 object-cover"
                     />
@@ -346,7 +357,7 @@ export function NotificationCenter({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-semibold text-white group-hover:text-[#fb923c]">
-                        {alert.animeTitle}
+                        {displayAnimeTitle}
                       </span>
                       {!alert.read && (
                         <span className="shrink-0 text-[10px] font-semibold text-[#fb923c]">
@@ -370,7 +381,7 @@ export function NotificationCenter({
                       <button
                         type="button"
                         onClick={() => onMarkAlertRead(alert.id)}
-                        aria-label={`Marcar ${alert.animeTitle} ${alert.episodeLabel} como lida`}
+                        aria-label={`Marcar ${displayAnimeTitle} ${alert.episodeLabel} como lida`}
                         title="Marcar como lida"
                         className="flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
                       >
@@ -384,7 +395,7 @@ export function NotificationCenter({
                           onClose();
                           onOpenAlertAnime(alert.animeUrl);
                         }}
-                        aria-label={`Abrir página de ${alert.animeTitle}`}
+                        aria-label={`Abrir página de ${displayAnimeTitle}`}
                         title="Abrir página do anime"
                         className="flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
                       >
@@ -394,7 +405,7 @@ export function NotificationCenter({
                     <button
                       type="button"
                       onClick={() => onDismissAlert(alert.id)}
-                      aria-label={`Dispensar aviso de ${alert.animeTitle} ${alert.episodeLabel}`}
+                      aria-label={`Dispensar aviso de ${displayAnimeTitle} ${alert.episodeLabel}`}
                       title="Dispensar aviso"
                       className="flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300"
                     >

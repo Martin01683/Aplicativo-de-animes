@@ -21,7 +21,11 @@ import {
   Server,
 } from 'lucide-react';
 import { extractMediaSlug, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
-import type { LibraryTabId } from '../lib/libraryLists';
+import {
+  cleanDisplayTitle,
+  inferAudioTypeFromText,
+  type LibraryTabId,
+} from '../lib/libraryLists';
 import {
   isFavoriteMuted,
   type NotificationPermissionStatus,
@@ -49,6 +53,7 @@ import type {
   CatalogFilters,
   CatalogMediaItem,
   FavoriteAlertEntry,
+  FavoriteBaselineMap,
   HomeCatalog,
   LiveChartScheduleMode,
   MediaKind,
@@ -135,6 +140,7 @@ interface CatalogViewProps {
   mutedFavoriteUrls: string[];
   history: WatchHistoryEntry[];
   alerts: FavoriteAlertEntry[];
+  baselines?: FavoriteBaselineMap;
   checkingAlerts: boolean;
   lastEpisodeCheckAt: string | null;
   notificationPermission: NotificationPermissionStatus;
@@ -172,6 +178,15 @@ interface CatalogViewProps {
   onDismissAlert: (alertId: string) => void;
   onClearReadAlerts: () => void;
   onOpenAlert: (alert: FavoriteAlertEntry) => void;
+  onMarkEpisodeWatched?: (episode: {
+    url: string;
+    title?: string;
+    numberLabel?: string;
+    episodeNumber?: number | null;
+    poster?: string;
+    animeUrl?: string;
+    animeTitle?: string;
+  }) => void;
   onRequestPushNotifications: () => void;
   onOpenNotificationSettings: () => void;
   onOpenDownloadSettings: () => void;
@@ -282,6 +297,7 @@ export function CatalogView({
   mutedFavoriteUrls,
   history,
   alerts,
+  baselines,
   checkingAlerts,
   lastEpisodeCheckAt,
   notificationPermission,
@@ -319,6 +335,7 @@ export function CatalogView({
   onDismissAlert,
   onClearReadAlerts,
   onOpenAlert,
+  onMarkEpisodeWatched,
   onRequestPushNotifications,
   onOpenNotificationSettings,
   onOpenDownloadSettings,
@@ -617,6 +634,8 @@ export function CatalogView({
   ) => {
     const favActive = isUrlFavorited(item.url);
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
+    const displayTitle = cleanDisplayTitle(item.title);
+    const displayAudioType = item.audioType ?? inferAudioTypeFromText(item.title);
     const navSeed: MediaNavigationSeed = {
       ...buildSeedFromCatalogItem(item),
       ...seedOverride,
@@ -680,20 +699,20 @@ export function CatalogView({
           <div className="relative w-full overflow-hidden rounded-t-xl border-b border-white/8">
             <MediaPoster
               src={item.poster}
-              alt={item.title}
+              alt={displayTitle}
               aspect={aspect}
               priority={priority}
               className="w-full"
             />
-            {item.audioType && (
+            {displayAudioType && (
               <span
                 className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
-                  item.audioType === 'DUB'
+                  displayAudioType === 'DUB'
                     ? 'border-emerald-400/45 bg-emerald-500/90 text-[#052e16]'
                     : 'border-white/15 bg-[#0d0f12]/85 text-slate-200'
                 }`}
               >
-                {item.audioType}
+                {displayAudioType}
               </span>
             )}
             {typeof progressMeta?.pct === 'number' && progressMeta.pct > 0 && (
@@ -707,7 +726,7 @@ export function CatalogView({
           </div>
           <div className="flex flex-1 flex-col justify-between p-3">
             <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
-              {item.title}
+              {displayTitle}
             </h3>
             {metaParts.length > 0 && (
               <p
@@ -930,25 +949,29 @@ export function CatalogView({
                           >
                             <MediaPoster
                               src={item.poster}
-                              alt={item.title}
+                              alt={cleanDisplayTitle(item.title)}
                               aspect="portrait"
                               className="h-12 w-9 shrink-0 rounded border border-white/10"
                             />
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium text-white">
-                                {item.title}
+                                {cleanDisplayTitle(item.title)}
                               </p>
                               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                                 <span>{kindDisplayLabel(item.kind)}</span>
-                                {item.audioType && (
+                                {(item.audioType ?? inferAudioTypeFromText(item.title)) && (
                                   <span
                                     className={
-                                      item.audioType === 'DUB'
+                                      (item.audioType ?? inferAudioTypeFromText(item.title)) ===
+                                      'DUB'
                                         ? 'font-semibold text-emerald-400'
                                         : 'text-slate-300'
                                     }
                                   >
-                                    {item.audioType === 'DUB' ? 'Dublado' : 'Legendado'}
+                                    {(item.audioType ?? inferAudioTypeFromText(item.title)) ===
+                                    'DUB'
+                                      ? 'Dublado'
+                                      : 'Legendado'}
                                   </span>
                                 )}
                                 {item.year && <span className="tabular-nums">{item.year}</span>}
@@ -1149,6 +1172,10 @@ export function CatalogView({
           favorites={favorites}
           history={history}
           alerts={alerts}
+          baselines={baselines}
+          releases={releases}
+          progressMap={progressMap}
+          watchedEpisodeKeys={watchedEpisodeKeys}
           offlineDownloads={offlineDownloads}
           checkingAlerts={checkingAlerts}
           lastEpisodeCheckAt={lastEpisodeCheckAt}
@@ -1159,6 +1186,7 @@ export function CatalogView({
           onDismissAlert={onDismissAlert}
           onClearReadAlerts={onClearReadAlerts}
           onOpenAlert={onOpenAlert}
+          onMarkEpisodeWatched={onMarkEpisodeWatched}
           onRequestPushNotifications={onRequestPushNotifications}
           onOpenNotificationSettings={onOpenNotificationSettings}
           onOpenDownloadSettings={onOpenDownloadSettings}
@@ -1741,14 +1769,14 @@ export function CatalogView({
                             >
                               <MediaPoster
                                 src={movie.backdrop}
-                                alt={movie.title}
+                                alt={cleanDisplayTitle(movie.title)}
                                 aspect="landscape"
                                 priority={idx < 3}
                                 className="w-full border-b border-white/8"
                               />
                               <div className="p-3">
                                 <h3 className="line-clamp-1 text-sm font-semibold text-white group-hover:text-[#fb923c]">
-                                  {movie.title}
+                                  {cleanDisplayTitle(movie.title)}
                                 </h3>
                                 {movie.year && (
                                   <p className="mt-0.5 text-xs tabular-nums text-slate-400">

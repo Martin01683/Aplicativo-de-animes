@@ -8,9 +8,11 @@ import {
   extractEpisodeNumber,
   extractMediaSlug,
   isItemFavorited,
+  preserveAlertsInBaselines,
+  syncBaselineFromAnimeDetails,
   toSeriesFavoriteItem,
 } from './favoriteAlerts';
-import type { CatalogMediaItem, FavoriteBaselineMap } from './types';
+import type { CatalogMediaItem, FavoriteAlertEntry, FavoriteBaselineMap } from './types';
 
 test('extractMediaSlug strips category prefixes and episode suffixes', () => {
   assert.equal(
@@ -404,5 +406,81 @@ test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismat
   assert.equal(audioFilteredRun.newAlerts[0].animeTitle, 'Anime Dublado');
   assert.equal(audioFilteredRun.nextBaselines[legFav.url].lastEpisodeNumber, 2);
 });
+
+test('preserveAlertsInBaselines keeps unwatched alert metadata in baselines when notifications are cleared', () => {
+  const alert: FavoriteAlertEntry = {
+    id: 'solo::ep12',
+    animeUrl: 'https://topanimes.net/animes/solo-leveling/',
+    animeTitle: 'Solo Leveling',
+    episodeTitle: 'Solo Leveling — Episódio 12',
+    episodeLabel: 'EP 12',
+    episodeUrl: 'https://topanimes.net/episodio/solo-leveling-episodio-12/',
+    poster: 'https://example.com/solo.jpg',
+    detectedAt: '2026-11-29T18:00:00.000Z',
+    read: true,
+    audioType: 'LEG',
+  };
+
+  const preserved = preserveAlertsInBaselines({
+    alertsToPreserve: [alert],
+    baselines: {},
+    watchedEpisodeKeys: new Set(),
+  });
+
+  const entry = preserved['https://topanimes.net/animes/solo-leveling/'];
+  assert.ok(entry);
+  assert.equal(entry.lastEpisodeNumber, 12);
+  assert.equal(entry.lastEpisodeLabel, 'EP 12');
+  assert.equal(entry.lastDetectedNewEpisodeAt, '2026-11-29T18:00:00.000Z');
+
+  // Must not overwrite with an already-watched alert
+  const skipped = preserveAlertsInBaselines({
+    alertsToPreserve: [alert],
+    baselines: {},
+    watchedEpisodeKeys: new Set([canonicalEpisodeKey(alert.episodeUrl)]),
+  });
+  assert.deepEqual(skipped, {});
+});
+
+test('syncBaselineFromAnimeDetails enriches baseline episode count without downgrading episode number', () => {
+  const fav: CatalogMediaItem = {
+    id: 'frieren',
+    title: 'Frieren',
+    url: 'https://topanimes.net/animes/frieren/',
+    kind: 'anime',
+    poster: 'https://example.com/frieren.jpg',
+    audioType: 'LEG',
+  };
+
+  const synced = syncBaselineFromAnimeDetails({
+    favorite: fav,
+    seriesTitle: 'Frieren',
+    episodes: [
+      {
+        numberLabel: '1',
+        episodeNumber: 1,
+        title: 'Episódio 1',
+        url: 'https://topanimes.net/episodio/frieren-episodio-1/',
+        availableOnServer: true,
+      },
+      {
+        numberLabel: '2',
+        episodeNumber: 2,
+        title: 'Episódio 2',
+        url: 'https://topanimes.net/episodio/frieren-episodio-2/',
+        availableOnServer: true,
+      },
+    ],
+    baselines: {},
+    nowIso: '2026-11-29T12:00:00.000Z',
+  });
+
+  const entry = synced['https://topanimes.net/animes/frieren/'];
+  assert.ok(entry);
+  assert.equal(entry.lastEpisodeNumber, 2);
+  assert.equal(entry.totalEpisodesCount, 2);
+  assert.equal(entry.lastEpisodeLabel, 'EP 2');
+});
+
 
 
