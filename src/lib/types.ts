@@ -275,6 +275,7 @@ export interface AnimeEpisodeLink {
   finaleType?: 'season' | 'series' | 'midseason';
   title: string;
   url: string;
+  catalogUrl?: string;
   audioType?: AudioType;
   date?: string;
   thumb?: string;
@@ -362,6 +363,7 @@ export interface AnimeDetails {
   episodes: AnimeEpisodeLink[];
   audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   relations?: CatalogMediaItem[];
+  requestedSeasonNumber?: number;
 }
 
 export type MediaDetails = AnimeDetails;

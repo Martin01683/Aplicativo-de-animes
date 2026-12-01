@@ -71,6 +71,7 @@ import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -588,7 +589,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     return;
                 }
                 if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                    if ("cast_quality".equals(settingsTab) || "cast_subs".equals(settingsTab) || "cast_audio".equals(settingsTab)) {
+                    if ("cast_quality".equals(settingsTab)
+                        || "cast_subs".equals(settingsTab)
+                        || "cast_audio".equals(settingsTab)
+                        || "cast_scale".equals(settingsTab)) {
                         renderSettingsTab("cast");
                     } else if (!"main".equals(settingsTab)) {
                         renderSettingsTab("main");
@@ -616,6 +620,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         adjustResponsiveHud();
         updateEpisodeNavButtons();
         maybeFetchSeriesEpisodesInBackground();
+        hydrateMissingServerOptionsInBackground();
         shouldStartPlaybackOnStart = true;
         resumePlayingAfterRestore = !userInitiatedPause;
     }
@@ -677,6 +682,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         seriesTitle = safeStr(intent.getStringExtra(EXTRA_SERIES_TITLE));
         posterUrl = safeStr(intent.getStringExtra(EXTRA_POSTER));
         isMovieFlag = intent.getBooleanExtra(EXTRA_IS_MOVIE, false);
+        episodeTitle = formatEpisodeTitleWithNumber(episodeTitle, "", 0, 0, episodeUrl);
         episodeTitle = formatEpisodeTitleWithSeries(seriesTitle, episodeTitle);
         selectedServerNume = safeStr(intent.getStringExtra(EXTRA_SELECTED_SERVER_NUME));
         prevUrl = safeStr(intent.getStringExtra(EXTRA_PREV_URL));
@@ -912,6 +918,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private void parseOptionsJson(String raw) {
         serverOptions.clear();
         if (raw == null || raw.isEmpty()) return;
+        mergeServerOptionsFromJson(raw);
+    }
+
+    private boolean mergeServerOptionsFromJson(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        boolean addedAny = false;
         try {
             JSONArray arr = new JSONArray(raw);
             for (int i = 0; i < arr.length(); i++) {
@@ -922,12 +934,84 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 String embedUrl = obj.optString("embedUrl", "").trim();
                 String kind = obj.optString("providerKind", "other").trim();
                 if (!nume.isEmpty() && !embedUrl.isEmpty()) {
-                    serverOptions.add(new TopAnimesEpisodeResolver.ServerOption(nume, label, embedUrl, kind));
+                    if (addServerOptionIfMissing(new TopAnimesEpisodeResolver.ServerOption(nume, label, embedUrl, kind))) {
+                        addedAny = true;
+                    }
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "Failed parsing options JSON", e);
         }
+        return addedAny;
+    }
+
+    private boolean addServerOptionIfMissing(TopAnimesEpisodeResolver.ServerOption candidate) {
+        if (candidate == null || candidate.nume == null || candidate.nume.isEmpty()
+            || candidate.embedUrl == null || candidate.embedUrl.isEmpty()) {
+            return false;
+        }
+        for (TopAnimesEpisodeResolver.ServerOption existing : serverOptions) {
+            if (existing.nume.equals(candidate.nume) || existing.embedUrl.equals(candidate.embedUrl)) {
+                return false;
+            }
+        }
+        if ("offline-local".equals(candidate.nume)) {
+            serverOptions.add(0, candidate);
+        } else {
+            serverOptions.add(candidate);
+        }
+        return true;
+    }
+
+    private void onServerOptionsUpdated() {
+        if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE
+            && ("main".equals(settingsTab) || "servers".equals(settingsTab)
+                || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab))) {
+            renderSettingsTab(settingsTab);
+        }
+        if (playbackFailed && !loadingEpisode) {
+            List<TopAnimesEpisodeResolver.ServerOption> untried = new ArrayList<>();
+            for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
+                if (!failedServerNumes.contains(opt.nume) && !opt.nume.equals(selectedServerNume)) {
+                    untried.add(opt);
+                }
+            }
+            if (!untried.isEmpty()) {
+                triggerBestServerFailover(untried, Math.max(pendingSeekMs, lastKnownPositionMs));
+            }
+        }
+    }
+
+    private void hydrateMissingServerOptionsInBackground() {
+        if (episodeUrl == null || episodeUrl.trim().isEmpty()) return;
+        if (episodeUrl.trim().toLowerCase(Locale.ROOT).startsWith("anisync://")) return;
+        int remoteCount = 0;
+        for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
+            if (!"offline-local".equals(opt.nume)) {
+                remoteCount++;
+            }
+        }
+        if (remoteCount >= 2) return;
+        final String targetEpUrl = episodeUrl;
+        final int targetGen = episodeLoadGen.get();
+        bgExecutor.execute(() -> {
+            List<TopAnimesEpisodeResolver.ServerOption> fetched =
+                TopAnimesEpisodeResolver.fetchEpisodeServerOptions(targetEpUrl);
+            if (fetched == null || fetched.isEmpty()) return;
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed() || targetGen != episodeLoadGen.get()) return;
+                if (!isSameEpisodeUrl(episodeUrl, targetEpUrl)) return;
+                boolean added = false;
+                for (TopAnimesEpisodeResolver.ServerOption opt : fetched) {
+                    if (addServerOptionIfMissing(opt)) {
+                        added = true;
+                    }
+                }
+                if (added) {
+                    onServerOptionsUpdated();
+                }
+            });
+        });
     }
 
     public static boolean mergeExternalServerOptions(String targetEpisodeUrl, String optionsJson) {
@@ -952,71 +1036,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         ) {
             return;
         }
-
-        Set<String> existingNumes = new HashSet<>();
-        Set<String> existingEmbedKeys = new HashSet<>();
-        for (TopAnimesEpisodeResolver.ServerOption existing : serverOptions) {
-            if (existing.nume != null && !existing.nume.isEmpty()) {
-                existingNumes.add(existing.nume);
-            }
-            if (existing.embedUrl != null && !existing.embedUrl.isEmpty()) {
-                existingEmbedKeys.add(normalizeUrlKey(existing.embedUrl));
-            }
-        }
-
-        List<TopAnimesEpisodeResolver.ServerOption> newlyAdded = new ArrayList<>();
-        try {
-            JSONArray arr = new JSONArray(optionsJson);
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject obj = arr.optJSONObject(i);
-                if (obj == null) continue;
-                String nume = obj.optString("nume", "").trim();
-                String label = obj.optString("label", "Servidor " + nume).trim();
-                String embedUrl = obj.optString("embedUrl", "").trim();
-                if (embedUrl.isEmpty()) {
-                    embedUrl = obj.optString("directStreamUrl", "").trim();
-                }
-                String kind = obj.optString("providerKind", "other").trim();
-                if (nume.isEmpty() || embedUrl.isEmpty()) continue;
-                String embedKey = normalizeUrlKey(embedUrl);
-                if (existingNumes.contains(nume) || existingEmbedKeys.contains(embedKey)) {
-                    continue;
-                }
-                existingNumes.add(nume);
-                existingEmbedKeys.add(embedKey);
-                TopAnimesEpisodeResolver.ServerOption added =
-                    new TopAnimesEpisodeResolver.ServerOption(nume, label, embedUrl, kind);
-                serverOptions.add(added);
-                newlyAdded.add(added);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Failed merging external server options JSON", e);
-            return;
-        }
-
-        if (newlyAdded.isEmpty()) return;
-
-        if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-            if (
-                "main".equals(settingsTab) ||
-                "servers".equals(settingsTab) ||
-                "cast".equals(settingsTab) ||
-                "cast_audio".equals(settingsTab)
-            ) {
-                renderSettingsTab(settingsTab);
-            }
-        }
-
-        if (playbackFailed && !loadingEpisode) {
-            List<TopAnimesEpisodeResolver.ServerOption> untried = new ArrayList<>();
-            for (TopAnimesEpisodeResolver.ServerOption opt : newlyAdded) {
-                if (!failedServerNumes.contains(opt.nume)) {
-                    untried.add(opt);
-                }
-            }
-            if (!untried.isEmpty()) {
-                triggerBestServerFailover(untried, Math.max(pendingSeekMs, lastKnownPositionMs));
-            }
+        if (mergeServerOptionsFromJson(optionsJson)) {
+            onServerOptionsUpdated();
         }
     }
 
@@ -1179,7 +1200,26 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void commitPlayerSeek(long prevPos, long target) {
-        if (mediaPlayer == null) return;
+        if (mediaPlayer == null || isStoppingOrDetaching || isFinishing() || isDestroyed()) return;
+        if (activePlaybackSessionGen <= 0L || !mediaPlayer.hasMedia()) {
+            pendingSeekMs = Math.max(0L, target);
+            lastKnownPositionMs = pendingSeekMs;
+            return;
+        }
+        // Guard against calling libvlc setTime() before the demuxer is seekable/open, which can
+        // crash LibVLC 3.x with SIGSEGV (null dereference in demux_vaControl on VlcObject).
+        boolean seekable = false;
+        long mediaLen = 0L;
+        try {
+            seekable = mediaPlayer.isSeekable();
+            mediaLen = mediaPlayer.getLength();
+        } catch (Exception ignored) {
+        }
+        if (!seekable || (mediaLen <= 0L && !hasPlaybackStartedForStream)) {
+            pendingSeekMs = Math.max(0L, target);
+            lastKnownPositionMs = pendingSeekMs;
+            return;
+        }
         final long seekGen = ++activeSeekGen;
         activeSeekOriginMs = Math.max(0L, prevPos);
         activeSeekTargetMs = target;
@@ -1378,7 +1418,13 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         syncPlayerPlaybackParametersIfNeeded();
                         if (!subtitlesAttached) {
                             subtitlesAttached = true;
-                            downloadAndAttachSubtitles(eventSession);
+                            uiHandler.postDelayed(() -> {
+                                if (!isFinishing() && !isDestroyed()
+                                    && isActivityStarted && !isStoppingOrDetaching
+                                    && eventSession == activePlaybackSessionGen) {
+                                    downloadAndAttachSubtitles(eventSession);
+                                }
+                            }, 280L);
                         }
                         if (pauseAfterRestoreFrame) {
                             updatePlayPauseIcons(false);
@@ -1898,6 +1944,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
         activePlaybackSessionGen = -1L;
 
+        // Always stop any active/opening media before swapping IMedia so LibVLC never tears
+        // down a live demuxer concurrently on VlcObject (prevents SIGSEGV in demux_vaControl).
+        if (mediaPlayer.hasMedia()) {
+            isStoppingOrDetaching = true;
+            try {
+                mediaPlayer.stop();
+            } catch (Exception ignored) {
+            } finally {
+                isStoppingOrDetaching = false;
+            }
+        }
+
         Media media = new Media(libVlc, Uri.parse(targetUrl));
         media.setHWDecoderEnabled(true, false);
         if (isLocalOffline) {
@@ -2163,11 +2221,20 @@ public class VlcPlayerActivity extends AppCompatActivity {
      * can show it instead of LibVLC's generic "Track N" name.
      */
     private void attachSubtitleSlave(Uri uri, boolean select, String label) {
-        if (mediaPlayer == null || uri == null) return;
+        if (mediaPlayer == null || uri == null || isStoppingOrDetaching
+            || !isActivityStarted || isFinishing() || isDestroyed()
+            || activePlaybackSessionGen <= 0L || !mediaPlayer.hasMedia()) {
+            return;
+        }
         String cleanLabel = label != null ? label.trim() : "";
         pendingSlaveSubtitleLabels.addLast(cleanLabel.isEmpty() ? "Legenda externa" : cleanLabel);
-        if (!mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, uri, select)) {
+        try {
+            if (!mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, uri, select)) {
+                pendingSlaveSubtitleLabels.pollLast();
+            }
+        } catch (Exception e) {
             pendingSlaveSubtitleLabels.pollLast();
+            Log.w(TAG, "attachSubtitleSlave failed safely", e);
         }
     }
 
@@ -2282,14 +2349,30 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         out.write(buf, 0, n);
                     }
                 }
+                byte[] payload = out.toByteArray();
+                String head = new String(payload, 0, Math.min(payload.length, 96), StandardCharsets.UTF_8)
+                    .replace("\uFEFF", "")
+                    .trim();
                 String lower = currentUrl.toLowerCase(Locale.ROOT);
-                String ext = lower.contains(".ass") ? ".ass"
-                    : lower.contains(".ssa") ? ".ssa"
-                    : lower.contains(".srt") ? ".srt"
-                    : ".vtt";
+                int qIdx = lower.indexOf('?');
+                String pathPart = qIdx >= 0 ? lower.substring(0, qIdx) : lower;
+                String ext;
+                if (head.regionMatches(true, 0, "WEBVTT", 0, 6)) {
+                    ext = ".vtt";
+                } else if (head.contains("[Script Info]")) {
+                    ext = ".ass";
+                } else if (pathPart.endsWith(".ass")) {
+                    ext = ".ass";
+                } else if (pathPart.endsWith(".ssa")) {
+                    ext = ".ssa";
+                } else if (pathPart.endsWith(".srt")) {
+                    ext = ".srt";
+                } else {
+                    ext = ".vtt";
+                }
                 File outFile = new File(getCacheDir(), "topanimes_sub_" + index + "_" + System.currentTimeMillis() + ext);
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    fos.write(out.toByteArray());
+                    fos.write(payload);
                 }
                 return outFile;
             }
@@ -2362,7 +2445,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
             // Consume clicks inside card
         });
         settingsHeader.setOnClickListener(v -> {
-            if ("cast_quality".equals(settingsTab) || "cast_subs".equals(settingsTab) || "cast_audio".equals(settingsTab)) {
+            if ("cast_quality".equals(settingsTab)
+                || "cast_subs".equals(settingsTab)
+                || "cast_audio".equals(settingsTab)
+                || "cast_scale".equals(settingsTab)) {
                 renderSettingsTab("cast");
             } else if ("quality".equals(settingsTab) || "subs".equals(settingsTab) || "cast".equals(settingsTab)) {
                 closeSettingsMenu();
@@ -3140,15 +3226,23 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 ? rawTargetUrl.trim()
                 : offlineHit.episodeUrl;
             episodeUrl = resolvedEpUrl;
-            episodeTitle = offlineHit.title != null && !offlineHit.title.isEmpty()
-                ? formatEpisodeTitleWithSeries(seriesTitle, offlineHit.title)
+            String rawOfflineTitle = offlineHit.title != null && !offlineHit.title.isEmpty()
+                ? offlineHit.title
                 : episodeTitle;
             for (TopAnimesEpisodeResolver.EpisodeLink ep : seriesEpisodes) {
                 if (isSameEpisodeUrl(ep.url, resolvedEpUrl) && ep.title != null && !ep.title.isEmpty()) {
-                    episodeTitle = formatEpisodeTitleWithSeries(seriesTitle, ep.title);
+                    rawOfflineTitle = ep.title;
                     break;
                 }
             }
+            rawOfflineTitle = formatEpisodeTitleWithNumber(
+                rawOfflineTitle,
+                offlineHit.episodeLabel,
+                offlineHit.seasonNumber,
+                offlineHit.episodeNumber,
+                resolvedEpUrl
+            );
+            episodeTitle = formatEpisodeTitleWithSeries(seriesTitle, rawOfflineTitle);
             pendingSeekMs = getSavedResumePositionMs(resolvedEpUrl);
             lastKnownPositionMs = pendingSeekMs;
             lastKnownDurationMs = 0L;
@@ -3192,6 +3286,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 "offline://" + offlineHit.id,
                 "direct"
             ));
+            hydrateMissingServerOptionsInBackground();
+            NativeVlcPlayerPlugin.notifyEpisodeChanged(
+                episodeUrl,
+                seriesTitle,
+                seriesUrl,
+                episodeTitle,
+                isMovieFlag
+            );
 
             recordVisitedEpisode(episodeUrl, episodeTitle, pendingSeekMs, 0L, isEpisodeCompletedInPref(episodeUrl));
             persistPendingSessionPref("closed");
@@ -3400,12 +3502,20 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 Log.e(TAG, "Failed loading episode in fullscreen: " + normalizedTarget, e);
                 uiHandler.post(() -> {
                     if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+                    episodeUrl = normalizedTarget;
                     loadingEpisode = false;
                     playbackFailed = true;
                     hideLoading();
                     errorText.setText("Falha ao carregar episódio: " + (e.getMessage() != null ? e.getMessage() : "erro de rede"));
                     errorOverlay.setVisibility(View.VISIBLE);
                     updateEpisodeNavButtons();
+                    NativeVlcPlayerPlugin.notifyEpisodeChanged(
+                        episodeUrl,
+                        seriesTitle,
+                        seriesUrl,
+                        episodeTitle,
+                        isMovieFlag
+                    );
                 });
             }
         });
@@ -3512,6 +3622,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             media.put("autoPlayNextEpisode", autoPlayNextEpisode);
             media.put("startPositionMs", Math.max(0L, startPosMs));
             media.put("durationMs", Math.max(0L, lastKnownDurationMs));
+            media.put("videoScale", scaleIndexToId(currentScaleIdx));
 
             JSONArray subsArr = new JSONArray();
             for (SubtitleItem s : subtitles) {
@@ -3707,7 +3818,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
             addSettingsRow("Girar Tela", isLandscape() ? "Paisagem" : "Retrato", false, v -> {
                 toggleOrientation();
-                closeSettingsMenu();
+                renderSettingsTab("main");
             });
             return;
         }
@@ -3845,6 +3956,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 }
                 addSettingsRow("Legendas na TV", subSummary, false, v -> renderSettingsTab("cast_subs"));
             }
+            int castScaleIdx = isActive && st.has("videoScale")
+                ? scaleIdToIndex(st.optString("videoScale", scaleIndexToId(currentScaleIdx)))
+                : currentScaleIdx;
+            addSettingsRow("Modo de tela na TV", SCALE_LABELS[castScaleIdx], false, v -> renderSettingsTab("cast_scale"));
 
             View sep2 = new View(this);
             LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(
@@ -4069,13 +4184,43 @@ public class VlcPlayerActivity extends AppCompatActivity {
             for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
                 boolean active = opt.nume.equals(selectedServerNume);
                 addSettingsRow(opt.label, active ? "✓" : "", active, v -> {
-                    closeSettingsMenu();
                     if (!active) {
                         if (!isActive) {
                             TvCastService.clearErrorState();
                         }
                         switchServerInFullscreen(opt);
                     }
+                    renderSettingsTab("cast_audio");
+                });
+            }
+            return;
+        }
+
+        if ("cast_scale".equals(tab)) {
+            settingsHeaderTitle.setText("Modo de tela na TV");
+            JSONObject st = TvCastService.getCurrentStateJson();
+            boolean isActive = TvCastService.isCastActive();
+            int activeScaleIdx = isActive && st.has("videoScale")
+                ? scaleIdToIndex(st.optString("videoScale", scaleIndexToId(currentScaleIdx)))
+                : currentScaleIdx;
+            for (int i = 0; i < SCALE_OPTIONS.length; i++) {
+                final int idx = i;
+                boolean active = idx == activeScaleIdx;
+                addSettingsRow(SCALE_LABELS[i], active ? "✓" : "", active, v -> {
+                    currentScaleIdx = idx;
+                    String scaleId = scaleIndexToId(idx);
+                    saveVideoScalePreference(this, scaleId);
+                    if (mediaPlayer != null) {
+                        mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
+                    }
+                    if (isActive) {
+                        Intent si = new Intent(this, TvCastService.class);
+                        si.setAction(TvCastService.ACTION_SET_VIDEO_SCALE);
+                        si.putExtra(TvCastService.EXTRA_VIDEO_SCALE, scaleId);
+                        ContextCompat.startForegroundService(this, si);
+                    }
+                    Toast.makeText(this, "Modo de tela: " + SCALE_LABELS[idx], Toast.LENGTH_SHORT).show();
+                    renderSettingsTab("cast_scale");
                 });
             }
             return;
@@ -4097,7 +4242,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                             useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
                             prepareAndPlayCurrentStream();
                         }
-                        closeSettingsMenu();
+                        renderSettingsTab("quality");
                     }
                 );
             }
@@ -4109,10 +4254,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
             for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
                 boolean active = opt.nume.equals(selectedServerNume);
                 addSettingsRow(opt.label, active ? "✓" : "", active, v -> {
-                    closeSettingsMenu();
                     if (!active) {
                         switchServerInFullscreen(opt);
                     }
+                    renderSettingsTab("servers");
                 });
             }
             return;
@@ -4128,7 +4273,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     if (mediaPlayer != null) {
                         mediaPlayer.setRate(currentSpeed);
                     }
-                    closeSettingsMenu();
+                    renderSettingsTab("speed");
                 });
             }
             return;
@@ -4146,7 +4291,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
                     }
                     Toast.makeText(this, SCALE_LABELS[currentScaleIdx], Toast.LENGTH_SHORT).show();
-                    closeSettingsMenu();
+                    renderSettingsTab("scale");
                 });
             }
             return;
@@ -4165,7 +4310,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         addSettingsRow(name, active ? "✓" : "", active, v -> {
                             userDisabledSubtitles = (t.id == -1);
                             if (mediaPlayer != null) mediaPlayer.setSpuTrack(t.id);
-                            closeSettingsMenu();
+                            renderSettingsTab("subs");
                         });
                     }
                 } else {
@@ -4196,11 +4341,11 @@ public class VlcPlayerActivity extends AppCompatActivity {
                             if (mediaPlayer != null && mediaPlayer.getAudioTrack() != t.id) {
                                 mediaPlayer.setAudioTrack(t.id);
                             }
-                            closeSettingsMenu();
+                            renderSettingsTab("audio");
                         });
                     }
                 } else {
-                    addSettingsRow("Faixa padrão", "✓", true, v -> closeSettingsMenu());
+                    addSettingsRow("Faixa padrão", "✓", true, v -> renderSettingsTab("audio"));
                 }
             } else {
                 addSettingsRow("Nenhuma faixa de áudio", "", false, v -> {});
@@ -4236,8 +4381,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 final String modeLabel = AUDIO_OUTPUT_LABELS[i];
                 boolean active = modeId.equals(audioOutputMode);
                 addSettingsRow(modeLabel, active ? "✓" : "", active, v -> {
-                    closeSettingsMenu();
                     applyAudioOutputMode(modeId, modeLabel);
+                    renderSettingsTab("audio");
                 });
             }
         }
@@ -4492,6 +4637,44 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         }
         bgExecutor.execute(() -> {
+            if ("offline-local".equals(opt.nume)) {
+                OfflineDownloadsPlugin.OfflinePlaybackInfo offline =
+                    OfflineDownloadsPlugin.findCompletedDownloadForEpisodeUrl(this, episodeUrl);
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+                    if (offline == null || offline.playbackUrl == null || offline.playbackUrl.isEmpty()) {
+                        loadingEpisode = false;
+                        playbackFailed = true;
+                        hideLoading();
+                        errorText.setText("Vídeo salvo não encontrado no dispositivo.");
+                        errorOverlay.setVisibility(View.VISIBLE);
+                        return;
+                    }
+                    selectedServerNume = "offline-local";
+                    referer = "";
+                    preferDirect = true;
+                    triedAlternateTransport = false;
+                    useProxyForAttempt = false;
+                    pendingSeekMs = resumePos;
+                    castSubtitleSelectionIdx = -2;
+                    streams.clear();
+                    String qLabel = offline.qualityLabel != null && !offline.qualityLabel.isEmpty()
+                        ? offline.qualityLabel + " · Offline"
+                        : "Offline";
+                    streams.add(new StreamItem(qLabel, offline.playbackUrl));
+                    currentStreamIdx = 0;
+                    subtitles.clear();
+                    for (OfflineDownloadsPlugin.OfflineSubtitleInfo sub : offline.subtitles) {
+                        subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
+                    }
+                    updateQualityLabel();
+                    if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
+                        renderSettingsTab(settingsTab);
+                    }
+                    prepareAndPlayCurrentStream();
+                });
+                return;
+            }
             TopAnimesEpisodeResolver.ResolvedEmbedData resolved = TopAnimesEpisodeResolver.resolveEmbed(opt.embedUrl);
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
@@ -4513,6 +4696,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 triedAlternateTransport = false;
                 useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
                 pendingSeekMs = resumePos;
+                castSubtitleSelectionIdx = -2;
                 streams.clear();
                 for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
                     streams.add(new StreamItem(sc.label, sc.url));
@@ -4523,6 +4707,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
                 }
                 updateQualityLabel();
+                if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
+                    renderSettingsTab(settingsTab);
+                }
                 prepareAndPlayCurrentStream();
             });
         });
@@ -5071,6 +5258,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (activeInstance.get() == this) {
             activeInstance = new WeakReference<>(null);
         }
+        activePlaybackSessionGen = -1L;
         TvCastService.removeStateListener(castStateListener);
         if (castDiscovery != null) {
             castDiscovery.shutdown();
@@ -5087,6 +5275,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (mediaPlayer != null) {
             isStoppingOrDetaching = true;
             try {
+                mediaPlayer.setEventListener(null);
                 mediaPlayer.getVLCVout().removeCallback(voutCallback);
                 mediaPlayer.stop();
                 mediaPlayer.detachViews();
@@ -5267,6 +5456,46 @@ public class VlcPlayerActivity extends AppCompatActivity {
             bufferedPositionMs = clampedEnd;
             updateSeekBarBufferedProgress();
         }
+    }
+
+    private static final java.util.regex.Pattern HAS_EPISODE_NUM_PATTERN =
+        java.util.regex.Pattern.compile("(?i)(?:\\b(?:ep(?:is[oó]dio)?\\.?|esp(?:ecial)?\\.?|ova)\\s*\\d+|\\bS\\d+E\\d+\\b|\\b\\d+x\\d+\\b)");
+
+    private static String formatEpisodeTitleWithNumber(
+        String rawTitle,
+        String rawEpisodeLabel,
+        int seasonNumber,
+        int episodeNumber,
+        String rawEpisodeUrl
+    ) {
+        String title = safeStr(rawTitle);
+        if (HAS_EPISODE_NUM_PATTERN.matcher(title).find()) {
+            return title;
+        }
+        String badge = safeStr(rawEpisodeLabel);
+        if (badge.isEmpty() && episodeNumber > 0) {
+            if (seasonNumber == 0) {
+                badge = "ESP " + episodeNumber;
+            } else {
+                badge = (seasonNumber > 1 ? ("T" + seasonNumber + " · ") : "") + "EP " + episodeNumber;
+            }
+        }
+        if (badge.isEmpty() && rawEpisodeUrl != null && !rawEpisodeUrl.isEmpty()) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "(?i)(?:episodio|ep)[-_]0*(\\d+)(?:$|/|\\?|[-_])"
+            ).matcher(rawEpisodeUrl);
+            if (m.find()) {
+                badge = "EP " + m.group(1);
+            }
+        }
+        if (badge.isEmpty()) {
+            return title.isEmpty() ? "Episódio" : title;
+        }
+        if (title.isEmpty() || "episódio".equalsIgnoreCase(title) || "episodio".equalsIgnoreCase(title)
+            || "episódio offline".equalsIgnoreCase(title) || title.equalsIgnoreCase(badge)) {
+            return badge;
+        }
+        return badge + " — " + title;
     }
 
     private static String formatEpisodeTitleWithSeries(String rawSeriesTitle, String rawEpisodeTitle) {

@@ -543,16 +543,35 @@ async function resolveEmbedCachedInRouter(
 
 function getCachedSeriesMeta(
   seriesUrl?: string,
-  prefs?: CatalogPreferences
+  opts?: {
+    prefs?: CatalogPreferences;
+    episodeUrl?: string;
+    seasonNumber?: number;
+    episodeNumber?: number;
+  }
 ): {
+  seriesTitle?: string;
+  poster?: string;
+  backdrop?: string;
+  year?: string;
   genres?: string[];
   genresSource?: MediaGenresSource;
   originalTitle?: string;
   alternativeTitles?: string[];
   externalIds?: ExternalMediaIds;
   mediaTags?: AnimeMediaTag[];
+  catalogSource?: EpisodeDetails['catalogSource'];
+  matchedEpisode?: {
+    title?: string;
+    overview?: string;
+    thumb?: string;
+    numberLabel?: string;
+    seasonNumber?: number;
+    episodeNumber?: number | null;
+  };
 } {
   if (!seriesUrl) return {};
+  const { prefs, episodeUrl, seasonNumber, episodeNumber } = opts || {};
   const normSeries = isHinataSoulUrl(seriesUrl)
     ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
     : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
@@ -580,21 +599,259 @@ function getCachedSeriesMeta(
   if (cachedMedia.alternativeTitles?.length) {
     for (const alt of cachedMedia.alternativeTitles) push(alt);
   }
+
+  let matchedEpisode: {
+    title?: string;
+    overview?: string;
+    thumb?: string;
+    numberLabel?: string;
+    seasonNumber?: number;
+    episodeNumber?: number | null;
+  } | undefined;
+  const allEps = [
+    ...(cachedMedia.episodes || []),
+    ...(cachedMedia.audioTracks?.DUB?.episodes || []),
+    ...(cachedMedia.audioTracks?.LEG?.episodes || []),
+  ];
+  if (allEps.length > 0) {
+    const normEp = episodeUrl
+      ? (isHinataSoulUrl(episodeUrl)
+          ? normalizeHinataSoulUrl(episodeUrl) || episodeUrl
+          : normalizeTopAnimesUrl(episodeUrl) || episodeUrl
+        ).toLowerCase()
+      : '';
+    const byUrl = normEp
+      ? allEps.find((ep) => {
+          const u = isHinataSoulUrl(ep.url)
+            ? normalizeHinataSoulUrl(ep.url) || ep.url
+            : normalizeTopAnimesUrl(ep.url) || ep.url;
+          return u.toLowerCase() === normEp;
+        })
+      : undefined;
+    const byNum =
+      !byUrl && typeof episodeNumber === 'number' && episodeNumber > 0
+        ? allEps.find((ep) => {
+            const epS = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
+            const targetS = typeof seasonNumber === 'number' ? seasonNumber : 1;
+            return epS === targetS && ep.episodeNumber === episodeNumber;
+          })
+        : undefined;
+    const hit = byUrl || byNum;
+    if (hit) {
+      matchedEpisode = {
+        title: hit.title,
+        overview: hit.overview,
+        thumb: hit.thumb,
+        numberLabel: hit.numberLabel,
+        seasonNumber: hit.seasonNumber,
+        episodeNumber: hit.episodeNumber,
+      };
+    }
+  }
+
   return {
+    seriesTitle: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.title : undefined,
+    poster: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.poster : undefined,
+    backdrop: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.backdrop : undefined,
+    year: cachedMedia.year,
     genres: cachedMedia.genres?.length ? cachedMedia.genres : undefined,
     genresSource: cachedMedia.genresSource,
     originalTitle: cachedMedia.originalTitle?.trim() || undefined,
     alternativeTitles: alts.length ? alts : undefined,
     externalIds: cachedMedia.externalIds,
     mediaTags: cachedMedia.mediaTags?.length ? cachedMedia.mediaTags : undefined,
+    catalogSource: cachedMedia.catalogSource,
+    matchedEpisode,
   };
 }
 
-function getCachedSeriesGenres(
-  seriesUrl?: string,
-  prefs?: CatalogPreferences
-): string[] | undefined {
-  return getCachedSeriesMeta(seriesUrl, prefs).genres;
+async function enrichEpisodePayloadWithTheTvdb(
+  fetchHttp: HttpFetcher,
+  ep: EpisodeDetails,
+  catalogPrefs?: CatalogPreferences
+): Promise<EpisodeDetails> {
+  const activePriorityRules = resolveActivePriorityRules(
+    catalogPrefs?.metadataPriorities,
+    catalogPrefs?.metadataDisabledCapabilities
+  );
+  const generalInfoOrder = getMetadataPriorityRule('generalInfo', activePriorityRules).order;
+  const tvdbGeneralEnabled = isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules);
+  const tvdbGenresEnabled = isSourceActiveForDomain('genres', 'thetvdb', activePriorityRules);
+  const tvdbIsPrimaryGeneral = generalInfoOrder[0] === 'thetvdb';
+
+  const cachedMeta = getCachedSeriesMeta(ep.seriesUrl, {
+    prefs: catalogPrefs,
+    episodeUrl: ep.url,
+    seasonNumber: ep.seasonNumber,
+    episodeNumber: ep.episodeNumber,
+  });
+
+  let externalIds = ep.externalIds || cachedMeta.externalIds;
+  let catalogSource = ep.catalogSource || cachedMeta.catalogSource;
+  let seriesTitle = cachedMeta.seriesTitle || ep.seriesTitle;
+  let originalTitle = ep.originalTitle || cachedMeta.originalTitle;
+  let alternativeTitles = ep.alternativeTitles?.length
+    ? ep.alternativeTitles
+    : cachedMeta.alternativeTitles;
+  let genres = cachedMeta.genres?.length ? cachedMeta.genres : ep.genres;
+  let genresSource = cachedMeta.genres?.length
+    ? cachedMeta.genresSource
+    : ep.genresSource || (ep.genres.length ? 'provider' : undefined);
+  const mediaTags = ep.mediaTags?.length ? ep.mediaTags : cachedMeta.mediaTags;
+  let year = ep.year || cachedMeta.year;
+  let poster = cachedMeta.poster || ep.poster;
+  let backdrop = cachedMeta.matchedEpisode?.thumb || cachedMeta.backdrop || ep.backdrop || poster;
+  let title = ep.title;
+  let synopsis = ep.synopsis;
+  let synopsisSource = ep.synopsisSource || (ep.synopsis ? ('provider' as const) : undefined);
+  let synopsisLanguage = ep.synopsisLanguage;
+  const seasonNumber = cachedMeta.matchedEpisode?.seasonNumber ?? ep.seasonNumber;
+  const episodeNumber = cachedMeta.matchedEpisode?.episodeNumber ?? ep.episodeNumber;
+  const episodeLabel = cachedMeta.matchedEpisode?.numberLabel || ep.episodeLabel;
+
+  const isGenericEpTitle = (raw?: string): boolean =>
+    !raw ||
+    /^(?:epis[oó]dio|episode|ep\.?)\s*\d+(?:\s*[-–—:]?\s*(?:final)?)?$/i.test(raw.trim());
+
+  if (cachedMeta.matchedEpisode?.title && !isGenericEpTitle(cachedMeta.matchedEpisode.title)) {
+    title = cachedMeta.matchedEpisode.title;
+  }
+
+  // Prioritize TheTVDB lookup even when the user opened an episode directly (without visiting the
+  // anime page first), bounded by a tight 2600ms timeout so playback startup never stalls.
+  const queryTerms = [
+    seriesTitle,
+    originalTitle,
+    ...(alternativeTitles || []),
+  ].filter((t): t is string => Boolean(t && t.trim()));
+
+  if (tvdbGeneralEnabled && !externalIds?.tvdbId && queryTerms.length > 0) {
+    const tvdbMatch = await Promise.race([
+      findBestTheTvdbMatch(fetchHttp, queryTerms, {
+        mediaType: ep.isMovie ? 'movie' : ep.mediaType || 'anime',
+        year,
+      }).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
+    ]);
+
+    if (tvdbMatch) {
+      externalIds = {
+        ...externalIds,
+        ...tvdbMatch.externalIds,
+        tvdbId: tvdbMatch.tvdbId,
+        ...(tvdbMatch.slug ? { tvdbSlug: tvdbMatch.slug } : {}),
+      };
+      if (tvdbIsPrimaryGeneral) {
+        catalogSource = 'thetvdb';
+        if (tvdbMatch.title && tvdbMatch.title.trim()) {
+          seriesTitle = tvdbMatch.title.trim();
+        }
+        if (tvdbMatch.poster) {
+          poster = tvdbMatch.poster;
+        }
+        if (tvdbMatch.backdrop || tvdbMatch.poster) {
+          backdrop = cachedMeta.matchedEpisode?.thumb || tvdbMatch.backdrop || tvdbMatch.poster;
+        }
+      }
+      if (!originalTitle && tvdbMatch.originalTitle) {
+        originalTitle = tvdbMatch.originalTitle;
+      }
+      if (tvdbGenresEnabled && !cachedMeta.genres?.length && tvdbMatch.genres?.length) {
+        genres = tvdbMatch.genres;
+        genresSource = 'thetvdb';
+      }
+      if (!year && tvdbMatch.year) {
+        year = tvdbMatch.year;
+      }
+      const mergedAlts = Array.from(
+        new Set(
+          [
+            ...(alternativeTitles || []),
+            tvdbMatch.title,
+            tvdbMatch.englishTitle,
+            tvdbMatch.originalTitle,
+            ...(tvdbMatch.alternativeTitles || []),
+          ].filter((x): x is string => Boolean(x && x.trim()))
+        )
+      );
+      if (mergedAlts.length > 0) {
+        alternativeTitles = mergedAlts;
+      }
+    }
+  }
+
+  // If we now have a TheTVDB ID/slug and an episode number, try quick localized episode synopsis/title/still
+  if (
+    tvdbGeneralEnabled &&
+    !ep.isMovie &&
+    (externalIds?.tvdbId || externalIds?.tvdbSlug) &&
+    typeof episodeNumber === 'number' &&
+    episodeNumber > 0 &&
+    (!synopsisSource || (tvdbIsPrimaryGeneral && synopsisSource === 'provider'))
+  ) {
+    const synRes = await Promise.race([
+      resolveLocalizedEpisodeSynopsis(fetchHttp, {
+        title: seriesTitle,
+        originalTitle,
+        alternativeTitles,
+        seasonNumber: typeof seasonNumber === 'number' ? seasonNumber : 1,
+        episodeNumber,
+        mediaType: ep.mediaType || 'anime',
+        year,
+        tvdbId: externalIds?.tvdbId,
+        tvdbSlug: externalIds?.tvdbSlug,
+        malId: externalIds?.malId,
+        providerSynopsis: ep.synopsis,
+        priorityRules: activePriorityRules,
+        credentials: catalogPrefs?.credentials,
+      }).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
+    ]);
+    if (synRes) {
+      if (synRes.synopsis) {
+        synopsis = synRes.synopsis;
+        synopsisSource = synRes.source;
+        synopsisLanguage = synRes.language;
+      }
+      if (synRes.episodeTitle && !isGenericEpTitle(synRes.episodeTitle)) {
+        const sNum = typeof seasonNumber === 'number' ? seasonNumber : 1;
+        const badge =
+          sNum === 0
+            ? `ESP ${episodeNumber}`
+            : sNum > 1
+              ? `T${sNum} · EP ${episodeNumber}`
+              : `EP ${episodeNumber}`;
+        title = synRes.episodeTitle.toLowerCase().startsWith(badge.toLowerCase())
+          ? synRes.episodeTitle
+          : `${badge} — ${synRes.episodeTitle}`;
+      }
+      if (synRes.episodeImage) {
+        backdrop = synRes.episodeImage;
+      }
+    }
+  }
+
+  return {
+    ...ep,
+    title,
+    seriesTitle,
+    originalTitle,
+    alternativeTitles,
+    year,
+    genres,
+    ...(genresSource ? { genresSource } : {}),
+    ...(mediaTags?.length ? { mediaTags } : {}),
+    poster,
+    backdrop,
+    synopsis,
+    ...(synopsisSource ? { synopsisSource } : {}),
+    ...(synopsisLanguage ? { synopsisLanguage } : {}),
+    seasonNumber,
+    episodeNumber,
+    episodeLabel,
+    ...(externalIds ? { externalIds } : {}),
+    ...(catalogSource ? { catalogSource } : {}),
+  };
 }
 
 async function resolveCrossSourceAliasesForEpisode(
@@ -618,7 +875,7 @@ async function resolveCrossSourceAliasesForEpisode(
   const seen = new Set<string>();
   const aliases: string[] = [];
   let resolvedOriginal = params.originalTitle?.trim() || undefined;
-  const cachedMeta = getCachedSeriesMeta(params.seriesUrl, params.prefs);
+  const cachedMeta = getCachedSeriesMeta(params.seriesUrl, { prefs: params.prefs });
   let resolvedGenres = cachedMeta.genres;
   const resolvedGenresSource = cachedMeta.genresSource;
   const resolvedExternalIds = cachedMeta.externalIds;
@@ -717,7 +974,7 @@ async function resolveCanonicalEpisodeDetails(
   const matchingEpIdx = details.episodes.findIndex(
     (ep) =>
       ep.episodeNumber === parsed.episodeNumber &&
-      (ep.seasonNumber || 1) === parsed.seasonNumber
+      (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === parsed.seasonNumber
   );
   const matchedEp = matchingEpIdx >= 0 ? details.episodes[matchingEpIdx] : null;
   const prevEp = matchingEpIdx > 0 ? details.episodes[matchingEpIdx - 1] : null;
@@ -743,9 +1000,11 @@ async function resolveCanonicalEpisodeDetails(
   const isMovie = parsed.mediaType === 'movie';
   const epLabel = isMovie
     ? 'Filme'
-    : parsed.seasonNumber > 1
-      ? `T${parsed.seasonNumber} · EP ${parsed.episodeNumber}`
-      : `EP ${parsed.episodeNumber}`;
+    : parsed.seasonNumber === 0
+      ? `ESP ${parsed.episodeNumber}`
+      : parsed.seasonNumber > 1
+        ? `T${parsed.seasonNumber} · EP ${parsed.episodeNumber}`
+        : `EP ${parsed.episodeNumber}`;
   const fullTitle = isMovie
     ? details.title
     : matchedEp?.title
@@ -2053,51 +2312,61 @@ export async function dispatchAnisyncApiRequest(
             };
 
             if (deferCrossSources && primaryOptions.length > 0) {
-              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl, catalogPrefs);
-              return {
-                ...parsed,
-                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                genres: cachedMeta.genres?.length ? cachedMeta.genres : parsed.genres,
-                genresSource: cachedMeta.genres?.length ? cachedMeta.genresSource : parsed.genres.length ? 'provider' : undefined,
-                externalIds: parsed.externalIds || cachedMeta.externalIds,
-                mediaTags: parsed.mediaTags || cachedMeta.mediaTags,
-                originalTitle: parsed.originalTitle || cachedMeta.originalTitle,
-                alternativeTitles: parsed.alternativeTitles?.length
-                  ? parsed.alternativeTitles
-                  : cachedMeta.alternativeTitles,
-                options: primaryOptions,
-                sourceReports: [primaryReport],
-                sourceMode: 'live' as const,
-              };
+              return enrichEpisodePayloadWithTheTvdb(
+                fetchHttp,
+                {
+                  ...parsed,
+                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                  options: primaryOptions,
+                  sourceReports: [primaryReport],
+                  sourceMode: 'live' as const,
+                },
+                catalogPrefs
+              );
             }
 
-            const crossAliases = parsed.seriesTitle
-              ? await resolveCrossSourceAliasesForEpisode(fetchHttp, {
-                  seriesTitle: parsed.seriesTitle,
-                  seriesUrl: parsed.seriesUrl,
-                  mediaType: parsed.mediaType || 'anime',
-                  originalTitle: parsed.originalTitle,
-                  alternativeTitles: parsed.alternativeTitles,
-                  prefs: catalogPrefs,
-                })
-              : {
-                  originalTitle: undefined,
-                  alternativeTitles: [] as string[],
-                  genres: undefined as string[] | undefined,
-                  genresSource: undefined as MediaGenresSource | undefined,
-                  externalIds: undefined as ExternalMediaIds | undefined,
-                  mediaTags: undefined as AnimeMediaTag[] | undefined,
-                };
+            const [tvdbEnrichedBase, crossAliases] = await Promise.all([
+              enrichEpisodePayloadWithTheTvdb(
+                fetchHttp,
+                {
+                  ...parsed,
+                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                  options: primaryOptions,
+                  sourceReports: [primaryReport],
+                  sourceMode: 'live' as const,
+                },
+                catalogPrefs
+              ),
+              parsed.seriesTitle
+                ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
+                    seriesTitle: parsed.seriesTitle,
+                    seriesUrl: parsed.seriesUrl,
+                    mediaType: parsed.mediaType || 'anime',
+                    originalTitle: parsed.originalTitle,
+                    alternativeTitles: parsed.alternativeTitles,
+                    prefs: catalogPrefs,
+                  })
+                : Promise.resolve({
+                    originalTitle: undefined,
+                    alternativeTitles: [] as string[],
+                    genres: undefined as string[] | undefined,
+                    genresSource: undefined as MediaGenresSource | undefined,
+                    externalIds: undefined as ExternalMediaIds | undefined,
+                    mediaTags: undefined as AnimeMediaTag[] | undefined,
+                  }),
+            ]);
 
             const extra = parsed.seriesTitle
               ? await aggregateEpisodeServers(
                   fetchHttp,
                   {
                     title: parsed.seriesTitle,
-                    originalTitle: crossAliases.originalTitle,
-                    alternativeTitles: crossAliases.alternativeTitles,
+                    originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
+                    alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
+                      ? tvdbEnrichedBase.alternativeTitles
+                      : crossAliases.alternativeTitles,
                     mediaType: parsed.mediaType || 'anime',
-                    seasonNumber: parsed.seasonNumber || 1,
+                    seasonNumber: parsed.seasonNumber ?? 1,
                     episodeNumber: parsed.episodeNumber || 1,
                     audioPreference: audioPref,
                   },
@@ -2106,19 +2375,29 @@ export async function dispatchAnisyncApiRequest(
               : { options: [], reports: [] };
 
             return {
-              ...parsed,
-              synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-              genres: crossAliases.genres?.length ? crossAliases.genres : parsed.genres,
-              genresSource: crossAliases.genres?.length ? crossAliases.genresSource : parsed.genres.length ? 'provider' : undefined,
-              externalIds: parsed.externalIds || crossAliases.externalIds,
-              mediaTags: parsed.mediaTags || crossAliases.mediaTags,
-              originalTitle: parsed.originalTitle || crossAliases.originalTitle,
-              alternativeTitles:
-                parsed.alternativeTitles?.length
-                  ? parsed.alternativeTitles
-                  : crossAliases.alternativeTitles.length
-                    ? crossAliases.alternativeTitles
+              ...tvdbEnrichedBase,
+              genres: tvdbEnrichedBase.genres?.length
+                ? tvdbEnrichedBase.genres
+                : crossAliases.genres?.length
+                  ? crossAliases.genres
+                  : parsed.genres,
+              genresSource: tvdbEnrichedBase.genres?.length
+                ? tvdbEnrichedBase.genresSource
+                : crossAliases.genres?.length
+                  ? crossAliases.genresSource
+                  : parsed.genres.length
+                    ? 'provider'
                     : undefined,
+              externalIds: tvdbEnrichedBase.externalIds || crossAliases.externalIds,
+              mediaTags: tvdbEnrichedBase.mediaTags?.length
+                ? tvdbEnrichedBase.mediaTags
+                : crossAliases.mediaTags,
+              originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
+              alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
+                ? tvdbEnrichedBase.alternativeTitles
+                : crossAliases.alternativeTitles.length
+                  ? crossAliases.alternativeTitles
+                  : undefined,
               options: [...primaryOptions, ...extra.options],
               sourceReports: [primaryReport, ...extra.reports],
               sourceMode: 'live' as const,
@@ -2189,51 +2468,63 @@ export async function dispatchAnisyncApiRequest(
             };
 
             if (primaryOptions.length > 0) {
-              const cachedMeta = getCachedSeriesMeta(parsed.seriesUrl, catalogPrefs);
-              return {
-                ...parsed,
-                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                genres: cachedMeta.genres?.length ? cachedMeta.genres : parsed.genres,
-                genresSource: cachedMeta.genres?.length ? cachedMeta.genresSource : parsed.genres.length ? 'provider' : undefined,
-                externalIds: parsed.externalIds || cachedMeta.externalIds,
-                mediaTags: parsed.mediaTags || cachedMeta.mediaTags,
-                originalTitle: parsed.originalTitle || cachedMeta.originalTitle,
-                alternativeTitles: parsed.alternativeTitles?.length
-                  ? parsed.alternativeTitles
-                  : cachedMeta.alternativeTitles,
-                episodeNumber: inferredEpNum,
-                seasonNumber: inferredSeason,
-                options: primaryOptions,
-                sourceReports: [primaryReport],
-                sourceMode: 'live' as const,
-              };
+              return enrichEpisodePayloadWithTheTvdb(
+                fetchHttp,
+                {
+                  ...parsed,
+                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                  episodeNumber: inferredEpNum,
+                  seasonNumber: inferredSeason,
+                  options: primaryOptions,
+                  sourceReports: [primaryReport],
+                  sourceMode: 'live' as const,
+                },
+                catalogPrefs
+              );
             }
 
-            const crossAliases = parsed.seriesTitle
-              ? await resolveCrossSourceAliasesForEpisode(fetchHttp, {
-                  seriesTitle: parsed.seriesTitle,
-                  seriesUrl: parsed.seriesUrl,
-                  mediaType: parsed.isMovie ? 'movie' : 'anime',
-                  originalTitle: parsed.originalTitle,
-                  alternativeTitles: parsed.alternativeTitles,
-                  prefs: catalogPrefs,
-                })
-              : {
-                  originalTitle: undefined,
-                  alternativeTitles: [] as string[],
-                  genres: undefined as string[] | undefined,
-                  genresSource: undefined as MediaGenresSource | undefined,
-                  externalIds: undefined as ExternalMediaIds | undefined,
-                  mediaTags: undefined as AnimeMediaTag[] | undefined,
-                };
+            const [tvdbEnrichedBase, crossAliases] = await Promise.all([
+              enrichEpisodePayloadWithTheTvdb(
+                fetchHttp,
+                {
+                  ...parsed,
+                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                  episodeNumber: inferredEpNum,
+                  seasonNumber: inferredSeason,
+                  options: primaryOptions,
+                  sourceReports: [primaryReport],
+                  sourceMode: 'live' as const,
+                },
+                catalogPrefs
+              ),
+              parsed.seriesTitle
+                ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
+                    seriesTitle: parsed.seriesTitle,
+                    seriesUrl: parsed.seriesUrl,
+                    mediaType: parsed.isMovie ? 'movie' : 'anime',
+                    originalTitle: parsed.originalTitle,
+                    alternativeTitles: parsed.alternativeTitles,
+                    prefs: catalogPrefs,
+                  })
+                : Promise.resolve({
+                    originalTitle: undefined,
+                    alternativeTitles: [] as string[],
+                    genres: undefined as string[] | undefined,
+                    genresSource: undefined as MediaGenresSource | undefined,
+                    externalIds: undefined as ExternalMediaIds | undefined,
+                    mediaTags: undefined as AnimeMediaTag[] | undefined,
+                  }),
+            ]);
 
             const extra = parsed.seriesTitle
               ? await aggregateEpisodeServers(
                   fetchHttp,
                   {
                     title: parsed.seriesTitle,
-                    originalTitle: crossAliases.originalTitle,
-                    alternativeTitles: crossAliases.alternativeTitles,
+                    originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
+                    alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
+                      ? tvdbEnrichedBase.alternativeTitles
+                      : crossAliases.alternativeTitles,
                     mediaType: parsed.isMovie ? 'movie' : 'anime',
                     seasonNumber: inferredSeason,
                     episodeNumber: inferredEpNum,
@@ -2244,29 +2535,50 @@ export async function dispatchAnisyncApiRequest(
               : { options: [], reports: [] };
 
             return {
-              ...parsed,
-              synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-              genres: crossAliases.genres?.length ? crossAliases.genres : parsed.genres,
-              genresSource: crossAliases.genres?.length ? crossAliases.genresSource : parsed.genres.length ? 'provider' : undefined,
-              externalIds: parsed.externalIds || crossAliases.externalIds,
-              mediaTags: parsed.mediaTags || crossAliases.mediaTags,
-              originalTitle: parsed.originalTitle || crossAliases.originalTitle,
-              alternativeTitles:
-                parsed.alternativeTitles?.length
-                  ? parsed.alternativeTitles
-                  : crossAliases.alternativeTitles.length
-                    ? crossAliases.alternativeTitles
+              ...tvdbEnrichedBase,
+              genres: tvdbEnrichedBase.genres?.length
+                ? tvdbEnrichedBase.genres
+                : crossAliases.genres?.length
+                  ? crossAliases.genres
+                  : parsed.genres,
+              genresSource: tvdbEnrichedBase.genres?.length
+                ? tvdbEnrichedBase.genresSource
+                : crossAliases.genres?.length
+                  ? crossAliases.genresSource
+                  : parsed.genres.length
+                    ? 'provider'
                     : undefined,
-              episodeNumber: inferredEpNum,
-              seasonNumber: inferredSeason,
+              externalIds: tvdbEnrichedBase.externalIds || crossAliases.externalIds,
+              mediaTags: tvdbEnrichedBase.mediaTags?.length
+                ? tvdbEnrichedBase.mediaTags
+                : crossAliases.mediaTags,
+              originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
+              alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
+                ? tvdbEnrichedBase.alternativeTitles
+                : crossAliases.alternativeTitles.length
+                  ? crossAliases.alternativeTitles
+                  : undefined,
+              episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
+              seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
               options: [...primaryOptions, ...extra.options],
               sourceReports: [primaryReport, ...extra.reports],
               sourceMode: 'live' as const,
             };
           }
 
-          const [hydrated, extraWithAliases] = await Promise.all([
+          const [hydrated, tvdbEnrichedBase, extraWithAliases] = await Promise.all([
             hydrateDooPlayEpisodeOptions(fetchHttp, response.body, target, parsed.options),
+            enrichEpisodePayloadWithTheTvdb(
+              fetchHttp,
+              {
+                ...parsed,
+                episodeNumber: inferredEpNum,
+                seasonNumber: inferredSeason,
+                options: [],
+                sourceMode: 'live' as const,
+              },
+              catalogPrefs
+            ),
             parsed.seriesTitle
               ? (async () => {
                   const crossAliases = await resolveCrossSourceAliasesForEpisode(fetchHttp, {
@@ -2324,27 +2636,31 @@ export async function dispatchAnisyncApiRequest(
           };
 
           return {
-            ...parsed,
-            synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-            genres: extraWithAliases.crossAliases.genres?.length
-              ? extraWithAliases.crossAliases.genres
-              : parsed.genres,
-            genresSource: extraWithAliases.crossAliases.genres?.length
-              ? extraWithAliases.crossAliases.genresSource
-              : parsed.genres.length
-                ? 'provider'
-                : undefined,
-            externalIds: parsed.externalIds || extraWithAliases.crossAliases.externalIds,
-            mediaTags: parsed.mediaTags || extraWithAliases.crossAliases.mediaTags,
-            originalTitle: parsed.originalTitle || extraWithAliases.crossAliases.originalTitle,
-            alternativeTitles:
-              parsed.alternativeTitles?.length
-                ? parsed.alternativeTitles
-                : extraWithAliases.crossAliases.alternativeTitles.length
-                  ? extraWithAliases.crossAliases.alternativeTitles
+            ...tvdbEnrichedBase,
+            genres: tvdbEnrichedBase.genres?.length
+              ? tvdbEnrichedBase.genres
+              : extraWithAliases.crossAliases.genres?.length
+                ? extraWithAliases.crossAliases.genres
+                : parsed.genres,
+            genresSource: tvdbEnrichedBase.genres?.length
+              ? tvdbEnrichedBase.genresSource
+              : extraWithAliases.crossAliases.genres?.length
+                ? extraWithAliases.crossAliases.genresSource
+                : parsed.genres.length
+                  ? 'provider'
                   : undefined,
-            episodeNumber: inferredEpNum,
-            seasonNumber: inferredSeason,
+            externalIds: tvdbEnrichedBase.externalIds || extraWithAliases.crossAliases.externalIds,
+            mediaTags: tvdbEnrichedBase.mediaTags?.length
+              ? tvdbEnrichedBase.mediaTags
+              : extraWithAliases.crossAliases.mediaTags,
+            originalTitle: tvdbEnrichedBase.originalTitle || extraWithAliases.crossAliases.originalTitle,
+            alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
+              ? tvdbEnrichedBase.alternativeTitles
+              : extraWithAliases.crossAliases.alternativeTitles.length
+                ? extraWithAliases.crossAliases.alternativeTitles
+                : undefined,
+            episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
+            seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
             options: [...primaryOptions, ...extraWithAliases.options],
             sourceReports: [primaryReport, ...extraWithAliases.reports],
             sourceMode: 'live' as const,

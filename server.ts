@@ -503,7 +503,7 @@ async function createAppServer(): Promise<void> {
 
   app.post('/api/tv-cast/control', async (req: Request, res: Response) => {
     const body = (req.body || {}) as {
-      action?: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks';
+      action?: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks' | 'setVideoScale';
       positionMs?: number;
       deltaMs?: number;
       volume?: number;
@@ -511,6 +511,7 @@ async function createAppServer(): Promise<void> {
       subtitleDisabled?: boolean;
       subtitleUrl?: string;
       subtitleLabel?: string;
+      videoScale?: 'best-fit' | 'fit-screen' | 'fill' | '16:9' | 'original';
     };
     if (!body.action) {
       res.status(400).json({ error: 'Ação de controle obrigatória.' });
@@ -526,6 +527,7 @@ async function createAppServer(): Promise<void> {
         subtitleDisabled: body.subtitleDisabled,
         subtitleUrl: body.subtitleUrl,
         subtitleLabel: body.subtitleLabel,
+        videoScale: body.videoScale,
       });
       res.json({ ok: true, state });
     } catch (err) {

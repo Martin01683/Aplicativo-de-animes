@@ -125,7 +125,11 @@ interface EpisodeWorkspaceProps {
   loadingExtraServerNames?: string[];
   onToggleFavorite: (item: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => void;
   onToggleMuteFavorite?: (animeUrl: string) => void;
-  onToggleEpisodeWatched?: (episode: EpisodeDetails, watched: boolean) => void;
+  onToggleEpisodeWatched?: (
+    episode: EpisodeDetails,
+    watched: boolean,
+    catalogUrl?: string
+  ) => void;
   onBack: () => void;
   onNavigateUrl: (
     url: string,
@@ -324,44 +328,34 @@ export function EpisodeWorkspace({
     new Map()
   );
   const seriesGenresCacheRef = useRef<Map<string, string[]>>(new Map());
-  const seriesMetaCacheRef = useRef<Map<string, { kind?: MediaKind; audioType?: AudioType }>>(
-    new Map()
-  );
+  const seriesMetaCacheRef = useRef<
+    Map<string, { kind?: MediaKind; audioType?: AudioType; seriesTitle?: string }>
+  >(new Map());
   const lastMetadataPriorityKeyRef = useRef(metadataPriorityKey);
-  const activeSeriesKey = episode.seriesUrl
+  const initialSeriesKey = episode.seriesUrl
     ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
     : '';
   const [seriesEpisodesState, setSeriesEpisodesState] = useState<{
     seriesKey: string;
-    items: AnimeEpisodeLink[];
+    episodes: AnimeEpisodeLink[];
   }>(() => ({
-    seriesKey: activeSeriesKey,
-    items: initialSeriesEpisodes || [],
+    seriesKey: initialSeriesKey,
+    episodes: initialSeriesEpisodes || [],
   }));
   const [seriesExternalIdsState, setSeriesExternalIdsState] = useState<{
     seriesKey: string;
     ids?: ExternalMediaIds;
   }>(() => ({
-    seriesKey: activeSeriesKey,
+    seriesKey: initialSeriesKey,
     ids: episode.externalIds || initialSeriesExternalIds,
   }));
   const [seriesArtworkState, setSeriesArtworkState] = useState<{
     seriesKey: string;
     artwork: { poster?: string; backdrop?: string };
   }>(() => ({
-    seriesKey: activeSeriesKey,
+    seriesKey: initialSeriesKey,
     artwork: initialSeriesArtwork || {},
   }));
-  const seriesEpisodes = useMemo(
-    () => (seriesEpisodesState.seriesKey === activeSeriesKey ? seriesEpisodesState.items : []),
-    [activeSeriesKey, seriesEpisodesState]
-  );
-  const seriesExternalIds =
-    seriesExternalIdsState.seriesKey === activeSeriesKey ? seriesExternalIdsState.ids : undefined;
-  const seriesArtwork = useMemo(
-    () => (seriesArtworkState.seriesKey === activeSeriesKey ? seriesArtworkState.artwork : {}),
-    [activeSeriesKey, seriesArtworkState]
-  );
   const [seriesGenresState, setSeriesGenresState] = useState<{
     seriesKey: string;
     priorityKey: string;
@@ -403,6 +397,7 @@ export function EpisodeWorkspace({
     seriesKey: string;
     kind?: MediaKind;
     audioType?: AudioType;
+    seriesTitle?: string;
   }>(() => {
     const initialKey = episode.seriesUrl
       ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
@@ -412,6 +407,7 @@ export function EpisodeWorkspace({
       seriesKey: initialKey,
       kind: initialSeriesKind || cached?.kind,
       audioType: initialSeriesAudioType ?? cached?.audioType ?? null,
+      seriesTitle: cached?.catalogSource === 'thetvdb' ? cached.title : undefined,
     };
   });
   const [seriesMediaReadyForUrl, setSeriesMediaReadyForUrl] = useState<string>(
@@ -569,14 +565,12 @@ export function EpisodeWorkspace({
         data: buildOfflineResolvedEmbed(offlineReadyRecord),
       });
       setFailoverExhaustedMsg('');
-      onToast('Download concluído — versão baixada selecionada automaticamente.');
     }
   }, [
     castState?.active,
     castState?.episodeUrl,
     episode.url,
     offlineReadyRecord,
-    onToast,
     playableOptions,
     selectedOption?.nume,
   ]);
@@ -588,7 +582,7 @@ export function EpisodeWorkspace({
       : '';
 
     if (episode.isMovie || !episode.seriesUrl) {
-      setSeriesEpisodesState({ seriesKey, items: [] });
+      setSeriesEpisodesState({ seriesKey, episodes: [] });
       setSeriesExternalIdsState({
         seriesKey,
         ids: episode.externalIds || initialSeriesExternalIds,
@@ -620,6 +614,7 @@ export function EpisodeWorkspace({
         seriesKey,
         kind: initialSeriesKind || movieCached?.kind,
         audioType: initialSeriesAudioType ?? movieCached?.audioType ?? null,
+        seriesTitle: movieCached?.catalogSource === 'thetvdb' ? movieCached.title : undefined,
       });
       setSeriesMediaReadyForUrl(episode.seriesUrl || '__none__');
       return;
@@ -649,7 +644,7 @@ export function EpisodeWorkspace({
         initialSeriesEpisodes.some((ep) => Boolean(ep.tvdbEpisodeId || ep.titleLocalized))
     );
     if (hasEnrichedInitialEpisodes && initialSeriesEpisodes) {
-      setSeriesEpisodesState({ seriesKey, items: initialSeriesEpisodes });
+      setSeriesEpisodesState({ seriesKey, episodes: initialSeriesEpisodes });
       const cachedIds = seriesExternalIdsCacheRef.current.get(seriesKey);
       setSeriesExternalIdsState({
         seriesKey,
@@ -675,6 +670,9 @@ export function EpisodeWorkspace({
         seriesKey,
         kind: initialSeriesKind || cachedMeta?.kind || cachedDetails?.kind,
         audioType: initialSeriesAudioType ?? cachedMeta?.audioType ?? cachedDetails?.audioType ?? null,
+        seriesTitle:
+          cachedMeta?.seriesTitle ||
+          (cachedDetails?.catalogSource === 'thetvdb' ? cachedDetails.title : undefined),
       });
       setSeriesMediaReadyForUrl(seriesUrl);
       return;
@@ -684,17 +682,18 @@ export function EpisodeWorkspace({
       if (cachedDetails.genres?.length) {
         seriesGenresCacheRef.current.set(seriesKey, cachedDetails.genres);
       }
-      if (cachedDetails.kind || cachedDetails.audioType) {
+      if (cachedDetails.kind || cachedDetails.audioType || cachedDetails.catalogSource === 'thetvdb') {
         seriesMetaCacheRef.current.set(seriesKey, {
           kind: cachedDetails.kind,
           audioType: cachedDetails.audioType,
+          seriesTitle: cachedDetails.catalogSource === 'thetvdb' ? cachedDetails.title : undefined,
         });
       }
       const resolvedTrackEps =
         resolveSeriesEpisodesForEpisode(cachedDetails, episode.url, seriesUrl) ||
         cachedDetails.episodes;
       if (resolvedTrackEps.length > 0) {
-        setSeriesEpisodesState({ seriesKey, items: resolvedTrackEps });
+        setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
         if (cachedDetails.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, cachedDetails.externalIds);
         }
@@ -739,11 +738,37 @@ export function EpisodeWorkspace({
           seriesKey,
           kind: initialSeriesKind || cachedDetails.kind,
           audioType: initialSeriesAudioType ?? cachedDetails.audioType ?? null,
+          seriesTitle: cachedDetails.catalogSource === 'thetvdb' ? cachedDetails.title : undefined,
         });
         setSeriesMediaReadyForUrl(seriesUrl);
         return;
       }
     }
+
+    // Clear stale series state immediately when switching to a different anime so episodes/IDs
+    // from a previous anime (e.g. Frieren) can never match the new anime (e.g. Demons' Crest)!
+    setSeriesEpisodesState((prev) =>
+      prev.seriesKey === seriesKey ? prev : { seriesKey, episodes: initialSeriesEpisodes || [] }
+    );
+    setSeriesExternalIdsState((prev) =>
+      prev.seriesKey === seriesKey
+        ? prev
+        : {
+            seriesKey,
+            ids:
+              episode.externalIds ||
+              initialSeriesExternalIds ||
+              seriesExternalIdsCacheRef.current.get(seriesKey),
+          }
+    );
+    setSeriesArtworkState((prev) =>
+      prev.seriesKey === seriesKey
+        ? prev
+        : {
+            seriesKey,
+            artwork: initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {},
+          }
+    );
 
     let cancelled = false;
     fetchAnimeDetailsFull(seriesUrl, {
@@ -759,7 +784,7 @@ export function EpisodeWorkspace({
         if (data && Array.isArray(data.episodes)) {
           const resolvedTrackEps =
             resolveSeriesEpisodesForEpisode(data, episode.url, seriesUrl) || data.episodes;
-          setSeriesEpisodesState({ seriesKey, items: resolvedTrackEps });
+          setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
         }
         if (data?.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, data.externalIds);
@@ -786,15 +811,18 @@ export function EpisodeWorkspace({
         if (data?.mediaTags?.length) {
           setSeriesMediaTagsState({ seriesKey, tags: data.mediaTags });
         }
-        if (data?.kind || data?.audioType) {
+        if (data?.kind || data?.audioType || data?.catalogSource === 'thetvdb') {
+          const tvdbTitle = data.catalogSource === 'thetvdb' ? data.title : undefined;
           seriesMetaCacheRef.current.set(seriesKey, {
             kind: data.kind,
             audioType: data.audioType,
+            seriesTitle: tvdbTitle,
           });
           setSeriesMetaState({
             seriesKey,
             kind: data.kind,
             audioType: data.audioType ?? null,
+            seriesTitle: tvdbTitle,
           });
         }
         setSeriesMediaReadyForUrl(seriesUrl);
@@ -802,7 +830,7 @@ export function EpisodeWorkspace({
       .catch(() => {
         if (!cancelled) {
           if (initialSeriesEpisodes && initialSeriesEpisodes.length > 0) {
-            setSeriesEpisodesState({ seriesKey, items: initialSeriesEpisodes });
+            setSeriesEpisodesState({ seriesKey, episodes: initialSeriesEpisodes });
           }
           if (initialSeriesGenres?.length) {
             setSeriesGenresState({
@@ -846,6 +874,27 @@ export function EpisodeWorkspace({
   const currentSeriesKey = episode.seriesUrl
     ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
     : '';
+  const seriesEpisodes = useMemo(
+    () =>
+      seriesEpisodesState.seriesKey === currentSeriesKey
+        ? seriesEpisodesState.episodes
+        : initialSeriesEpisodes || [],
+    [currentSeriesKey, initialSeriesEpisodes, seriesEpisodesState.episodes, seriesEpisodesState.seriesKey]
+  );
+  const seriesExternalIds =
+    seriesExternalIdsState.seriesKey === currentSeriesKey
+      ? seriesExternalIdsState.ids
+      : episode.externalIds || initialSeriesExternalIds;
+  const seriesArtwork = useMemo(
+    () =>
+      seriesArtworkState.seriesKey === currentSeriesKey
+        ? seriesArtworkState.artwork
+        : initialSeriesArtwork || {},
+    [currentSeriesKey, initialSeriesArtwork, seriesArtworkState.artwork, seriesArtworkState.seriesKey]
+  );
+  const effectiveSeriesTitle =
+    (seriesMetaState.seriesKey === currentSeriesKey && seriesMetaState.seriesTitle) ||
+    episode.seriesTitle;
   const effectiveSeriesGenres = useMemo(() => {
     if (
       seriesGenresState.seriesKey === currentSeriesKey &&
@@ -957,14 +1006,14 @@ export function EpisodeWorkspace({
           extractEpisodeNumber(episode.url);
         if (!epNum) return undefined;
         const seasonNum =
-          episode.seasonNumber ||
-          extractExplicitSeasonNumber(episode.episodeLabel || '') ||
-          extractExplicitSeasonNumber(episode.title) ||
-          extractExplicitSeasonNumber(episode.seriesTitle) ||
+          episode.seasonNumber ??
+          extractExplicitSeasonNumber(episode.episodeLabel || '') ??
+          extractExplicitSeasonNumber(episode.title) ??
+          extractExplicitSeasonNumber(episode.seriesTitle) ??
           1;
         return (
           seriesEpisodes.find(
-            (ep) => (ep.seasonNumber || 1) === seasonNum && ep.episodeNumber === epNum
+            (ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === seasonNum && ep.episodeNumber === epNum
           ) || seriesEpisodes.find((ep) => ep.episodeNumber === epNum)
         );
       })();
@@ -1083,14 +1132,14 @@ export function EpisodeWorkspace({
       extractEpisodeNumber(episode.url);
     if (!targetEpNum) return undefined;
     const targetSeason =
-      episode.seasonNumber ||
-      extractExplicitSeasonNumber(episode.episodeLabel || '') ||
-      extractExplicitSeasonNumber(episode.title) ||
-      extractExplicitSeasonNumber(episode.seriesTitle) ||
+      episode.seasonNumber ??
+      extractExplicitSeasonNumber(episode.episodeLabel || '') ??
+      extractExplicitSeasonNumber(episode.title) ??
+      extractExplicitSeasonNumber(episode.seriesTitle) ??
       1;
     return (
       localizedSeriesEpisodes.find(
-        (ep) => (ep.seasonNumber || 1) === targetSeason && ep.episodeNumber === targetEpNum
+        (ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === targetSeason && ep.episodeNumber === targetEpNum
       ) || localizedSeriesEpisodes.find((ep) => ep.episodeNumber === targetEpNum)
     );
   }, [
@@ -1183,14 +1232,14 @@ export function EpisodeWorkspace({
           setCachedEpisodeSynopsis(synopsisCacheKey, mapped);
           if (movieRes?.poster || movieRes?.backdrop) {
             setSeriesArtworkState((prev) => ({
-              seriesKey: activeSeriesKey,
+              seriesKey: currentSeriesKey,
               artwork: {
                 poster:
                   movieRes.poster ||
-                  (prev.seriesKey === activeSeriesKey ? prev.artwork.poster : undefined),
+                  (prev.seriesKey === currentSeriesKey ? prev.artwork.poster : undefined),
                 backdrop:
                   movieRes.backdrop ||
-                  (prev.seriesKey === activeSeriesKey ? prev.artwork.backdrop : undefined),
+                  (prev.seriesKey === currentSeriesKey ? prev.artwork.backdrop : undefined),
               },
             }));
           }
@@ -1218,7 +1267,7 @@ export function EpisodeWorkspace({
     }
 
     const tvdbEpisodeId = matchedSeriesEpisode?.tvdbEpisodeId;
-    const seasonNum = matchedSeriesEpisode?.seasonNumber || episode.seasonNumber || 1;
+    const seasonNum = matchedSeriesEpisode?.seasonNumber ?? episode.seasonNumber ?? 1;
     const epNum =
       matchedSeriesEpisode?.episodeNumber ??
       episode.episodeNumber ??
@@ -1314,7 +1363,7 @@ export function EpisodeWorkspace({
       cancelled = true;
     };
   }, [
-    activeSeriesKey,
+    currentSeriesKey,
     episode.episodeLabel,
     episode.episodeNumber,
     episode.externalIds?.malId,
@@ -1839,7 +1888,7 @@ export function EpisodeWorkspace({
                 onClick={() => onNavigateUrl(episode.seriesUrl!, parentMediaKind, seriesNavSeed)}
                 className="truncate font-medium text-slate-300 transition-colors hover:text-[#f97316]"
               >
-                {episode.seriesTitle}
+                {effectiveSeriesTitle}
               </button>
             </>
           )}
@@ -1988,7 +2037,7 @@ export function EpisodeWorkspace({
             title={resolvedEpisodeTitleInfo.playerTitle}
             episodeUrl={episode.url}
             seriesUrl={episode.seriesUrl}
-            seriesTitle={episode.seriesTitle}
+            seriesTitle={effectiveSeriesTitle}
             seasonNumber={episode.seasonNumber}
             episodeNumber={episode.episodeNumber}
             isMovie={episode.isMovie}
@@ -2260,370 +2309,401 @@ export function EpisodeWorkspace({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
-              {onToggleEpisodeWatched && (() => {
-                const watched = isEpisodeMarkedWatched(episode.url, progressMap, watchedUrls, {
-                  seriesTitle: episode.seriesTitle,
-                  seriesUrl: episode.seriesUrl,
-                  seasonNumber: episode.seasonNumber,
-                  episodeNumber: episode.episodeNumber,
-                  title: episode.title,
-                  numberLabel: episode.episodeLabel,
-                  kind: episode.isMovie ? 'movie' : 'episode',
-                });
-                return (
-                  <button
-                    type="button"
-                    onClick={() => onToggleEpisodeWatched(episode, !watched)}
-                    aria-pressed={watched}
-                    aria-label={watched ? 'Visto' : 'Marcar como visto'}
-                    title={watched ? 'Visto' : 'Marcar como visto'}
-                    className={`inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl border px-4 text-xs font-semibold transition-colors sm:flex-none sm:text-sm ${
-                      watched
-                        ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20'
-                        : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-emerald-400/50 hover:text-white'
-                    }`}
-                  >
-                    <Check
-                      className={`h-4 w-4 shrink-0 ${
-                        watched ? 'text-emerald-300' : 'text-emerald-400'
-                      }`}
-                    />
-                    <span className="truncate">{watched ? 'Visto' : 'Marcar como visto'}</span>
-                  </button>
-                );
-              })()}
-
-              <button
-                type="button"
-                onClick={() => {
-                  const epNum =
-                    episode.episodeNumber ??
-                    extractEpisodeNumber(episode.episodeLabel || '') ??
-                    extractEpisodeNumber(episode.title) ??
-                    extractEpisodeNumber(episode.url);
-                  onToggleFavorite(
-                    {
-                      id: episode.seriesUrl || episode.url,
-                      title: episode.seriesTitle,
-                      url: episode.seriesUrl || episode.url,
-                      kind: parentMediaKind,
-                      poster: effectiveSeriesPoster,
-                      audioType: null,
-                      catalogSource: episode.catalogSource,
-                      externalIds: episode.externalIds,
-                    },
-                    episode.isMovie
-                      ? null
-                      : {
-                          episodeUrl: normalizeTopAnimesUrl(episode.url),
-                          episodeTitle: resolvedEpisodeTitleInfo.playerTitle,
-                          episodeLabel:
-                            resolvedEpisodeTitleInfo.badge ||
-                            episode.episodeLabel ||
-                            (epNum !== null ? `EP ${epNum}` : 'Episódio atual'),
-                          episodeNumber: epNum,
-                          poster: effectiveEpisodePoster,
-                        }
-                  );
-                }}
-                aria-pressed={isFavorite}
-                aria-label={isFavorite ? 'Nos Favoritos' : 'Favoritar'}
-                title={isFavorite ? 'Nos Favoritos' : 'Favoritar'}
-                className={`inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-colors sm:w-auto sm:px-4 sm:text-sm ${
-                  isFavorite
-                    ? 'border-rose-500/45 bg-rose-500/15 text-rose-200 hover:bg-rose-500/20'
-                    : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-rose-400/50 hover:text-white'
-                }`}
-              >
-                <Heart
-                  className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
-                    isFavorite ? 'fill-rose-400 text-rose-400' : 'text-rose-400'
-                  }`}
-                />
-                <span className="hidden sm:inline">
-                  {isFavorite ? 'Nos Favoritos' : 'Favoritar'}
-                </span>
-              </button>
-
-              {isFavorite && onToggleMuteFavorite && (
-                <button
-                  type="button"
-                  onClick={() => onToggleMuteFavorite(episode.seriesUrl || episode.url)}
-                  aria-pressed={isMuted}
-                  aria-label={
-                    isMuted
-                      ? `Ativar avisos de novos episódios de ${episode.seriesTitle}`
-                      : `Silenciar avisos de novos episódios de ${episode.seriesTitle}`
-                  }
-                  title={isMuted ? 'Avisos silenciados' : 'Avisos ativos'}
-                  className={`inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-colors sm:w-auto sm:px-3.5 ${
-                    isMuted
-                      ? 'border-white/15 bg-[#0d0f12] text-slate-400 hover:border-white/25 hover:text-white'
-                      : 'border-[#f97316]/40 bg-[#f97316]/12 text-[#fb923c] hover:bg-[#f97316]/20'
-                  }`}
-                >
-                  {isMuted ? (
-                    <BellOff className="h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4" />
-                  ) : (
-                    <Bell className="h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {isMuted ? 'Avisos silenciados' : 'Avisos ativos'}
-                  </span>
-                </button>
-              )}
-
-              {onStartOfflineDownload && (() => {
-                const dlStatus = offlineDownload?.status;
-                const isQueued = dlStatus === 'queued';
-                const isBusy = dlStatus === 'resolving' || dlStatus === 'downloading';
-                const isSaved = dlStatus === 'completed';
-                const isError = dlStatus === 'error';
-
-                if (isQueued && offlineDownload) {
+            <div
+              data-episode-action-bar="true"
+              className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5"
+            >
+              <div className="flex items-center gap-2 sm:contents">
+                {onToggleEpisodeWatched && (() => {
+                  const epWatchMeta = {
+                    seriesTitle: effectiveSeriesTitle,
+                    seriesUrl: episode.seriesUrl,
+                    seasonNumber: episode.seasonNumber,
+                    episodeNumber: episode.episodeNumber,
+                    title: episode.title,
+                    numberLabel: episode.episodeLabel,
+                    kind: episode.isMovie ? ('movie' as const) : ('episode' as const),
+                  };
+                  const watched =
+                    isEpisodeMarkedWatched(episode.url, progressMap, watchedUrls, epWatchMeta) ||
+                    Boolean(
+                      matchedSeriesEpisode?.catalogUrl &&
+                        isEpisodeMarkedWatched(
+                          matchedSeriesEpisode.catalogUrl,
+                          progressMap,
+                          watchedUrls,
+                          epWatchMeta
+                        )
+                    );
                   return (
                     <button
                       type="button"
-                      data-episode-download-btn="true"
-                      data-episode-download-queued="true"
-                      onClick={() => void onCancelOfflineDownload?.(offlineDownload.id)}
-                      aria-label="Remover episódio da fila de downloads"
-                      title="Aguardando na fila de downloads · Toque para remover"
-                      className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/12 px-3.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/20 sm:px-4 sm:text-sm"
-                    >
-                      <Clock className="h-4 w-4 shrink-0" />
-                      <span className="tabular-nums">
-                        {offlineDownload.queuePosition
-                          ? `Na fila (#${offlineDownload.queuePosition})`
-                          : 'Na fila'}
-                      </span>
-                      <X className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                    </button>
-                  );
-                }
-
-                if (isBusy && offlineDownload) {
-                  return (
-                    <button
-                      type="button"
-                      data-episode-download-btn="true"
-                      onClick={() => void onCancelOfflineDownload?.(offlineDownload.id)}
-                      aria-label="Cancelar download offline"
-                      title="Toque para cancelar o download em andamento"
-                      className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-[#f97316]/50 bg-[#f97316]/14 px-3.5 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/22 sm:px-4 sm:text-sm"
-                    >
-                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                      <span className="tabular-nums">
-                        {dlStatus === 'resolving'
-                          ? 'Preparando...'
-                          : `Baixando ${offlineDownload.progress}%`}
-                      </span>
-                      <X className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                    </button>
-                  );
-                }
-
-                if (isSaved && offlineDownload) {
-                  return (
-                    <div
-                      data-episode-download-btn="true"
-                      className="inline-flex h-11 shrink-0 items-center overflow-hidden rounded-xl border border-emerald-500/45 bg-emerald-500/15 text-xs font-semibold text-emerald-200 sm:text-sm"
-                    >
-                      <span className="inline-flex items-center gap-1.5 px-3 sm:px-3.5">
-                        <HardDrive className="h-4 w-4 shrink-0 text-emerald-300" />
-                        <span>
-                          Salvo
-                          {offlineDownload.sizeBytes > 0
-                            ? ` (${formatBytes(offlineDownload.sizeBytes)})`
-                            : ''}
-                        </span>
-                      </span>
-                      {onDeleteOfflineDownload && (
-                        <button
-                          type="button"
-                          data-episode-download-delete-btn="true"
-                          onClick={() => {
-                            if (confirmDeleteOffline) {
-                              setConfirmDeleteOffline(false);
-                              void onDeleteOfflineDownload(offlineDownload.id);
-                            } else {
-                              setConfirmDeleteOffline(true);
-                            }
-                          }}
-                          aria-label={
-                            confirmDeleteOffline
-                              ? 'Confirmar exclusão do vídeo salvo'
-                              : 'Apagar vídeo salvo do celular'
-                          }
-                          title={
-                            confirmDeleteOffline
-                              ? 'Toque novamente para apagar do celular'
-                              : 'Apagar vídeo salvo'
-                          }
-                          className={`inline-flex h-full items-center gap-1 border-l px-2.5 text-xs transition-colors ${
-                            confirmDeleteOffline
-                              ? 'border-rose-500/45 bg-rose-500/25 text-rose-200 hover:bg-rose-500/35'
-                              : 'border-emerald-500/30 text-emerald-200/85 hover:bg-rose-500/20 hover:text-rose-200'
-                          }`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                          {confirmDeleteOffline && <span>Apagar?</span>}
-                        </button>
-                      )}
-                    </div>
-                  );
-                }
-
-                return (
-                  <button
-                    type="button"
-                    data-episode-download-btn="true"
-                    disabled={loadingEpisode && !hasResolvedStreams && !episode.options.length}
-                    onClick={() =>
-                      void onStartOfflineDownload({
-                        episodeUrl: episode.url,
-                        title: resolvedEpisodeTitleInfo.playerTitle,
-                        seriesTitle: episode.seriesTitle,
-                        seriesUrl: episode.seriesUrl,
-                        episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
-                        poster: effectiveEpisodePoster,
-                        isMovie: episode.isMovie,
-                        seasonNumber: episode.seasonNumber,
-                        episodeNumber: episode.episodeNumber,
-                        prevUrl: effectivePrevUrl,
-                        nextUrl: effectiveNextUrl,
-                        resolvedEmbed:
-                          selectedOption?.nume !== OFFLINE_LOCAL_SERVER_NUME && hasResolvedStreams
-                            ? resolved
-                            : null,
-                        serverLabel:
-                          selectedOption?.nume !== OFFLINE_LOCAL_SERVER_NUME
-                            ? selectedOption?.label
-                            : undefined,
-                        episodeOptions: episode.options,
-                      })
-                    }
-                    aria-label={isError ? 'Tentar baixar novamente' : 'Baixar episódio para assistir offline'}
-                    title={
-                      isError
-                        ? offlineDownload?.errorMessage || 'Falha no download. Toque para tentar novamente.'
-                        : 'Baixar vídeo para assistir sem internet'
-                    }
-                    className={`inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:px-4 sm:text-sm ${
-                      isError
-                        ? 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
-                        : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-emerald-400/50 hover:text-white'
-                    }`}
-                  >
-                    <Download
-                      className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
-                        isError ? 'text-amber-300' : 'text-emerald-400'
+                      onClick={() =>
+                        onToggleEpisodeWatched(
+                          episode,
+                          !watched,
+                          matchedSeriesEpisode?.catalogUrl
+                        )
+                      }
+                      aria-pressed={watched}
+                      aria-label={watched ? 'Visto' : 'Marcar como visto'}
+                      title={watched ? 'Visto' : 'Marcar como visto'}
+                      className={`inline-flex h-11 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-3.5 text-xs font-semibold transition-colors sm:flex-none sm:px-4 sm:text-sm ${
+                        watched
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20'
+                          : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-emerald-400/50 hover:text-white'
                       }`}
-                    />
-                    <span>{isError ? 'Tentar baixar' : 'Baixar'}</span>
-                  </button>
-                );
-              })()}
+                    >
+                      <Check
+                        className={`h-4 w-4 shrink-0 ${
+                          watched ? 'text-emerald-300' : 'text-emerald-400'
+                        }`}
+                      />
+                      <span>{watched ? 'Visto' : 'Marcar como visto'}</span>
+                    </button>
+                  );
+                })()}
 
-              {onOpenTvCast && (
                 <button
                   type="button"
-                  data-episode-cast-btn="true"
-                  disabled={!hasResolvedStreams && !castState?.active}
                   onClick={() => {
-                    const liveHelpers = playerCastHelpersRef.current;
-                    const baseCastHelpers = liveHelpers
-                      ? {
-                          pauseLocal: () => liveHelpers.pauseLocal(),
-                          canPromptWebRemote: liveHelpers.canPromptWebRemote(),
-                          promptWebRemote: () => liveHelpers.promptWebRemote(),
-                        }
-                      : {};
-                    if (hasResolvedStreams && resolved) {
-                      const bestStream =
-                        [...resolved.streams].sort((a, b) => (b.height || 0) - (a.height || 0))[0] ||
-                        resolved.streams[0];
-                      const epIdentityMeta = {
-                        seriesTitle: episode.seriesTitle,
-                        seriesUrl: episode.seriesUrl,
-                        seasonNumber: episode.seasonNumber,
-                        episodeNumber: episode.episodeNumber,
-                        title: episode.title,
-                        numberLabel: episode.episodeLabel,
-                        kind: episode.isMovie ? ('movie' as const) : ('episode' as const),
-                      };
-                      const savedResumeSec = getEpisodeResumeSeconds(episode.url, epIdentityMeta);
-                      const savedEntry = getEpisodeProgress(episode.url, epIdentityMeta);
-                      const livePosMs = liveHelpers?.getCurrentTimeMs() || 0;
-                      const liveDurMs = liveHelpers?.getDurationMs() || 0;
-                      const audioLabel =
-                        selectedOption?.audioType === 'DUB' ||
-                        /\bdublad[oa]\b/i.test(`${episode.seriesTitle || ''} ${episode.title || ''}`)
-                          ? 'Português (Dublado)'
-                          : selectedOption?.audioType === 'LEG' ||
-                              /\blegendad[oa]\b/i.test(
-                                `${episode.seriesTitle || ''} ${episode.title || ''}`
-                              )
-                            ? 'Japonês (Legendado)'
-                            : '';
-                      const payload = bestStream
-                        ? buildCastMediaPayload({
-                            stream: bestStream,
-                            subtitles: resolved.subtitles,
-                            qualityLabel: bestStream.label,
-                            audioLabel,
-                            referer: resolved.referer || 'https://topanimes.net/',
-                            preferDirect: resolved.preferDirect,
-                            episodeUrl: episode.url,
-                            title: resolvedEpisodeTitleInfo.playerTitle,
-                            seriesTitle: episode.seriesTitle,
-                            seriesUrl: episode.seriesUrl,
+                    const epNum =
+                      episode.episodeNumber ??
+                      extractEpisodeNumber(episode.episodeLabel || '') ??
+                      extractEpisodeNumber(episode.title) ??
+                      extractEpisodeNumber(episode.url);
+                    onToggleFavorite(
+                      {
+                        id: episode.seriesUrl || episode.url,
+                        title: effectiveSeriesTitle,
+                        url: episode.seriesUrl || episode.url,
+                        kind: parentMediaKind,
+                        poster: effectiveSeriesPoster,
+                        audioType: null,
+                        catalogSource: episode.catalogSource,
+                        externalIds: episode.externalIds || seriesExternalIds,
+                      },
+                      episode.isMovie
+                        ? null
+                        : {
+                            episodeUrl: normalizeTopAnimesUrl(episode.url),
+                            episodeTitle: resolvedEpisodeTitleInfo.playerTitle,
+                            episodeLabel:
+                              resolvedEpisodeTitleInfo.badge ||
+                              episode.episodeLabel ||
+                              (epNum !== null ? `EP ${epNum}` : 'Episódio atual'),
+                            episodeNumber: epNum,
                             poster: effectiveEpisodePoster,
-                            isMovie: episode.isMovie,
-                            selectedServerNume: selectedOption?.nume,
-                            prevUrl: effectivePrevUrl,
-                            nextUrl: effectiveNextUrl,
-                            autoPlayNextEpisode,
-                            startPositionMs: livePosMs > 0 ? livePosMs : Math.round(savedResumeSec * 1000),
-                            durationMs:
-                              liveDurMs > 0
-                                ? liveDurMs
-                                : Math.round((savedEntry?.durationSec || 0) * 1000),
-                          })
-                        : null;
-                      onOpenTvCast(payload, {
-                        ...baseCastHelpers,
-                        availableStreams: resolved.streams,
-                        availableSubtitles: resolved.subtitles,
-                      });
-                    } else {
-                      onOpenTvCast(null, liveHelpers ? baseCastHelpers : undefined);
-                    }
+                          }
+                    );
                   }}
-                  aria-label={
-                    castState?.active
-                      ? `Transmitindo em ${castState.deviceName}`
-                      : 'Transmitir para TV'
-                  }
-                  title={
-                    castState?.active
-                      ? `Transmitindo em ${castState.deviceName}`
-                      : 'Transmitir para TV sem precisar ficar com o aplicativo aberto'
-                  }
-                  className={`inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-xl border px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:px-4 sm:text-sm ${
-                    castState?.active
-                      ? 'border-[#f97316]/50 bg-[#f97316]/15 text-[#fb923c] hover:bg-[#f97316]/20'
-                      : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-[#f97316]/50 hover:text-white'
+                  aria-pressed={isFavorite}
+                  aria-label={isFavorite ? 'Nos Favoritos' : 'Favoritar'}
+                  title={isFavorite ? 'Nos Favoritos' : 'Favoritar'}
+                  className={`inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-colors sm:w-auto sm:px-4 sm:text-sm ${
+                    isFavorite
+                      ? 'border-rose-500/45 bg-rose-500/15 text-rose-200 hover:bg-rose-500/20'
+                      : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-rose-400/50 hover:text-white'
                   }`}
                 >
-                  <Cast
+                  <Heart
                     className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
-                      castState?.active ? 'text-[#fb923c]' : 'text-[#f97316]'
+                      isFavorite ? 'fill-rose-400 text-rose-400' : 'text-rose-400'
                     }`}
                   />
-                  <span>{castState?.active ? 'Na TV' : 'Transmitir TV'}</span>
+                  <span className="hidden sm:inline">
+                    {isFavorite ? 'Nos Favoritos' : 'Favoritar'}
+                  </span>
                 </button>
+
+                {isFavorite && onToggleMuteFavorite && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleMuteFavorite(episode.seriesUrl || episode.url)}
+                    aria-pressed={isMuted}
+                    aria-label={
+                      isMuted
+                        ? `Ativar avisos de novos episódios de ${effectiveSeriesTitle}`
+                        : `Silenciar avisos de novos episódios de ${effectiveSeriesTitle}`
+                    }
+                    title={isMuted ? 'Avisos silenciados' : 'Avisos ativos'}
+                    className={`inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-xl border text-xs font-semibold transition-colors sm:w-auto sm:px-3.5 ${
+                      isMuted
+                        ? 'border-white/15 bg-[#0d0f12] text-slate-400 hover:border-white/25 hover:text-white'
+                        : 'border-[#f97316]/40 bg-[#f97316]/12 text-[#fb923c] hover:bg-[#f97316]/20'
+                    }`}
+                  >
+                    {isMuted ? (
+                      <BellOff className="h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4" />
+                    ) : (
+                      <Bell className="h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {isMuted ? 'Avisos silenciados' : 'Avisos ativos'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {(onStartOfflineDownload || onOpenTvCast) && (
+                <div
+                  className={`grid gap-2 sm:contents ${
+                    onStartOfflineDownload && onOpenTvCast ? 'grid-cols-2' : 'grid-cols-1'
+                  }`}
+                >
+                  {onStartOfflineDownload && (() => {
+                    const dlStatus = offlineDownload?.status;
+                    const isQueued = dlStatus === 'queued';
+                    const isBusy = dlStatus === 'resolving' || dlStatus === 'downloading';
+                    const isSaved = dlStatus === 'completed';
+                    const isError = dlStatus === 'error';
+
+                    if (isQueued && offlineDownload) {
+                      return (
+                        <button
+                          type="button"
+                          data-episode-download-btn="true"
+                          data-episode-download-queued="true"
+                          onClick={() => void onCancelOfflineDownload?.(offlineDownload.id)}
+                          aria-label="Remover episódio da fila de downloads"
+                          title="Aguardando na fila de downloads · Toque para remover"
+                          className="inline-flex h-11 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-amber-400/40 bg-amber-500/12 px-3 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/20 sm:w-auto sm:shrink-0 sm:gap-2 sm:px-4 sm:text-sm"
+                        >
+                          <Clock className="h-4 w-4 shrink-0" />
+                          <span className="tabular-nums">
+                            {offlineDownload.queuePosition
+                              ? `Na fila (#${offlineDownload.queuePosition})`
+                              : 'Na fila'}
+                          </span>
+                          <X className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                        </button>
+                      );
+                    }
+
+                    if (isBusy && offlineDownload) {
+                      return (
+                        <button
+                          type="button"
+                          data-episode-download-btn="true"
+                          onClick={() => void onCancelOfflineDownload?.(offlineDownload.id)}
+                          aria-label="Cancelar download offline"
+                          title="Toque para cancelar o download em andamento"
+                          className="inline-flex h-11 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[#f97316]/50 bg-[#f97316]/14 px-3 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/22 sm:w-auto sm:shrink-0 sm:gap-2 sm:px-4 sm:text-sm"
+                        >
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                          <span className="tabular-nums">
+                            {dlStatus === 'resolving'
+                              ? 'Preparando...'
+                              : `Baixando ${offlineDownload.progress}%`}
+                          </span>
+                          <X className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                        </button>
+                      );
+                    }
+
+                    if (isSaved && offlineDownload) {
+                      return (
+                        <div
+                          data-episode-download-btn="true"
+                          className="flex h-11 w-full items-center overflow-hidden rounded-xl border border-emerald-500/45 bg-emerald-500/15 text-xs font-semibold text-emerald-200 sm:inline-flex sm:w-auto sm:shrink-0 sm:text-sm"
+                        >
+                          <span className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 px-2.5 sm:flex-none sm:px-3.5">
+                            <HardDrive className="h-4 w-4 shrink-0 text-emerald-300" />
+                            <span className="truncate whitespace-nowrap">
+                              Salvo
+                              {offlineDownload.sizeBytes > 0
+                                ? ` (${formatBytes(offlineDownload.sizeBytes)})`
+                                : ''}
+                            </span>
+                          </span>
+                          {onDeleteOfflineDownload && (
+                            <button
+                              type="button"
+                              data-episode-download-delete-btn="true"
+                              onClick={() => {
+                                if (confirmDeleteOffline) {
+                                  setConfirmDeleteOffline(false);
+                                  void onDeleteOfflineDownload(offlineDownload.id);
+                                } else {
+                                  setConfirmDeleteOffline(true);
+                                }
+                              }}
+                              aria-label={
+                                confirmDeleteOffline
+                                  ? 'Confirmar exclusão do vídeo salvo'
+                                  : 'Apagar vídeo salvo do celular'
+                              }
+                              title={
+                                confirmDeleteOffline
+                                  ? 'Toque novamente para apagar do celular'
+                                  : 'Apagar vídeo salvo'
+                              }
+                              className={`inline-flex h-full shrink-0 items-center gap-1 border-l px-2.5 text-xs transition-colors ${
+                                confirmDeleteOffline
+                                  ? 'border-rose-500/45 bg-rose-500/25 text-rose-200 hover:bg-rose-500/35'
+                                  : 'border-emerald-500/30 text-emerald-200/85 hover:bg-rose-500/20 hover:text-rose-200'
+                              }`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                              {confirmDeleteOffline && <span>Apagar?</span>}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <button
+                        type="button"
+                        data-episode-download-btn="true"
+                        disabled={loadingEpisode && !hasResolvedStreams && !episode.options.length}
+                        onClick={() =>
+                          void onStartOfflineDownload({
+                            episodeUrl: episode.url,
+                            title: resolvedEpisodeTitleInfo.playerTitle,
+                            seriesTitle: effectiveSeriesTitle,
+                            seriesUrl: episode.seriesUrl,
+                            episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
+                            poster: effectiveEpisodePoster,
+                            isMovie: episode.isMovie,
+                            seasonNumber: episode.seasonNumber,
+                            episodeNumber: episode.episodeNumber,
+                            prevUrl: effectivePrevUrl,
+                            nextUrl: effectiveNextUrl,
+                            resolvedEmbed:
+                              selectedOption?.nume !== OFFLINE_LOCAL_SERVER_NUME && hasResolvedStreams
+                                ? resolved
+                                : null,
+                            serverLabel:
+                              selectedOption?.nume !== OFFLINE_LOCAL_SERVER_NUME
+                                ? selectedOption?.label
+                                : undefined,
+                            episodeOptions: episode.options,
+                          })
+                        }
+                        aria-label={isError ? 'Tentar baixar novamente' : 'Baixar episódio para assistir offline'}
+                        title={
+                          isError
+                            ? offlineDownload?.errorMessage || 'Falha no download. Toque para tentar novamente.'
+                            : 'Baixar vídeo para assistir sem internet'
+                        }
+                        className={`inline-flex h-11 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:w-auto sm:shrink-0 sm:px-4 sm:text-sm ${
+                          isError
+                            ? 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                            : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-emerald-400/50 hover:text-white'
+                        }`}
+                      >
+                        <Download
+                          className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
+                            isError ? 'text-amber-300' : 'text-emerald-400'
+                          }`}
+                        />
+                        <span>{isError ? 'Tentar baixar' : 'Baixar'}</span>
+                      </button>
+                    );
+                  })()}
+
+                  {onOpenTvCast && (
+                    <button
+                      type="button"
+                      data-episode-cast-btn="true"
+                      disabled={!hasResolvedStreams && !castState?.active}
+                      onClick={() => {
+                        const liveHelpers = playerCastHelpersRef.current;
+                        const baseCastHelpers = liveHelpers
+                          ? {
+                              pauseLocal: () => liveHelpers.pauseLocal(),
+                              canPromptWebRemote: liveHelpers.canPromptWebRemote(),
+                              promptWebRemote: () => liveHelpers.promptWebRemote(),
+                            }
+                          : {};
+                        if (hasResolvedStreams && resolved) {
+                          const bestStream =
+                            [...resolved.streams].sort((a, b) => (b.height || 0) - (a.height || 0))[0] ||
+                            resolved.streams[0];
+                          const epIdentityMeta = {
+                            seriesTitle: effectiveSeriesTitle,
+                            seriesUrl: episode.seriesUrl,
+                            seasonNumber: episode.seasonNumber,
+                            episodeNumber: episode.episodeNumber,
+                            title: episode.title,
+                            numberLabel: episode.episodeLabel,
+                            kind: episode.isMovie ? ('movie' as const) : ('episode' as const),
+                          };
+                          const savedResumeSec = getEpisodeResumeSeconds(episode.url, epIdentityMeta);
+                          const savedEntry = getEpisodeProgress(episode.url, epIdentityMeta);
+                          const livePosMs = liveHelpers?.getCurrentTimeMs() || 0;
+                          const liveDurMs = liveHelpers?.getDurationMs() || 0;
+                          const audioLabel =
+                            selectedOption?.audioType === 'DUB' ||
+                            /\bdublad[oa]\b/i.test(`${episode.seriesTitle || ''} ${episode.title || ''}`)
+                              ? 'Português (Dublado)'
+                              : selectedOption?.audioType === 'LEG' ||
+                                  /\blegendad[oa]\b/i.test(
+                                    `${episode.seriesTitle || ''} ${episode.title || ''}`
+                                  )
+                                ? 'Japonês (Legendado)'
+                                : '';
+                          const payload = bestStream
+                            ? buildCastMediaPayload({
+                                stream: bestStream,
+                                subtitles: resolved.subtitles,
+                                qualityLabel: bestStream.label,
+                                audioLabel,
+                                referer: resolved.referer || 'https://topanimes.net/',
+                                preferDirect: resolved.preferDirect,
+                                episodeUrl: episode.url,
+                                title: resolvedEpisodeTitleInfo.playerTitle,
+                                seriesTitle: effectiveSeriesTitle,
+                                seriesUrl: episode.seriesUrl,
+                                poster: effectiveEpisodePoster,
+                                isMovie: episode.isMovie,
+                                selectedServerNume: selectedOption?.nume,
+                                prevUrl: effectivePrevUrl,
+                                nextUrl: effectiveNextUrl,
+                                autoPlayNextEpisode,
+                                videoScale,
+                                startPositionMs: livePosMs > 0 ? livePosMs : Math.round(savedResumeSec * 1000),
+                                durationMs:
+                                  liveDurMs > 0
+                                    ? liveDurMs
+                                    : Math.round((savedEntry?.durationSec || 0) * 1000),
+                              })
+                            : null;
+                          onOpenTvCast(payload, {
+                            ...baseCastHelpers,
+                            availableStreams: resolved.streams,
+                            availableSubtitles: resolved.subtitles,
+                          });
+                        } else {
+                          onOpenTvCast(null, liveHelpers ? baseCastHelpers : undefined);
+                        }
+                      }}
+                      aria-label={
+                        castState?.active
+                          ? `Transmitindo em ${castState.deviceName}`
+                          : 'Transmitir para TV'
+                      }
+                      title={
+                        castState?.active
+                          ? `Transmitindo em ${castState.deviceName}`
+                          : 'Transmitir para TV sem precisar ficar com o aplicativo aberto'
+                      }
+                      className={`inline-flex h-11 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:w-auto sm:shrink-0 sm:px-4 sm:text-sm ${
+                        castState?.active
+                          ? 'border-[#f97316]/50 bg-[#f97316]/15 text-[#fb923c] hover:bg-[#f97316]/20'
+                          : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-[#f97316]/50 hover:text-white'
+                      }`}
+                    >
+                      <Cast
+                        className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
+                          castState?.active ? 'text-[#fb923c]' : 'text-[#f97316]'
+                        }`}
+                      />
+                      <span>{castState?.active ? 'Na TV' : 'Transmitir TV'}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -2634,20 +2714,6 @@ export function EpisodeWorkspace({
               <span className="inline-flex flex-wrap items-center gap-2">
                 <Server className="h-3.5 w-3.5 text-[#f97316]" />
                 <span>Servidores dos Provedores ({playableOptions.length})</span>
-                {selectedOption?.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord && (
-                  <span
-                    data-playing-offline-badge="true"
-                    className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300"
-                  >
-                    <HardDrive className="h-3 w-3 shrink-0" />
-                    <span>
-                      Reproduzindo vídeo salvo no celular
-                      {offlineReadyRecord.sizeBytes > 0
-                        ? ` · ${formatBytes(offlineReadyRecord.sizeBytes)}`
-                        : ''}
-                    </span>
-                  </span>
-                )}
                 {isCastingThisEpisode && (
                   <span className="rounded-full border border-[#f97316]/40 bg-[#f97316]/12 px-2 py-0.5 text-[10px] font-semibold text-[#fb923c]">
                     Troca direto na TV

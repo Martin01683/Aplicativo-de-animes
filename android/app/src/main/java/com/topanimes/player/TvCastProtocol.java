@@ -444,6 +444,30 @@ public final class TvCastProtocol {
         long durationMs,
         boolean continuousRelay
     ) {
+        return buildDidlLiteMetadata(
+            title,
+            seriesTitle,
+            posterUrl,
+            mediaUrl,
+            mimeType,
+            subtitleUrl,
+            durationMs,
+            continuousRelay,
+            durationMs > 0L
+        );
+    }
+
+    public static String buildDidlLiteMetadata(
+        String title,
+        String seriesTitle,
+        String posterUrl,
+        String mediaUrl,
+        String mimeType,
+        String subtitleUrl,
+        long durationMs,
+        boolean continuousRelay,
+        boolean allowTimeSeek
+    ) {
         String safeTitle = escapeXml(safeStr(title).isEmpty() ? "Anisync" : title.trim());
         String safeSeries = escapeXml(safeStr(seriesTitle));
         String safeMime = safeStr(mimeType).isEmpty() ? "video/mp4" : mimeType.trim();
@@ -465,7 +489,7 @@ public final class TvCastProtocol {
             sb.append("<upnp:albumArtURI>").append(escapeXml(posterUrl.trim())).append("</upnp:albumArtURI>");
         }
         String dlnaOp = continuousRelay
-            ? (durationMs > 0L ? "10" : "00")
+            ? ((allowTimeSeek && durationMs > 0L) ? "10" : "00")
             : (safeMime.toLowerCase(Locale.ROOT).contains("mpegurl") ? "10" : "01");
         String dlnaCi = continuousRelay ? "1" : "0";
         sb.append("<upnp:class>object.item.videoItem.movie</upnp:class>")
@@ -1555,6 +1579,96 @@ public final class TvCastProtocol {
         if (raw.length() == 1) return raw + "00";
         if (raw.length() == 2) return raw + "0";
         return raw.substring(0, 3);
+    }
+
+    /**
+     * Shifts all SRT cue timestamps by {@code deltaMs} (e.g. negative offset when a DLNA TV
+     * plays a URI-reloaded HLS relay segment starting at {@code snappedStartMs} with a 00:00 clock),
+     * dropping cues that end before 0ms and renumbering remaining cues cleanly.
+     */
+    public static String shiftSrtTimestamps(String srtContent, long deltaMs) {
+        if (srtContent == null || srtContent.trim().isEmpty() || deltaMs == 0L) {
+            return srtContent != null ? srtContent : "";
+        }
+        String normalized = srtContent.replace("\r\n", "\n").replace('\r', '\n').trim();
+        String[] blocks = normalized.split("\\n\\n+");
+        StringBuilder out = new StringBuilder(normalized.length());
+        int cueIdx = 1;
+        for (String block : blocks) {
+            String trimmed = block.trim();
+            if (trimmed.isEmpty()) continue;
+            String[] lines = trimmed.split("\\n");
+            int timeLineIdx = -1;
+            for (int i = 0; i < lines.length; i++) {
+                if (lines[i].contains("-->")) {
+                    timeLineIdx = i;
+                    break;
+                }
+            }
+            if (timeLineIdx < 0) continue;
+            Matcher m = SRT_TIMESTAMP_LINE.matcher(lines[timeLineIdx].trim());
+            if (!m.find()) continue;
+            long startMs = parseDlnaTimeMs(m.group(1) + "." + padThreeDigits(m.group(2)));
+            long endMs = parseDlnaTimeMs(m.group(4) + "." + padThreeDigits(m.group(5)));
+            if (startMs < 0L || endMs < 0L) continue;
+            long shiftedStart = startMs + deltaMs;
+            long shiftedEnd = endMs + deltaMs;
+            if (shiftedEnd <= 0L) continue;
+            if (shiftedStart < 0L) shiftedStart = 0L;
+
+            StringBuilder cueText = new StringBuilder();
+            for (int i = timeLineIdx + 1; i < lines.length; i++) {
+                if (cueText.length() > 0) cueText.append('\n');
+                cueText.append(lines[i]);
+            }
+            if (cueText.length() == 0) continue;
+
+            out.append(cueIdx++).append('\n')
+                .append(formatSrtTime(shiftedStart))
+                .append(" --> ")
+                .append(formatSrtTime(shiftedEnd))
+                .append('\n')
+                .append(cueText)
+                .append("\n\n");
+        }
+        return out.toString();
+    }
+
+    private static String formatSrtTime(long ms) {
+        long clamped = Math.max(0L, ms);
+        long totalSec = clamped / 1000L;
+        long millis = clamped % 1000L;
+        long h = totalSec / 3600L;
+        long m = (totalSec % 3600L) / 60L;
+        long s = totalSec % 60L;
+        return String.format(Locale.ROOT, "%02d:%02d:%02d,%03d", h, m, s, millis);
+    }
+
+    public static String normalizeVideoScale(String raw) {
+        String clean = safeStr(raw).toLowerCase(Locale.ROOT);
+        if ("fit-screen".equals(clean) || "fit".equals(clean)) {
+            return "fit-screen";
+        }
+        if ("fill".equals(clean) || "16:9".equals(clean) || "original".equals(clean)) {
+            return clean;
+        }
+        return "best-fit";
+    }
+
+    public static String mapVideoScaleToDlnaAspect(String scale) {
+        String normalized = normalizeVideoScale(scale);
+        switch (normalized) {
+            case "fill":
+                return "Full";
+            case "16:9":
+                return "16:9";
+            case "original":
+                return "Original";
+            case "fit-screen":
+            case "best-fit":
+            default:
+                return "Normal";
+        }
     }
 
     public static boolean isChromecastVideoCapable(String capabilitiesRaw) {

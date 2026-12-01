@@ -198,6 +198,7 @@ public final class TopAnimesEpisodeResolver {
         Map<String, String> sourceMap = extractSourcePlayerMap(html, episodeUrl);
         hydrateMissingDooPlayerSources(html, episodeUrl, sourceMap);
         List<ServerOption> options = extractServerOptions(html, sourceMap, episodeUrl);
+        appendCrossProviderOptions(options, episodeUrl, title, "");
 
         String seriesUrl = "";
         String prevUrl = "";
@@ -1584,8 +1585,21 @@ public final class TopAnimesEpisodeResolver {
 
         List<ServerOption> options = new ArrayList<>();
         options.add(new ServerOption("hinatasoul:1", "Hinata Soul · Full HD / HD / SD", episodeUrl, "hinatasoul"));
+        appendCrossProviderOptions(options, episodeUrl, title, seriesUrl);
 
         ResolvedEmbedData embed = resolveHinataSoulFromHtml(episodeUrl, html);
+        String chosenNume = "hinatasoul:1";
+        if ((!embed.ok || embed.streams.isEmpty()) && options.size() > 1) {
+            for (int i = 1; i < options.size(); i++) {
+                ServerOption alt = options.get(i);
+                ResolvedEmbedData altRes = resolveEmbed(alt.embedUrl);
+                if (altRes.ok && !altRes.streams.isEmpty()) {
+                    embed = altRes;
+                    chosenNume = alt.nume;
+                    break;
+                }
+            }
+        }
         return new ResolvedEpisodeData(
             episodeUrl,
             title,
@@ -1593,7 +1607,7 @@ public final class TopAnimesEpisodeResolver {
             prevUrl,
             nextUrl,
             options,
-            "hinatasoul:1",
+            chosenNume,
             embed.referer,
             embed.preferDirect,
             embed.streams,
@@ -1864,6 +1878,268 @@ public final class TopAnimesEpisodeResolver {
             String shortLabel = epNum > 0 ? ("EP " + epNum) : epTitle;
             out.add(new EpisodeLink(shortLabel, epNum, epTitle, epUrl));
         }
+    }
+
+    /**
+     * Fetches server options for an episode URL across both primary and cross providers
+     * without resolving heavy embeds, used to hydrate missing servers in fullscreen or offline mode.
+     */
+    public static List<ServerOption> fetchEpisodeServerOptions(String rawEpisodeUrl) {
+        List<ServerOption> options = new ArrayList<>();
+        if (rawEpisodeUrl == null || rawEpisodeUrl.trim().isEmpty()) return options;
+        try {
+            if (isHinataSoulUrl(rawEpisodeUrl)) {
+                String epUrl = normalizeHinataSoulUrl(rawEpisodeUrl);
+                if (epUrl.isEmpty()) return options;
+                String html = fetchText(epUrl, HINATASOUL_ORIGIN + "/", 8000);
+                String title = "Episódio";
+                Matcher titleM = Pattern.compile(
+                    "<h1[^>]*class=[\"'][^\"']*epTituloNome[^\"']*[\"'][^>]*>([\\s\\S]*?)</h1>",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(html);
+                if (titleM.find()) {
+                    String t = cleanHtmlText(titleM.group(1));
+                    if (!t.isEmpty()) title = t;
+                }
+                options.add(new ServerOption("hinatasoul:1", "Hinata Soul · Full HD / HD / SD", epUrl, "hinatasoul"));
+                appendCrossProviderOptions(options, epUrl, title, "");
+                return options;
+            }
+            String epUrl = normalizeTopAnimesUrl(rawEpisodeUrl);
+            if (epUrl.isEmpty()) return options;
+            String html = fetchText(epUrl, TOPANIMES_ORIGIN + "/", 8000);
+            String title = extractEpisodeTitle(html);
+            Map<String, String> sourceMap = extractSourcePlayerMap(html, epUrl);
+            hydrateMissingDooPlayerSources(html, epUrl, sourceMap);
+            options.addAll(extractServerOptions(html, sourceMap, epUrl));
+            appendCrossProviderOptions(options, epUrl, title, "");
+        } catch (Exception e) {
+            Log.d(TAG, "fetchEpisodeServerOptions skipped: " + e.getMessage());
+        }
+        return options;
+    }
+
+    private static void appendCrossProviderOptions(
+        List<ServerOption> options,
+        String episodeUrl,
+        String episodeTitle,
+        String seriesUrl
+    ) {
+        if (options == null || episodeUrl == null || episodeUrl.isEmpty()) return;
+        try {
+            String hintText = (episodeTitle != null ? episodeTitle : "") + " " + episodeUrl + " " + (seriesUrl != null ? seriesUrl : "");
+            boolean wantDub = Pattern.compile("\\bdublad[oa]\\b|-dublado(?:$|/|\\?)", Pattern.CASE_INSENSITIVE)
+                .matcher(hintText)
+                .find();
+            int epNum = extractEpisodeNumberFromTitleOrUrl(episodeTitle, episodeUrl);
+            if (epNum <= 0) return;
+
+            String searchTitle = extractCleanSeriesQueryFromEpisodeTitle(episodeTitle, episodeUrl);
+            if (searchTitle.length() < 2) return;
+
+            if (isHinataSoulUrl(episodeUrl)) {
+                List<ServerOption> topOpts = findMatchingTopAnimesOptions(searchTitle, epNum, wantDub);
+                for (ServerOption opt : topOpts) {
+                    boolean dup = false;
+                    for (ServerOption existing : options) {
+                        if (existing.embedUrl.equals(opt.embedUrl) || existing.nume.equals(opt.nume)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        options.add(opt);
+                    }
+                }
+            } else {
+                ServerOption hinataOpt = findMatchingHinataSoulOption(searchTitle, epNum, wantDub);
+                if (hinataOpt != null) {
+                    boolean dup = false;
+                    for (ServerOption existing : options) {
+                        if ("hinatasoul".equalsIgnoreCase(existing.providerKind)
+                            || existing.embedUrl.equals(hinataOpt.embedUrl)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        options.add(hinataOpt);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "Cross-provider server lookup skipped: " + e.getMessage());
+        }
+    }
+
+    private static int extractEpisodeNumberFromTitleOrUrl(String title, String url) {
+        if (title != null) {
+            Matcher m = Pattern.compile("(?:epis[oó]dio|ep\\.?)\\s*0*(\\d+)", Pattern.CASE_INSENSITIVE).matcher(title);
+            if (m.find()) {
+                try {
+                    return Integer.parseInt(m.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            Matcher m2 = Pattern.compile("\\b\\d+\\s*[xX]\\s*0*(\\d+)\\b").matcher(title);
+            if (m2.find()) {
+                try {
+                    return Integer.parseInt(m2.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (url != null) {
+            Matcher mu = Pattern.compile("(?:episodio|ep)[-_]0*(\\d+)(?:$|/|\\?|[-_])", Pattern.CASE_INSENSITIVE).matcher(url);
+            if (mu.find()) {
+                try {
+                    return Integer.parseInt(mu.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String extractCleanSeriesQueryFromEpisodeTitle(String rawTitle, String rawUrl) {
+        String s = rawTitle != null ? rawTitle.trim() : "";
+        s = s.replaceFirst("(?i)\\s*[-–—:|]?\\s*(?:epis[oó]dio|ep\\.?)\\s*\\d+.*$", "").trim();
+        s = s.replaceFirst("(?i)\\s*[-–—:|]?\\s*\\d+\\s*[xX]\\s*\\d+.*$", "").trim();
+        s = s.replaceFirst("(?i)\\s*\\b(?:dublad[oa]|legendad[oa]|online|hd|full\\s*hd|assistir)\\b.*$", "").trim();
+        if (s.length() >= 2 && !"episódio".equalsIgnoreCase(s) && !"episodio".equalsIgnoreCase(s)) {
+            return s;
+        }
+        if (rawUrl != null) {
+            Matcher slugM = Pattern.compile("/episodio/([^/?#]+)", Pattern.CASE_INSENSITIVE).matcher(rawUrl);
+            if (slugM.find()) {
+                String slug = slugM.group(1)
+                    .replaceFirst("(?i)-episodio-\\d+.*$", "")
+                    .replaceFirst("(?i)-(?:dublado|legendado)$", "")
+                    .replace('-', ' ')
+                    .trim();
+                if (slug.length() >= 2) return slug;
+            }
+        }
+        return "";
+    }
+
+    private static String normalizeCrossMatchKey(String raw) {
+        if (raw == null) return "";
+        return raw.toLowerCase(Locale.ROOT)
+            .replaceAll("\\b(?:dublad[oa]|legendad[oa]|online|hd|full\\s*hd|animes?)\\b", " ")
+            .replaceAll("[^a-z0-9]+", " ")
+            .trim();
+    }
+
+    private static double scoreCrossTitleMatch(String a, String b) {
+        String na = normalizeCrossMatchKey(a);
+        String nb = normalizeCrossMatchKey(b);
+        if (na.isEmpty() || nb.isEmpty()) return 0.0;
+        if (na.equals(nb)) return 1.0;
+        if (na.contains(nb) || nb.contains(na)) return 0.85;
+        String[] ta = na.split("\\s+");
+        String[] tb = nb.split("\\s+");
+        Set<String> setB = new HashSet<>();
+        Collections.addAll(setB, tb);
+        int hits = 0;
+        for (String tok : ta) {
+            if (tok.length() >= 2 && setB.contains(tok)) hits++;
+        }
+        int denom = Math.max(ta.length, tb.length);
+        return denom > 0 ? ((double) hits / (double) denom) : 0.0;
+    }
+
+    private static ServerOption findMatchingHinataSoulOption(String searchTitle, int epNum, boolean wantDub) {
+        try {
+            String searchUrl = HINATASOUL_ORIGIN + "/busca?busca=" + URLEncoder.encode(searchTitle, "UTF-8");
+            String html = fetchText(searchUrl, HINATASOUL_ORIGIN + "/", 5500);
+            Matcher cardM = Pattern.compile(
+                "<a[^>]+href=[\"']([^\"']*/(?:animes|anime-dublado|donghua)/[^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(html);
+            String bestAnimeUrl = "";
+            double bestScore = 0.0;
+            while (cardM.find()) {
+                String href = normalizeHinataSoulUrl(cardM.group(1));
+                if (href.isEmpty()) continue;
+                boolean isDubCard = href.toLowerCase(Locale.ROOT).contains("/anime-dublado/")
+                    || href.toLowerCase(Locale.ROOT).contains("dublado");
+                if (wantDub != isDubCard) continue;
+                String label = cleanHtmlText(cardM.group(2));
+                if (label.isEmpty()) {
+                    label = href.substring(href.lastIndexOf('/') + 1).replace('-', ' ');
+                }
+                double sc = scoreCrossTitleMatch(searchTitle, label);
+                if (sc >= 0.55 && sc > bestScore) {
+                    bestScore = sc;
+                    bestAnimeUrl = href;
+                }
+            }
+            if (bestAnimeUrl.isEmpty()) return null;
+            List<EpisodeLink> eps = fetchHinataSoulSeriesEpisodes(bestAnimeUrl);
+            for (EpisodeLink ep : eps) {
+                if (ep.episodeNumber == epNum && !ep.url.isEmpty()) {
+                    return new ServerOption(
+                        "hinatasoul:1",
+                        "Hinata Soul · Full HD / HD / SD",
+                        ep.url,
+                        "hinatasoul"
+                    );
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static List<ServerOption> findMatchingTopAnimesOptions(String searchTitle, int epNum, boolean wantDub) {
+        List<ServerOption> out = new ArrayList<>();
+        try {
+            String searchUrl = TOPANIMES_ORIGIN + "/?s=" + URLEncoder.encode(searchTitle, "UTF-8");
+            String html = fetchText(searchUrl, TOPANIMES_ORIGIN + "/", 5500);
+            Matcher cardM = Pattern.compile(
+                "<a[^>]+href=[\"']([^\"']*/animes/[^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(html);
+            String bestAnimeUrl = "";
+            double bestScore = 0.0;
+            while (cardM.find()) {
+                String href = normalizeTopAnimesUrl(cardM.group(1));
+                if (href.isEmpty()) continue;
+                boolean isDubCard = href.toLowerCase(Locale.ROOT).contains("dublado");
+                if (wantDub != isDubCard) continue;
+                String label = cleanHtmlText(cardM.group(2));
+                if (label.isEmpty()) {
+                    String trimmedHref = href.replaceAll("/+$", "");
+                    label = trimmedHref.substring(trimmedHref.lastIndexOf('/') + 1).replace('-', ' ');
+                }
+                double sc = scoreCrossTitleMatch(searchTitle, label);
+                if (sc >= 0.55 && sc > bestScore) {
+                    bestScore = sc;
+                    bestAnimeUrl = href;
+                }
+            }
+            if (bestAnimeUrl.isEmpty()) return out;
+            List<EpisodeLink> eps = fetchSeriesEpisodes(bestAnimeUrl);
+            String targetEpUrl = "";
+            for (EpisodeLink ep : eps) {
+                if (ep.episodeNumber == epNum && !ep.url.isEmpty()) {
+                    targetEpUrl = ep.url;
+                    break;
+                }
+            }
+            if (targetEpUrl.isEmpty()) return out;
+            String epHtml = fetchText(targetEpUrl, TOPANIMES_ORIGIN + "/", 6500);
+            Map<String, String> sourceMap = extractSourcePlayerMap(epHtml, targetEpUrl);
+            hydrateMissingDooPlayerSources(epHtml, targetEpUrl, sourceMap);
+            List<ServerOption> parsed = extractServerOptions(epHtml, sourceMap, targetEpUrl);
+            for (ServerOption opt : parsed) {
+                String prefixedNume = opt.nume.startsWith("topanimes:") ? opt.nume : ("topanimes:" + opt.nume);
+                out.add(new ServerOption(prefixedNume, opt.label, opt.embedUrl, opt.providerKind));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     public static String normalizeSupportedEpisodeUrl(String rawUrl) {

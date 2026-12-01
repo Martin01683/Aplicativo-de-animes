@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import {
+  sanitizeVideoScaleMode,
+  type VideoScaleMode,
+} from './playbackProgress.ts';
+import {
   IDLE_TV_CAST_STATE,
   dedupeCastDevices,
   hasRemoteTvControls,
@@ -1008,6 +1012,9 @@ interface ActiveServerCastSession {
   dlnaSawPlaying?: boolean;
   dlnaPollCount?: number;
   dlnaConsecutiveStoppedPolls?: number;
+  dlnaLastRawPosMs?: number;
+  dlnaFrozenRawPolls?: number;
+  chromecastPollTick?: number;
   lastVolumeSetAtMs?: number;
   lastSeekTargetMs?: number;
   lastSeekRequestedAtMs?: number;
@@ -1647,6 +1654,7 @@ export async function startServerTvCast(params: {
       subtitleLabel: hasActiveSub ? media.subtitleLabel || '' : '',
       mediaTracks: [],
       activeTrackIds: [],
+      videoScale: sanitizeVideoScaleMode(media.videoScale),
       errorMessage: '',
     },
   };
@@ -1772,6 +1780,14 @@ export async function startServerTvCast(params: {
               withinSeekGrace &&
               Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) > 12_000;
             if (reportedPos >= 0 && !ignoreZeroReset && !ignoreStaleSeekPoll) {
+              if (tState === 'PLAYING' && !withinSeekGrace) {
+                if (typeof sess.dlnaLastRawPosMs === 'number' && sess.dlnaLastRawPosMs > 0 && reportedPos === sess.dlnaLastRawPosMs) {
+                  sess.dlnaFrozenRawPolls = (sess.dlnaFrozenRawPolls || 0) + 1;
+                } else {
+                  sess.dlnaFrozenRawPolls = 0;
+                }
+                sess.dlnaLastRawPosMs = reportedPos;
+              }
               sess.state.positionMs = reportedPos;
               if (withinSeekGrace && Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) <= 8000) {
                 sess.lastSeekTargetMs = -1;
@@ -1790,9 +1806,15 @@ export async function startServerTvCast(params: {
           if (tState === 'PLAYING') {
             sess.dlnaSawPlaying = true;
             sess.dlnaConsecutiveStoppedPolls = 0;
-            sess.state.status = 'playing';
-          } else if (tState === 'PAUSED_PLAYBACK') {
+            sess.state.status = (sess.dlnaFrozenRawPolls || 0) >= 4 ? 'buffering' : 'playing';
+          } else if (
+            tState === 'PAUSED_PLAYBACK' ||
+            tState === 'PAUSED_RECORDING' ||
+            tState === 'PAUSED' ||
+            tState.startsWith('PAUSED')
+          ) {
             sess.dlnaConsecutiveStoppedPolls = 0;
+            sess.dlnaFrozenRawPolls = 0;
             sess.state.status = 'paused';
           } else if (tState === 'TRANSITIONING') {
             sess.dlnaConsecutiveStoppedPolls = 0;
@@ -1815,14 +1837,11 @@ export async function startServerTvCast(params: {
           }
 
           sess.dlnaPollCount = (sess.dlnaPollCount || 0) + 1;
-          if (
-            (justStartedPlaying ||
-              !sess.state.volumeSynced ||
-              sess.dlnaPollCount <= 6 ||
-              sess.dlnaPollCount % 3 === 0) &&
-            Date.now() - (sess.lastVolumeSetAtMs || 0) >= 2500
-          ) {
-            await syncServerDlnaVolume(sess, Boolean(sess.dlnaSawPlaying) || sess.dlnaPollCount >= 3);
+          if (Date.now() - (sess.lastVolumeSetAtMs || 0) >= 1200) {
+            await syncServerDlnaVolume(
+              sess,
+              (Boolean(sess.dlnaSawPlaying) || sess.dlnaPollCount >= 3) && !justStartedPlaying
+            );
           }
         })();
       }, 1000);
@@ -1889,6 +1908,13 @@ export async function startServerTvCast(params: {
       if (now - (sess.lastPingMs || 0) >= 4500) {
         sess.lastPingMs = now;
         sendCastJson(sess, 'receiver-0', CAST_NS_HEARTBEAT, { type: 'PING' });
+      }
+      sess.chromecastPollTick = (sess.chromecastPollTick || 0) + 1;
+      if (sess.chromecastPollTick % 2 === 0 && now - (sess.lastVolumeSetAtMs || 0) >= 1200) {
+        sendCastJson(sess, 'receiver-0', CAST_NS_RECEIVER, {
+          type: 'GET_STATUS',
+          requestId: (sess.reqSeq = (sess.reqSeq || 1) + 1),
+        });
       }
       if (sess.transportId) {
         sendCastJson(sess, sess.transportId, CAST_NS_MEDIA, {
@@ -2064,7 +2090,7 @@ function handleChromecastPacket(
 }
 
 export async function controlServerTvCast(command: {
-  action: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks';
+  action: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks' | 'setVideoScale';
   positionMs?: number;
   deltaMs?: number;
   volume?: number;
@@ -2072,6 +2098,7 @@ export async function controlServerTvCast(command: {
   subtitleDisabled?: boolean;
   subtitleUrl?: string;
   subtitleLabel?: string;
+  videoScale?: VideoScaleMode;
 }): Promise<TvCastStateSnapshot> {
   const sess = activeSession;
   if (!sess || !sess.state.active) {
@@ -2082,6 +2109,31 @@ export async function controlServerTvCast(command: {
   if (effectiveAction === 'toggle') {
     effectiveAction =
       sess.state.status === 'playing' || sess.state.status === 'buffering' ? 'pause' : 'play';
+  }
+
+  if (effectiveAction === 'setVideoScale') {
+    const normalized = sanitizeVideoScaleMode(command.videoScale);
+    sess.media.videoScale = normalized;
+    sess.state.videoScale = normalized;
+    if (sess.device.protocol === 'dlna' && sess.device.renderingControlUrl) {
+      const aspect =
+        normalized === 'fill'
+          ? 'Full'
+          : normalized === '16:9'
+            ? '16:9'
+            : normalized === 'original'
+              ? 'Original'
+              : 'Normal';
+      await sendDlnaSoap(
+        sess.device.renderingControlUrl,
+        UPNP_RENDERING_CONTROL_SERVICE,
+        'X_SetAspectRatio',
+        { InstanceID: '0', AspectRatio: aspect },
+        2000,
+        1
+      ).catch(() => {});
+    }
+    return { ...sess.state };
   }
 
   if (sess.device.protocol === 'chromecast') {

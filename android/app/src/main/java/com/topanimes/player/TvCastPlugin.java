@@ -314,6 +314,24 @@ public class TvCastPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setVideoScale(PluginCall call) {
+        String videoScale = TvCastProtocol.normalizeVideoScale(call.getString("videoScale", "default"));
+        if (!TvCastService.isCastActive()) {
+            JSObject ret = new JSObject();
+            ret.put("videoScale", videoScale);
+            call.resolve(ret);
+            return;
+        }
+        Intent intent = new Intent(getContext(), TvCastService.class);
+        intent.setAction(TvCastService.ACTION_SET_VIDEO_SCALE);
+        intent.putExtra(TvCastService.EXTRA_VIDEO_SCALE, videoScale);
+        ContextCompat.startForegroundService(getContext(), intent);
+        JSObject ret = new JSObject();
+        ret.put("videoScale", videoScale);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void nextEpisode(PluginCall call) {
         sendSimpleControlAction(TvCastService.ACTION_NEXT_EPISODE);
         call.resolve();

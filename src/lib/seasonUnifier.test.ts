@@ -1711,4 +1711,82 @@ test('unifyServerSeasonsWithCatalog keeps multi-season DUB (S1+S2) and LEG (S1+S
   );
 });
 
+test('matchSiblingSeasonCandidates discovers Mushoku Tensei S2/S3/Specials sharing the same subtitle and infers requested season', () => {
+  const catalogEps: AnimeEpisodeLink[] = [
+    { numberLabel: 'EP 1', episodeNumber: 1, seasonNumber: 1, title: 'Ep 1', url: 'u1', date: '2021-01-11' },
+    { numberLabel: 'T2 · EP 1', episodeNumber: 1, seasonNumber: 2, title: 'S2 Ep 1', url: 'u2', date: '2023-07-03' },
+    { numberLabel: 'T3 · EP 1', episodeNumber: 1, seasonNumber: 3, title: 'S3 Ep 1', url: 'u3', date: '2026-07-05' },
+    { numberLabel: 'ESP 1', episodeNumber: 1, seasonNumber: 0, seasonLabel: 'Especiais', title: 'Especial 1', url: 'u0', date: '2022-03-16' },
+  ];
+
+  const matched = matchSiblingSeasonCandidates({
+    primaryUrl: 'https://topanimes.net/animes/mushoku-tensei-isekai-ittara-honki-dasu/',
+    primaryTitle: 'Mushoku Tensei: Isekai Ittara Honki Dasu',
+    primaryAudioType: 'LEG',
+    requiredAudioType: 'LEG',
+    primarySeasonNumber: 1,
+    referenceTitles: [
+      'Mushoku Tensei: Jobless Reincarnation',
+      'Mushoku Tensei: Isekai Ittara Honki Dasu',
+    ],
+    tvdbSeasons: [1, 2, 3],
+    catalogEpisodes: catalogEps,
+    alreadyCoveredSeasons: new Set([1]),
+    searchCandidates: [
+      {
+        id: 's2',
+        title: 'Mushoku Tensei II: Isekai Ittara Honki Dasu',
+        url: 'https://topanimes.net/animes/mushoku-tensei-ii-isekai-ittara-honki-dasu/',
+        kind: 'anime',
+        poster: '',
+        audioType: 'LEG',
+        year: '2023',
+      },
+      {
+        id: 's2p2',
+        title: 'Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2',
+        url: 'https://topanimes.net/animes/mushoku-tensei-ii-isekai-ittara-honki-dasu-part-2/',
+        kind: 'anime',
+        poster: '',
+        audioType: 'LEG',
+        year: '2024',
+      },
+      {
+        id: 's3',
+        title: 'Mushoku Tensei III: Isekai Ittara Honki Dasu',
+        url: 'https://topanimes.net/animes/mushoku-tensei-iii-isekai-ittara-honki-dasu/',
+        kind: 'anime',
+        poster: '',
+        audioType: 'LEG',
+        year: '2026',
+      },
+      {
+        id: 'sp',
+        title: 'Mushoku Tensei: Isekai Ittara Honki Dasu Special',
+        url: 'https://topanimes.net/animes/mushoku-tensei-isekai-ittara-honki-dasu-special/',
+        kind: 'anime',
+        poster: '',
+        audioType: 'LEG',
+      },
+    ],
+  });
+
+  assert.ok(
+    matched.some((m) => m.seasonNumber === 2 && (m.partNumber ?? 1) === 1),
+    'Must discover Season 2 Part 1 despite identical colon subtitle'
+  );
+  assert.ok(
+    matched.some((m) => m.seasonNumber === 2 && m.partNumber === 2),
+    'Must discover Season 2 Part 2'
+  );
+  assert.ok(
+    matched.some((m) => m.seasonNumber === 3),
+    'Must discover Season 3'
+  );
+  assert.ok(
+    matched.some((m) => m.seasonNumber === 0),
+    'Must discover Specials (Season 0) when catalog includes Specials'
+  );
+});
+
 
