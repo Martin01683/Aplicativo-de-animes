@@ -25,10 +25,11 @@ import {
   isSafeExternalHttpUrl,
   normalizeHinataSoulUrl,
 } from '../../urlSafety.ts';
-import type {
-  AggregatedServerOption,
-  EpisodeSourceConfig,
-  EpisodeSourceLookupQuery,
+import {
+  isCloudflareBlockResponse,
+  type AggregatedServerOption,
+  type EpisodeSourceConfig,
+  type EpisodeSourceLookupQuery,
 } from '../types.ts';
 
 const TABOOLA_AD_SCRIPT_URL = 'https://cdn.taboola.com/libtrc/unpkg/tfa.js';
@@ -854,11 +855,7 @@ export async function resolveHinataSoulEmbed(
           timeoutMs: 10000,
         });
         if (!pageRes.ok) {
-          const isCloudflareBlock =
-            (pageRes.status === 403 || pageRes.status === 503) &&
-            /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-browser-verification|_cf_chl_opt|\/cdn-cgi\/challenge-platform|Cloudflare Ray ID/i.test(
-              pageRes.body || ''
-            );
+          const isCloudflareBlock = isCloudflareBlockResponse(pageRes.status, pageRes.body || '');
           return {
             embedUrl: cleanUrl,
             provider: 'Hinata Soul',

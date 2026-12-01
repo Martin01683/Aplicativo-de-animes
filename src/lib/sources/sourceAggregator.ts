@@ -12,6 +12,7 @@ import {
 } from './providers/topanimesSource.ts';
 import {
   DEFAULT_EPISODE_SOURCES,
+  isCloudflareBlockResponse,
   TOPANIMES_BUILTIN_SOURCE,
   type AggregatedEpisodeServersResult,
   type AggregatedServerOption,
@@ -20,6 +21,8 @@ import {
   type SourceLookupReport,
   type SourceTestResult,
 } from './types.ts';
+
+export { isCloudflareBlockResponse };
 
 async function resolveFromSingleSource(
   fetchHttp: HttpFetcher,
@@ -172,19 +175,6 @@ export async function resolveServerOptionToStreams(
   }
 
   return resolveEmbedByUrl(fetchHttp, option.embedUrl, option.directReferer);
-}
-
-const CLOUDFLARE_BLOCK_BODY_RE =
-  /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-browser-verification|_cf_chl_opt|\/cdn-cgi\/challenge-platform|Cloudflare Ray ID/i;
-
-/**
- * Detects Cloudflare WAF / Bot-Management challenge pages (typically HTTP 403 or 503),
- * which commonly occur when a site blocks cloud/datacenter IP ranges.
- */
-export function isCloudflareBlockResponse(status: number, body: string): boolean {
-  if (status !== 403 && status !== 503) return false;
-  if (!body) return false;
-  return CLOUDFLARE_BLOCK_BODY_RE.test(body);
 }
 
 /**

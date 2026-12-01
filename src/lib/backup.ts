@@ -92,11 +92,33 @@ function sanitizeFavoritesList(raw: unknown): CatalogMediaItem[] {
         : {}),
       ...(obj.catalogSource === 'thetvdb' ||
       obj.catalogSource === 'livechart' ||
+      obj.catalogSource === 'anilist' ||
       obj.catalogSource === 'server'
         ? { catalogSource: obj.catalogSource }
         : {}),
       ...(typeof obj.sourceServerName === 'string' && obj.sourceServerName.trim()
         ? { sourceServerName: obj.sourceServerName.trim() }
+        : {}),
+      ...(typeof obj.providerTitle === 'string' && obj.providerTitle.trim()
+        ? { providerTitle: obj.providerTitle.trim() }
+        : {}),
+      ...(typeof obj.providerPoster === 'string' && obj.providerPoster.trim()
+        ? { providerPoster: obj.providerPoster.trim() }
+        : {}),
+      ...(typeof obj.metadataPriorityKey === 'string' && obj.metadataPriorityKey.trim()
+        ? { metadataPriorityKey: obj.metadataPriorityKey.trim() }
+        : {}),
+      ...(typeof obj.episodesCount === 'number' &&
+      Number.isFinite(obj.episodesCount) &&
+      obj.episodesCount > 0
+        ? { episodesCount: Math.floor(obj.episodesCount) }
+        : {}),
+      ...(obj.anilistStatus === 'RELEASING' ||
+      obj.anilistStatus === 'FINISHED' ||
+      obj.anilistStatus === 'NOT_YET_RELEASED' ||
+      obj.anilistStatus === 'CANCELLED' ||
+      obj.anilistStatus === 'HIATUS'
+        ? { anilistStatus: obj.anilistStatus }
         : {}),
       ...(obj.externalIds && typeof obj.externalIds === 'object'
         ? { externalIds: obj.externalIds }

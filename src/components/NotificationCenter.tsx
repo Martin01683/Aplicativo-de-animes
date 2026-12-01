@@ -78,11 +78,22 @@ export function NotificationCenter({
   onOpenLibrary,
 }: NotificationCenterProps) {
   const [activeTab, setActiveTab] = useState<NotificationFilterTab>('all');
+  const [visibleLimit, setVisibleLimit] = useState(20);
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 639px)').matches
       : false
   );
+
+  useEffect(() => {
+    if (!open) {
+      setVisibleLimit(20);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    setVisibleLimit(20);
+  }, [activeTab]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -319,7 +330,8 @@ export function NotificationCenter({
             </p>
           </div>
         ) : (
-          filteredAlerts.slice(0, 20).map((alert) => {
+          <>
+          {filteredAlerts.slice(0, visibleLimit).map((alert) => {
             const displayAnimeTitle = cleanDisplayTitle(alert.animeTitle);
             const resolvedAudioType = alert.audioType ?? inferAudioTypeFromText(alert.animeTitle);
             const metaItems: string[] = [alert.episodeLabel];
@@ -329,7 +341,7 @@ export function NotificationCenter({
             return (
               <div
                 key={alert.id}
-                className={`group flex items-start gap-3 px-4 py-3 transition-colors hover:bg-white/[0.04] ${
+                className={`group flex flex-col gap-2.5 px-4 py-3 transition-colors hover:bg-white/[0.04] sm:flex-row sm:items-start sm:gap-3 ${
                   alert.read ? 'opacity-75' : 'bg-[#f97316]/[0.06]'
                 }`}
               >
@@ -355,12 +367,12 @@ export function NotificationCenter({
                   )}
 
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-semibold text-white group-hover:text-[#fb923c]">
+                    <div className="flex items-start gap-1.5">
+                      <span className="line-clamp-2 text-xs font-semibold leading-snug text-white group-hover:text-[#fb923c]">
                         {displayAnimeTitle}
                       </span>
                       {!alert.read && (
-                        <span className="shrink-0 text-[10px] font-semibold text-[#fb923c]">
+                        <span className="shrink-0 pt-0.5 text-[10px] font-semibold text-[#fb923c]">
                           · Novo
                         </span>
                       )}
@@ -375,7 +387,7 @@ export function NotificationCenter({
                   </div>
                 </button>
 
-                <div className="flex shrink-0 flex-col items-end gap-1">
+                <div className="flex shrink-0 items-center justify-end gap-1.5 pl-[52px] sm:flex-col sm:items-end sm:gap-1 sm:pl-0">
                   <div className="flex items-center gap-1">
                     {!alert.read && (
                       <button
@@ -415,12 +427,24 @@ export function NotificationCenter({
                 </div>
               </div>
             );
-          })
+          })}
+          {filteredAlerts.length > visibleLimit && (
+            <div className="px-4 py-2.5 text-center">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((prev) => prev + 20)}
+                className="inline-flex min-h-[34px] items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
+              >
+                Mostrar mais ({filteredAlerts.length - visibleLimit} restantes)
+              </button>
+            </div>
+          )}
+          </>
         )}
       </div>
 
       {/* Footer Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#0d0f12]/70 px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#0d0f12]/70 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] sm:pb-2.5">
         <div className="flex items-center gap-2">
           {unreadCount > 0 && (
             <button

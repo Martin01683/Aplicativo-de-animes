@@ -614,7 +614,7 @@ function buildAnimeDetailsParams(
 
 export async function fetchAnimeDetailsMetadata(
   url: string,
-  options: { hints?: AnimeDetailsLookupHints } = {}
+  options: { hints?: AnimeDetailsLookupHints; throwOnTransientError?: boolean } = {}
 ): Promise<AnimeDetails | null> {
   const key = normalizeMediaCacheKey(url);
   const fullHit = animeDetailsFullCache.get(key);
@@ -625,11 +625,19 @@ export async function fetchAnimeDetailsMetadata(
       const params = buildAnimeDetailsParams(url, options.hints, { stage: 'metadata' });
       const res = await apiFetch(`/api/media?${params.toString()}`);
       if (!res.ok) {
-        throw new Error('Metadata not found');
+        const err = new Error(
+          res.status === 404 ? 'Metadata not found' : `Metadata request failed (HTTP ${res.status})`
+        ) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
       }
       return (await res.json()) as AnimeDetails;
     });
-  } catch {
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    if (options.throwOnTransientError && status !== 404) {
+      throw err;
+    }
     return null;
   }
 }
@@ -953,18 +961,18 @@ export async function fetchDiscoverCatalogCached(
       ...(filters.genres || []),
       ...(filters.genre ? [filters.genre] : []),
     ].filter(Boolean))
-  );
+  ).sort((a, b) => a.localeCompare(b));
   if (genres.length > 0) qs.set('genres', genres.join(','));
   const excludeGenres = Array.from(
     new Set((filters.excludeGenres || []).filter((g) => Boolean(g) && !genres.includes(g)))
-  );
+  ).sort((a, b) => a.localeCompare(b));
   if (excludeGenres.length > 0) qs.set('excludeGenres', excludeGenres.join(','));
   const tags = Array.from(
     new Set([
       ...(filters.tags || []),
       ...(filters.tag ? [filters.tag] : []),
     ].filter(Boolean))
-  );
+  ).sort((a, b) => a.localeCompare(b));
   if (tags.length > 0) qs.set('tags', tags.join(','));
   const includedTagLower = new Set(tags.map((t) => t.toLowerCase()));
   const excludeTags = Array.from(
@@ -973,7 +981,7 @@ export async function fetchDiscoverCatalogCached(
         (t) => Boolean(t) && !includedTagLower.has(t.toLowerCase())
       )
     )
-  );
+  ).sort((a, b) => a.localeCompare(b));
   if (excludeTags.length > 0) qs.set('excludeTags', excludeTags.join(','));
   if (
     typeof filters.minimumTagRank === 'number' &&
@@ -990,13 +998,15 @@ export async function fetchDiscoverCatalogCached(
   qs.set('onlyAvailable', filters.onlyAvailable === false ? '0' : '1');
   if (filters.search?.trim()) qs.set('search', filters.search.trim());
   qs.set('page', String(Math.max(1, filters.page || 1)));
-  if (options.forceRefresh) qs.set('refresh', '1');
 
+  // Compute cache key BEFORE adding transient refresh=1 so forced refreshes replace the normal entry
   const key = qs.toString();
+  if (options.forceRefresh) qs.set('refresh', '1');
+  const requestQuery = qs.toString();
   return discoverCatalogCache.getOrLoad(
     key,
     async () => {
-      const res = await apiFetch(`/api/discover?${qs.toString()}`);
+      const res = await apiFetch(`/api/discover?${requestQuery}`);
       const data = (await res.json()) as DiscoverCatalogResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar descoberta no AniList');
       return data;
@@ -1110,6 +1120,7 @@ export function clearPrefetchCaches(scope: 'all' | 'episodes' | 'catalog' = 'all
     archivePageCache.clear();
     filteredCatalogCache.clear();
     discoverCatalogCache.clear();
+    discoverTaxonomyCache.clear();
     glossaryCache.clear();
     releasesPageCache.clear();
     searchPageCache.clear();
@@ -1121,6 +1132,8 @@ export function clearPrefetchCaches(scope: 'all' | 'episodes' | 'catalog' = 'all
     animeSynopsisCache.clear();
     episodeSynopsisCache.clear();
     episodeTitlesCache.clear();
+  }
+  if (scope === 'episodes' || scope === 'catalog' || scope === 'all') {
     clearNativeApiCaches();
   }
 }

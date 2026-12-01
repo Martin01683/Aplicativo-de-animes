@@ -142,3 +142,16 @@ export function sanitizeEpisodeSources(_raw?: unknown): EpisodeSourceConfig[] {
     supportsMedia: [...source.supportsMedia],
   }));
 }
+
+const CLOUDFLARE_BLOCK_BODY_RE =
+  /Attention Required!\s*\|\s*Cloudflare|Sorry,\s*you have been blocked|cf-browser-verification|_cf_chl_opt|\/cdn-cgi\/challenge-platform|Cloudflare Ray ID/i;
+
+/**
+ * Detects Cloudflare WAF / Bot-Management challenge pages (typically HTTP 403 or 503),
+ * which commonly occur when a site blocks cloud/datacenter IP ranges.
+ */
+export function isCloudflareBlockResponse(status: number, body: string): boolean {
+  if (status !== 403 && status !== 503) return false;
+  if (!body) return false;
+  return CLOUDFLARE_BLOCK_BODY_RE.test(body);
+}

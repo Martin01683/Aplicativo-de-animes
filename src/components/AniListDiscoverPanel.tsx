@@ -18,13 +18,13 @@ import {
   ANILIST_SORT_OPTIONS,
   ANILIST_STATUSES,
   DEFAULT_ANILIST_MIN_TAG_RANK,
-  formatAniListTagLabel,
-} from '../lib/catalog/providers/anilistProvider';
+  formatPopularAniListTagLabel,
+} from '../lib/catalog/anilistConstants';
 import {
   loadCatalogTagSession,
   saveCatalogTagSession,
 } from '../lib/catalogTagSession';
-import { isItemFavorited } from '../lib/favoriteAlerts';
+import { createFavoriteLookup } from '../lib/favoriteAlerts';
 import {
   fetchDiscoverCatalogCached,
   fetchDiscoverTaxonomyCached,
@@ -62,7 +62,7 @@ const YEAR_OPTIONS: string[] = Array.from(
 
 const INITIAL_FALLBACK_TAGS: AniListTagItem[] = ANILIST_POPULAR_TAGS.map((t) => ({
   name: t.value,
-  label: formatAniListTagLabel(t.value),
+  label: formatPopularAniListTagLabel(t.value),
   category: 'Popular',
 }));
 
@@ -95,18 +95,13 @@ export function AniListDiscoverPanel({
     initialTagSessionRef.current = loadCatalogTagSession();
   }
   const [sort, setSort] = useState<AniListSortOption>('TRENDING_DESC');
-  const [selectedGenres, setSelectedGenres] = useState<string[]>(
-    () => initialTagSessionRef.current!.selectedGenres
-  );
-  const [excludedGenres, setExcludedGenres] = useState<string[]>(
-    () => initialTagSessionRef.current!.excludedGenres
-  );
-  const [selectedTags, setSelectedTags] = useState<string[]>(
-    () => initialTagSessionRef.current!.selectedTags
-  );
-  const [excludedTags, setExcludedTags] = useState<string[]>(
-    () => initialTagSessionRef.current!.excludedTags
-  );
+  const [tagSelections, setTagSelections] = useState(() => ({
+    selectedGenres: initialTagSessionRef.current!.selectedGenres,
+    excludedGenres: initialTagSessionRef.current!.excludedGenres,
+    selectedTags: initialTagSessionRef.current!.selectedTags,
+    excludedTags: initialTagSessionRef.current!.excludedTags,
+  }));
+  const { selectedGenres, excludedGenres, selectedTags, excludedTags } = tagSelections;
   const [minimumTagRank, setMinimumTagRank] = useState<number>(
     () => initialTagSessionRef.current!.minimumTagRank
   );
@@ -135,16 +130,18 @@ export function AniListDiscoverPanel({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [loadMoreError, setLoadMoreError] = useState('');
   const [initialized, setInitialized] = useState(false);
 
   const requestSeqRef = useRef(0);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
 
+  const favoriteLookup = useMemo(() => createFavoriteLookup(favorites), [favorites]);
+
   // Fetch full official AniList taxonomy (~18 genres + ~363 tags) once when panel activates
   useEffect(() => {
     if (!active || taxonomyLoadedRef.current) return;
-    taxonomyLoadedRef.current = true;
     let cancelled = false;
     setLoadingTaxonomy(true);
     fetchDiscoverTaxonomyCached()
@@ -152,15 +149,19 @@ export function AniListDiscoverPanel({
         if (cancelled) return;
         if (meta.genres.length > 0) setTaxonomyGenres(meta.genres);
         if (meta.tags.length > 0) setTaxonomyTags(meta.tags);
+        if (meta.sourceMode === 'live') {
+          taxonomyLoadedRef.current = true;
+        }
       })
       .catch(() => {
-        // Keep fallback genres & popular tags silently
+        // Keep fallback genres & popular tags silently; allow retry on next activation
       })
       .finally(() => {
         if (!cancelled) setLoadingTaxonomy(false);
       });
     return () => {
       cancelled = true;
+      setLoadingTaxonomy(false);
     };
   }, [active]);
 
@@ -233,85 +234,123 @@ export function AniListDiscoverPanel({
     [season, year, format, status, country, audio !== 'ALL' ? audio : ''].filter(Boolean).length;
   const hasCustomFilter = activeFilterCount > 0;
 
-  // Tri-state cycle: neutral -> include -> exclude -> neutral
-  const toggleGenre = useCallback(
-    (genreValue: string) => {
-      if (selectedGenres.includes(genreValue)) {
-        setSelectedGenres((prev) => prev.filter((g) => g !== genreValue));
-        setExcludedGenres((prev) => {
-          if (prev.includes(genreValue) || prev.length >= 12) return prev;
-          return [...prev, genreValue];
-        });
-        return;
+  // Atomic tri-state cycle: neutral -> include -> exclude -> neutral
+  const toggleGenre = useCallback((genreValue: string) => {
+    setTagSelections((prev) => {
+      if (prev.selectedGenres.includes(genreValue)) {
+        return {
+          ...prev,
+          selectedGenres: prev.selectedGenres.filter((g) => g !== genreValue),
+          excludedGenres:
+            prev.excludedGenres.includes(genreValue) || prev.excludedGenres.length >= 12
+              ? prev.excludedGenres
+              : [...prev.excludedGenres, genreValue],
+        };
       }
-      if (excludedGenres.includes(genreValue)) {
-        setExcludedGenres((prev) => prev.filter((g) => g !== genreValue));
-        return;
+      if (prev.excludedGenres.includes(genreValue)) {
+        return {
+          ...prev,
+          excludedGenres: prev.excludedGenres.filter((g) => g !== genreValue),
+        };
       }
-      if (selectedGenres.length < 6) {
-        setSelectedGenres((prev) => [...prev, genreValue]);
-      } else if (excludedGenres.length < 12) {
-        setExcludedGenres((prev) => [...prev, genreValue]);
+      if (prev.selectedGenres.length < 6) {
+        return {
+          ...prev,
+          selectedGenres: [...prev.selectedGenres, genreValue],
+        };
       }
-    },
-    [selectedGenres, excludedGenres]
-  );
+      if (prev.excludedGenres.length < 12) {
+        return {
+          ...prev,
+          excludedGenres: [...prev.excludedGenres, genreValue],
+        };
+      }
+      return prev;
+    });
+  }, []);
 
-  // Tri-state cycle for tags: neutral -> include -> exclude -> neutral
-  const toggleTag = useCallback(
-    (tagName: string) => {
-      if (selectedTags.includes(tagName)) {
-        setSelectedTags((prev) => prev.filter((t) => t !== tagName));
-        setExcludedTags((prev) => {
-          if (prev.includes(tagName) || prev.length >= 12) return prev;
-          return [...prev, tagName];
-        });
-        return;
+  // Atomic tri-state cycle for tags: neutral -> include -> exclude -> neutral
+  const toggleTag = useCallback((tagName: string) => {
+    setTagSelections((prev) => {
+      if (prev.selectedTags.includes(tagName)) {
+        return {
+          ...prev,
+          selectedTags: prev.selectedTags.filter((t) => t !== tagName),
+          excludedTags:
+            prev.excludedTags.includes(tagName) || prev.excludedTags.length >= 12
+              ? prev.excludedTags
+              : [...prev.excludedTags, tagName],
+        };
       }
-      if (excludedTags.includes(tagName)) {
-        setExcludedTags((prev) => prev.filter((t) => t !== tagName));
-        return;
+      if (prev.excludedTags.includes(tagName)) {
+        return {
+          ...prev,
+          excludedTags: prev.excludedTags.filter((t) => t !== tagName),
+        };
       }
-      if (selectedTags.length < 6) {
-        setSelectedTags((prev) => [...prev, tagName]);
-      } else if (excludedTags.length < 12) {
-        setExcludedTags((prev) => [...prev, tagName]);
+      if (prev.selectedTags.length < 6) {
+        return {
+          ...prev,
+          selectedTags: [...prev.selectedTags, tagName],
+        };
       }
-    },
-    [selectedTags, excludedTags]
-  );
+      if (prev.excludedTags.length < 12) {
+        return {
+          ...prev,
+          excludedTags: [...prev.excludedTags, tagName],
+        };
+      }
+      return prev;
+    });
+  }, []);
 
   const removeIncludedGenre = useCallback((genreValue: string) => {
-    setSelectedGenres((prev) => prev.filter((g) => g !== genreValue));
+    setTagSelections((prev) => ({
+      ...prev,
+      selectedGenres: prev.selectedGenres.filter((g) => g !== genreValue),
+    }));
   }, []);
 
   const removeExcludedGenre = useCallback((genreValue: string) => {
-    setExcludedGenres((prev) => prev.filter((g) => g !== genreValue));
+    setTagSelections((prev) => ({
+      ...prev,
+      excludedGenres: prev.excludedGenres.filter((g) => g !== genreValue),
+    }));
   }, []);
 
   const removeIncludedTag = useCallback((tagName: string) => {
-    setSelectedTags((prev) => prev.filter((t) => t !== tagName));
+    setTagSelections((prev) => ({
+      ...prev,
+      selectedTags: prev.selectedTags.filter((t) => t !== tagName),
+    }));
   }, []);
 
   const removeExcludedTag = useCallback((tagName: string) => {
-    setExcludedTags((prev) => prev.filter((t) => t !== tagName));
+    setTagSelections((prev) => ({
+      ...prev,
+      excludedTags: prev.excludedTags.filter((t) => t !== tagName),
+    }));
   }, []);
 
   const clearGenresAndTags = useCallback(() => {
-    setSelectedGenres([]);
-    setExcludedGenres([]);
-    setSelectedTags([]);
-    setExcludedTags([]);
+    setTagSelections({
+      selectedGenres: [],
+      excludedGenres: [],
+      selectedTags: [],
+      excludedTags: [],
+    });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
   }, []);
 
   const clearAllFilters = useCallback(() => {
     setSort('TRENDING_DESC');
-    setSelectedGenres([]);
-    setExcludedGenres([]);
-    setSelectedTags([]);
-    setExcludedTags([]);
+    setTagSelections({
+      selectedGenres: [],
+      excludedGenres: [],
+      selectedTags: [],
+      excludedTags: [],
+    });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setSeason('');
@@ -339,9 +378,13 @@ export function AniListDiscoverPanel({
       const seq = ++requestSeqRef.current;
       if (append) {
         setLoadingMore(true);
+        setLoadMoreError('');
       } else {
         setLoading(true);
         setError('');
+        setLoadMoreError('');
+        setNextPage(null);
+        setHasNextPage(false);
       }
 
       try {
@@ -357,10 +400,12 @@ export function AniListDiscoverPanel({
         setInitialized(true);
         setItems((prev) => {
           if (!append) return res.items;
-          const seen = new Set(prev.map((it) => it.url || it.id));
+          const keyOf = (it: CatalogMediaItem) =>
+            activeFilters.onlyAvailable !== false ? it.url || it.id : it.id || it.url;
+          const seen = new Set(prev.map(keyOf));
           const merged = [...prev];
           for (const it of res.items) {
-            const key = it.url || it.id;
+            const key = keyOf(it);
             if (seen.has(key)) continue;
             seen.add(key);
             merged.push(it);
@@ -369,12 +414,14 @@ export function AniListDiscoverPanel({
         });
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
-        if (!append) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Não foi possível carregar o catálogo do AniList.'
-          );
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível carregar o catálogo do AniList.';
+        if (append) {
+          setLoadMoreError(msg);
+        } else {
+          setError(msg);
         }
       } finally {
         if (seq === requestSeqRef.current) {
@@ -401,9 +448,11 @@ export function AniListDiscoverPanel({
     };
   }, []);
 
-  // Auto-load next page via IntersectionObserver
+  // Auto-load next page via IntersectionObserver (paused when loadMoreError requires manual retry)
   useEffect(() => {
-    if (!active || isHidden || !hasNextPage || !nextPage || loading || loadingMore) return;
+    if (!active || isHidden || !hasNextPage || !nextPage || loading || loadingMore || loadMoreError) {
+      return;
+    }
     const node = loadMoreRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') return;
 
@@ -417,7 +466,7 @@ export function AniListDiscoverPanel({
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [active, isHidden, hasNextPage, nextPage, loading, loadingMore, loadPage]);
+  }, [active, isHidden, hasNextPage, nextPage, loading, loadingMore, loadMoreError, loadPage]);
 
   const scheduleHoverPrefetch = useCallback(
     (item: CatalogMediaItem) => {
@@ -679,7 +728,7 @@ export function AniListDiscoverPanel({
               );
             })}
             {selectedTags.map((tagName) => {
-              const label = tagLabelLookup.get(tagName) || formatAniListTagLabel(tagName);
+              const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
               const showEn = label.toLowerCase() !== tagName.toLowerCase();
               return (
                 <button
@@ -696,7 +745,7 @@ export function AniListDiscoverPanel({
               );
             })}
             {excludedTags.map((tagName) => {
-              const label = tagLabelLookup.get(tagName) || formatAniListTagLabel(tagName);
+              const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
               const showEn = label.toLowerCase() !== tagName.toLowerCase();
               return (
                 <button
@@ -785,6 +834,24 @@ export function AniListDiscoverPanel({
         </div>
       ) : (
         <div>
+          {error && (
+            <div
+              role="alert"
+              data-testid="anilist-discover-inline-error"
+              className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/25 px-3.5 py-2.5 text-xs text-rose-200"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadPage(1, false, true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-500/25"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>Tentar novamente</span>
+              </button>
+            </div>
+          )}
+
           <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-base font-semibold text-white">
               {ANILIST_SORT_OPTIONS.find((s) => s.value === sort)?.label || 'Em Alta'}
@@ -818,7 +885,11 @@ export function AniListDiscoverPanel({
             {items.map((item, idx) => {
               const avail = item.providerAvailability;
               const isAvailable = Boolean(avail?.available);
-              const favActive = isItemFavorited(item.url, favorites);
+              const favActive = favoriteLookup.has(item.url, {
+                title: item.title,
+                alternativeTitles: item.alternativeTitles,
+                externalIds: item.externalIds,
+              });
               const seed = buildSeedFromDiscoverItem(item);
 
               const badgeText = isAvailable
@@ -927,7 +998,16 @@ export function AniListDiscoverPanel({
           </div>
 
           {hasNextPage && nextPage && (
-            <div ref={loadMoreRef} className="mt-7 flex justify-center">
+            <div ref={loadMoreRef} className="mt-7 flex flex-col items-center gap-2.5">
+              {loadMoreError && (
+                <p
+                  role="alert"
+                  data-testid="anilist-discover-loadmore-error"
+                  className="text-xs text-rose-300"
+                >
+                  {loadMoreError}
+                </p>
+              )}
               <button
                 type="button"
                 disabled={loadingMore}
@@ -936,10 +1016,18 @@ export function AniListDiscoverPanel({
               >
                 {loadingMore ? (
                   <Loader2 className="h-4 w-4 animate-spin text-[#f97316]" />
+                ) : loadMoreError ? (
+                  <RefreshCw className="h-4 w-4 text-[#f97316]" />
                 ) : (
                   <ChevronDown className="h-4 w-4 text-[#f97316]" />
                 )}
-                <span>{loadingMore ? 'Carregando mais títulos...' : 'Carregar mais do AniList'}</span>
+                <span>
+                  {loadingMore
+                    ? 'Carregando mais títulos...'
+                    : loadMoreError
+                      ? 'Tentar carregar mais novamente'
+                      : 'Carregar mais do AniList'}
+                </span>
               </button>
             </div>
           )}

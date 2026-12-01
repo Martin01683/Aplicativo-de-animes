@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Search,
   X,
@@ -21,10 +21,7 @@ import {
   Server,
 } from 'lucide-react';
 import {
-  extractCanonicalFavoriteSlug,
-  extractMediaSlug,
-  normalizeFavoriteTitleKey,
-  normalizeTopAnimesUrl,
+  createFavoriteLookup,
   type FavoriteMatchHints,
 } from '../lib/favoriteAlerts';
 import {
@@ -68,10 +65,13 @@ import type {
   WatchHistoryEntry,
 } from '../lib/types';
 import type { NavSection } from './Header';
-import { AniListDiscoverPanel } from './AniListDiscoverPanel';
 import { LibraryListsView } from './LibraryListsView';
 import { LiveChartCalendar } from './LiveChartCalendar';
 import { MediaPoster } from './MediaPoster';
+
+const AniListDiscoverPanel = lazy(() =>
+  import('./AniListDiscoverPanel').then((mod) => ({ default: mod.AniListDiscoverPanel }))
+);
 
 const GLOSSARY_TERMS = [
   '#',
@@ -179,10 +179,6 @@ interface CatalogViewProps {
   onToggleFavorite: (item: CatalogMediaItem) => void;
   onToggleMuteFavorite: (animeUrl: string) => void;
   onCheckFavoriteUpdates: () => void;
-  onMarkAllAlertsRead: () => void;
-  onMarkAlertRead: (alertId: string) => void;
-  onDismissAlert: (alertId: string) => void;
-  onClearReadAlerts: () => void;
   onOpenAlert: (alert: FavoriteAlertEntry) => void;
   onMarkEpisodeWatched?: (episode: {
     url: string;
@@ -336,10 +332,6 @@ export function CatalogView({
   onToggleFavorite,
   onToggleMuteFavorite,
   onCheckFavoriteUpdates,
-  onMarkAllAlertsRead,
-  onMarkAlertRead,
-  onDismissAlert,
-  onClearReadAlerts,
   onOpenAlert,
   onMarkEpisodeWatched,
   onRequestPushNotifications,
@@ -604,55 +596,10 @@ export function CatalogView({
       .slice(0, 4);
   }, [history]);
 
-  const favoriteLookup = useMemo(() => {
-    const urls = new Set<string>();
-    const slugs = new Set<string>();
-    const canonSlugs = new Set<string>();
-    const titleKeys = new Set<string>();
-    const tvdbIds = new Set<number>();
-    const aniListIds = new Set<number>();
-    const malIds = new Set<number>();
-    for (const fav of favorites) {
-      const norm = normalizeTopAnimesUrl(fav.url);
-      if (norm) urls.add(norm);
-      const slug = extractMediaSlug(fav.url);
-      if (slug) slugs.add(slug);
-      const canonSlug = extractCanonicalFavoriteSlug(fav.url);
-      if (canonSlug) canonSlugs.add(canonSlug);
-      const tKey = normalizeFavoriteTitleKey(fav.title);
-      if (tKey && tKey.length >= 3) titleKeys.add(tKey);
-      const pKey = normalizeFavoriteTitleKey(fav.providerTitle);
-      if (pKey && pKey.length >= 3) titleKeys.add(pKey);
-      if (fav.externalIds?.tvdbId) tvdbIds.add(fav.externalIds.tvdbId);
-      if (fav.externalIds?.aniListId) aniListIds.add(fav.externalIds.aniListId);
-      if (fav.externalIds?.malId) malIds.add(fav.externalIds.malId);
-    }
-    return { urls, slugs, canonSlugs, titleKeys, tvdbIds, aniListIds, malIds };
-  }, [favorites]);
+  const favoriteLookup = useMemo(() => createFavoriteLookup(favorites), [favorites]);
 
-  const isUrlFavorited = (url: string, hints?: FavoriteMatchHints): boolean => {
-    const norm = normalizeTopAnimesUrl(url);
-    if (norm && favoriteLookup.urls.has(norm)) return true;
-    const slug = extractMediaSlug(url);
-    if (slug && favoriteLookup.slugs.has(slug)) return true;
-    const canonSlug = extractCanonicalFavoriteSlug(url);
-    if (canonSlug && favoriteLookup.canonSlugs.has(canonSlug)) return true;
-    if (hints?.externalIds?.tvdbId && favoriteLookup.tvdbIds.has(hints.externalIds.tvdbId)) {
-      return true;
-    }
-    if (
-      hints?.externalIds?.aniListId &&
-      favoriteLookup.aniListIds.has(hints.externalIds.aniListId)
-    ) {
-      return true;
-    }
-    if (hints?.externalIds?.malId && favoriteLookup.malIds.has(hints.externalIds.malId)) {
-      return true;
-    }
-    const tKey = normalizeFavoriteTitleKey(hints?.title);
-    if (tKey && tKey.length >= 3 && favoriteLookup.titleKeys.has(tKey)) return true;
-    return false;
-  };
+  const isUrlFavorited = (url: string, hints?: FavoriteMatchHints): boolean =>
+    favoriteLookup.has(url, hints);
 
   const renderCard = (
     item: CatalogMediaItem,
@@ -668,8 +615,8 @@ export function CatalogView({
     priority = false,
     seedOverride?: Partial<MediaNavigationSeed>
   ) => {
-    const favTargetUrl = seedOverride?.seriesUrl || item.url;
-    const favTargetTitle = seedOverride?.seriesTitle || item.title;
+    const favTargetUrl = seedOverride?.seriesUrl || historyMenu?.entry.seriesUrl || item.url;
+    const favTargetTitle = seedOverride?.seriesTitle || historyMenu?.entry.seriesTitle || item.title;
     const favActive = isUrlFavorited(favTargetUrl, {
       title: favTargetTitle,
       externalIds: item.externalIds,
@@ -877,7 +824,18 @@ export function CatalogView({
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            onToggleFavorite(item);
+            onToggleFavorite(
+              favTargetUrl !== item.url
+                ? {
+                    ...item,
+                    id: favTargetUrl,
+                    url: favTargetUrl,
+                    title: favTargetTitle,
+                    kind: item.kind === 'episode' ? 'anime' : item.kind,
+                    episodeLabel: undefined,
+                  }
+                : item
+            );
           }}
           aria-pressed={favActive}
           aria-label={
@@ -1222,10 +1180,6 @@ export function CatalogView({
           lastEpisodeCheckAt={lastEpisodeCheckAt}
           notificationPermission={notificationPermission}
           onCheckFavoriteUpdates={onCheckFavoriteUpdates}
-          onMarkAllAlertsRead={onMarkAllAlertsRead}
-          onMarkAlertRead={onMarkAlertRead}
-          onDismissAlert={onDismissAlert}
-          onClearReadAlerts={onClearReadAlerts}
           onOpenAlert={onOpenAlert}
           onMarkEpisodeWatched={onMarkEpisodeWatched}
           onRequestPushNotifications={onRequestPushNotifications}
@@ -1597,14 +1551,27 @@ export function CatalogView({
               </div>
 
               {catalogMode === 'discover' ? (
-                <AniListDiscoverPanel
-                  active={activeSection === 'catalog' && catalogMode === 'discover'}
-                  isHidden={isHidden}
-                  favorites={favorites}
-                  onOpenItem={onOpenItem}
-                  onPrefetchItem={onPrefetchItem}
-                  onToggleFavorite={onToggleFavorite}
-                />
+                <Suspense
+                  fallback={
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                      {Array.from({ length: 10 }).map((_, idx) => (
+                        <div
+                          key={idx}
+                          className="anisync-shimmer aspect-[2/3] rounded-xl border border-white/8"
+                        />
+                      ))}
+                    </div>
+                  }
+                >
+                  <AniListDiscoverPanel
+                    active={activeSection === 'catalog' && catalogMode === 'discover'}
+                    isHidden={isHidden}
+                    favorites={favorites}
+                    onOpenItem={onOpenItem}
+                    onPrefetchItem={onPrefetchItem}
+                    onToggleFavorite={onToggleFavorite}
+                  />
+                </Suspense>
               ) : (
                 <div className="space-y-7">
                   <div className="rounded-xl border border-white/10 bg-[#151921] p-4 sm:p-5">

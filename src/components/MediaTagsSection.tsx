@@ -22,13 +22,13 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
   const [showAllRegular, setShowAllRegular] = useState(false);
   const [showSpoilers, setShowSpoilers] = useState(false);
   const [showRankInfo, setShowRankInfo] = useState(false);
-  const [activeTag, setActiveTag] = useState<AnimeMediaTag | null>(null);
+  const [activeTagName, setActiveTagName] = useState<string | null>(null);
 
   useEffect(() => {
     setShowAllRegular(false);
     setShowSpoilers(false);
     setShowRankInfo(false);
-    setActiveTag(null);
+    setActiveTagName(null);
   }, [resetKey]);
 
   const { regularTags, spoilerTags, hasRankedTags } = useMemo(() => {
@@ -53,12 +53,23 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
     : regularTags.slice(0, INITIAL_VISIBLE_REGULAR_TAGS);
   const hiddenRegularCount = Math.max(0, regularTags.length - visibleRegularTags.length);
 
-  const renderActiveTagDetail = (visibilityClass = '') => {
+  // Derive activeTag strictly from currently visible tags so collapsing regular/spoiler groups clears it automatically
+  const activeTag = activeTagName
+    ? visibleRegularTags.find((t) => t.name === activeTagName) ||
+      (showSpoilers ? spoilerTags.find((t) => t.name === activeTagName) : undefined) ||
+      null
+    : null;
+
+  const renderActiveTagDetail = () => {
     if (!activeTag) return null;
+    const clampedRank =
+      typeof activeTag.rank === 'number' && activeTag.rank > 0
+        ? Math.min(100, Math.max(0, Math.round(activeTag.rank)))
+        : null;
     return (
       <div
         data-testid="media-tag-detail-box"
-        className={`rounded-lg border border-white/10 bg-[#090b10] px-3 py-2.5 text-xs leading-relaxed text-slate-300 ${visibilityClass}`}
+        className="rounded-lg border border-white/10 bg-[#090b10] px-3 py-2.5 text-xs leading-relaxed text-slate-300"
       >
         <div className="mb-1 flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -68,9 +79,9 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
                 ({activeTag.name})
               </span>
             )}
-            {typeof activeTag.rank === 'number' && activeTag.rank > 0 && (
+            {clampedRank !== null && (
               <span className="font-mono text-[11px] font-medium tabular-nums text-[#fdba74]">
-                · {activeTag.rank}% de relevância
+                · {clampedRank}% de relevância
               </span>
             )}
             {activeTag.isSpoiler && (
@@ -82,7 +93,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
           </div>
           <button
             type="button"
-            onClick={() => setActiveTag(null)}
+            onClick={() => setActiveTagName(null)}
             aria-label="Fechar detalhes da tag"
             className="shrink-0 rounded p-0.5 text-slate-500 transition-colors hover:text-white"
           >
@@ -112,7 +123,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
       .join(' · ');
 
     return (
-      <div key={tag.name} className="min-w-0 space-y-1.5">
+      <div key={tag.name} className="min-w-0">
         <button
           type="button"
           data-media-tag={tag.name}
@@ -120,7 +131,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
           title={tooltip}
           aria-pressed={isSelected}
           onClick={() =>
-            setActiveTag((prev) => (prev?.name === tag.name ? null : tag))
+            setActiveTagName((prev) => (prev === tag.name ? null : tag.name))
           }
           className={`group relative flex w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
             tag.isSpoiler
@@ -173,8 +184,6 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
             </span>
           )}
         </button>
-
-        {isSelected && renderActiveTagDetail('sm:hidden')}
       </div>
     );
   };
@@ -204,15 +213,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
             type="button"
             data-testid="toggle-spoiler-tags"
             aria-expanded={showSpoilers}
-            onClick={() => {
-              setShowSpoilers((prev) => {
-                const next = !prev;
-                if (!next && activeTag?.isSpoiler) {
-                  setActiveTag(null);
-                }
-                return next;
-              });
-            }}
+            onClick={() => setShowSpoilers((prev) => !prev)}
             className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
               showSpoilers
                 ? 'border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
@@ -291,13 +292,14 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
               {visibleRegularTags.map(renderTagTile)}
             </div>
 
-            {activeTag && !activeTag.isSpoiler && renderActiveTagDetail('hidden sm:block')}
+            {activeTag && !activeTag.isSpoiler && renderActiveTagDetail()}
 
             {regularTags.length > INITIAL_VISIBLE_REGULAR_TAGS && (
               <div className="flex justify-start">
                 <button
                   type="button"
                   data-testid="toggle-more-tags"
+                  aria-expanded={showAllRegular}
                   onClick={() => setShowAllRegular((prev) => !prev)}
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-[#fb923c]"
                 >
@@ -339,7 +341,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
               {spoilerTags.map(renderTagTile)}
             </div>
 
-            {activeTag && activeTag.isSpoiler && renderActiveTagDetail('hidden sm:block')}
+            {activeTag && activeTag.isSpoiler && renderActiveTagDetail()}
           </div>
         )}
       </div>

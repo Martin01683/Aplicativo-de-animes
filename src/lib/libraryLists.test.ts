@@ -548,4 +548,81 @@ describe('libraryLists pure logic', () => {
     assert.equal(dandadan?.title, 'Dandadan');
     assert.equal(dandadan?.subtitle, 'Dandadan — Episódio 2');
   });
+
+  it('buildPendingListItems detects Season 2 pending after Season 1 EP 24 and groupOfflineDownloadsByAnime unifies DUB/LEG and Season 0', () => {
+    const favorites: CatalogMediaItem[] = [
+      {
+        id: 'fav-ms',
+        title: 'Solo Leveling',
+        url: 'https://topanimes.net/animes/solo-leveling/',
+        kind: 'anime',
+        poster: 'https://img/solo.jpg',
+        audioType: 'LEG',
+      },
+    ];
+    const baselines: FavoriteBaselineMap = {
+      'https://topanimes.net/animes/solo-leveling/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/solo-leveling-2x01/',
+        lastSeasonNumber: 2,
+        lastEpisodeNumber: 1,
+        lastEpisodeLabel: 'T2 · EP 1',
+        updatedAt: '2026-12-01T10:00:00Z',
+      },
+    };
+    const progressMap: EpisodeProgressMap = {
+      'topanimes.net/episodio/solo-leveling-1x24': {
+        url: 'https://topanimes.net/episodio/solo-leveling-1x24/',
+        seriesUrl: 'https://topanimes.net/animes/solo-leveling/',
+        seriesTitle: 'Solo Leveling',
+        seasonNumber: 1,
+        episodeNumber: 24,
+        positionSec: 0,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-28T10:00:00Z',
+      },
+    };
+    const pending = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites,
+      baselines,
+      progressMap,
+    });
+    assert.equal(pending.items.length, 1);
+    assert.equal(pending.items[0].title, 'Solo Leveling');
+
+    const grouped = groupOfflineDownloadsByAnime([
+      makeDownload({
+        id: 'dl-leg',
+        episodeUrl: 'https://topanimes.net/episodio/frieren-1x01/',
+        title: 'Frieren EP 1',
+        seriesTitle: 'Sousou no Frieren',
+        seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+        episodeLabel: 'EP 1',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 100_000,
+        savedAt: 2000,
+      }),
+      makeDownload({
+        id: 'dl-dub-ova',
+        episodeUrl: 'https://topanimes.net/episodio/frieren-dublado-0x01/',
+        title: 'Frieren Especial 1',
+        seriesTitle: 'Sousou no Frieren Dublado',
+        seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren-dublado/',
+        episodeLabel: 'ESP 1',
+        seasonNumber: 0,
+        episodeNumber: 1,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 50_000,
+        savedAt: 2500,
+      }),
+    ]);
+    assert.equal(grouped.completedGroups.length, 1);
+    assert.equal(grouped.completedGroups[0].seasons.some((s) => s.seasonNumber === 0 && s.seasonLabel === 'Especiais'), true);
+  });
 });

@@ -54,6 +54,9 @@ export interface ProviderIndexStats {
 }
 
 const INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+const RATE_LIMIT_BACKOFF_MS = 3 * 60 * 1000;
+const NETWORK_ERROR_BACKOFF_MS = 2 * 60 * 1000;
+const MAX_PASSIVE_ENTRIES = 1500;
 const STORAGE_KEY = 'anisync:provider_index:v1';
 const DEFAULT_DELAY_MS = 140;
 const DEFAULT_MAX_TVSHOW_PAGES = 20;
@@ -167,11 +170,19 @@ export function parseTopAnimesSitemapUrl(
   if (!m) return null;
 
   const section = m[1].toLowerCase();
-  const rawSlug = decodeURIComponent(m[2]).trim().toLowerCase();
+  let rawSlug: string;
+  try {
+    rawSlug = decodeURIComponent(m[2]).trim().toLowerCase();
+  } catch {
+    rawSlug = m[2].trim().toLowerCase();
+  }
   if (!rawSlug || rawSlug === 'page') return null;
 
   let audioType: 'LEG' | 'DUB' = 'LEG';
-  let cleanSlug = rawSlug;
+  let cleanSlug = rawSlug
+    .replace(/(?:-(?:versao-)?sem-censura|-uncensored|-todos-os-episodios|-assistir-online|-online)+$/i, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
 
   if (/(?:-dublado(?:-pt-br)?|-dub-pt-br|-dub)$/i.test(cleanSlug)) {
     audioType = 'DUB';
@@ -256,6 +267,7 @@ class ProviderAvailabilityIndexStore {
   private readonly tokenLookup = new Map<string, Set<string>>();
 
   private loadedAtMs = 0;
+  private nextRetryAfterMs = 0;
   private sitemapEntriesCount = 0;
   private passiveEntriesCount = 0;
   private sourceMode: 'live' | 'cache' | 'passive' = 'passive';
@@ -396,7 +408,9 @@ class ProviderAvailabilityIndexStore {
       for (const item of parsed.entries) {
         const kind: 'anime' | 'movie' | 'series' =
           item.k === 'm' ? 'movie' : item.k === 's' ? 'series' : 'anime';
-        const primaryProvider = item.p?.[0] || TOPANIMES_BUILTIN_SOURCE.name;
+        const providers =
+          Array.isArray(item.p) && item.p.length > 0 ? item.p : [TOPANIMES_BUILTIN_SOURCE.name];
+        const primaryProvider = providers[0] || TOPANIMES_BUILTIN_SOURCE.name;
         if (item.l) {
           this.upsertEntry({
             displayTitle: item.t,
@@ -416,6 +430,15 @@ class ProviderAvailabilityIndexStore {
             providerName: primaryProvider,
             origin: 'sitemap',
           });
+        }
+        if (providers.length > 1) {
+          const normTitle = normalizeTitleForMatch(item.t);
+          const rec = normTitle ? this.recordsByKey.get(`${kind}:${normTitle}`) : undefined;
+          if (rec) {
+            for (const p of providers) {
+              if (p && !rec.providerNames.includes(p)) rec.providerNames.push(p);
+            }
+          }
         }
       }
 
@@ -480,6 +503,9 @@ class ProviderAvailabilityIndexStore {
     if (!options.forceRefresh && this.isFresh()) {
       return this.getStats();
     }
+    if (!options.forceRefresh && this.nextRetryAfterMs > Date.now()) {
+      return this.getStats();
+    }
     if (this.inFlightLoad && !options.forceRefresh) {
       return this.inFlightLoad;
     }
@@ -492,8 +518,11 @@ class ProviderAvailabilityIndexStore {
     const task = (async (): Promise<ProviderIndexStats> => {
       let fetchedCount = 0;
       let rateLimited = false;
+      let networkFailed = false;
 
-      const fetchSitemapFile = async (sitemapPath: string): Promise<SitemapUrlEntry[] | 'stop' | 'rate-limited'> => {
+      const fetchSitemapFile = async (
+        sitemapPath: string
+      ): Promise<SitemapUrlEntry[] | 'stop' | 'rate-limited' | 'network-error'> => {
         try {
           const res = await fetchHttp(`${origin}/${sitemapPath}`, {
             referer: `${origin}/`,
@@ -503,6 +532,9 @@ class ProviderAvailabilityIndexStore {
           if (res.status === 429 || res.status === 503) {
             return 'rate-limited';
           }
+          if (res.status === 0 || res.status >= 500) {
+            return 'network-error';
+          }
           if (!res.ok || !res.body) {
             return 'stop';
           }
@@ -510,7 +542,7 @@ class ProviderAvailabilityIndexStore {
           if (entries.length === 0) return 'stop';
           return entries;
         } catch {
-          return 'stop';
+          return 'network-error';
         }
       };
 
@@ -525,11 +557,19 @@ class ProviderAvailabilityIndexStore {
           rateLimited = true;
           break;
         }
+        if (result === 'network-error') {
+          networkFailed = true;
+          break;
+        }
         if (result === 'stop') {
           // Fallback once on page 1 to unnumbered tvshows-sitemap.xml
           if (page === 1) {
             const fallback = await fetchSitemapFile('tvshows-sitemap.xml');
-            if (Array.isArray(fallback)) {
+            if (fallback === 'rate-limited') {
+              rateLimited = true;
+            } else if (fallback === 'network-error') {
+              networkFailed = true;
+            } else if (Array.isArray(fallback)) {
               for (const entry of fallback) {
                 const parsed = parseTopAnimesSitemapUrl(entry.loc);
                 if (parsed) {
@@ -557,14 +597,22 @@ class ProviderAvailabilityIndexStore {
       }
 
       // 2. Sequential polite indexing of TopAnimes movies sitemap(s)
-      if (!rateLimited) {
+      if (!rateLimited && !networkFailed) {
         for (let page = 1; page <= maxMoviePages; page += 1) {
           if (delayMs > 0) {
             await sleepMs(delayMs);
           }
           const path = page === 1 ? 'movies-sitemap.xml' : `movies-sitemap${page}.xml`;
           const result = await fetchSitemapFile(path);
-          if (result === 'rate-limited' || result === 'stop') {
+          if (result === 'rate-limited') {
+            rateLimited = true;
+            break;
+          }
+          if (result === 'network-error') {
+            networkFailed = true;
+            break;
+          }
+          if (result === 'stop') {
             break;
           }
           for (const entry of result) {
@@ -582,10 +630,18 @@ class ProviderAvailabilityIndexStore {
 
       if (fetchedCount > 0) {
         this.loadedAtMs = Date.now();
+        this.nextRetryAfterMs = 0;
         this.sourceMode = 'live';
         this.persistToLocalStorage();
-      } else if (this.recordsByKey.size > 0 && this.loadedAtMs === 0) {
-        this.sourceMode = 'passive';
+      } else {
+        if (rateLimited) {
+          this.nextRetryAfterMs = Date.now() + RATE_LIMIT_BACKOFF_MS;
+        } else if (networkFailed || this.sitemapEntriesCount === 0) {
+          this.nextRetryAfterMs = Date.now() + NETWORK_ERROR_BACKOFF_MS;
+        }
+        if (this.recordsByKey.size > 0 && this.loadedAtMs === 0) {
+          this.sourceMode = 'passive';
+        }
       }
 
       return this.getStats();
@@ -613,6 +669,7 @@ class ProviderAvailabilityIndexStore {
   ): number {
     let added = 0;
     for (const item of items) {
+      if (this.passiveEntriesCount >= MAX_PASSIVE_ENTRIES) break;
       if (!item?.url || !item?.title) continue;
       if (item.kind === 'episode') continue;
       if (/\/(?:episodio|videos)\//i.test(item.url)) continue;
@@ -635,11 +692,13 @@ class ProviderAvailabilityIndexStore {
             : 'anime';
 
       const inferredAudio: 'LEG' | 'DUB' =
-        item.audioType === 'DUB' ||
-        /\bdublado\b|\bdub\b/i.test(item.title) ||
-        /-dublado(?:\/|$)/i.test(cleanUrl)
+        item.audioType === 'DUB'
           ? 'DUB'
-          : 'LEG';
+          : item.audioType === 'LEG'
+            ? 'LEG'
+            : /\bdublado\b|\bdub\b/i.test(item.title) || /-dublado(?:\/|$)/i.test(cleanUrl)
+              ? 'DUB'
+              : 'LEG';
 
       // Clean trailing "(Dublado)" / "Dublado" / "Sem Censura" from display title before indexing
       const displayTitle = item.title
@@ -709,10 +768,16 @@ class ProviderAvailabilityIndexStore {
           seenBase.add(baseNorm);
           baseCandidates.push(baseNorm);
         }
-        // Also try clause before colon for subtitle-heavy sequel names (e.g. "Bleach: Sennen Kessen-hen")
+        // Also try clause before colon for subtitle-heavy sequel names (e.g. "Kimetsu no Yaiba: Hashira Geiko-hen")
+        // Require either >= 2 significant words or >= 8 chars so 1-word franchise prefixes don't false-match spin-offs
         const beforeColon = title.split(/\s*[:–—]\s*/)[0]?.trim() || '';
         const colonNorm = normalizeTitleForMatch(beforeColon);
-        if (colonNorm && colonNorm.length >= 6 && !seenBase.has(colonNorm)) {
+        const colonTokens = colonNorm ? extractSignificantTokens(colonNorm) : [];
+        if (
+          colonNorm &&
+          (colonTokens.length >= 2 || colonNorm.length >= 8) &&
+          !seenBase.has(colonNorm)
+        ) {
           seenBase.add(colonNorm);
           baseCandidates.push(colonNorm);
         }
@@ -781,12 +846,19 @@ class ProviderAvailabilityIndexStore {
         exactHits.push(...collectRecords(this.compactExactLookup.get(compact)));
       }
     }
+    let partialExactResult: ProviderAvailabilityInfo | null = null;
     if (exactHits.length > 0) {
       const usableExact =
         preferredKind === 'movie'
           ? exactHits.filter((r) => r.kind === 'movie')
           : exactHits.filter((r) => r.kind !== 'movie');
-      return buildResult(usableExact.length > 0 ? usableExact : exactHits);
+      if (usableExact.length > 0) {
+        const res = buildResult(usableExact);
+        if (res.available || !allowSeasonFallback) {
+          return res;
+        }
+        partialExactResult = res;
+      }
     }
 
     // Pass 2: Season-stripped base title match (normalized + compact spaceless)
@@ -808,9 +880,16 @@ class ProviderAvailabilityIndexStore {
             ? baseHits.filter((r) => r.kind === 'movie')
             : baseHits.filter((r) => r.kind !== 'movie');
         if (usable.length > 0) {
-          return buildResult(usable);
+          const baseRes = buildResult(usable);
+          if (baseRes.available || !partialExactResult) {
+            return baseRes;
+          }
         }
       }
+    }
+
+    if (partialExactResult) {
+      return partialExactResult;
     }
 
     // Pass 3: High-precision token-indexed similarity match (catches punctuation/romanization/spacing drift)
@@ -860,7 +939,8 @@ class ProviderAvailabilityIndexStore {
       // Skip strict space-delimited token count guard when compactSim >= 0.90 proves near-identical string
       if (compactSim < 0.9) {
         const aToks = extractSignificantTokens(queryNorm);
-        const bToks = extractSignificantTokens(recNorm);
+        const bToks =
+          recNorm === rec.normalizedTitle ? rec.tokens : extractSignificantTokens(recNorm);
         const shared = aToks.filter((t) => bToks.includes(t)).length;
         const minToks = Math.min(aToks.length, bToks.length);
         const maxToks = Math.max(aToks.length, bToks.length);
@@ -912,6 +992,7 @@ class ProviderAvailabilityIndexStore {
     this.compactBaseLookup.clear();
     this.tokenLookup.clear();
     this.loadedAtMs = 0;
+    this.nextRetryAfterMs = 0;
     this.sitemapEntriesCount = 0;
     this.passiveEntriesCount = 0;
     this.sourceMode = 'passive';

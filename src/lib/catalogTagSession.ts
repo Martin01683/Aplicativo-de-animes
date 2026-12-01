@@ -1,4 +1,7 @@
-import { DEFAULT_ANILIST_MIN_TAG_RANK } from './catalog/providers/anilistProvider';
+import {
+  DEFAULT_ANILIST_MIN_TAG_RANK,
+  sanitizeAniListTagName,
+} from './catalog/anilistConstants';
 
 const CATALOG_TAG_SESSION_KEY = 'anisync:catalog_tags_session:v1';
 
@@ -19,6 +22,7 @@ const DEFAULT_SESSION: CatalogTagSessionState = {
 };
 
 let memorySession: CatalogTagSessionState | null = null;
+let storageWriteFailed = false;
 
 function sanitizeStringList(raw: unknown, maxLen: number): string[] {
   if (!Array.isArray(raw)) return [];
@@ -26,9 +30,11 @@ function sanitizeStringList(raw: unknown, maxLen: number): string[] {
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    const clean = item.trim();
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
+    const clean = sanitizeAniListTagName(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(clean);
     if (out.length >= maxLen) break;
   }
@@ -47,14 +53,14 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
   }
   const obj = raw as Record<string, unknown>;
   const selectedGenres = sanitizeStringList(obj.selectedGenres, 6);
-  const selectedGenreSet = new Set(selectedGenres);
+  const selectedGenreSet = new Set(selectedGenres.map((g) => g.toLowerCase()));
   const excludedGenres = sanitizeStringList(obj.excludedGenres, 12).filter(
-    (g) => !selectedGenreSet.has(g)
+    (g) => !selectedGenreSet.has(g.toLowerCase())
   );
   const selectedTags = sanitizeStringList(obj.selectedTags, 6);
-  const selectedTagSet = new Set(selectedTags);
+  const selectedTagSet = new Set(selectedTags.map((t) => t.toLowerCase()));
   const excludedTags = sanitizeStringList(obj.excludedTags, 12).filter(
-    (t) => !selectedTagSet.has(t)
+    (t) => !selectedTagSet.has(t.toLowerCase())
   );
   const rawRank = obj.minimumTagRank;
   const minimumTagRank =
@@ -99,7 +105,7 @@ function getSessionStorageSafe(): Storage | null {
  * Loads selected catalog genres/tags for the current app session.
  * Backed by `sessionStorage` + in-memory cache so selections survive tab/view
  * changes, search, and mode switches, and clear automatically when the app
- * is completely closed.
+ * is completely closed or sessionStorage is cleared.
  */
 export function loadCatalogTagSession(): CatalogTagSessionState {
   const storage = getSessionStorageSafe();
@@ -109,6 +115,7 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
       if (raw) {
         const parsed = sanitizeCatalogTagSession(JSON.parse(raw));
         memorySession = parsed;
+        storageWriteFailed = false;
         return {
           selectedGenres: [...parsed.selectedGenres],
           excludedGenres: [...parsed.excludedGenres],
@@ -117,15 +124,8 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
           minimumTagRank: parsed.minimumTagRank,
         };
       }
-      if (memorySession) {
-        // Storage was cleared (e.g. fresh session), keep in sync
-        return {
-          selectedGenres: [...memorySession.selectedGenres],
-          excludedGenres: [...memorySession.excludedGenres],
-          selectedTags: [...memorySession.selectedTags],
-          excludedTags: [...memorySession.excludedTags],
-          minimumTagRank: memorySession.minimumTagRank,
-        };
+      if (!storageWriteFailed) {
+        memorySession = null;
       }
     } catch {
       // Fall through to memory / default
@@ -153,13 +153,16 @@ export function saveCatalogTagSession(state: CatalogTagSessionState): void {
     } else {
       storage.setItem(CATALOG_TAG_SESSION_KEY, JSON.stringify(clean));
     }
+    storageWriteFailed = false;
   } catch {
     // Ignore storage quota/security errors; in-memory session still holds state
+    storageWriteFailed = true;
   }
 }
 
 export function resetCatalogTagSessionForTests(): void {
   memorySession = null;
+  storageWriteFailed = false;
   const storage = getSessionStorageSafe();
   if (!storage) return;
   try {

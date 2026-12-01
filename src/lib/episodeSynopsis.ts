@@ -86,7 +86,10 @@ function buildSynopsisCacheKey(
     (input.tvdbId && input.tvdbId > 0 ? `id:${input.tvdbId}` : '') ||
     (input.tvdbSlug ? `slug:${input.tvdbSlug.toLowerCase()}` : '') ||
     `title:${(input.title || input.originalTitle || '').trim().toLowerCase()}`;
-  const s = input.seasonNumber && input.seasonNumber > 0 ? input.seasonNumber : 1;
+  const s =
+    typeof input.seasonNumber === 'number' && Number.isFinite(input.seasonNumber) && input.seasonNumber >= 0
+      ? Math.floor(input.seasonNumber)
+      : 1;
   const e = input.episodeNumber && input.episodeNumber > 0 ? input.episodeNumber : 0;
   return `${seriesKey}|s${s}e${e}${malSuffix}${providerHash}${prioritySuffix}`;
 }

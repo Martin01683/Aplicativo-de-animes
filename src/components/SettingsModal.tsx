@@ -230,7 +230,7 @@ export function SettingsModal({
   );
   const [navigatedViaIndex, setNavigatedViaIndex] = useState<boolean>(false);
   const [showCredsPanel, setShowCredsPanel] = useState(false);
-  const [testingSourceId, setTestingSourceId] = useState<string | null>(null);
+  const [testingSourceIds, setTestingSourceIds] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, SourceTestResult>>({});
   const [testingCatalogId, setTestingCatalogId] = useState<string | null>(null);
   const [catalogTestResults, setCatalogTestResults] = useState<Record<string, SourceTestResult>>({});
@@ -273,12 +273,6 @@ export function SettingsModal({
     setOpenedDirectlyToCategory(direct);
     setNavigatedViaIndex(false);
     setMobileDetailOpen(direct);
-    if (focusSection === 'updates') {
-      const raf = window.requestAnimationFrame(() => {
-        updatesPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }
   }, [open, focusSection, openToCategory]);
 
   useEffect(() => {
@@ -295,10 +289,22 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
+    if (focusSection === 'updates' && activeCategory === 'system') {
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          updatesPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
     rootScrollRef.current?.scrollTo({ top: 0 });
     indexScrollRef.current?.scrollTo({ top: 0 });
     contentScrollRef.current?.scrollTo({ top: 0 });
-  }, [open, activeCategory, mobileDetailOpen]);
+  }, [open, activeCategory, mobileDetailOpen, focusSection]);
 
   const backToMobileIndexRef = useRef<() => void>(() => {
     setMobileDetailOpen(false);
@@ -501,23 +507,7 @@ export function SettingsModal({
       engineFetchAttemptedRef.current = false;
       return;
     }
-    let active = true;
-    engineFetchAttemptedRef.current = true;
-    setLoadingEngineInfo(true);
-    void getDownloadEnginesInfo()
-      .then((info) => {
-        if (active && info) setEngineInfo(info);
-      })
-      .finally(() => {
-        if (active) setLoadingEngineInfo(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open || activeCategory !== 'downloads' || engineInfo || engineFetchAttemptedRef.current) {
+    if (activeCategory !== 'downloads' || engineInfo || engineFetchAttemptedRef.current) {
       return;
     }
     let active = true;
@@ -644,7 +634,7 @@ export function SettingsModal({
   };
 
   const handleTestSource = async (source: EpisodeSourceConfig) => {
-    setTestingSourceId(source.id);
+    setTestingSourceIds((prev) => ({ ...prev, [source.id]: true }));
     try {
       const res = await apiFetch('/api/sources/test', {
         method: 'POST',
@@ -665,7 +655,11 @@ export function SettingsModal({
         },
       }));
     } finally {
-      setTestingSourceId(null);
+      setTestingSourceIds((prev) => {
+        const next = { ...prev };
+        delete next[source.id];
+        return next;
+      });
     }
   };
 
@@ -946,11 +940,11 @@ export function SettingsModal({
                     <button
                       type="button"
                       data-test-source={src.id}
-                      disabled={testingSourceId === src.id}
+                      disabled={Boolean(testingSourceIds[src.id])}
                       onClick={() => void handleTestSource(src)}
                       className="inline-flex min-h-[38px] shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 md:bg-[#151921]"
                     >
-                      {testingSourceId === src.id ? (
+                      {testingSourceIds[src.id] ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
                       ) : (
                         'Testar'
@@ -1607,22 +1601,24 @@ export function SettingsModal({
                     ? 'Extrai streams de players externos quando o resolvedor padrão não encontra o vídeo. Toque abaixo para baixar/atualizar a versão estável.'
                     : 'Extração via yt-dlp e atualização direta dentro do app ficam ativas no app Android (ou em servidores web com yt-dlp instalado).'}
               </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  data-update-ytdlp-btn="true"
-                  disabled={updatingYtDlp}
-                  onClick={() => void handleUpdateYtDlpClick()}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:bg-[#151921]"
-                >
-                  {updatingYtDlp ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
-                  )}
-                  <span>Atualizar yt-dlp</span>
-                </button>
-              </div>
+              {(isNativeAndroid || Boolean(engineInfo?.ytdlpAvailable)) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-update-ytdlp-btn="true"
+                    disabled={updatingYtDlp}
+                    onClick={() => void handleUpdateYtDlpClick()}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:bg-[#151921]"
+                  >
+                    {updatingYtDlp ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
+                    )}
+                    <span>Atualizar yt-dlp</span>
+                  </button>
+                </div>
+              )}
               {ytDlpStatusMsg && (
                 <p
                   data-ytdlp-status-msg="true"
@@ -1709,7 +1705,7 @@ export function SettingsModal({
                       ? 'Permissão ativa no Android — toques abrem o episódio direto no app.'
                       : 'Permissão ativa no navegador — toques abrem o episódio direto.'
                     : notificationPermission === 'denied'
-                      ? 'Bloqueada no aparelho/navegador — os avisos continuam em Listas → Pendentes.'
+                      ? 'Bloqueada no aparelho/navegador — os avisos continuam na Central de Notificações e em Listas → Pendentes.'
                       : notificationPermission === 'unsupported'
                         ? 'Alertas exibidos na Central de Notificações dentro do aplicativo.'
                         : 'Ative para receber alertas do sistema mesmo em segundo plano.'}
@@ -1728,7 +1724,12 @@ export function SettingsModal({
                 <ToggleSwitch
                   id="toggle-device-notifications"
                   checked={settings.notifyNewEpisodes}
-                  onChange={(val) => onUpdateSettings({ notifyNewEpisodes: val })}
+                  onChange={(val) => {
+                    onUpdateSettings({ notifyNewEpisodes: val });
+                    if (val && notificationPermission === 'default') {
+                      onRequestPushNotifications();
+                    }
+                  }}
                   label="Notificações no dispositivo"
                 />
               </div>

@@ -967,5 +967,93 @@ test('enrichDetailsWithAniListMetadata updates synopsisSource and translates syn
   assert.equal(aniListPtRes.synopsisLanguage, 'pt-BR');
 });
 
+test('AniList taxonomy lookups guard prototype keys and lookup cache ignores transient 5xx failures', async () => {
+  const { translateAniListTagName, translateAniListCategory, translateAniListTagDescription } =
+    await import('./providers/anilistTaxonomyPt');
+  const { fetchAniListMediaById, translateAniListGenreToPt } = await import(
+    './providers/anilistProvider'
+  );
+
+  assert.equal(translateAniListTagName('toString'), 'toString');
+  assert.equal(translateAniListCategory('constructor'), 'constructor');
+  assert.equal(translateAniListTagDescription('__proto__'), undefined);
+  assert.equal(translateAniListGenreToPt('valueOf'), 'valueOf');
+
+  // First call fails with transient HTTP 500 -> must NOT be negative-cached; second call succeeds
+  let attempts = 0;
+  const flakyFetch: HttpFetcher = async (url) => {
+    attempts += 1;
+    if (attempts === 1) {
+      return { status: 500, ok: false, finalUrl: url, body: 'Internal Server Error' };
+    }
+    return {
+      status: 200,
+      ok: true,
+      finalUrl: url,
+      body: JSON.stringify({
+        data: {
+          Media: {
+            id: 555001,
+            title: { romaji: 'Flaky Test Anime' },
+            format: 'TV',
+            genres: ['Action'],
+          },
+        },
+      }),
+    };
+  };
+
+  const first = await fetchAniListMediaById(flakyFetch, 555001);
+  assert.equal(first, null);
+  const second = await fetchAniListMediaById(flakyFetch, 555001);
+  assert.ok(second);
+  assert.equal(second.title, 'Flaky Test Anime');
+  assert.equal(attempts, 2);
+
+  // Backfill error must not skip page numbers in nextAniListPage
+  const store = createProviderIndexStore();
+  let pageCalls = 0;
+  const errBackfillFetch: HttpFetcher = async (_url, opts) => {
+    pageCalls += 1;
+    const body = JSON.parse(opts?.body || '{}') as { variables?: { page?: number } };
+    if (body.variables?.page === 1) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: 'https://graphql.anilist.co',
+        body: JSON.stringify({
+          data: {
+            Page: {
+              pageInfo: { total: 100, currentPage: 1, lastPage: 5, hasNextPage: true },
+              media: [
+                {
+                  id: 777,
+                  title: { romaji: 'Unmatched Title' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Action'],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { status: 503, ok: false, finalUrl: 'https://graphql.anilist.co', body: '' };
+  };
+  const discRes = await discoverAniListCatalog(
+    errBackfillFetch,
+    { onlyAvailable: true, page: 1 },
+    {
+      targetPageSize: 5,
+      maxScanPages: 3,
+      matcher: (q) => store.matchTitles(q),
+      ensureIndex: async () => store.getStats(),
+    }
+  );
+  assert.equal(pageCalls, 2);
+  assert.equal(discRes.nextAniListPage, 2);
+});
+
 
 

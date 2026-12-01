@@ -121,6 +121,7 @@ interface AnimeDetailViewProps {
   onCancelOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onDeleteOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onLoadingStateChange?: (loading: boolean) => void;
+  metadataPriorityKey?: string;
   onBack: () => void;
 }
 
@@ -145,6 +146,7 @@ export function AnimeDetailView({
   onCancelOfflineDownload,
   onDeleteOfflineDownload,
   onLoadingStateChange,
+  metadataPriorityKey,
   onBack,
 }: AnimeDetailViewProps) {
   const [episodeFilter, setEpisodeFilter] = useState('');
@@ -952,6 +954,17 @@ export function AnimeDetailView({
   };
 
   const handleToggleFav = () => {
+    const parsedTotal = anime.episodesTotalCount
+      ? Number.parseInt(anime.episodesTotalCount, 10)
+      : NaN;
+    const episodesCount =
+      Number.isFinite(parsedTotal) && parsedTotal > 0
+        ? parsedTotal
+        : anime.episodes.length > 0
+          ? anime.episodes.length
+          : undefined;
+    const isExternalCatalog = Boolean(anime.catalogSource && anime.catalogSource !== 'server');
+    const providerPoster = anime.fallbackPoster || (!isExternalCatalog ? effectivePoster : undefined);
     onToggleFavorite(
       {
         id: anime.url,
@@ -963,7 +976,14 @@ export function AnimeDetailView({
         rating: anime.rating,
         year: anime.year,
         catalogSource: anime.catalogSource,
+        sourceServerName: anime.sourceServerName,
         externalIds: anime.externalIds,
+        ...(episodesCount ? { episodesCount } : {}),
+        ...(providerPoster ? { providerPoster } : {}),
+        ...(anime.originalTitle && !isExternalCatalog ? { providerTitle: anime.title } : {}),
+        ...(loadingStage === 'ready' && metadataPriorityKey
+          ? { metadataPriorityKey }
+          : {}),
       },
       primaryLatestEpisode
     );

@@ -77,6 +77,8 @@ import {
   pickLatestAnimeEpisode,
 } from './favoriteAlerts.ts';
 import {
+  clearAnimeSynopsisCache,
+  clearEpisodeSynopsisCache,
   resolveLocalizedAnimeSynopsis,
   resolveLocalizedEpisodeSynopsis,
 } from './episodeSynopsis.ts';
@@ -292,6 +294,8 @@ export function clearAnisyncRouterCaches(): void {
   episodeDetailsRouterCache.clear();
   resolvedEmbedCache.clear();
   resolvedEmbedInFlight.clear();
+  clearEpisodeSynopsisCache();
+  clearAnimeSynopsisCache();
 }
 
 function deriveTitleHintFromMediaTarget(target: string): string | undefined {
@@ -1422,7 +1426,8 @@ export async function dispatchAnisyncApiRequest(
     const season: AniListSeason | '' = VALID_ANILIST_SEASONS.has(rawSeason) ? rawSeason : '';
     const rawYear = (url.searchParams.get('year') || '').trim();
     const yearNum = /^\d{4}$/.test(rawYear) ? Number.parseInt(rawYear, 10) : NaN;
-    const year = Number.isFinite(yearNum) && yearNum >= 1960 && yearNum <= 2030 ? rawYear : '';
+    const maxYear = new Date().getFullYear() + 2;
+    const year = Number.isFinite(yearNum) && yearNum >= 1960 && yearNum <= maxYear ? rawYear : '';
     const rawFormat = (url.searchParams.get('format') || '').trim().toUpperCase() as AniListFormat;
     const format: AniListFormat | '' = VALID_ANILIST_FORMATS.has(rawFormat) ? rawFormat : '';
     const rawStatus = (url.searchParams.get('status') || '').trim().toUpperCase() as AniListStatus;
@@ -1458,10 +1463,16 @@ export async function dispatchAnisyncApiRequest(
     };
 
     try {
-      const ck = JSON.stringify(filters);
+      const ck = JSON.stringify({
+        ...filters,
+        genres: filters.genres ? [...filters.genres].sort() : undefined,
+        excludeGenres: filters.excludeGenres ? [...filters.excludeGenres].sort() : undefined,
+        tags: filters.tags ? [...filters.tags].sort() : undefined,
+        excludeTags: filters.excludeTags ? [...filters.excludeTags].sort() : undefined,
+      });
       const result = await discoverCache.getOrLoad(
         ck,
-        () => getAggregatedDiscoverCatalog(fetchHttp, filters),
+        () => getAggregatedDiscoverCatalog(fetchHttp, filters, { forceRefresh }),
         {
           useCache,
           forceRefresh,
@@ -1606,7 +1617,9 @@ export async function dispatchAnisyncApiRequest(
     const effectiveTitleHint = hintTitle || deriveTitleHintFromMediaTarget(target);
 
     const buildTvdbPreloadKey = () => {
-      if (hintTvdbId) return `tvdb:${hintTvdbId}:${hintMediaType || 'anime'}:${fastMode ? 1 : 0}`;
+      if (hintTvdbId || hintTvdbSlug) {
+        return `tvdb:${hintTvdbId || ''}:${(hintTvdbSlug || '').toLowerCase()}:${hintMediaType || 'anime'}:${fastMode ? 1 : 0}`;
+      }
       if (effectiveTitleHint) {
         return `title:${effectiveTitleHint.toLowerCase()}:${hintMediaType || 'anime'}:${hintYear || ''}:${fastMode ? 1 : 0}`;
       }
@@ -1690,7 +1703,7 @@ export async function dispatchAnisyncApiRequest(
         );
 
         // If user explicitly placed Providers at #1 for General Info and target is a provider page,
-        // resolve from the provider first so its title/poster lead.
+        // resolve from the provider first so its title/poster lead, then still enrich remaining domains (genres/ratings/tags).
         if (generalInfoOrder[0] === 'providers' && !isAnisyncUri(target)) {
           const isHinata = isHinataSoulUrl(target);
           const providerBase = await fetchRawServerAnimeDetailsCoalesced(
@@ -1701,7 +1714,14 @@ export async function dispatchAnisyncApiRequest(
             useCache
           ).catch(() => null);
           if (providerBase) {
-            return { status: 200, body: providerBase };
+            const enrichedProvider = await applyAniListAndMalMetadataEnrichment(
+              fetchHttp,
+              providerBase,
+              {
+                priorityRules: activePriorityRules,
+              }
+            );
+            return { status: 200, body: enrichedProvider };
           }
         }
 
@@ -1855,6 +1875,8 @@ export async function dispatchAnisyncApiRequest(
 
     if (isAnisyncUri(target)) {
       try {
+        const hadCached =
+          useCache && Boolean(mediaDetailsCache.get(buildPriorityScopedCacheKey(target, catalogPrefs)));
         const details = await getCachedMediaDetails(
           fetchHttp,
           target,
@@ -1872,7 +1894,7 @@ export async function dispatchAnisyncApiRequest(
         if (!details) {
           return { status: 404, body: { error: 'Título não encontrado no TheTVDB.' } };
         }
-        if (details.url && !isAnisyncUri(details.url)) {
+        if (!hadCached && details.url && !isAnisyncUri(details.url)) {
           discoverCache.clear();
         }
         return { status: 200, body: details };
@@ -2101,7 +2123,7 @@ export async function dispatchAnisyncApiRequest(
         originalTitle,
         year,
         mediaType,
-        seasonNumber: Number.isFinite(seasonRaw) && seasonRaw > 0 ? seasonRaw : 1,
+        seasonNumber: Number.isFinite(seasonRaw) && seasonRaw >= 0 ? seasonRaw : 1,
         episodeNumber: Number.isFinite(episodeRaw) && episodeRaw > 0 ? episodeRaw : undefined,
         tvdbId: Number.isFinite(tvdbIdRaw) && tvdbIdRaw > 0 ? tvdbIdRaw : undefined,
         tvdbSlug,
@@ -2696,6 +2718,7 @@ export async function dispatchAnisyncApiRequest(
       mediaType: bodyObj.query.mediaType || 'anime',
       originalTitle: bodyObj.query.originalTitle,
       alternativeTitles: bodyObj.query.alternativeTitles,
+      prefs: catalogPrefs,
     }).catch(() => ({
       originalTitle: bodyObj.query?.originalTitle,
       alternativeTitles: bodyObj.query?.alternativeTitles || [],

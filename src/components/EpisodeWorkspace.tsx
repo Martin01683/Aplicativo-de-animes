@@ -144,7 +144,10 @@ interface EpisodeWorkspaceProps {
   onPrefetchAnime?: (animeUrl: string, seed?: MediaNavigationSeed) => void;
   onRefreshSources?: () => void;
   onNativeSessionSync?: (result: NativeVlcPlayResult) => void;
-  onPlaybackProgress?: () => void;
+  onPlaybackProgress?: (saved?: {
+    map: EpisodeProgressMap;
+    history: import('../lib/types').WatchHistoryEntry[] | null;
+  }) => void;
   onToast: (message: string) => void;
   skipIntroSeconds?: number;
   autoPlayNextEpisode?: boolean;
@@ -351,9 +354,11 @@ export function EpisodeWorkspace({
   }));
   const [seriesArtworkState, setSeriesArtworkState] = useState<{
     seriesKey: string;
+    priorityKey: string;
     artwork: { poster?: string; backdrop?: string };
   }>(() => ({
     seriesKey: initialSeriesKey,
+    priorityKey: metadataPriorityKey,
     artwork: initialSeriesArtwork || {},
   }));
   const [seriesGenresState, setSeriesGenresState] = useState<{
@@ -377,21 +382,22 @@ export function EpisodeWorkspace({
   });
   const [seriesMediaTagsState, setSeriesMediaTagsState] = useState<{
     seriesKey: string;
+    priorityKey: string;
     tags: AnimeMediaTag[];
   }>(() => {
     const initialKey = episode.seriesUrl
       ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
       : '';
     if (initialSeriesMediaTags?.length) {
-      return { seriesKey: initialKey, tags: initialSeriesMediaTags };
+      return { seriesKey: initialKey, priorityKey: metadataPriorityKey, tags: initialSeriesMediaTags };
     }
     if (episode.seriesUrl) {
       const cached = getCachedAnimeDetailsFull(episode.seriesUrl);
       if (cached?.mediaTags?.length) {
-        return { seriesKey: initialKey, tags: cached.mediaTags };
+        return { seriesKey: initialKey, priorityKey: metadataPriorityKey, tags: cached.mediaTags };
       }
     }
-    return { seriesKey: initialKey, tags: [] };
+    return { seriesKey: initialKey, priorityKey: metadataPriorityKey, tags: [] };
   });
   const [seriesMetaState, setSeriesMetaState] = useState<{
     seriesKey: string;
@@ -452,6 +458,8 @@ export function EpisodeWorkspace({
     settledSeriesTitleIdsRef.current = { scopeKey: '', ids: new Set() };
     setSeriesMediaReadyForUrl('');
     setSeriesGenresState({ seriesKey: '', priorityKey: metadataPriorityKey, genres: [] });
+    setSeriesMediaTagsState({ seriesKey: '', priorityKey: metadataPriorityKey, tags: [] });
+    setSeriesArtworkState({ seriesKey: '', priorityKey: metadataPriorityKey, artwork: {} });
     setLocalizedSynopsisState({
       episodeUrl: '',
       priorityKey: metadataPriorityKey,
@@ -587,7 +595,11 @@ export function EpisodeWorkspace({
         seriesKey,
         ids: episode.externalIds || initialSeriesExternalIds,
       });
-      setSeriesArtworkState({ seriesKey, artwork: initialSeriesArtwork || {} });
+      setSeriesArtworkState({
+        seriesKey,
+        priorityKey: metadataPriorityKey,
+        artwork: initialSeriesArtwork || {},
+      });
       const movieCached = episode.seriesUrl
         ? getCachedAnimeDetailsFull(episode.seriesUrl)
         : undefined;
@@ -603,6 +615,7 @@ export function EpisodeWorkspace({
       });
       setSeriesMediaTagsState({
         seriesKey,
+        priorityKey: metadataPriorityKey,
         tags:
           initialSeriesMediaTags?.length
             ? initialSeriesMediaTags
@@ -652,6 +665,7 @@ export function EpisodeWorkspace({
       });
       setSeriesArtworkState({
         seriesKey,
+        priorityKey: metadataPriorityKey,
         artwork: initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {},
       });
       const cachedGenres =
@@ -661,6 +675,7 @@ export function EpisodeWorkspace({
       setSeriesGenresState({ seriesKey, priorityKey: metadataPriorityKey, genres: cachedGenres });
       setSeriesMediaTagsState({
         seriesKey,
+        priorityKey: metadataPriorityKey,
         tags: initialSeriesMediaTags?.length
           ? initialSeriesMediaTags
           : cachedDetails?.mediaTags || [],
@@ -713,6 +728,7 @@ export function EpisodeWorkspace({
         });
         setSeriesArtworkState({
           seriesKey,
+          priorityKey: metadataPriorityKey,
           artwork:
             initialSeriesArtwork ||
             seriesArtworkCacheRef.current.get(seriesKey) ||
@@ -730,6 +746,7 @@ export function EpisodeWorkspace({
         });
         setSeriesMediaTagsState({
           seriesKey,
+          priorityKey: metadataPriorityKey,
           tags: initialSeriesMediaTags?.length
             ? initialSeriesMediaTags
             : cachedDetails.mediaTags || [],
@@ -762,10 +779,11 @@ export function EpisodeWorkspace({
           }
     );
     setSeriesArtworkState((prev) =>
-      prev.seriesKey === seriesKey
+      prev.seriesKey === seriesKey && prev.priorityKey === metadataPriorityKey
         ? prev
         : {
             seriesKey,
+            priorityKey: metadataPriorityKey,
             artwork: initialSeriesArtwork || seriesArtworkCacheRef.current.get(seriesKey) || {},
           }
     );
@@ -802,14 +820,14 @@ export function EpisodeWorkspace({
             backdrop: data.backdrop || undefined,
           };
           seriesArtworkCacheRef.current.set(seriesKey, art);
-          setSeriesArtworkState({ seriesKey, artwork: art });
+          setSeriesArtworkState({ seriesKey, priorityKey: metadataPriorityKey, artwork: art });
         }
         if (data?.genres?.length) {
           seriesGenresCacheRef.current.set(seriesKey, data.genres);
           setSeriesGenresState({ seriesKey, priorityKey: metadataPriorityKey, genres: data.genres });
         }
         if (data?.mediaTags?.length) {
-          setSeriesMediaTagsState({ seriesKey, tags: data.mediaTags });
+          setSeriesMediaTagsState({ seriesKey, priorityKey: metadataPriorityKey, tags: data.mediaTags });
         }
         if (data?.kind || data?.audioType || data?.catalogSource === 'thetvdb') {
           const tvdbTitle = data.catalogSource === 'thetvdb' ? data.title : undefined;
@@ -887,10 +905,18 @@ export function EpisodeWorkspace({
       : episode.externalIds || initialSeriesExternalIds;
   const seriesArtwork = useMemo(
     () =>
-      seriesArtworkState.seriesKey === currentSeriesKey
+      seriesArtworkState.seriesKey === currentSeriesKey &&
+      seriesArtworkState.priorityKey === metadataPriorityKey
         ? seriesArtworkState.artwork
         : initialSeriesArtwork || {},
-    [currentSeriesKey, initialSeriesArtwork, seriesArtworkState.artwork, seriesArtworkState.seriesKey]
+    [
+      currentSeriesKey,
+      initialSeriesArtwork,
+      metadataPriorityKey,
+      seriesArtworkState.artwork,
+      seriesArtworkState.priorityKey,
+      seriesArtworkState.seriesKey,
+    ]
   );
   const effectiveSeriesTitle =
     (seriesMetaState.seriesKey === currentSeriesKey && seriesMetaState.seriesTitle) ||
@@ -924,12 +950,13 @@ export function EpisodeWorkspace({
     }
     if (
       seriesMediaTagsState.seriesKey === currentSeriesKey &&
+      seriesMediaTagsState.priorityKey === metadataPriorityKey &&
       seriesMediaTagsState.tags.length > 0
     ) {
       return seriesMediaTagsState.tags;
     }
     return undefined;
-  }, [currentSeriesKey, episode.mediaTags, initialSeriesMediaTags, seriesMediaTagsState]);
+  }, [currentSeriesKey, episode.mediaTags, initialSeriesMediaTags, metadataPriorityKey, seriesMediaTagsState]);
 
   const effectiveSeriesKind =
     initialSeriesKind ||
@@ -1233,6 +1260,7 @@ export function EpisodeWorkspace({
           if (movieRes?.poster || movieRes?.backdrop) {
             setSeriesArtworkState((prev) => ({
               seriesKey: currentSeriesKey,
+              priorityKey: metadataPriorityKey,
               artwork: {
                 poster:
                   movieRes.poster ||
@@ -1310,7 +1338,7 @@ export function EpisodeWorkspace({
     if (episode.originalTitle) params.set('originalTitle', episode.originalTitle);
     if (episode.year) params.set('year', episode.year);
     if (episode.mediaType) params.set('mediaType', episode.mediaType);
-    if (seasonNum > 0) params.set('season', String(seasonNum));
+    if (seasonNum >= 0) params.set('season', String(seasonNum));
     if (epNum && epNum > 0) params.set('episode', String(epNum));
     if (tvdbId && tvdbId > 0) params.set('tvdbId', String(tvdbId));
     if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);

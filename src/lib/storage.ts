@@ -3,9 +3,11 @@ import {
   buildWatchedProgressMap,
   canonicalEpisodeProgressKey,
   computeProgressSnapshot,
+  createProgressLookupIndex,
   findEpisodeProgressInMap,
   formatHistoryEpisodeTitle,
   getResumePositionSec,
+  getUnifiedEpisodeKeys,
   isSameUnifiedEpisode,
   removeAnimeProgressFromMap,
   removeHistoryAnimeFromList,
@@ -83,10 +85,11 @@ export function loadHistory(): WatchHistoryEntry[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const progressMap = loadEpisodeProgressMap();
+    const progressIndex = createProgressLookupIndex(progressMap);
     return parsed
       .filter((item): item is WatchHistoryEntry => Boolean(item && typeof item.url === 'string' && item.url.trim()))
       .map((item) => {
-        const savedProgress = findEpisodeProgressInMap(progressMap, item.url, item);
+        const savedProgress = findEpisodeProgressInMap(progressMap, item.url, item, progressIndex);
         const completed = Boolean(savedProgress ? savedProgress.completed : item.completed);
         const positionSec = completed
           ? 0
@@ -188,17 +191,21 @@ function clearEpisodesProgressTargets(targets: EpisodeIdentityInput[]): EpisodeP
   if (targets.length === 0) return currentMap;
   let changed = false;
   const next = { ...currentMap };
+  const index = createProgressLookupIndex(next);
   for (const target of targets) {
     const key = canonicalEpisodeProgressKey(target.url);
     if (key && next[key]) {
       delete next[key];
       changed = true;
     }
-    for (const [entryKey, entry] of Object.entries(next)) {
-      if (!entry) continue;
-      if (isSameUnifiedEpisode(entry, target)) {
-        delete next[entryKey];
-        changed = true;
+    for (const uk of getUnifiedEpisodeKeys(target)) {
+      const matchedKeys = index.keysByUnifiedKey.get(uk);
+      if (!matchedKeys) continue;
+      for (const entryKey of matchedKeys) {
+        if (next[entryKey]) {
+          delete next[entryKey];
+          changed = true;
+        }
       }
     }
   }
@@ -352,6 +359,7 @@ export function saveEpisodeProgress(params: {
     seasonNumber: params.meta?.seasonNumber,
     episodeNumber: params.meta?.episodeNumber,
     title: params.meta?.title,
+    kind: params.meta?.kind,
   });
   const currentMap = loadEpisodeProgressMap();
   if (!snapshot) {
