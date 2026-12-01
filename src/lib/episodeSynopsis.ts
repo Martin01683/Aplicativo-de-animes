@@ -1,5 +1,6 @@
 import type {
   AnimeSynopsisResult,
+  CatalogPreferences,
   CatalogSourceCredentials,
   EpisodeSynopsisResult,
 } from './types.ts';
@@ -10,9 +11,14 @@ import {
   fetchTheTvdbEpisodeTranslations,
   fetchTheTvdbMediaTranslations,
 } from './catalog/providers/thetvdbProvider.ts';
-import { fetchMyAnimeListEpisodeMetadata } from './catalog/providers/malProvider.ts';
+import {
+  fetchMyAnimeListEpisodeMetadata,
+  fetchMyAnimeListFallbackDetails,
+} from './catalog/providers/malProvider.ts';
+import { fetchAniListMetadataForAnime } from './catalog/providers/anilistProvider.ts';
 import {
   getMetadataPriorityRule,
+  resolveEffectiveFieldOrder,
   type MetadataPriorityRule,
 } from './catalog/metadataPriorities.ts';
 import {
@@ -62,10 +68,12 @@ export interface ResolveEpisodeSynopsisInput {
   tvdbSlug?: string;
   tvdbEpisodeId?: number;
   malId?: number;
+  aniListId?: number;
   fallbackEnglishOverview?: string;
   providerSynopsis?: string;
   providerEpisodeTitle?: string;
   priorityRules?: readonly MetadataPriorityRule[];
+  catalogPrefs?: CatalogPreferences;
   credentials?: CatalogSourceCredentials;
   useCache?: boolean;
 }
@@ -268,8 +276,13 @@ export async function resolveLocalizedEpisodeSynopsis(
   if (input.mediaType === 'movie') return null;
 
   const useCache = input.useCache !== false;
-  const generalInfoOrder = getMetadataPriorityRule('generalInfo', input.priorityRules).order;
-  const cacheKey = buildSynopsisCacheKey(input, generalInfoOrder);
+  const synopsisOrder = input.catalogPrefs
+    ? resolveEffectiveFieldOrder('synopsis', input.catalogPrefs)
+    : getMetadataPriorityRule('generalInfo', input.priorityRules).order;
+  const episodeTitlesOrder = input.catalogPrefs
+    ? resolveEffectiveFieldOrder('episodeTitles', input.catalogPrefs)
+    : synopsisOrder;
+  const cacheKey = `${buildSynopsisCacheKey(input, synopsisOrder)}|et:${episodeTitlesOrder.join(',')}`;
   if (useCache) {
     const hit = synopsisCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
@@ -277,12 +290,16 @@ export async function resolveLocalizedEpisodeSynopsis(
     }
   }
 
-  for (const sourceId of generalInfoOrder) {
+  let resolvedResult: EpisodeSynopsisResult | null = null;
+  let winningSource: string | null = null;
+
+  for (const sourceId of synopsisOrder) {
     if (sourceId === 'thetvdb') {
       const tvdbResult = await resolveTvdbEpisodeSynopsisCandidate(fetchHttp, input, useCache);
       if (tvdbResult) {
-        if (useCache) writeCacheEntry(synopsisCache, cacheKey, tvdbResult);
-        return tvdbResult;
+        resolvedResult = tvdbResult;
+        winningSource = 'thetvdb';
+        break;
       }
       continue;
     }
@@ -290,8 +307,9 @@ export async function resolveLocalizedEpisodeSynopsis(
     if (sourceId === 'myanimelist') {
       const malResult = await resolveMalEpisodeSynopsisCandidate(fetchHttp, input, useCache);
       if (malResult) {
-        if (useCache) writeCacheEntry(synopsisCache, cacheKey, malResult);
-        return malResult;
+        resolvedResult = malResult;
+        winningSource = 'myanimelist';
+        break;
       }
       continue;
     }
@@ -299,24 +317,77 @@ export async function resolveLocalizedEpisodeSynopsis(
     if (sourceId === 'providers') {
       const providerText = cleanSynopsisWhitespace(input.providerSynopsis || '');
       if (providerText) {
-        const providerResult: EpisodeSynopsisResult = {
+        resolvedResult = {
           synopsis: providerText,
           language: 'pt-BR',
           source: 'provider',
           episodeTitle: input.providerEpisodeTitle?.trim() || undefined,
         };
-        if (useCache) writeCacheEntry(synopsisCache, cacheKey, providerResult);
-        return providerResult;
+        winningSource = 'providers';
+        break;
       }
       continue;
     }
 
     // `anilist` does not publish per-episode synopses in its GraphQL API,
-    // so continue to the next configured fallback source in `generalInfoOrder`.
+    // so continue to the next configured reserve source in `synopsisOrder`.
   }
 
-  if (useCache) writeCacheEntry(synopsisCache, cacheKey, null);
-  return null;
+  // Honor explicit `episodeTitles` custom rule when its primary differs from the synopsis winner
+  if (
+    resolvedResult &&
+    episodeTitlesOrder.length > 0 &&
+    episodeTitlesOrder[0] !== winningSource &&
+    typeof input.episodeNumber === 'number' &&
+    input.episodeNumber > 0
+  ) {
+    for (const titleSource of episodeTitlesOrder) {
+      if (titleSource === winningSource && resolvedResult.episodeTitle) {
+        break;
+      }
+      if (titleSource === 'providers' && input.providerEpisodeTitle?.trim()) {
+        resolvedResult = { ...resolvedResult, episodeTitle: input.providerEpisodeTitle.trim() };
+        break;
+      }
+      if (titleSource === 'anilist') {
+        const al = await fetchAniListMetadataForAnime(fetchHttp, {
+          aniListId: input.aniListId,
+          malId: input.malId,
+          titles: [input.title, input.originalTitle, ...(input.alternativeTitles || [])],
+          year: input.year,
+          kind: input.mediaType || 'anime',
+        }).catch(() => null);
+        const matchedStream = al?.streamingEpisodes?.find(
+          (ep) => ep.episodeNumber === input.episodeNumber
+        );
+        if (matchedStream?.title) {
+          resolvedResult = { ...resolvedResult, episodeTitle: matchedStream.title };
+          break;
+        }
+      }
+      if (titleSource === 'myanimelist') {
+        const malEp = await fetchMyAnimeListEpisodeMetadata(fetchHttp, {
+          malId: input.malId,
+          title: input.title,
+          originalTitle: input.originalTitle,
+          alternativeTitles: input.alternativeTitles,
+          year: input.year,
+          mediaType: input.mediaType || 'anime',
+          seasonNumber: input.seasonNumber,
+          episodeNumber: input.episodeNumber,
+          useCache,
+        }).catch(() => null);
+        if (malEp?.title) {
+          const translated = await translateTitleToPtBr(fetchHttp, malEp.title, 'en', 5000, useCache);
+          resolvedResult = { ...resolvedResult, episodeTitle: translated || malEp.title };
+          break;
+        }
+      }
+    }
+  }
+
+  if (useCache) writeCacheEntry(synopsisCache, cacheKey, resolvedResult);
+  return resolvedResult;
 }
 
 export interface ResolveAnimeSynopsisInput {
@@ -327,37 +398,52 @@ export interface ResolveAnimeSynopsisInput {
   mediaType?: CanonicalMediaType;
   tvdbId?: number;
   tvdbSlug?: string;
+  aniListId?: number;
+  malId?: number;
   fallbackEnglishOverview?: string;
+  providerSynopsis?: string;
+  catalogPrefs?: CatalogPreferences;
   credentials?: CatalogSourceCredentials;
   useCache?: boolean;
 }
 
-function buildAnimeSynopsisCacheKey(input: ResolveAnimeSynopsisInput): string {
+function buildAnimeSynopsisCacheKey(
+  input: ResolveAnimeSynopsisInput,
+  synopsisOrder: readonly string[],
+  artworkOrder: readonly string[]
+): string {
   const kind = input.mediaType || 'anime';
+  const orderSuffix = `|s:${synopsisOrder.join(',')}|a:${artworkOrder.join(',')}`;
   if (input.tvdbId && input.tvdbId > 0) {
-    return `tvdb-media:${kind}:id:${input.tvdbId}`;
+    return `anime-syn:${kind}:id:${input.tvdbId}${orderSuffix}`;
   }
   if (input.tvdbSlug) {
-    return `tvdb-media:${kind}:slug:${input.tvdbSlug.toLowerCase()}`;
+    return `anime-syn:${kind}:slug:${input.tvdbSlug.toLowerCase()}${orderSuffix}`;
+  }
+  if (input.aniListId && input.aniListId > 0) {
+    return `anime-syn:${kind}:al:${input.aniListId}${orderSuffix}`;
   }
   const titleKey = (input.title || input.originalTitle || '').trim().toLowerCase();
   const yearKey = (input.year || '').trim();
-  return `tvdb-media:${kind}:title:${titleKey}|${yearKey}`;
+  return `anime-syn:${kind}:title:${titleKey}|${yearKey}${orderSuffix}`;
 }
 
 /**
- * Resolves the anime/series/movie synopsis & artwork from TheTVDB.com following strict localization priority:
- * 1. Native PT-BR synopsis from TheTVDB.com (`data-language="pt"` / v4 `/translations/pt`)
- * 2. English synopsis from TheTVDB.com translated to PT-BR via DeepL (web endpoint, no API key)
- * 3. Same English synopsis translated via Google Translate if DeepL fails
- * 4. Original English synopsis from TheTVDB.com if both translators fail
+ * Resolves the anime/series/movie synopsis & artwork following the active 3-level
+ * priority order for `synopsis` and `artwork` (TheTVDB / AniList / MyAnimeList / Providers).
  */
 export async function resolveLocalizedAnimeSynopsis(
   fetchHttp: HttpFetcher,
   input: ResolveAnimeSynopsisInput
 ): Promise<AnimeSynopsisResult | null> {
   const useCache = input.useCache !== false;
-  const cacheKey = buildAnimeSynopsisCacheKey(input);
+  const synopsisOrder = input.catalogPrefs
+    ? resolveEffectiveFieldOrder('synopsis', input.catalogPrefs)
+    : (['thetvdb', 'anilist', 'myanimelist', 'providers'] as const);
+  const artworkOrder = input.catalogPrefs
+    ? resolveEffectiveFieldOrder('artwork', input.catalogPrefs)
+    : synopsisOrder;
+  const cacheKey = buildAnimeSynopsisCacheKey(input, synopsisOrder, artworkOrder);
   if (useCache) {
     const hit = animeSynopsisCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
@@ -365,73 +451,152 @@ export async function resolveLocalizedAnimeSynopsis(
     }
   }
 
-  const translations = await fetchTheTvdbMediaTranslations(fetchHttp, {
-    title: input.title,
-    originalTitle: input.originalTitle,
-    alternativeTitles: input.alternativeTitles,
-    year: input.year,
-    mediaType: input.mediaType || 'anime',
-    tvdbId: input.tvdbId,
-    tvdbSlug: input.tvdbSlug,
-    fallbackEnglishOverview: input.fallbackEnglishOverview,
-    credentials: input.credentials,
-  });
+  let resolvedResult: AnimeSynopsisResult | null = null;
+  let artworkFields: { poster?: string; backdrop?: string } = {};
 
-  if (!translations) {
-    if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, null);
-    return null;
+  for (const sourceId of synopsisOrder) {
+    if (sourceId === 'thetvdb') {
+      const translations = await fetchTheTvdbMediaTranslations(fetchHttp, {
+        title: input.title,
+        originalTitle: input.originalTitle,
+        alternativeTitles: input.alternativeTitles,
+        year: input.year,
+        mediaType: input.mediaType || 'anime',
+        tvdbId: input.tvdbId,
+        tvdbSlug: input.tvdbSlug,
+        fallbackEnglishOverview: input.fallbackEnglishOverview,
+        credentials: input.credentials,
+      }).catch(() => null);
+      if (!translations) continue;
+
+      if (artworkOrder[0] === 'thetvdb') {
+        artworkFields = {
+          ...(translations.poster ? { poster: translations.poster } : {}),
+          ...(translations.backdrop ? { backdrop: translations.backdrop } : {}),
+        };
+      }
+
+      const ptBr = cleanSynopsisWhitespace(translations.ptBrOverview || '');
+      if (ptBr) {
+        resolvedResult = {
+          synopsis: ptBr,
+          language: 'pt-BR',
+          source: 'thetvdb-pt-br',
+          ...artworkFields,
+          tvdbId: translations.tvdbId,
+          tvdbSlug: translations.tvdbSlug,
+        };
+        break;
+      }
+
+      const eng = cleanSynopsisWhitespace(translations.engOverview || '');
+      if (eng) {
+        const translated = await translateSynopsisToPtBr(fetchHttp, eng);
+        resolvedResult = translated
+          ? {
+              synopsis: translated.text,
+              language: 'pt-BR',
+              source: synopsisSourceForEngine(translated.engine),
+              ...artworkFields,
+              tvdbId: translations.tvdbId,
+              tvdbSlug: translations.tvdbSlug,
+            }
+          : {
+              synopsis: eng,
+              language: 'en',
+              source: 'thetvdb-en',
+              ...artworkFields,
+              tvdbId: translations.tvdbId,
+              tvdbSlug: translations.tvdbSlug,
+            };
+        break;
+      }
+      continue;
+    }
+
+    if (sourceId === 'anilist') {
+      const al = await fetchAniListMetadataForAnime(fetchHttp, {
+        aniListId: input.aniListId,
+        malId: input.malId,
+        titles: [input.title, input.originalTitle, ...(input.alternativeTitles || [])],
+        year: input.year,
+        kind: input.mediaType || 'anime',
+      }).catch(() => null);
+      if (!al) continue;
+      if (artworkOrder[0] === 'anilist') {
+        artworkFields = {
+          ...(al.poster ? { poster: al.poster } : {}),
+          ...(al.backdrop ? { backdrop: al.backdrop } : {}),
+        };
+      }
+      const eng = cleanSynopsisWhitespace(al.synopsis || '');
+      if (eng) {
+        const translated = await translateSynopsisToPtBr(fetchHttp, eng);
+        resolvedResult = translated
+          ? {
+              synopsis: translated.text,
+              language: 'pt-BR',
+              source: synopsisSourceForEngine(translated.engine, 'anilist'),
+              ...artworkFields,
+            }
+          : {
+              synopsis: eng,
+              language: 'en',
+              source: 'anilist-en',
+              ...artworkFields,
+            };
+        break;
+      }
+      continue;
+    }
+
+    if (sourceId === 'myanimelist') {
+      const mal = await fetchMyAnimeListFallbackDetails(fetchHttp, {
+        externalIds: input.malId ? { malId: input.malId } : undefined,
+        title: input.title || input.originalTitle || '',
+        originalTitle: input.originalTitle,
+        alternativeTitles: input.alternativeTitles,
+        year: input.year,
+        kind: input.mediaType || 'anime',
+      }).catch(() => null);
+      if (!mal) continue;
+      if (artworkOrder[0] === 'myanimelist' && mal.poster) {
+        artworkFields = { poster: mal.poster, backdrop: mal.poster };
+      }
+      const eng = cleanSynopsisWhitespace(mal.synopsis || '');
+      if (eng) {
+        const translated = await translateSynopsisToPtBr(fetchHttp, eng);
+        resolvedResult = translated
+          ? {
+              synopsis: translated.text,
+              language: 'pt-BR',
+              source: synopsisSourceForEngine(translated.engine, 'myanimelist'),
+              ...artworkFields,
+            }
+          : {
+              synopsis: eng,
+              language: 'en',
+              source: 'myanimelist-en',
+              ...artworkFields,
+            };
+        break;
+      }
+      continue;
+    }
+
+    if (sourceId === 'providers') {
+      const providerText = cleanSynopsisWhitespace(input.providerSynopsis || '');
+      if (providerText) {
+        resolvedResult = {
+          synopsis: providerText,
+          language: 'pt-BR',
+          source: 'provider',
+        };
+        break;
+      }
+    }
   }
 
-  const artworkFields = {
-    ...(translations.poster ? { poster: translations.poster } : {}),
-    ...(translations.backdrop ? { backdrop: translations.backdrop } : {}),
-  };
-
-  // 1. Native PT-BR synopsis from TheTVDB.com
-  const ptBr = cleanSynopsisWhitespace(translations.ptBrOverview || '');
-  if (ptBr) {
-    const result: AnimeSynopsisResult = {
-      synopsis: ptBr,
-      language: 'pt-BR',
-      source: 'thetvdb-pt-br',
-      ...artworkFields,
-      tvdbId: translations.tvdbId,
-      tvdbSlug: translations.tvdbSlug,
-    };
-    if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, result);
-    return result;
-  }
-
-  // 2. English synopsis from TheTVDB.com -> translate via DeepL, then Google Translate
-  const eng = cleanSynopsisWhitespace(translations.engOverview || '');
-  if (!eng) {
-    if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, null);
-    return null;
-  }
-
-  const translated = await translateSynopsisToPtBr(fetchHttp, eng);
-  if (translated) {
-    const result: AnimeSynopsisResult = {
-      synopsis: translated.text,
-      language: 'pt-BR',
-      source: synopsisSourceForEngine(translated.engine),
-      ...artworkFields,
-      tvdbId: translations.tvdbId,
-      tvdbSlug: translations.tvdbSlug,
-    };
-    if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, result);
-    return result;
-  }
-
-  // 3. Fallback to original English synopsis if both translators failed
-  const fallbackResult: AnimeSynopsisResult = {
-    synopsis: eng,
-    language: 'en',
-    source: 'thetvdb-en',
-    ...artworkFields,
-    tvdbId: translations.tvdbId,
-    tvdbSlug: translations.tvdbSlug,
-  };
-  if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, fallbackResult);
-  return fallbackResult;
+  if (useCache) writeCacheEntry(animeSynopsisCache, cacheKey, resolvedResult);
+  return resolvedResult;
 }

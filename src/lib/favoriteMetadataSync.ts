@@ -1,8 +1,9 @@
 import { isAnisyncUri } from './catalog/idCodec.ts';
 import {
-  getMetadataPriorityRule,
-  resolveActivePriorityRules,
+  resolveEffectiveFieldOrder,
+  type CatalogServiceId,
   type MetadataDisabledCapabilities,
+  type MetadataFieldRulesMap,
   type MetadataPriorityOverrides,
   type MetadataSourceId,
 } from './catalog/metadataPriorities.ts';
@@ -29,18 +30,44 @@ export type ResolvedFavoriteMetadataPatch = Pick<
 
 export function getGeneralInfoPrioritySignature(
   overrides?: MetadataPriorityOverrides | null,
-  disabledCapabilities?: MetadataDisabledCapabilities | null
+  disabledCapabilities?: MetadataDisabledCapabilities | null,
+  globalDisabledSources?: readonly CatalogServiceId[] | null,
+  fieldRules?: MetadataFieldRulesMap | null
 ): string {
-  const activeRules = resolveActivePriorityRules(overrides, disabledCapabilities);
-  return getMetadataPriorityRule('generalInfo', activeRules).order.join(',');
+  const cfg = {
+    metadataPriorities: overrides,
+    metadataDisabledCapabilities: disabledCapabilities,
+    metadataGlobalDisabledSources: globalDisabledSources,
+    metadataFieldRules: fieldRules,
+  };
+  const baseOrder = resolveEffectiveFieldOrder('generalInfo', cfg).join(',');
+  const titleOrder = resolveEffectiveFieldOrder('title', cfg).join(',');
+  const artworkOrder = resolveEffectiveFieldOrder('artwork', cfg).join(',');
+  const detailsOrder = resolveEffectiveFieldOrder('details', cfg).join(',');
+  const ratingsOrder = resolveEffectiveFieldOrder('ratings', cfg).join(',');
+  const hasFieldOverrides =
+    Boolean(fieldRules && Object.keys(fieldRules).length > 0) ||
+    Boolean(globalDisabledSources && globalDisabledSources.length > 0);
+  if (!hasFieldOverrides && titleOrder === baseOrder && artworkOrder === baseOrder && detailsOrder === baseOrder) {
+    return baseOrder;
+  }
+  return `t:${titleOrder}|a:${artworkOrder}|d:${detailsOrder}|r:${ratingsOrder}`;
 }
 
 export function getPrimaryGeneralInfoSource(
   overrides?: MetadataPriorityOverrides | null,
-  disabledCapabilities?: MetadataDisabledCapabilities | null
+  disabledCapabilities?: MetadataDisabledCapabilities | null,
+  globalDisabledSources?: readonly CatalogServiceId[] | null,
+  fieldRules?: MetadataFieldRulesMap | null
 ): MetadataSourceId {
-  const activeRules = resolveActivePriorityRules(overrides, disabledCapabilities);
-  return getMetadataPriorityRule('generalInfo', activeRules).order[0] || 'providers';
+  return (
+    resolveEffectiveFieldOrder('title', {
+      metadataPriorities: overrides,
+      metadataDisabledCapabilities: disabledCapabilities,
+      metadataGlobalDisabledSources: globalDisabledSources,
+      metadataFieldRules: fieldRules,
+    })[0] || 'providers'
+  );
 }
 
 export function needsFavoriteMetadataSync(

@@ -1200,6 +1200,7 @@ export function EpisodeWorkspace({
     const tvdbId = episode.externalIds?.tvdbId || seriesExternalIds?.tvdbId;
     const tvdbSlug = episode.externalIds?.tvdbSlug || seriesExternalIds?.tvdbSlug;
     const malId = episode.externalIds?.malId || seriesExternalIds?.malId;
+    const aniListId = episode.externalIds?.aniListId || seriesExternalIds?.aniListId;
 
     if (episode.isMovie) {
       const hasPriorityMovieSynopsis =
@@ -1217,7 +1218,7 @@ export function EpisodeWorkspace({
       }
 
       const movieTitle = episode.seriesTitle || episode.title;
-      if (!tvdbId && !tvdbSlug && !movieTitle) {
+      if (!tvdbId && !tvdbSlug && !aniListId && !malId && !movieTitle) {
         setLocalizedSynopsisState({
           episodeUrl: episode.url,
           priorityKey: metadataPriorityKey,
@@ -1233,6 +1234,11 @@ export function EpisodeWorkspace({
       if (episode.year) params.set('year', episode.year);
       if (tvdbId && tvdbId > 0) params.set('tvdbId', String(tvdbId));
       if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
+      if (aniListId && aniListId > 0) params.set('aniListId', String(aniListId));
+      if (malId && malId > 0) params.set('malId', String(malId));
+      if (episode.synopsisSource === 'provider' && episode.synopsis?.trim()) {
+        params.set('providerSynopsis', episode.synopsis.trim().slice(0, 1800));
+      }
 
       let cancelled = false;
       setLocalizedSynopsisState({
@@ -1304,14 +1310,15 @@ export function EpisodeWorkspace({
       extractEpisodeNumber(episode.url) ??
       undefined;
 
-    // Wait for /api/media if we don't yet have catalog identifiers (TVDB/MAL) so we avoid duplicate searches
+    // Wait for /api/media if we don't yet have catalog identifiers (TVDB/MAL/AniList) so we avoid duplicate searches
     const waitingForSeriesIds =
       Boolean(episode.seriesUrl) &&
       seriesMediaReadyForUrl !== episode.seriesUrl &&
       !tvdbEpisodeId &&
       !tvdbId &&
       !tvdbSlug &&
-      !malId;
+      !malId &&
+      !aniListId;
 
     if (waitingForSeriesIds) {
       setLocalizedSynopsisState({
@@ -1344,6 +1351,7 @@ export function EpisodeWorkspace({
     if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
     if (tvdbEpisodeId && tvdbEpisodeId > 0) params.set('tvdbEpisodeId', String(tvdbEpisodeId));
     if (malId && malId > 0) params.set('malId', String(malId));
+    if (aniListId && aniListId > 0) params.set('aniListId', String(aniListId));
     if (matchedSeriesEpisode?.overview) {
       params.set('englishOverview', matchedSeriesEpisode.overview.slice(0, 1800));
     }
@@ -1394,6 +1402,7 @@ export function EpisodeWorkspace({
     currentSeriesKey,
     episode.episodeLabel,
     episode.episodeNumber,
+    episode.externalIds?.aniListId,
     episode.externalIds?.malId,
     episode.externalIds?.tvdbId,
     episode.externalIds?.tvdbSlug,
@@ -1415,6 +1424,7 @@ export function EpisodeWorkspace({
     matchedSeriesEpisode?.seasonNumber,
     matchedSeriesEpisode?.tvdbEpisodeId,
     metadataPriorityKey,
+    seriesExternalIds?.aniListId,
     seriesExternalIds?.malId,
     seriesExternalIds?.tvdbId,
     seriesExternalIds?.tvdbSlug,

@@ -10,14 +10,14 @@ import {
   type EpisodeSourceConfig,
 } from './sources/types.ts';
 import {
-  sanitizeMetadataDisabledCapabilities,
-  sanitizeMetadataPriorityOverrides,
+  sanitizeMetadataConfig,
+  type CatalogServiceId,
   type MetadataDisabledCapabilities,
+  type MetadataFieldRulesMap,
   type MetadataPriorityOverrides,
 } from './catalog/metadataPriorities.ts';
 import type {
   CalendarLayout,
-  CatalogSourceCredentials,
   LiveChartScheduleMode,
 } from './types.ts';
 
@@ -60,9 +60,11 @@ export interface AppSettings {
   videoScale: VideoScaleMode;
   maxConcurrentDownloads: MaxConcurrentDownloads;
   episodeSources: EpisodeSourceConfig[];
-  catalogCredentials: CatalogSourceCredentials;
   metadataPriorities: MetadataPriorityOverrides;
   metadataDisabledCapabilities: MetadataDisabledCapabilities;
+  metadataGlobalDisabledSources: CatalogServiceId[];
+  metadataFieldRules: MetadataFieldRulesMap;
+  metadataWarningAccepted: boolean;
 }
 
 export interface AppSettingsMeta {
@@ -96,9 +98,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     ...s,
     supportsMedia: [...s.supportsMedia],
   })),
-  catalogCredentials: {},
   metadataPriorities: {},
   metadataDisabledCapabilities: {},
+  metadataGlobalDisabledSources: [],
+  metadataFieldRules: {},
+  metadataWarningAccepted: false,
 };
 
 export const DEFAULT_APP_SETTINGS_META: AppSettingsMeta = {
@@ -143,27 +147,16 @@ function sanitizeHour(raw: unknown, fallback: number): number {
   return h >= 0 && h <= 23 ? h : fallback;
 }
 
-function sanitizeCatalogCredentials(raw: unknown): CatalogSourceCredentials {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const rec = raw as Record<string, unknown>;
-  const out: CatalogSourceCredentials = {};
-  if (typeof rec.tvdbApiKey === 'string' && rec.tvdbApiKey.trim()) {
-    out.tvdbApiKey = rec.tvdbApiKey.trim();
-  }
-  if (typeof rec.tvdbPin === 'string' && rec.tvdbPin.trim()) {
-    out.tvdbPin = rec.tvdbPin.trim();
-  }
-  return out;
-}
-
 export function sanitizeAppSettings(raw: unknown): AppSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       ...DEFAULT_APP_SETTINGS,
       episodeSources: sanitizeEpisodeSources(undefined),
-      catalogCredentials: {},
       metadataPriorities: {},
       metadataDisabledCapabilities: {},
+      metadataGlobalDisabledSources: [],
+      metadataFieldRules: {},
+      metadataWarningAccepted: false,
     };
   }
   const input = raw as Record<string, unknown>;
@@ -222,6 +215,15 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
     ? (Number(input.skipIntroSeconds) as SkipIntroSeconds)
     : DEFAULT_APP_SETTINGS.skipIntroSeconds;
 
+  const sanitizedMetadata = sanitizeMetadataConfig({
+    metadataPriorities: input.metadataPriorities as MetadataPriorityOverrides | undefined,
+    metadataDisabledCapabilities:
+      input.metadataDisabledCapabilities as MetadataDisabledCapabilities | undefined,
+    metadataGlobalDisabledSources:
+      input.metadataGlobalDisabledSources as CatalogServiceId[] | undefined,
+    metadataFieldRules: input.metadataFieldRules as MetadataFieldRulesMap | undefined,
+  });
+
   return {
     episodeCheckIntervalMinutes,
     checkEpisodesOnStartup:
@@ -268,11 +270,14 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
         ...s,
         enabled: true,
       })),
-    catalogCredentials: sanitizeCatalogCredentials(input.catalogCredentials),
-    metadataPriorities: sanitizeMetadataPriorityOverrides(input.metadataPriorities),
-    metadataDisabledCapabilities: sanitizeMetadataDisabledCapabilities(
-      input.metadataDisabledCapabilities
-    ),
+    metadataPriorities: sanitizedMetadata.metadataPriorities,
+    metadataDisabledCapabilities: sanitizedMetadata.metadataDisabledCapabilities,
+    metadataGlobalDisabledSources: sanitizedMetadata.metadataGlobalDisabledSources,
+    metadataFieldRules: sanitizedMetadata.metadataFieldRules,
+    metadataWarningAccepted:
+      typeof input.metadataWarningAccepted === 'boolean'
+        ? input.metadataWarningAccepted
+        : DEFAULT_APP_SETTINGS.metadataWarningAccepted,
   };
 }
 

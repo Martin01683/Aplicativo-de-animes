@@ -117,8 +117,12 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
     [6, 24, 168]
   );
 
-  // SettingsModal omits removed options and keeps metadata header copy generic
+  // SettingsModal & MetadataPrioritiesPanel omit removed options, API key fields, and keep copy generic & PT-BR
   const modalTsx = readFileSync(resolve(ROOT, 'src/components/SettingsModal.tsx'), 'utf8');
+  const metadataPanelTsx = readFileSync(
+    resolve(ROOT, 'src/components/MetadataPrioritiesPanel.tsx'),
+    'utf8'
+  );
   assert.doesNotMatch(modalTsx, /Som discreto ao chegar episódio novo/);
   assert.doesNotMatch(modalTsx, /Horário silencioso \(Não perturbe\)/);
   assert.doesNotMatch(
@@ -126,18 +130,39 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
     /Ordem de prioridade entre TheTVDB, AniList, MyAnimeList e LiveChart/
   );
   assert.doesNotMatch(modalTsx, /Catálogo \(Descobrir\)/);
+  assert.doesNotMatch(modalTsx, /Chave TheTVDB|tvdbApiKey|tvdbPin/);
+  assert.doesNotMatch(metadataPanelTsx, /Chave TheTVDB|tvdbApiKey|tvdbPin/);
+  assert.doesNotMatch(metadataPanelTsx, /Catálogo \(Descobrir\)/);
+  assert.doesNotMatch(metadataPanelTsx, /fallback/i);
 
-  // Per-source disabled capabilities sanitize cleanly and strip unknown domains
+  // Per-source disabled capabilities sanitize cleanly, strip unknown domains, and protect sole essential sources
   const sanitizedCaps = sanitizeAppSettings({
     metadataDisabledCapabilities: {
       myanimelist: ['ratings', 'catalogDiscover'],
-      anilist: ['tags'],
+      anilist: ['tags', 'ratings'],
+      providers: ['generalInfo'],
     },
+    metadataGlobalDisabledSources: ['myanimelist', 'anilist'], // AniList is essential -> auto-recovered
+    metadataFieldRules: {
+      synopsis: { order: ['anilist', 'thetvdb'] },
+    },
+    metadataWarningAccepted: true,
+    catalogCredentials: { tvdbApiKey: 'legacy-secret', tvdbPin: '1234' },
   });
   assert.deepEqual(sanitizedCaps.metadataDisabledCapabilities, {
     myanimelist: ['ratings'],
-    anilist: ['tags'],
+    anilist: ['ratings'],
   });
+  assert.deepEqual(sanitizedCaps.metadataGlobalDisabledSources, ['myanimelist']);
+  assert.deepEqual(sanitizedCaps.metadataFieldRules.synopsis?.order, [
+    'anilist',
+    'thetvdb',
+    'myanimelist',
+    'providers',
+  ]);
+  assert.equal(sanitizedCaps.metadataWarningAccepted, true);
+  assert.equal('catalogCredentials' in sanitizedCaps, false);
+  assert.equal(DEFAULT_APP_SETTINGS.metadataWarningAccepted, false);
 });
 
 test('getEpisodeCheckIntervalMs returns null for manual mode and ms otherwise', () => {

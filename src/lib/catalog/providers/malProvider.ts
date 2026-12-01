@@ -1129,4 +1129,95 @@ export async function fetchMyAnimeListEpisodeMetadata(
   }
 }
 
+interface MalEpisodeTitlesCacheEntry {
+  value: Record<number, string>;
+  expiresAt: number;
+}
+
+const malEpisodeTitlesCacheByFetcher = new WeakMap<
+  HttpFetcher,
+  Map<number, MalEpisodeTitlesCacheEntry>
+>();
+
+/**
+ * Parses episode titles from `https://myanimelist.net/anime/{malId}/_/episode` HTML list.
+ */
+export function parseMalEpisodeListHtml(html: string): Record<number, string> {
+  if (!html) return {};
+  const titles: Record<number, string> = {};
+  const rowRe = /<tr[^>]*class=["'][^"']*\bepisode-list-data\b[^"']*["'][^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRe.exec(html)) !== null) {
+    const row = rowMatch[1];
+    const numMatch = row.match(
+      /<td[^>]*class=["'][^"']*\bepisode-number\b[^"']*["'][^>]*>[\s\S]*?(\d+)[\s\S]*?<\/td>/i
+    );
+    const titleMatch = row.match(
+      /<td[^>]*class=["'][^"']*\bepisode-title\b[^"']*["'][^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i
+    );
+    if (!numMatch?.[1] || !titleMatch?.[1]) continue;
+    const epNum = Number.parseInt(numMatch[1], 10);
+    const cleanTitle = decodeHtmlEntitiesBasic(titleMatch[1].replace(/<[^>]+>/g, ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (
+      Number.isFinite(epNum) &&
+      epNum > 0 &&
+      cleanTitle &&
+      !/^(?:episode|epis[oó]dio)\s*\d+$/i.test(cleanTitle)
+    ) {
+      titles[epNum] = cleanTitle;
+    }
+  }
+  return titles;
+}
+
+/**
+ * Fetches the episode titles list for a MyAnimeList anime ID (`/anime/{id}/_/episode`).
+ */
+export async function fetchMyAnimeListEpisodeTitles(
+  fetchHttp: HttpFetcher,
+  malId: number,
+  options: { useCache?: boolean } = {}
+): Promise<Record<number, string>> {
+  if (!Number.isFinite(malId) || malId <= 0) return {};
+  const cleanId = Math.trunc(malId);
+  const useCache = options.useCache !== false;
+  let cache = malEpisodeTitlesCacheByFetcher.get(fetchHttp);
+  if (!cache) {
+    cache = new Map();
+    malEpisodeTitlesCacheByFetcher.set(fetchHttp, cache);
+  }
+  if (useCache) {
+    const hit = cache.get(cleanId);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value;
+    }
+    if (hit) cache.delete(cleanId);
+  }
+
+  try {
+    const res = await fetchHttp(`${MAL_SITE_BASE_URL}/anime/${cleanId}/_/episode`, {
+      accept: 'text/html,application/xhtml+xml,*/*;q=0.9',
+      timeoutMs: MAL_PAGE_TIMEOUT_MS,
+    });
+    if (!res.ok || !res.body) return {};
+    const parsed = parseMalEpisodeListHtml(res.body);
+    if (useCache) {
+      if (cache.size >= MAL_MAX_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(cleanId, {
+        value: parsed,
+        expiresAt:
+          Date.now() + (Object.keys(parsed).length > 0 ? MAL_HIT_TTL_MS : MAL_MISS_TTL_MS),
+      });
+    }
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
 

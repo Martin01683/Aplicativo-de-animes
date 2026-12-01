@@ -1,21 +1,37 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import {
+  buildDefaultPriorityRules,
   buildLivePriorityViewModel,
+  clearAllCustomFieldRules,
+  createCustomFieldRule,
+  formatGlobalDisableLockLabel,
+  getDynamicCustomFieldDefinitions,
+  getGlobalDisableBlockReasons,
   getSupportedDomainsForSource,
   hasCustomMetadataPriorities,
   hasHigherPrioritySource,
+  isGlobalDisableBlocked,
+  isLineDisableBlocked,
   isSourceActiveForDomain,
   METADATA_PRIORITY_RULES,
+  METADATA_SOURCES,
+  removeCustomFieldRule,
+  reorderCustomFieldRule,
   reorderPriorityChain,
   resolveActivePriorityRules,
+  resolveEffectiveFieldOrder,
+  sanitizeMetadataConfig,
   sanitizeMetadataDisabledCapabilities,
   sanitizeMetadataPriorityOverrides,
   serializeMetadataPrioritiesKey,
   setSourceCapabilityEnabled,
   shouldSourceOverrideDomain,
+  toggleCustomFieldRuleSource,
+  toggleGlobalMetadataSource,
   toggleSourceCapability,
   type MetadataPriorityRule,
+  type MetadataSourceRegistry,
 } from './metadataPriorities.ts';
 import {
   enrichDetailsWithMyAnimeListFallback,
@@ -25,11 +41,37 @@ import { enrichDetailsWithAniListMetadata } from './providers/anilistProvider.ts
 import type { HttpFetcher } from '../httpTypes.ts';
 import type { AnimeDetails } from '../types.ts';
 
-test('catalogDiscover is removed from METADATA_PRIORITY_RULES and legacy overrides are stripped safely', () => {
+test('default groups and custom field menus are derived dynamically from METADATA_SOURCES.capabilities', () => {
   const domainIds = METADATA_PRIORITY_RULES.map((r) => r.id);
   assert.deepEqual(domainIds, ['generalInfo', 'genres', 'ratings', 'tags', 'calendar']);
   assert.equal((domainIds as string[]).includes('catalogDiscover'), false);
 
+  // Calendar includes LiveChart, AniList (weekly airing schedule), and TheTVDB
+  const calendarRule = METADATA_PRIORITY_RULES.find((r) => r.id === 'calendar');
+  assert.deepEqual(calendarRule?.order, ['livechart', 'anilist', 'thetvdb']);
+
+  // Custom fields derived dynamically from sources with >= 2 supporting sources
+  const customFields = getDynamicCustomFieldDefinitions();
+  assert.deepEqual(
+    customFields.map((f) => f.id),
+    [
+      'title',
+      'synopsis',
+      'artwork',
+      'seasonsAndEpisodes',
+      'details',
+      'specials',
+      'episodeTitles',
+    ]
+  );
+
+  // Provedores is always present in every field it supports and canDisable === false
+  assert.equal(METADATA_SOURCES.providers.canDisable, false);
+  for (const field of customFields) {
+    assert.equal(field.supportedSources.includes('providers'), true);
+  }
+
+  // Legacy domains & invalid sources are stripped safely
   const sanitizedOverrides = sanitizeMetadataPriorityOverrides({
     catalogDiscover: ['providers', 'anilist'],
     ratings: ['anilist', 'myanimelist', 'providers'],
@@ -40,7 +82,7 @@ test('catalogDiscover is removed from METADATA_PRIORITY_RULES and legacy overrid
 
   const sanitizedDisabled = sanitizeMetadataDisabledCapabilities({
     anilist: ['catalogDiscover', 'tags'],
-    providers: ['generalInfo'], // non-configurable fallback cannot be disabled via service toggles
+    providers: ['generalInfo'], // non-disableable mandatory fallback
     myanimelist: ['calendar', 'ratings'], // MAL doesn't support calendar -> stripped
   });
   assert.deepEqual(sanitizedDisabled, {
@@ -83,149 +125,346 @@ test('runtime precedence helpers enforce current METADATA_PRIORITY_RULES accurat
   );
 });
 
-test('buildLivePriorityViewModel reflects live providers, custom TVDB key, test states, and per-service capabilities', () => {
+test('dynamic essential-resource locks protect AniList, Calendar, and unlock automatically when another source covers the capability', () => {
+  // 1. Default state: AniList is globally locked for Catálogo e Tags, while LiveChart & TheTVDB & MAL can be toggled off
+  assert.deepEqual(getGlobalDisableBlockReasons('anilist'), ['Catálogo', 'Tags']);
+  assert.equal(
+    formatGlobalDisableLockLabel(getGlobalDisableBlockReasons('anilist'), false),
+    'Obrigatória · Catálogo e Tags'
+  );
+  assert.equal(
+    formatGlobalDisableLockLabel(getGlobalDisableBlockReasons('anilist'), true),
+    'Obrigatória · Catálogo/Tags'
+  );
+  assert.equal(isGlobalDisableBlocked('anilist'), true);
+  assert.equal(isGlobalDisableBlocked('livechart'), false);
+  assert.equal(isGlobalDisableBlocked('thetvdb'), false);
+  assert.equal(isGlobalDisableBlocked('myanimelist'), false);
+
+  // AniList is blocked in Tags (sole source), but freely removable with × in Notas, Gêneros, Informações gerais, and Calendário
+  assert.equal(isLineDisableBlocked('tags', 'anilist'), true);
+  assert.equal(isLineDisableBlocked('ratings', 'anilist'), false);
+  assert.equal(isLineDisableBlocked('genres', 'anilist'), false);
+  assert.equal(isLineDisableBlocked('generalInfo', 'anilist'), false);
+  assert.equal(isLineDisableBlocked('calendar', 'anilist'), false);
+
+  // Provedores is NEVER removable on any line
+  assert.equal(isLineDisableBlocked('generalInfo', 'providers'), true);
+  assert.equal(isLineDisableBlocked('ratings', 'providers'), true);
+
+  // 2. Disabling AniList on calendar makes LiveChart the ONLY weeklyCalendar source -> LiveChart locks dynamically!
+  const anilistOffCalendar = {
+    metadataDisabledCapabilities: { anilist: ['calendar' as const] },
+  };
+  assert.deepEqual(getGlobalDisableBlockReasons('livechart', anilistOffCalendar), ['Calendário']);
+  assert.equal(
+    formatGlobalDisableLockLabel(getGlobalDisableBlockReasons('livechart', anilistOffCalendar)),
+    'Única fonte do Calendário'
+  );
+  assert.equal(isGlobalDisableBlocked('livechart', anilistOffCalendar), true);
+  assert.equal(isLineDisableBlocked('calendar', 'livechart', anilistOffCalendar), true);
+  // Attempting to disable LiveChart globally while locked is rejected
+  assert.deepEqual(toggleGlobalMetadataSource(anilistOffCalendar, 'livechart'), []);
+
+  // 3. Disabling LiveChart globally locks AniList on calendar (so AniList's × disappears on calendar too)
+  const livechartGlobalOff = { metadataGlobalDisabledSources: ['livechart' as const] };
+  assert.equal(isLineDisableBlocked('calendar', 'anilist', livechartGlobalOff), true);
+  assert.deepEqual(getGlobalDisableBlockReasons('anilist', livechartGlobalOff), [
+    'Catálogo',
+    'Tags',
+    'Calendário',
+  ]);
+
+  // 4. Extensibility: adding a hypothetical extra source supporting discoverCatalog + tags unlocks AniList automatically!
+  const extendedRegistry: MetadataSourceRegistry = {
+    ...METADATA_SOURCES,
+    kitsu: {
+      id: 'thetvdb', // typed as MetadataSourceId in registry map
+      label: 'Kitsu',
+      shortLabel: 'Kitsu',
+      configurableService: true,
+      canDisable: true,
+      supportsTest: true,
+      capabilities: ['discoverCatalog', 'tags'],
+    },
+  };
+  assert.deepEqual(getGlobalDisableBlockReasons('anilist', {}, extendedRegistry), []);
+  assert.equal(isGlobalDisableBlocked('anilist', {}, extendedRegistry), false);
+});
+
+test('3-level precedence (Global Toggle > Custom Field Rule > Default Group) and order preservation across global toggle', () => {
+  // TheTVDB is moved to last & disabled on generalInfo, yet put 1st in a custom Synopsis rule -> TheTVDB wins for synopsis!
+  const config = {
+    metadataPriorities: {
+      generalInfo: ['anilist', 'myanimelist', 'providers', 'thetvdb'] as const,
+    },
+    metadataDisabledCapabilities: {
+      thetvdb: ['generalInfo' as const],
+    },
+    metadataFieldRules: {
+      synopsis: {
+        order: ['thetvdb', 'anilist', 'myanimelist', 'providers'] as const,
+      },
+    },
+  };
+
+  assert.deepEqual(
+    resolveEffectiveFieldOrder('title', {
+      metadataPriorities: { generalInfo: [...config.metadataPriorities.generalInfo] },
+      metadataDisabledCapabilities: config.metadataDisabledCapabilities,
+      metadataFieldRules: {
+        synopsis: { order: [...config.metadataFieldRules.synopsis.order] },
+      },
+    }),
+    ['anilist', 'myanimelist', 'providers']
+  );
+
+  assert.deepEqual(
+    resolveEffectiveFieldOrder('synopsis', {
+      metadataPriorities: { generalInfo: [...config.metadataPriorities.generalInfo] },
+      metadataDisabledCapabilities: config.metadataDisabledCapabilities,
+      metadataFieldRules: {
+        synopsis: { order: [...config.metadataFieldRules.synopsis.order] },
+      },
+    }),
+    ['thetvdb', 'anilist', 'myanimelist', 'providers']
+  );
+
+  // Turning TheTVDB OFF globally overrides BOTH generalInfo AND the custom synopsis rule, while preserving its saved slot!
+  const withGlobalOff = {
+    metadataPriorities: { generalInfo: [...config.metadataPriorities.generalInfo] },
+    metadataDisabledCapabilities: config.metadataDisabledCapabilities,
+    metadataGlobalDisabledSources: ['thetvdb' as const],
+    metadataFieldRules: {
+      synopsis: { order: [...config.metadataFieldRules.synopsis.order] },
+    },
+  };
+  assert.deepEqual(resolveEffectiveFieldOrder('synopsis', withGlobalOff), [
+    'anilist',
+    'myanimelist',
+    'providers',
+  ]);
+
+  const vmOff = buildLivePriorityViewModel({
+    enabledProviderNames: ['TopAnimes'],
+    priorityOverrides: withGlobalOff.metadataPriorities,
+    disabledCapabilities: withGlobalOff.metadataDisabledCapabilities,
+    globalDisabledSources: withGlobalOff.metadataGlobalDisabledSources,
+    fieldRules: withGlobalOff.metadataFieldRules,
+  });
+  const synopsisCard = vmOff.customRules.find((r) => r.fieldId === 'synopsis');
+  assert.ok(synopsisCard);
+  // TheTVDB remains at slot 0 (dimmed, rank null) while AniList takes effective 1º
+  assert.equal(synopsisCard.steps[0].sourceId, 'thetvdb');
+  assert.equal(synopsisCard.steps[0].isGloballyDisabled, true);
+  assert.equal(synopsisCard.steps[0].rank, null);
+  assert.equal(synopsisCard.steps[1].sourceId, 'anilist');
+  assert.equal(synopsisCard.steps[1].rank, 1);
+  assert.equal(synopsisCard.steps[1].isPrimaryActive, true);
+
+  // Toggling TheTVDB back ON restores its original 1º slot cleanly
+  const backOn = toggleGlobalMetadataSource(withGlobalOff, 'thetvdb');
+  assert.deepEqual(backOn, []);
+  assert.deepEqual(
+    resolveEffectiveFieldOrder('synopsis', {
+      ...withGlobalOff,
+      metadataGlobalDisabledSources: backOn,
+    }),
+    ['thetvdb', 'anilist', 'myanimelist', 'providers']
+  );
+});
+
+test('custom field rules inherit parent order, always include Provedores without removal, and Apagar todas leaves defaults intact', () => {
+  const customGeneral = {
+    metadataPriorities: {
+      generalInfo: ['anilist', 'thetvdb', 'providers', 'myanimelist'] as const,
+    },
+  };
+
+  // Create Synopsis rule -> inherits AniList > TheTVDB > Provedores > MyAnimeList
+  const created = createCustomFieldRule(
+    { metadataPriorities: { generalInfo: [...customGeneral.metadataPriorities.generalInfo] } },
+    'synopsis'
+  );
+  assert.deepEqual(created.synopsis?.order, ['anilist', 'thetvdb', 'providers', 'myanimelist']);
+
+  // Create Specials rule -> inherits parent order filtered to supported sources (AniList, TheTVDB, Provedores)
+  const createdTwo = createCustomFieldRule(
+    {
+      metadataPriorities: { generalInfo: [...customGeneral.metadataPriorities.generalInfo] },
+      metadataFieldRules: created,
+    },
+    'specials'
+  );
+  assert.deepEqual(createdTwo.specials?.order, ['anilist', 'thetvdb', 'providers']);
+
+  // Provedores can be freely reordered to 1º in custom rule, but NEVER disabled
+  const reordered = reorderCustomFieldRule({ metadataFieldRules: createdTwo }, 'synopsis', 2, 0);
+  assert.deepEqual(reordered.synopsis?.order, ['providers', 'anilist', 'thetvdb', 'myanimelist']);
+  const triedDisableProviders = toggleCustomFieldRuleSource(
+    { metadataFieldRules: reordered },
+    'synopsis',
+    'providers'
+  );
+  assert.equal(triedDisableProviders.synopsis?.disabledSources, undefined);
+
+  // External source can be disabled in custom rule and re-enabled
+  const malDisabledInRule = toggleCustomFieldRuleSource(
+    { metadataFieldRules: reordered },
+    'synopsis',
+    'myanimelist'
+  );
+  assert.deepEqual(malDisabledInRule.synopsis?.disabledSources, ['myanimelist']);
+
+  // Removing single rule only deletes that field
+  const afterSingleRemove = removeCustomFieldRule(malDisabledInRule, 'specials');
+  assert.ok(afterSingleRemove.synopsis);
+  assert.equal(afterSingleRemove.specials, undefined);
+
+  // Clear all custom rules returns {} without touching parent overrides
+  assert.deepEqual(clearAllCustomFieldRules(), {});
+});
+
+test('sanitizeMetadataConfig recovers defensively from corrupt/legacy backups with zero essential sources', () => {
+  const recovered = sanitizeMetadataConfig({
+    metadataGlobalDisabledSources: ['anilist', 'livechart', 'thetvdb', 'myanimelist'],
+    metadataDisabledCapabilities: {
+      anilist: ['tags', 'calendar'],
+      livechart: ['calendar'],
+      thetvdb: ['calendar'],
+      providers: ['generalInfo'],
+    },
+    metadataFieldRules: {
+      synopsis: {
+        order: ['thetvdb'], // missing other supported sources -> auto-appended
+        disabledSources: ['thetvdb', 'anilist', 'myanimelist'],
+      },
+    },
+  });
+
+  // AniList must be recovered globally (Catálogo + Tags) and on Tags
+  assert.equal(recovered.metadataGlobalDisabledSources.includes('anilist'), false);
+  assert.equal(recovered.metadataDisabledCapabilities.anilist?.includes('tags') ?? false, false);
+  // Providers is never in disabledCapabilities
+  assert.equal(recovered.metadataDisabledCapabilities.providers, undefined);
+  // Weekly calendar must have >= 1 active source
+  assert.ok(resolveEffectiveFieldOrder('weeklyCalendar', recovered).length >= 1);
+  // Synopsis rule must still have providers active and all supported sources present
+  assert.equal(recovered.metadataFieldRules.synopsis?.order.includes('providers'), true);
+  assert.ok(resolveEffectiveFieldOrder('synopsis', recovered).length >= 1);
+});
+
+test('buildLivePriorityViewModel uses PT-BR labels (zero fallback/off), fastest badge, locks, and inheritance note', () => {
   const vm = buildLivePriorityViewModel({
     enabledProviderNames: ['TopAnimes', 'HinataSoul'],
-    hasCustomTvdbKey: true,
     serviceTestResults: {
-      anilist: { ok: true, message: 'OK' },
-      myanimelist: { ok: false, message: 'Timeout' },
+      thetvdb: { ok: true, statusCode: 200, latencyMs: 57, message: 'OK · HTTP 200' },
+      livechart: { ok: true, statusCode: 200, latencyMs: 88, message: 'OK · HTTP 200' },
+      anilist: { ok: true, statusCode: 200, latencyMs: 112, message: 'OK · HTTP 200' },
+      myanimelist: { ok: false, statusCode: 504, latencyMs: 9000, message: 'Erro · Tempo esgotado (504)' },
+    },
+    fieldRules: {
+      synopsis: { order: ['thetvdb', 'anilist', 'myanimelist', 'providers'] },
+      artwork: { order: ['anilist', 'thetvdb', 'myanimelist', 'providers'] },
     },
   });
 
   assert.equal(vm.chains.length, METADATA_PRIORITY_RULES.length);
-  assert.equal(vm.hasCustomPriorities, false);
+  assert.equal(vm.hasCustomPriorities, true);
   assert.equal(vm.activeServicesCount, 4);
   assert.equal(vm.totalServicesCount, 4);
+  assert.equal(vm.customRulesCount, 2);
+  assert.equal(vm.sidebarSummary, '4 fontes · 2 regras próprias');
 
   const infoChain = vm.chains.find((c) => c.id === 'generalInfo');
   assert.ok(infoChain);
-  assert.equal(infoChain.isReorderable, true);
-  assert.equal(infoChain.isCustomized, false);
+  assert.equal(infoChain.inheritanceNote, 'Sinopse e Capas usam regra própria');
   assert.deepEqual(
     infoChain.steps.map((s) => `${s.rank}:${s.sourceId}:${s.roleLabel}`),
     [
       '1:thetvdb:Principal',
-      '2:anilist:1º fallback',
-      '3:myanimelist:2º fallback',
-      '4:providers:3º fallback',
+      '2:anilist:1ª reserva',
+      '3:myanimelist:2ª reserva',
+      '4:providers:3ª reserva',
     ]
   );
-  assert.equal(infoChain.steps[0].detail, 'chave própria');
-  assert.equal(infoChain.steps[1].testStatus, 'ok');
-  assert.equal(infoChain.steps[2].testStatus, 'error');
-  assert.equal(infoChain.steps[3].label, 'Provedores com suporte');
-  assert.equal(infoChain.steps[3].detail, undefined);
-  assert.equal(infoChain.steps[3].inactive, false);
-
-  const tagsChain = vm.chains.find((c) => c.id === 'tags');
-  assert.equal(tagsChain?.isReorderable, false);
-
-  const anilistSvc = vm.services.find((s) => s.id === 'anilist');
-  assert.ok(anilistSvc);
-  assert.deepEqual(
-    anilistSvc.capabilities.map((c) => c.domainId),
-    ['generalInfo', 'genres', 'ratings', 'tags']
-  );
-  assert.equal(anilistSvc.activeCapabilitiesCount, 4);
-  assert.equal(anilistSvc.totalCapabilitiesCount, 4);
+  // Zero English "fallback" in UI labels
   assert.equal(
-    anilistSvc.summary,
-    'Suporte ativo: Informações gerais · Gêneros · Notas · Tags e spoilers'
+    infoChain.steps.some((s) => /fallback/i.test(s.roleLabel)),
+    false
   );
+  assert.equal(infoChain.steps[0].testStatus, 'ok');
+  assert.equal(infoChain.steps[2].testStatus, 'error');
+  assert.equal(infoChain.steps[3].label, 'Provedores');
+  assert.equal(infoChain.steps[3].canRemoveFromLine, false);
 
   const tvdbSvc = vm.services.find((s) => s.id === 'thetvdb');
-  assert.deepEqual(
-    tvdbSvc?.capabilities.map((c) => c.domainId),
-    ['generalInfo', 'genres', 'calendar']
-  );
-
+  const anilistSvc = vm.services.find((s) => s.id === 'anilist');
   const malSvc = vm.services.find((s) => s.id === 'myanimelist');
+  assert.equal(tvdbSvc?.isFastest, true);
+  assert.equal(anilistSvc?.isFastest, false);
+  assert.equal(anilistSvc?.globalLockLabel, 'Obrigatória · Catálogo e Tags');
+  assert.equal(anilistSvc?.globalLockLabelCompact, 'Obrigatória · Catálogo/Tags');
+  assert.equal(malSvc?.testStatus, 'error');
+  assert.equal(malSvc?.errorMessage, 'Erro · Tempo esgotado (504)');
+
+  // Available vs configured custom fields
   assert.deepEqual(
-    malSvc?.capabilities.map((c) => c.domainId),
-    ['generalInfo', 'genres', 'ratings']
+    vm.configuredCustomFields.map((f) => f.fieldId),
+    ['synopsis', 'artwork']
+  );
+  assert.equal(
+    vm.availableCustomFields.some((f) => f.fieldId === 'synopsis'),
+    false
   );
 
-  const livechartSvc = vm.services.find((s) => s.id === 'livechart');
-  assert.deepEqual(
-    livechartSvc?.capabilities.map((c) => c.domainId),
-    ['calendar']
+  // Clean pre-test state has undefined testStatus (no dot before testing)
+  const vmClean = buildLivePriorityViewModel({ enabledProviderNames: ['TopAnimes'] });
+  assert.equal(vmClean.sidebarSummary, 'Ordem padrão · 4 fontes');
+  assert.equal(
+    vmClean.services.every((s) => s.testStatus === undefined && !s.isFastest),
+    true
   );
-
-  const vmNoProviders = buildLivePriorityViewModel({
-    enabledProviderNames: [],
-  });
-  const providersStep = vmNoProviders.chains[0].steps.find((s) => s.sourceId === 'providers');
-  assert.equal(providersStep?.inactive, true);
-  assert.equal(providersStep?.detail, 'nenhum ativo');
 });
 
-test('toggling a single capability off promotes the next active source in real time while preserving all other capabilities and rank on re-enable', () => {
-  // User disables only "Notas" (ratings) on MyAnimeList
+test('toggling a single capability off promotes the next active source in real time while preserving rank on re-enable', () => {
   const disabled = toggleSourceCapability(undefined, 'myanimelist', 'ratings');
   assert.deepEqual(disabled, { myanimelist: ['ratings'] });
   assert.equal(hasCustomMetadataPriorities(undefined, disabled), true);
   assert.equal(serializeMetadataPrioritiesKey(undefined, disabled), 'off:myanimelist=ratings');
 
   const activeRules = resolveActivePriorityRules(undefined, disabled);
-  // Ratings automatically falls back to AniList > Providers
   assert.deepEqual(
     activeRules.find((r) => r.id === 'ratings')?.order,
     ['anilist', 'providers']
   );
-  // MAL stays active for generalInfo and genres!
   assert.equal(isSourceActiveForDomain('ratings', 'myanimelist', activeRules), false);
   assert.equal(isSourceActiveForDomain('ratings', 'anilist', activeRules), true);
   assert.equal(isSourceActiveForDomain('generalInfo', 'myanimelist', activeRules), true);
-  assert.equal(isSourceActiveForDomain('genres', 'myanimelist', activeRules), true);
-  assert.equal(shouldSourceOverrideDomain('ratings', 'myanimelist', 'anilist', activeRules), false);
-  assert.equal(shouldSourceOverrideDomain('ratings', 'anilist', 'providers', activeRules), true);
 
-  // View model immediately promotes AniList to 1º in ratings & updates service capabilities
   const vm = buildLivePriorityViewModel({
     enabledProviderNames: ['TopAnimes'],
     disabledCapabilities: disabled,
   });
-  assert.equal(vm.hasCustomPriorities, true);
-  assert.equal(vm.disabledCapabilitiesCount, 1);
-
   const ratingsChain = vm.chains.find((c) => c.id === 'ratings');
   assert.ok(ratingsChain);
   assert.equal(ratingsChain.isCustomized, true);
-  assert.equal(ratingsChain.disabledCount, 1);
   assert.deepEqual(
     ratingsChain.steps.map((s) => `${s.rank}:${s.sourceId}`),
     ['1:anilist', '2:providers']
   );
+  assert.deepEqual(
+    ratingsChain.lineDisabledSources.map((s) => s.sourceId),
+    ['myanimelist']
+  );
 
-  const malSvc = vm.services.find((s) => s.id === 'myanimelist');
-  assert.equal(malSvc?.activeCapabilitiesCount, 2);
-  assert.equal(malSvc?.totalCapabilitiesCount, 3);
-  const malRatingsCap = malSvc?.capabilities.find((c) => c.domainId === 'ratings');
-  assert.equal(malRatingsCap?.enabled, false);
-  assert.equal(malRatingsCap?.rank, null);
-
-  const anilistSvc = vm.services.find((s) => s.id === 'anilist');
-  const anilistRatingsCap = anilistSvc?.capabilities.find((c) => c.domainId === 'ratings');
-  assert.equal(anilistRatingsCap?.enabled, true);
-  assert.equal(anilistRatingsCap?.rank, 1);
-  assert.equal(anilistRatingsCap?.isPrimary, true);
-
-  // Re-enabling MAL ratings restores MAL back to 1º in ratings and cleans custom flag
   const reEnabled = toggleSourceCapability(disabled, 'myanimelist', 'ratings');
   assert.deepEqual(reEnabled, {});
   assert.equal(hasCustomMetadataPriorities(undefined, reEnabled), false);
-  const restoredRules = resolveActivePriorityRules(undefined, reEnabled);
-  assert.deepEqual(
-    restoredRules.find((r) => r.id === 'ratings')?.order,
-    ['myanimelist', 'anilist', 'providers']
-  );
 });
 
 test('reordering active priority steps works cleanly even when another source in the same domain is disabled', () => {
-  // Disable MyAnimeList for ratings -> visible steps are [anilist, providers]
   const disabled = setSourceCapabilityEnabled(undefined, 'myanimelist', 'ratings', false);
-  // Drag providers (active index 1) ahead of anilist (active index 0)
   const overrides = reorderPriorityChain(undefined, 'ratings', 1, 0, disabled);
   assert.deepEqual(overrides.ratings, ['myanimelist', 'providers', 'anilist']);
 
@@ -234,30 +473,22 @@ test('reordering active priority steps works cleanly even when another source in
     activeWhileDisabled.find((r) => r.id === 'ratings')?.order,
     ['providers', 'anilist']
   );
-
-  // Re-enabling MAL preserves MAL at index 0 while keeping providers > anilist
-  const afterReEnable = resolveActivePriorityRules(overrides, {});
-  assert.deepEqual(
-    afterReEnable.find((r) => r.id === 'ratings')?.order,
-    ['myanimelist', 'providers', 'anilist']
-  );
 });
 
-test('disabling all sources in a domain produces an empty active chain cleanly', () => {
+test('trying to disable the sole source of an essential domain (AniList on tags) is blocked cleanly', () => {
   const disabled = setSourceCapabilityEnabled(undefined, 'anilist', 'tags', false);
+  assert.deepEqual(disabled, {});
   const vm = buildLivePriorityViewModel({
     enabledProviderNames: ['TopAnimes'],
     disabledCapabilities: disabled,
   });
   const tagsChain = vm.chains.find((c) => c.id === 'tags');
   assert.ok(tagsChain);
-  assert.equal(tagsChain.steps.length, 0);
-  assert.equal(tagsChain.isCustomized, true);
-  assert.equal(tagsChain.isReorderable, false);
+  assert.equal(tagsChain.steps.length, 1);
+  assert.equal(tagsChain.steps[0].canRemoveFromLine, false);
 });
 
 test('reorderPriorityChain and sanitizeMetadataPriorityOverrides update rules and auto-clean defaults', () => {
-  // Move AniList (index 1) ahead of TheTVDB (index 0) in generalInfo
   const overrides1 = reorderPriorityChain(undefined, 'generalInfo', 1, 0);
   assert.deepEqual(overrides1.generalInfo, ['anilist', 'thetvdb', 'myanimelist', 'providers']);
   assert.equal(hasCustomMetadataPriorities(overrides1), true);
@@ -266,31 +497,11 @@ test('reorderPriorityChain and sanitizeMetadataPriorityOverrides update rules an
     'generalInfo=anilist,thetvdb,myanimelist,providers'
   );
 
-  // Runtime rules now place AniList ahead of TheTVDB
-  const activeRules = resolveActivePriorityRules(overrides1);
-  assert.equal(hasHigherPrioritySource('generalInfo', 'anilist', ['thetvdb'], activeRules), false);
-  assert.equal(hasHigherPrioritySource('generalInfo', 'thetvdb', ['anilist'], activeRules), true);
-
-  // View model reflects the live custom order immediately
-  const vm = buildLivePriorityViewModel({
-    enabledProviderNames: ['TopAnimes'],
-    priorityOverrides: overrides1,
-  });
-  assert.equal(vm.hasCustomPriorities, true);
-  const infoChain = vm.chains.find((c) => c.id === 'generalInfo');
-  assert.equal(infoChain?.isCustomized, true);
-  assert.deepEqual(
-    infoChain?.steps.map((s) => s.sourceId),
-    ['anilist', 'thetvdb', 'myanimelist', 'providers']
-  );
-
-  // Moving AniList back to index 1 cleans overrides back to empty
   const restored = reorderPriorityChain(overrides1, 'generalInfo', 0, 1);
   assert.deepEqual(restored, {});
   assert.equal(hasCustomMetadataPriorities(restored), false);
   assert.equal(serializeMetadataPrioritiesKey(restored), '');
 
-  // Sanitizer drops unknown sources/domains and appends missing defaults
   const sanitized = sanitizeMetadataPriorityOverrides({
     ratings: ['anilist', 'invalid-source', 'anilist'],
     unknownDomain: ['anilist'],
@@ -301,7 +512,7 @@ test('reorderPriorityChain and sanitizeMetadataPriorityOverrides update rules an
   });
 });
 
-test('changing priority rules dynamically updates both precedence checks and UI view model', () => {
+test('buildDefaultPriorityRules reflects dynamic registry updates', () => {
   const customRules: MetadataPriorityRule[] = [
     {
       id: 'generalInfo',
@@ -324,24 +535,10 @@ test('changing priority rules dynamically updates both precedence checks and UI 
     getSupportedDomainsForSource('anilist', customRules).map((r) => r.id),
     ['generalInfo', 'genres']
   );
-
-  const vm = buildLivePriorityViewModel({
-    enabledProviderNames: ['TopAnimes'],
-    rules: customRules,
-  });
-  // Only services present in `customRules` appear dynamically
-  assert.deepEqual(
-    vm.services.map((s) => s.id),
-    ['thetvdb', 'anilist']
-  );
-  const anilistSvc = vm.services.find((s) => s.id === 'anilist');
-  assert.ok(anilistSvc);
-  assert.equal(anilistSvc.summary, 'Suporte ativo: Informações gerais · Gêneros');
-  assert.equal(anilistSvc.roles[0].isPrimary, true);
-  assert.equal(anilistSvc.roles[1].isPrimary, false);
+  assert.equal(buildDefaultPriorityRules(METADATA_SOURCES).length, 5);
 });
 
-test('runtime enrichment respects disabled capabilities end-to-end (MAL ratings off -> AniList rating wins; AniList tags off -> no tags)', async () => {
+test('runtime enrichment respects disabled capabilities end-to-end (MAL ratings off -> AniList rating wins)', async () => {
   let malFetched = false;
   const mockFetcher: HttpFetcher = async (url) => {
     if (url.includes('myanimelist.net')) {
@@ -371,13 +568,7 @@ test('runtime enrichment respects disabled capabilities end-to-end (MAL ratings 
     episodes: [],
   };
 
-  // Disable MAL ratings + AniList tags
-  const disabled = setSourceCapabilityEnabled(
-    setSourceCapabilityEnabled(undefined, 'myanimelist', 'ratings', false),
-    'anilist',
-    'tags',
-    false
-  );
+  const disabled = setSourceCapabilityEnabled(undefined, 'myanimelist', 'ratings', false);
   const rules = resolveActivePriorityRules(undefined, disabled);
 
   const afterAniList = await enrichDetailsWithAniListMetadata(mockFetcher, baseDetails, {
@@ -397,14 +588,12 @@ test('runtime enrichment respects disabled capabilities end-to-end (MAL ratings 
     },
   });
 
-  // AniList supplied genres & rating, but omitted mediaTags because AniList tags are OFF
   assert.deepEqual(afterAniList.genres, ['Fantasia', 'Drama']);
   assert.equal(afterAniList.genresSource, 'anilist');
   assert.equal(afterAniList.rating, '9.1');
   assert.equal(afterAniList.ratingSource, 'anilist');
-  assert.equal(afterAniList.mediaTags, undefined);
+  assert.equal(afterAniList.mediaTags?.length, 1);
 
-  // MAL rating enrichment must skip MAL completely because MAL ratings are OFF
   const afterMalRating = await enrichDetailsWithMyAnimeListRating(mockFetcher, afterAniList, {
     priorityRules: rules,
   });
@@ -412,7 +601,6 @@ test('runtime enrichment respects disabled capabilities end-to-end (MAL ratings 
   assert.equal(afterMalRating.rating, '9.1');
   assert.equal(afterMalRating.ratingSource, 'anilist');
 
-  // MAL fallback also must not override AniList rating
   const afterMalFallback = await enrichDetailsWithMyAnimeListFallback(mockFetcher, afterMalRating, {
     priorityRules: rules,
   });

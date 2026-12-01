@@ -44,9 +44,11 @@ import {
   getMetadataPriorityRule,
   isSourceActiveForDomain,
   resolveActivePriorityRules,
+  resolveEffectiveFieldOrder,
   serializeMetadataPrioritiesKey,
   type MetadataPriorityRule,
 } from './catalog/metadataPriorities.ts';
+import { applyFieldLevelMetadataRulesToDetails } from './catalog/metadataFieldMerger.ts';
 import {
   buildEpisodeUri,
   buildExternalDatabaseLinks,
@@ -397,7 +399,9 @@ async function applyAniListAndMalMetadataEnrichment(
 function buildPriorityScopedCacheKey(baseKey: string, prefs?: CatalogPreferences): string {
   const priorityKey = serializeMetadataPrioritiesKey(
     prefs?.metadataPriorities,
-    prefs?.metadataDisabledCapabilities
+    prefs?.metadataDisabledCapabilities,
+    prefs?.metadataGlobalDisabledSources,
+    prefs?.metadataFieldRules
   );
   return priorityKey ? `${baseKey}::p=${priorityKey}` : baseKey;
 }
@@ -412,7 +416,8 @@ async function getCachedMediaDetails(
 ): Promise<AnimeDetails | null> {
   const priorityRules = resolveActivePriorityRules(
     prefs?.metadataPriorities,
-    prefs?.metadataDisabledCapabilities
+    prefs?.metadataDisabledCapabilities,
+    prefs?.metadataGlobalDisabledSources
   );
   const cacheKey = buildPriorityScopedCacheKey(uri, prefs);
   return mediaDetailsCache.getOrLoad(
@@ -423,7 +428,12 @@ async function getCachedMediaDetails(
         ...hints,
       });
       if (!details) return null;
-      return applyAniListAndMalMetadataEnrichment(fetchHttp, details, { priorityRules });
+      const enriched = await applyAniListAndMalMetadataEnrichment(fetchHttp, details, {
+        priorityRules,
+      });
+      return applyFieldLevelMetadataRulesToDetails(fetchHttp, enriched, {
+        catalogPrefs: prefs,
+      });
     },
     {
       useCache,
@@ -463,6 +473,9 @@ async function fetchRawServerAnimeDetailsCoalesced(
       }
       return {
         ...fetched,
+        ...(fetched.synopsis ? { synopsisSource: 'provider' as const, synopsisLanguage: 'pt-BR' as const } : {}),
+        ...(fetched.genres?.length ? { genresSource: 'provider' as const } : {}),
+        ...(fetched.rating ? { ratingSource: 'provider' as const } : {}),
         enrichmentSources: ['providers'],
         sourceServerName: HINATASOUL_BUILTIN_SOURCE.name,
       };
@@ -484,6 +497,9 @@ async function fetchRawServerAnimeDetailsCoalesced(
     const rawDetails = parseAnimePageHtml(response.body, target);
     return {
       ...rawDetails,
+      ...(rawDetails.synopsis ? { synopsisSource: 'provider' as const, synopsisLanguage: 'pt-BR' as const } : {}),
+      ...(rawDetails.genres?.length ? { genresSource: 'provider' as const } : {}),
+      ...(rawDetails.rating ? { ratingSource: 'provider' as const } : {}),
       kind: inferMediaKindFromUrl(target),
       enrichmentSources: ['providers'],
       sourceServerName: TOPANIMES_BUILTIN_SOURCE.name,
@@ -676,7 +692,8 @@ async function enrichEpisodePayloadWithTheTvdb(
 ): Promise<EpisodeDetails> {
   const activePriorityRules = resolveActivePriorityRules(
     catalogPrefs?.metadataPriorities,
-    catalogPrefs?.metadataDisabledCapabilities
+    catalogPrefs?.metadataDisabledCapabilities,
+    catalogPrefs?.metadataGlobalDisabledSources
   );
   const generalInfoOrder = getMetadataPriorityRule('generalInfo', activePriorityRules).order;
   const tvdbGeneralEnabled = isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules);
@@ -805,9 +822,10 @@ async function enrichEpisodePayloadWithTheTvdb(
         tvdbId: externalIds?.tvdbId,
         tvdbSlug: externalIds?.tvdbSlug,
         malId: externalIds?.malId,
+        aniListId: externalIds?.aniListId,
         providerSynopsis: ep.synopsis,
         priorityRules: activePriorityRules,
-        credentials: catalogPrefs?.credentials,
+        catalogPrefs,
       }).catch(() => null),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
     ]);
@@ -1250,12 +1268,8 @@ export async function dispatchAnisyncApiRequest(
     const forceRefresh = url.searchParams.get('refresh') === '1';
 
     try {
-      const calendarPriorityRules = resolveActivePriorityRules(
-        catalogPrefs?.metadataPriorities,
-        catalogPrefs?.metadataDisabledCapabilities
-      );
-      const calendarOrder = getMetadataPriorityRule('calendar', calendarPriorityRules).order;
-      if (calendarOrder.length === 0) {
+      const weeklyOrder = resolveEffectiveFieldOrder('weeklyCalendar', catalogPrefs);
+      if (weeklyOrder.length === 0) {
         return {
           status: 200,
           body: {
@@ -1266,13 +1280,14 @@ export async function dispatchAnisyncApiRequest(
           },
         };
       }
-      const ck = `${mode}:${tzOffsetMinutes}:${calendarOrder.join(',')}`;
+      const ck = `${mode}:${tzOffsetMinutes}:${weeklyOrder.join(',')}`;
       const calendar = await calendarCache.getOrLoad(
         ck,
         () =>
           getAggregatedWeeklyCalendar(fetchHttp, {
             mode,
             tzOffsetMinutes,
+            catalogPrefs,
           }),
         { useCache, forceRefresh }
       );
@@ -1284,7 +1299,7 @@ export async function dispatchAnisyncApiRequest(
           error:
             err instanceof Error
               ? err.message
-              : 'Erro ao carregar calendário de animes no LiveChart.me.',
+              : 'Erro ao carregar calendário semanal de animes.',
         },
       };
     }
@@ -1642,7 +1657,7 @@ export async function dispatchAnisyncApiRequest(
                 mediaType: hintMediaType,
                 year: hintYear,
               },
-              catalogPrefs?.credentials,
+              undefined,
               { skipEpisodePageHydration: fastMode }
             ).catch(() => null),
           {
@@ -1721,7 +1736,15 @@ export async function dispatchAnisyncApiRequest(
                 priorityRules: activePriorityRules,
               }
             );
-            return { status: 200, body: enrichedProvider };
+            const finalProvider = await applyFieldLevelMetadataRulesToDetails(
+              fetchHttp,
+              enrichedProvider,
+              {
+                catalogPrefs,
+                rawProviderDetails: providerBase,
+              }
+            );
+            return { status: 200, body: finalProvider };
           }
         }
 
@@ -1772,10 +1795,15 @@ export async function dispatchAnisyncApiRequest(
             preloadedAniList: preloadedAniList || undefined,
             priorityRules: activePriorityRules,
           });
-          return { status: 200, body: enrichedMeta };
+          const finalMeta = await applyFieldLevelMetadataRulesToDetails(fetchHttp, enrichedMeta, {
+            catalogPrefs,
+            preloadedTvdb: safePreloadedTvdb,
+            preloadedAniList: preloadedAniList || undefined,
+          });
+          return { status: 200, body: finalMeta };
         }
 
-        // 2. AniList fallback (+ MAL rating & generalInfo override governed by activePriorityRules)
+        // 2. AniList reserve (+ MAL rating & generalInfo override governed by activePriorityRules)
         if (anilistInfoEnabled && preloadedAniList) {
           const baseAl = buildFastMetadataDetailsFromAniList(preloadedAniList, target, {
             kind: hintMediaType,
@@ -1787,7 +1815,12 @@ export async function dispatchAnisyncApiRequest(
           const withMal = await enrichDetailsWithMyAnimeListFallback(fetchHttp, withMalRating, {
             priorityRules: activePriorityRules,
           }).catch(() => withMalRating);
-          return { status: 200, body: withMal };
+          const finalAl = await applyFieldLevelMetadataRulesToDetails(fetchHttp, withMal, {
+            catalogPrefs,
+            preloadedTvdb: safePreloadedTvdb,
+            preloadedAniList,
+          });
+          return { status: 200, body: finalAl };
         }
 
         // Explicit anisync://anime/anilist/<id> direct retry if search returned null
@@ -1980,7 +2013,7 @@ export async function dispatchAnisyncApiRequest(
           const tvdbEnriched = await enrichServerDetailsWithTheTvdb(
             fetchHttp,
             baseDetails,
-            catalogPrefs?.credentials,
+            undefined,
             {
               skipEpisodePageHydration: fastMode,
               preloadedTvdb,
@@ -1988,9 +2021,20 @@ export async function dispatchAnisyncApiRequest(
             }
           ).catch(() => baseDetails);
 
-          return applyAniListAndMalMetadataEnrichment(fetchHttp, tvdbEnriched, {
+          const withAniListAndMal = await applyAniListAndMalMetadataEnrichment(
+            fetchHttp,
+            tvdbEnriched,
+            {
+              preloadedAniList: preloadedAniList || undefined,
+              priorityRules: activePriorityRules,
+            }
+          );
+
+          return applyFieldLevelMetadataRulesToDetails(fetchHttp, withAniListAndMal, {
+            catalogPrefs,
+            rawProviderDetails: baseDetails,
+            preloadedTvdb,
             preloadedAniList: preloadedAniList || undefined,
-            priorityRules: activePriorityRules,
           });
         },
         {
@@ -2101,6 +2145,7 @@ export async function dispatchAnisyncApiRequest(
     const tvdbIdRaw = Number.parseInt(url.searchParams.get('tvdbId') || '', 10);
     const tvdbEpisodeIdRaw = Number.parseInt(url.searchParams.get('tvdbEpisodeId') || '', 10);
     const malIdRaw = Number.parseInt(url.searchParams.get('malId') || '', 10);
+    const aniListIdRaw = Number.parseInt(url.searchParams.get('aniListId') || '', 10);
     const tvdbSlug = (url.searchParams.get('tvdbSlug') || '').trim() || undefined;
     const fallbackEnglishOverview =
       (url.searchParams.get('englishOverview') || '').trim().slice(0, 2000) || undefined;
@@ -2109,14 +2154,15 @@ export async function dispatchAnisyncApiRequest(
     const providerEpisodeTitle =
       (url.searchParams.get('providerTitle') || '').trim().slice(0, 200) || undefined;
 
-    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug && !tvdbEpisodeIdRaw && !malIdRaw && !providerSynopsis) {
+    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug && !tvdbEpisodeIdRaw && !malIdRaw && !aniListIdRaw && !providerSynopsis) {
       return { status: 400, body: { error: 'Parâmetros insuficientes para buscar sinopse do episódio.' } };
     }
 
     try {
       const priorityRules = resolveActivePriorityRules(
         catalogPrefs?.metadataPriorities,
-        catalogPrefs?.metadataDisabledCapabilities
+        catalogPrefs?.metadataDisabledCapabilities,
+        catalogPrefs?.metadataGlobalDisabledSources
       );
       const result = await resolveLocalizedEpisodeSynopsis(fetchHttp, {
         title: title || undefined,
@@ -2132,11 +2178,12 @@ export async function dispatchAnisyncApiRequest(
             ? tvdbEpisodeIdRaw
             : undefined,
         malId: Number.isFinite(malIdRaw) && malIdRaw > 0 ? malIdRaw : undefined,
+        aniListId: Number.isFinite(aniListIdRaw) && aniListIdRaw > 0 ? aniListIdRaw : undefined,
         fallbackEnglishOverview,
         providerSynopsis,
         providerEpisodeTitle,
         priorityRules,
-        credentials: catalogPrefs?.credentials,
+        catalogPrefs,
         useCache,
       });
 
@@ -2156,7 +2203,8 @@ export async function dispatchAnisyncApiRequest(
       .filter((n) => Number.isFinite(n) && n > 0)
       .slice(0, 28);
 
-    if (ids.length === 0) {
+    const episodeTitlesOrder = resolveEffectiveFieldOrder('episodeTitles', catalogPrefs);
+    if (ids.length === 0 || !episodeTitlesOrder.includes('thetvdb')) {
       return { status: 200, body: { titlesById: {} } };
     }
 
@@ -2184,11 +2232,15 @@ export async function dispatchAnisyncApiRequest(
           ? 'movie'
           : 'anime';
     const tvdbIdRaw = Number.parseInt(url.searchParams.get('tvdbId') || '', 10);
+    const aniListIdRaw = Number.parseInt(url.searchParams.get('aniListId') || '', 10);
+    const malIdRaw = Number.parseInt(url.searchParams.get('malId') || '', 10);
     const tvdbSlug = (url.searchParams.get('tvdbSlug') || '').trim() || undefined;
     const fallbackEnglishOverview =
       (url.searchParams.get('englishOverview') || '').trim().slice(0, 2000) || undefined;
+    const providerSynopsis =
+      (url.searchParams.get('providerSynopsis') || '').trim().slice(0, 2000) || undefined;
 
-    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug) {
+    if (!title && !originalTitle && !tvdbIdRaw && !tvdbSlug && !aniListIdRaw && !malIdRaw && !providerSynopsis) {
       return { status: 400, body: { error: 'Parâmetros insuficientes para buscar sinopse do anime.' } };
     }
 
@@ -2200,8 +2252,11 @@ export async function dispatchAnisyncApiRequest(
         mediaType,
         tvdbId: Number.isFinite(tvdbIdRaw) && tvdbIdRaw > 0 ? tvdbIdRaw : undefined,
         tvdbSlug,
+        aniListId: Number.isFinite(aniListIdRaw) && aniListIdRaw > 0 ? aniListIdRaw : undefined,
+        malId: Number.isFinite(malIdRaw) && malIdRaw > 0 ? malIdRaw : undefined,
         fallbackEnglishOverview,
-        credentials: catalogPrefs?.credentials,
+        providerSynopsis,
+        catalogPrefs,
         useCache,
       });
 
@@ -2753,7 +2808,7 @@ export async function dispatchAnisyncApiRequest(
   if (pathname === '/api/catalog/test' && method === 'POST') {
     const bodyObj = (
       options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
-    ) as { serviceId?: string; credentials?: { tvdbApiKey?: string; tvdbPin?: string } };
+    ) as { serviceId?: string };
     const serviceId = (bodyObj.serviceId || '').trim().toLowerCase();
     const startedAt = Date.now();
 
@@ -2777,48 +2832,28 @@ export async function dispatchAnisyncApiRequest(
       };
     }
 
+    const formatHttpErrorPt = (status: number): string => {
+      if (status === 429) return 'Erro · Limite de requisições (429)';
+      if (status === 504 || status === 408) return `Erro · Tempo esgotado (${status})`;
+      if (status === 503) return 'Erro · Serviço indisponível (503)';
+      if (status === 403) return 'Erro · Acesso bloqueado (403)';
+      if (status >= 500) return `Erro · Falha no servidor (${status})`;
+      return `Erro · HTTP ${status}`;
+    };
+
+    const formatCaughtErrorPt = (err: unknown): string => {
+      const raw = err instanceof Error ? err.message : '';
+      if (/timeout|timed out|abort|esgotado/i.test(raw)) {
+        return 'Erro · Tempo esgotado (504)';
+      }
+      return 'Erro de conexão';
+    };
+
     try {
       if (serviceId === 'thetvdb') {
-        const apiKey = bodyObj.credentials?.tvdbApiKey?.trim();
-        const pin = bodyObj.credentials?.tvdbPin?.trim();
-        if (apiKey) {
-          const res = await fetchHttp('https://api4.thetvdb.com/v4/login', {
-            method: 'POST',
-            contentType: 'application/json',
-            accept: 'application/json',
-            body: JSON.stringify(pin ? { apikey: apiKey, pin } : { apikey: apiKey }),
-            timeoutMs: 8000,
-          });
-          const latencyMs = Date.now() - startedAt;
-          if (res.ok) {
-            return {
-              status: 200,
-              body: {
-                ok: true,
-                sourceId: serviceId,
-                sourceName,
-                statusCode: res.status,
-                message: `Conexão autenticada OK (API v4, ${latencyMs} ms).`,
-                latencyMs,
-              },
-            };
-          }
-          return {
-            status: 200,
-            body: {
-              ok: false,
-              sourceId: serviceId,
-              sourceName,
-              statusCode: res.status,
-              message: `Falha na autenticação da API v4 (HTTP ${res.status}).`,
-              latencyMs,
-            },
-          };
-        }
-
         const res = await fetchHttp('https://www.thetvdb.com', {
           method: 'GET',
-          timeoutMs: 8000,
+          timeoutMs: 8500,
         });
         const latencyMs = Date.now() - startedAt;
         return {
@@ -2829,8 +2864,8 @@ export async function dispatchAnisyncApiRequest(
             sourceName,
             statusCode: res.status,
             message: res.ok
-              ? `Conexão OK (HTTP ${res.status}, ${latencyMs} ms).`
-              : `Servidor respondeu com HTTP ${res.status}.`,
+              ? `OK · HTTP ${res.status}`
+              : formatHttpErrorPt(res.status),
             latencyMs,
           },
         };
@@ -2842,7 +2877,7 @@ export async function dispatchAnisyncApiRequest(
           contentType: 'application/json',
           accept: 'application/json',
           body: JSON.stringify({ query: '{ GenreCollection }' }),
-          timeoutMs: 8000,
+          timeoutMs: 8500,
         });
         const latencyMs = Date.now() - startedAt;
         return {
@@ -2853,8 +2888,8 @@ export async function dispatchAnisyncApiRequest(
             sourceName,
             statusCode: res.status,
             message: res.ok
-              ? `Conexão OK (GraphQL, ${latencyMs} ms).`
-              : `Servidor respondeu com HTTP ${res.status}.`,
+              ? `OK · HTTP ${res.status}`
+              : formatHttpErrorPt(res.status),
             latencyMs,
           },
         };
@@ -2866,7 +2901,7 @@ export async function dispatchAnisyncApiRequest(
           {
             method: 'GET',
             accept: 'application/json',
-            timeoutMs: 8000,
+            timeoutMs: 8500,
           }
         );
         const latencyMs = Date.now() - startedAt;
@@ -2878,8 +2913,8 @@ export async function dispatchAnisyncApiRequest(
             sourceName,
             statusCode: res.status,
             message: res.ok
-              ? `Conexão OK (HTTP ${res.status}, ${latencyMs} ms).`
-              : `Servidor respondeu com HTTP ${res.status}.`,
+              ? `OK · HTTP ${res.status}`
+              : formatHttpErrorPt(res.status),
             latencyMs,
           },
         };
@@ -2888,7 +2923,7 @@ export async function dispatchAnisyncApiRequest(
       // livechart
       const res = await fetchHttp('https://www.livechart.me/schedule', {
         method: 'GET',
-        timeoutMs: 8000,
+        timeoutMs: 8500,
       });
       const latencyMs = Date.now() - startedAt;
       return {
@@ -2899,8 +2934,8 @@ export async function dispatchAnisyncApiRequest(
           sourceName,
           statusCode: res.status,
           message: res.ok
-            ? `Conexão OK (HTTP ${res.status}, ${latencyMs} ms).`
-            : `Servidor respondeu com HTTP ${res.status}.`,
+            ? `OK · HTTP ${res.status}`
+            : formatHttpErrorPt(res.status),
           latencyMs,
         },
       };
@@ -2911,7 +2946,7 @@ export async function dispatchAnisyncApiRequest(
           ok: false,
           sourceId: serviceId,
           sourceName,
-          message: err instanceof Error ? err.message : 'Falha de conexão ao testar serviço.',
+          message: formatCaughtErrorPt(err),
           latencyMs: Date.now() - startedAt,
         },
       };
