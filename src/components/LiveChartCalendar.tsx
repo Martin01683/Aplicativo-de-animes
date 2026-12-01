@@ -402,7 +402,13 @@ export function LiveChartCalendar({
   };
 
   const renderGridCard = (item: CatalogMediaItem) => {
-    const favActive = isItemFavorited(item.url, favorites);
+    const favActive = isItemFavorited(item.url, favorites, {
+      title: item.title,
+      alternativeTitles: [item.scheduleMeta?.englishTitle, item.scheduleMeta?.nativeTitle].filter(
+        (x): x is string => Boolean(x)
+      ),
+      externalIds: item.externalIds,
+    });
     const timeStr = formatLocalTime(item.airingAt);
     const countdown = formatCountdown(item.airingAt, nowMs);
     const meta = item.scheduleMeta;
@@ -548,7 +554,13 @@ export function LiveChartCalendar({
 
               <div className="grid grid-cols-1 gap-2.5 border-l-2 border-white/10 pl-3 sm:pl-4 md:grid-cols-2">
                 {group.items.map((item) => {
-                  const favActive = isItemFavorited(item.url, favorites);
+                  const favActive = isItemFavorited(item.url, favorites, {
+      title: item.title,
+      alternativeTitles: [item.scheduleMeta?.englishTitle, item.scheduleMeta?.nativeTitle].filter(
+        (x): x is string => Boolean(x)
+      ),
+      externalIds: item.externalIds,
+    });
                   const meta = item.scheduleMeta;
                   return (
                     <div

@@ -65,6 +65,7 @@ export interface NativeVlcPlayResult {
 export interface NativeVlcPlayerPlugin {
   play(options: NativeVlcPlayOptions): Promise<NativeVlcPlayResult>;
   setVideoScale(options: { videoScale: VideoScaleMode }): Promise<void>;
+  updateOptions(options: { episodeUrl: string; options: PlayerOption[] }): Promise<void>;
   consumePendingSession(): Promise<{ session: NativeVlcPlayResult | null }>;
 }
 
@@ -234,6 +235,20 @@ export async function setNativeVlcVideoScale(videoScale: VideoScaleMode): Promis
     await NativeVlcPlayer.setVideoScale({ videoScale });
   } catch {
     // ignore if native plugin method is unavailable
+  }
+}
+
+export async function updateNativeVlcOptions(
+  episodeUrl: string,
+  options: PlayerOption[]
+): Promise<void> {
+  if (!isAndroidNativeVlcSupported() || !episodeUrl || !Array.isArray(options) || !options.length) {
+    return;
+  }
+  try {
+    await NativeVlcPlayer.updateOptions({ episodeUrl, options });
+  } catch {
+    // ignore if native plugin method is unavailable or activity is not open
   }
 }
 

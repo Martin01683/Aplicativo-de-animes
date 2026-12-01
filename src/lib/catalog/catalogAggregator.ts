@@ -267,7 +267,68 @@ export async function getAggregatedMediaDetails(
         includeEpisodes: true,
         skipEpisodePageHydration: options?.skipEpisodePageHydration,
       }).catch(() => null);
-      if (directDetails) return directDetails;
+      if (directDetails) {
+        // Also link playable server pages & unify all seasons when available on TopAnimes / Hinata Soul
+        if (directDetails.kind !== 'movie') {
+          const slugTitle = directDetails.externalIds?.tvdbSlug
+            ? directDetails.externalIds.tvdbSlug.replace(/[-_]+/g, ' ').trim()
+            : '';
+          const rawLookup = dedupeTitleCandidates([
+            directDetails.title,
+            directDetails.alternativeTitle,
+            directDetails.originalTitle,
+            slugTitle,
+            ...(directDetails.alternativeTitles || []),
+            options?.hintTitle,
+          ]);
+          const latinFirst = [
+            ...rawLookup.filter((t) => /[a-z]/i.test(t)),
+            ...rawLookup.filter((t) => !/[a-z]/i.test(t)),
+          ].slice(0, 8);
+          if (latinFirst.length > 0) {
+            const serverMatch = await findServerAnimePageForTitles(fetchHttp, latinFirst).catch(
+              () => null
+            );
+            if (serverMatch && serverMatch.details.episodes.length > 0) {
+              const preloadedMatch = {
+                tvdbId: directDetails.externalIds?.tvdbId || tvdbId,
+                slug: directDetails.externalIds?.tvdbSlug,
+                mediaType: (directDetails.kind as CanonicalMediaType) || mediaType,
+                title: directDetails.title,
+                originalTitle: directDetails.originalTitle,
+                englishTitle: directDetails.alternativeTitle,
+                alternativeTitles: directDetails.alternativeTitles || [],
+                synopsis: directDetails.synopsis || '',
+                synopsisSource: directDetails.synopsisSource,
+                synopsisLanguage: directDetails.synopsisLanguage,
+                poster: directDetails.poster || '',
+                backdrop: directDetails.backdrop || '',
+                year: directDetails.year,
+                firstAirDate: directDetails.firstAirDate,
+                status: directDetails.status,
+                studio: directDetails.studio,
+                network: directDetails.network,
+                genres: directDetails.genres || [],
+                originalCountry: directDetails.originalCountry,
+                originalLanguage: directDetails.originalLanguage,
+                externalIds: directDetails.externalIds || { tvdbId },
+                score: 1000,
+              };
+              const enriched = await enrichServerDetailsWithTheTvdb(
+                fetchHttp,
+                serverMatch.details,
+                prefs?.credentials,
+                {
+                  skipEpisodePageHydration: options?.skipEpisodePageHydration,
+                  preloadedTvdb: { bestMatch: preloadedMatch, fullTvdb: directDetails },
+                }
+              ).catch(() => null);
+              if (enriched) return enriched;
+            }
+          }
+        }
+        return directDetails;
+      }
     }
 
     // Recovery if direct TVDB ID lookup failed or externalId was a slug:
@@ -332,20 +393,29 @@ export async function getAggregatedMediaDetails(
     ]);
 
     let resolvedServerMatch = serverMatch;
-    if (!resolvedServerMatch && tvdbMatch) {
-      const extraTitles = [
+    if ((!resolvedServerMatch || resolvedServerMatch.details.episodes.length === 0) && tvdbMatch) {
+      const slugTitle = tvdbMatch.slug ? tvdbMatch.slug.replace(/[-_]+/g, ' ').trim() : '';
+      const rawExtra = [
         tvdbMatch.title,
-        tvdbMatch.originalTitle,
         tvdbMatch.englishTitle,
+        tvdbMatch.originalTitle,
+        slugTitle,
         ...tvdbMatch.alternativeTitles,
       ]
         .filter((t): t is string => Boolean(t && t.trim()))
         .filter((t) => !searchTerms.some((existing) => existing.toLowerCase() === t.toLowerCase()));
+      const extraTitles = [
+        ...rawExtra.filter((t) => /[a-z]/i.test(t)),
+        ...rawExtra.filter((t) => !/[a-z]/i.test(t)),
+      ];
       if (extraTitles.length > 0) {
-        resolvedServerMatch = await findServerAnimePageForTitles(
+        const altMatch = await findServerAnimePageForTitles(
           fetchHttp,
-          extraTitles.slice(0, 3)
+          extraTitles.slice(0, 8)
         ).catch(() => null);
+        if (altMatch && (altMatch.details.episodes.length > 0 || !resolvedServerMatch)) {
+          resolvedServerMatch = altMatch;
+        }
       }
     }
 

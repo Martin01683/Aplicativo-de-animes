@@ -570,7 +570,10 @@ export function CatalogView({
     priority = false,
     seedOverride?: Partial<MediaNavigationSeed>
   ) => {
-    const favActive = isItemFavorited(item.url, favorites);
+    const favActive = isItemFavorited(item.url, favorites, {
+      title: item.title,
+      externalIds: item.externalIds,
+    });
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
     const navSeed: MediaNavigationSeed = {
       ...buildSeedFromCatalogItem(item),
@@ -1902,7 +1905,10 @@ export function CatalogView({
                           year: movie.year,
                           isMovie: true,
                         };
-                        const favActive = isItemFavorited(movie.url, favorites);
+                        const favActive = isItemFavorited(movie.url, favorites, {
+                          title: movie.title,
+                          externalIds: movie.externalIds,
+                        });
                         return (
                           <div
                             key={movie.url}

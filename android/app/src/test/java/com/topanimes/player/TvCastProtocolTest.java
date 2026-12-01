@@ -575,4 +575,34 @@ public class TvCastProtocolTest {
             TvCastProtocol.buildNotificationSubtitle("Frieren", "Ep 2", "1080p", "Português (Dublado)", "Chromecast Sala")
         );
     }
+
+    @Test
+    public void shiftsSrtTimestampsNormalizesVideoScaleAndTogglesDlnaTimeSeekFlag() {
+        String sampleSrt = "1\n00:00:05,000 --> 00:00:08,000\nEarly cue\n\n"
+            + "2\n00:02:00,700 --> 00:02:04,200\nFrieren.\n\n"
+            + "3\n00:10:01,520 --> 00:10:05,000\nSegunda linha\n";
+        String shifted = TvCastProtocol.shiftSrtTimestamps(sampleSrt, -120_000L);
+        assertFalse(shifted.contains("Early cue"));
+        assertTrue(shifted.contains("1\n00:00:00,700 --> 00:00:04,200\nFrieren."));
+        assertTrue(shifted.contains("2\n00:08:01,520 --> 00:08:05,000\nSegunda linha"));
+
+        assertEquals("best-fit", TvCastProtocol.normalizeVideoScale(null));
+        assertEquals("best-fit", TvCastProtocol.normalizeVideoScale("default"));
+        assertEquals("fit-screen", TvCastProtocol.normalizeVideoScale("fit"));
+        assertEquals("fill", TvCastProtocol.normalizeVideoScale("fill"));
+        assertEquals("16:9", TvCastProtocol.normalizeVideoScale("16:9"));
+        assertEquals("original", TvCastProtocol.normalizeVideoScale("original"));
+        assertEquals("Full", TvCastProtocol.mapVideoScaleToDlnaAspect("fill"));
+
+        String didlNoSeek = TvCastProtocol.buildDidlLiteMetadata(
+            "Ep 1", "Anime", "", "http://192.168.1.10:5000/cast/tok/hls/r1-s1-i5/video.ts",
+            "video/mp2t", "", 1_440_000L, -1L, false
+        );
+        assertTrue(didlNoSeek.contains("DLNA.ORG_OP=00;"));
+        String didlWithSeek = TvCastProtocol.buildDidlLiteMetadata(
+            "Ep 1", "Anime", "", "http://192.168.1.10:5000/cast/tok/hls/r1-s1-i0/video.ts",
+            "video/mp2t", "", 1_440_000L, -1L, true
+        );
+        assertTrue(didlWithSeek.contains("DLNA.ORG_OP=10;"));
+    }
 }

@@ -259,6 +259,7 @@ export interface AnimeDetails {
   episodes: AnimeEpisodeLink[];
   audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   relations?: CatalogMediaItem[];
+  requestedSeasonNumber?: number;
 }
 
 export type MediaDetails = AnimeDetails;
@@ -345,6 +346,8 @@ export interface EpisodeDetails {
   poster: string;
   backdrop: string;
   synopsis: string;
+  synopsisSource?: EpisodeSynopsisSource;
+  synopsisLanguage?: 'pt-BR' | 'en';
   genres: string[];
   prevUrl?: string;
   nextUrl?: string;

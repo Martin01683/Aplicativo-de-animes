@@ -819,7 +819,22 @@ export async function findBestTheTvdbMatch(
     if (parentPrefix && parentPrefix.toLowerCase() !== t.toLowerCase()) {
       pushTerm(parentPrefix);
     }
-    if (uniqueTerms.length >= 6) break;
+    const cleanBase = stripped || extracted.cleanQuery || t;
+    const dehyphenated = cleanBase.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+    if (dehyphenated.toLowerCase() !== cleanBase.toLowerCase()) {
+      pushTerm(dehyphenated);
+    }
+    const words = dehyphenated.split(' ').filter(Boolean);
+    if (words.length >= 6) {
+      const meaningful = words.filter((w) => w.length >= 2);
+      if (meaningful.length >= 4) {
+        pushTerm(meaningful.slice(0, 4).join(' '));
+      }
+      if (meaningful.length >= 3) {
+        pushTerm(meaningful.slice(0, 3).join(' '));
+      }
+    }
+    if (uniqueTerms.length >= 8) break;
   }
   if (!uniqueTerms.length) return null;
   const effectiveOptions = inferredYear ? { ...options, year: inferredYear } : options;
@@ -833,7 +848,7 @@ export async function findBestTheTvdbMatch(
 
   let best: { match: TvdbRichMatch; rank: number; sim: number } | null = null;
 
-  for (const term of uniqueTerms.slice(0, 3)) {
+  for (const term of uniqueTerms.slice(0, 5)) {
     const webHits = await searchTheTvdbWebHits(fetchHttp, term, {
       mediaType: searchType,
       limit: 10,
@@ -981,9 +996,13 @@ export function parseTvdbPublicHtml(
   };
   addAlt(alternativeTitle);
   addAlt(originalTitle);
-  for (const b of [ptBrBlock, porBlock, engBlock, jpnBlock]) {
-    for (const a of b?.aliases || []) addAlt(a);
+  for (const b of translations.values()) {
+    addAlt(b.title);
+    for (const a of b.aliases || []) addAlt(a);
   }
+  $('.aliases li, #series_basic_info .aliases li').each((_, el) => {
+    addAlt($(el).text());
+  });
 
   // Parse #series_basic_info metadata list (used on both series and movie pages)
   let parsedTvdbId = tvdbId;
@@ -1226,12 +1245,14 @@ export function parseTvdbAllSeasonsHtml(
   $('li.list-group-item').each((_, el) => {
     const $li = $(el);
     const labelText = cleanText($li.find('.episode-label').first().text());
-    const seMatch = labelText.match(/S0*(\d+)E0*(\d+)/i);
+    const seMatch =
+      labelText.match(/S0*(\d+)E0*(\d+)/i) ||
+      labelText.match(/(?:SPECIAL\s+)?0*(\d+)x0*(\d+)/i);
     if (!seMatch) return;
 
     const seasonNumber = Number.parseInt(seMatch[1], 10);
     const episodeNumber = Number.parseInt(seMatch[2], 10);
-    if (!Number.isFinite(seasonNumber) || seasonNumber <= 0) return; // skip Specials (Season 0)
+    if (!Number.isFinite(seasonNumber) || seasonNumber < 0) return;
     if (!Number.isFinite(episodeNumber) || episodeNumber <= 0) return;
 
     const key = `${seasonNumber}:${episodeNumber}`;
@@ -1271,14 +1292,28 @@ export function parseTvdbAllSeasonsHtml(
       if (candidate) thumb = candidate;
     });
 
-    const title = cleanEpTitle
-      ? `Episódio ${episodeNumber} — ${cleanEpTitle}`
-      : `Episódio ${episodeNumber}`;
+    const isSpecial = seasonNumber === 0;
+    const tagText = cleanText($li.find('.label, .badge').text());
+    const isOvaSpecial =
+      isSpecial && (/\bovas?\b/i.test(tagText) || /\bovas?\b/i.test(cleanEpTitle));
+    const title = isSpecial
+      ? cleanEpTitle
+        ? `${isOvaSpecial ? 'OVA' : 'Especial'} ${episodeNumber} — ${cleanEpTitle}`
+        : `${isOvaSpecial ? 'OVA' : 'Especial'} ${episodeNumber}`
+      : cleanEpTitle
+        ? `Episódio ${episodeNumber} — ${cleanEpTitle}`
+        : `Episódio ${episodeNumber}`;
     episodes.push({
-      numberLabel: seasonNumber > 1 ? `T${seasonNumber} · EP ${episodeNumber}` : `EP ${episodeNumber}`,
+      numberLabel: isSpecial
+        ? isOvaSpecial
+          ? `OVA ${episodeNumber}`
+          : `ESP ${episodeNumber}`
+        : seasonNumber > 1
+          ? `T${seasonNumber} · EP ${episodeNumber}`
+          : `EP ${episodeNumber}`,
       episodeNumber,
       seasonNumber,
-      seasonLabel: `Temporada ${seasonNumber}`,
+      seasonLabel: isSpecial ? 'Especiais' : `Temporada ${seasonNumber}`,
       title,
       url: buildEpisodeUri(mediaType, 'thetvdb', tvdbId, seasonNumber, episodeNumber),
       date,
@@ -1288,7 +1323,11 @@ export function parseTvdbAllSeasonsHtml(
     });
   });
 
-  episodes.sort((a, b) => (a.seasonNumber || 1) - (b.seasonNumber || 1) || (a.episodeNumber || 0) - (b.episodeNumber || 0));
+  episodes.sort((a, b) => {
+    const sa = a.seasonNumber === 0 ? 9999 : a.seasonNumber || 1;
+    const sb = b.seasonNumber === 0 ? 9999 : b.seasonNumber || 1;
+    return sa - sb || (a.episodeNumber || 0) - (b.episodeNumber || 0);
+  });
   return episodes;
 }
 
@@ -1857,26 +1896,41 @@ export async function fetchTheTvdbDetails(
           } else if (v4EpsResult.ok && v4EpsResult.episodes.length > 0) {
             const seenEpKeys = new Set<string>();
             for (const ep of v4EpsResult.episodes) {
-              if (!ep.number || ep.number <= 0 || ep.seasonNumber === 0) continue;
-              const sNum = ep.seasonNumber && ep.seasonNumber > 0 ? ep.seasonNumber : 1;
+              if (!ep.number || ep.number <= 0) continue;
+              const sNum =
+                typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+                  ? Math.floor(ep.seasonNumber)
+                  : 1;
               const dedupeKey = `${sNum}:${ep.number}`;
               if (seenEpKeys.has(dedupeKey)) continue;
               seenEpKeys.add(dedupeKey);
               const cleanApiEpName =
                 ep.name && !/^(?:tba|tbd)$/i.test(ep.name.trim()) ? ep.name.trim() : '';
               const finaleType = normalizeFinaleType(ep.finaleType);
+              const isSpecial = sNum === 0;
+              const isOvaSpecial = isSpecial && /\bovas?\b/i.test(cleanApiEpName);
               episodes.push({
-                numberLabel: sNum > 1 ? `T${sNum} · EP ${ep.number}` : `EP ${ep.number}`,
+                numberLabel: isSpecial
+                  ? isOvaSpecial
+                    ? `OVA ${ep.number}`
+                    : `ESP ${ep.number}`
+                  : sNum > 1
+                    ? `T${sNum} · EP ${ep.number}`
+                    : `EP ${ep.number}`,
                 episodeNumber: ep.number,
                 seasonNumber: sNum,
-                seasonLabel: `Temporada ${sNum}`,
+                seasonLabel: isSpecial ? 'Especiais' : `Temporada ${sNum}`,
                 ...(ep.absoluteNumber && ep.absoluteNumber > 0
                   ? { absoluteNumber: ep.absoluteNumber }
                   : {}),
                 ...(finaleType ? { finaleType } : {}),
-                title: cleanApiEpName
-                  ? `Episódio ${ep.number} — ${cleanApiEpName}`
-                  : `Episódio ${ep.number}`,
+                title: isSpecial
+                  ? cleanApiEpName
+                    ? `${isOvaSpecial ? 'OVA' : 'Especial'} ${ep.number} — ${cleanApiEpName}`
+                    : `${isOvaSpecial ? 'OVA' : 'Especial'} ${ep.number}`
+                  : cleanApiEpName
+                    ? `Episódio ${ep.number} — ${cleanApiEpName}`
+                    : `Episódio ${ep.number}`,
                 url: buildEpisodeUri(resolvedType, 'thetvdb', canonicalTvdbId, sNum, ep.number),
                 date: ep.aired || undefined,
                 thumb: isValidEpisodeArtworkUrl(ep.image) || undefined,
@@ -1888,6 +1942,11 @@ export async function fetchTheTvdbDetails(
                   : {}),
               });
             }
+            episodes.sort((a, b) => {
+              const sa = a.seasonNumber === 0 ? 9999 : a.seasonNumber || 1;
+              const sb = b.seasonNumber === 0 ? 9999 : b.seasonNumber || 1;
+              return sa - sb || (a.episodeNumber || 0) - (b.episodeNumber || 0);
+            });
           }
 
           const resolvedStatus = translateStatus(d.status?.name);
@@ -2140,9 +2199,20 @@ export async function fetchTheTvdbDetails(
         averageDuration: details.averageDuration,
         xemMappings,
       });
-      const seasons = new Set(details.episodes.map((e) => e.seasonNumber || 1));
-      details.seasonsCount = String(seasons.size);
-      details.episodesTotalCount = String(details.episodes.length);
+      const regularSeasons = new Set(
+        details.episodes
+          .map((e) => (typeof e.seasonNumber === 'number' ? e.seasonNumber : 1))
+          .filter((s) => s > 0)
+      );
+      if (regularSeasons.size > 0) {
+        details.seasonsCount = String(regularSeasons.size);
+      }
+      const regularEpisodesCount = details.episodes.filter(
+        (e) => (typeof e.seasonNumber === 'number' ? e.seasonNumber : 1) > 0
+      ).length;
+      details.episodesTotalCount = String(
+        regularEpisodesCount > 0 ? regularEpisodesCount : details.episodes.length
+      );
     }
   }
 
@@ -2291,6 +2361,63 @@ export async function preloadTheTvdbProfileFromHints(
   return { bestMatch, fullTvdb };
 }
 
+function doesPreloadedTvdbMatchQueryTerms(
+  preloaded: PreloadedTvdbProfile | null | undefined,
+  queryTerms: readonly string[],
+  targetUrl?: string
+): boolean {
+  if (!preloaded) return false;
+  const candidateTitles = [
+    preloaded.bestMatch.title,
+    preloaded.bestMatch.originalTitle,
+    preloaded.bestMatch.englishTitle,
+    slugToTitleCandidate(preloaded.bestMatch.slug),
+    ...(preloaded.bestMatch.alternativeTitles || []),
+    preloaded.fullTvdb?.title,
+    preloaded.fullTvdb?.originalTitle,
+    preloaded.fullTvdb?.alternativeTitle,
+    ...(preloaded.fullTvdb?.alternativeTitles || []),
+  ].filter((t): t is string => Boolean(t && t.trim()));
+
+  if (candidateTitles.length === 0) return false;
+
+  const extraTerms: string[] = [...queryTerms];
+  if (targetUrl) {
+    const slugMatch = targetUrl.match(/\/(?:animes?|anime-dublado|filmes?|series?)\/([^/?#]+)/i);
+    const humanized = slugToTitleCandidate(slugMatch?.[1]);
+    if (humanized) extraTerms.push(humanized);
+  }
+  if (extraTerms.length === 0) return true;
+
+  let bestSim = 0;
+  for (const rawQ of extraTerms) {
+    const q = cleanText(rawQ);
+    if (!q) continue;
+    const qStripped = stripSeasonFromTitle(q);
+    const qPrefix = extractSafeParentPrefixForTvdb(q);
+    for (const rawC of candidateTitles) {
+      const c = cleanText(rawC);
+      if (!c) continue;
+      const cStripped = stripSeasonFromTitle(c);
+      bestSim = Math.max(bestSim, scoreTitleSimilarity(q, c));
+      if (qStripped && qStripped !== q) {
+        bestSim = Math.max(bestSim, scoreTitleSimilarity(qStripped, c));
+      }
+      if (cStripped && cStripped !== c) {
+        bestSim = Math.max(bestSim, scoreTitleSimilarity(q, cStripped));
+      }
+      if (qPrefix) {
+        bestSim = Math.max(bestSim, scoreTitleSimilarity(qPrefix, c));
+        if (cStripped) {
+          bestSim = Math.max(bestSim, scoreTitleSimilarity(qPrefix, cStripped));
+        }
+      }
+      if (bestSim >= 0.42) return true;
+    }
+  }
+  return bestSim >= 0.42;
+}
+
 /**
  * Builds the anime/movie/series profile & official episode schedule directly from TheTVDB
  * (+ LiveChart.me airing schedule) and attaches playable streaming links from the integrated
@@ -2327,7 +2454,14 @@ export async function enrichServerDetailsWithTheTvdb(
     primaryTitleInfo.isFinalSeason ||
     primaryTitleInfo.hasColonSubtitle;
 
-  const preloadedMatch = extra?.preloadedTvdb?.bestMatch || null;
+  // Guard against stale/cross-anime preloaded hints (e.g. tapping a notification for Anime B
+  // while Anime A's tvdbId was still in memory) so mediaDetailsCache is never poisoned!
+  const validatedPreloaded =
+    extra?.preloadedTvdb &&
+    doesPreloadedTvdbMatchQueryTerms(extra.preloadedTvdb, queryTerms, serverDetails.url)
+      ? extra.preloadedTvdb
+      : null;
+  const preloadedMatch = validatedPreloaded?.bestMatch || null;
   const [bestMatch, liveChartHint] = await Promise.all([
     preloadedMatch
       ? Promise.resolve(preloadedMatch)
@@ -2421,10 +2555,10 @@ export async function enrichServerDetailsWithTheTvdb(
 
   // Fetch full TheTVDB details page + official episodes guide for non-movies (reusing parallel preload when available)
   const fullTvdb =
-    extra?.preloadedTvdb &&
-    extra.preloadedTvdb.bestMatch.tvdbId === bestMatch.tvdbId &&
-    extra.preloadedTvdb.fullTvdb
-      ? extra.preloadedTvdb.fullTvdb
+    validatedPreloaded &&
+    validatedPreloaded.bestMatch.tvdbId === bestMatch.tvdbId &&
+    validatedPreloaded.fullTvdb
+      ? validatedPreloaded.fullTvdb
       : await fetchTheTvdbDetails(fetchHttp, bestMatch.tvdbId, {
           mediaType: bestMatch.mediaType,
           credentials,
@@ -2618,8 +2752,23 @@ export async function enrichServerDetailsWithTheTvdb(
 
   const mergedSeasonCount =
     resolvedKind !== 'movie' && finalMergedEpisodes.length > 0
-      ? new Set(finalMergedEpisodes.map((ep) => ep.seasonNumber || 1)).size
+      ? new Set(
+          finalMergedEpisodes
+            .map((ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1))
+            .filter((s) => s > 0)
+        ).size
       : 0;
+
+  const requestedSeasonNumber: number | undefined =
+    resolvedKind === 'movie'
+      ? undefined
+      : primaryTitleInfo.isOvaOrSpecial
+        ? 0
+        : primaryTitleInfo.seasonNumber !== null ||
+            primaryTitleInfo.isFinalSeason ||
+            (unifiedSeasons && unifiedSeasons.primarySeasonNumber > 1)
+          ? (unifiedSeasons?.primarySeasonNumber ?? primaryTitleInfo.seasonNumber ?? undefined)
+          : undefined;
 
   return {
     ...serverDetails,
@@ -2670,6 +2819,7 @@ export async function enrichServerDetailsWithTheTvdb(
     genres: tvdbGenres.length > 0 ? tvdbGenres : serverDetails.genres,
     episodes: finalMergedEpisodes,
     ...(audioTracks ? { audioTracks } : {}),
+    ...(typeof requestedSeasonNumber === 'number' ? { requestedSeasonNumber } : {}),
   };
 }
 

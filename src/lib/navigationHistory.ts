@@ -2,7 +2,7 @@ import { isSameEpisodeUrl } from './nativeVlcPlayer';
 
 export type AppRouteFrame =
   | { view: 'catalog' }
-  | { view: 'anime'; url: string }
+  | { view: 'anime'; url: string; initialSeasonNumber?: number }
   | { view: 'episode'; url: string };
 
 export function isSameRouteFrame(a: AppRouteFrame, b: AppRouteFrame): boolean {

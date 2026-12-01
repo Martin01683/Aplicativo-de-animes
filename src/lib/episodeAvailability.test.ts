@@ -961,6 +961,25 @@ test('resolveLocalizedEpisodeDisplayTitle aligns EpisodeWorkspace headings & pla
   assert.equal(movie.usedCatalogTitle, false);
   assert.equal(movie.headingTitle, 'KonoSuba: Legend of Crimson');
   assert.equal(movie.playerTitle, 'KonoSuba: Legend of Crimson');
+
+  // Offline / unhydrated playback still includes the episode badge in playerTitle when missing
+  const offlineFallback = resolveLocalizedEpisodeDisplayTitle({
+    episodeTitle: 'Caçador Kelt e Sacerdotisa Maebel',
+    episodeLabel: 'EP 22',
+    episodeNumber: 22,
+    seasonNumber: 1,
+  });
+  assert.equal(offlineFallback.badge, 'EP 22');
+  assert.equal(offlineFallback.playerTitle, 'EP 22 — Caçador Kelt e Sacerdotisa Maebel');
+
+  // Season 0 Specials format with ESP badge cleanly
+  const specialEp = resolveLocalizedEpisodeDisplayTitle({
+    episodeTitle: 'Eris the Goblin Slayer',
+    episodeNumber: 1,
+    seasonNumber: 0,
+  });
+  assert.equal(specialEp.badge, 'ESP 1');
+  assert.equal(specialEp.playerTitle, 'ESP 1 — Eris the Goblin Slayer');
 });
 
 

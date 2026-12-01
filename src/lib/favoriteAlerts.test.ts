@@ -328,17 +328,17 @@ test('detectNewFavoriteEpisodes detects multiple dropped episodes without losing
 
 test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismatched audio filter while advancing baseline', () => {
   const dubFav: CatalogMediaItem = {
-    id: 'https://topanimes.net/animes/anime-dub/',
-    title: 'Anime Dublado',
-    url: 'https://topanimes.net/animes/anime-dub/',
+    id: 'https://topanimes.net/animes/naruto-dublado/',
+    title: 'Naruto Dublado',
+    url: 'https://topanimes.net/animes/naruto-dublado/',
     kind: 'anime',
     poster: 'https://example.com/dub.jpg',
     audioType: 'DUB',
   };
   const legFav: CatalogMediaItem = {
-    id: 'https://topanimes.net/animes/anime-leg/',
-    title: 'Anime Legendado',
-    url: 'https://topanimes.net/animes/anime-leg/',
+    id: 'https://topanimes.net/animes/bleach-legendado/',
+    title: 'Bleach Legendado',
+    url: 'https://topanimes.net/animes/bleach-legendado/',
     kind: 'anime',
     poster: 'https://example.com/leg.jpg',
     audioType: 'LEG',
@@ -346,12 +346,12 @@ test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismat
 
   const baselines: FavoriteBaselineMap = {
     [dubFav.url]: {
-      lastEpisodeUrl: 'https://topanimes.net/episodio/anime-dub-episodio-1/',
+      lastEpisodeUrl: 'https://topanimes.net/episodio/naruto-dublado-episodio-1/',
       lastEpisodeNumber: 1,
       updatedAt: '2026-11-20T00:00:00Z',
     },
     [legFav.url]: {
-      lastEpisodeUrl: 'https://topanimes.net/episodio/anime-leg-episodio-1/',
+      lastEpisodeUrl: 'https://topanimes.net/episodio/bleach-legendado-episodio-1/',
       lastEpisodeNumber: 1,
       updatedAt: '2026-11-20T00:00:00Z',
     },
@@ -360,18 +360,18 @@ test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismat
   const releases: CatalogMediaItem[] = [
     {
       id: 'dub-2',
-      title: 'Anime Dublado',
+      title: 'Naruto Dublado',
       episodeLabel: 'EP 2',
-      url: 'https://topanimes.net/episodio/anime-dub-episodio-2/',
+      url: 'https://topanimes.net/episodio/naruto-dublado-episodio-2/',
       kind: 'episode',
       poster: 'https://example.com/dub.jpg',
       audioType: 'DUB',
     },
     {
       id: 'leg-2',
-      title: 'Anime Legendado',
+      title: 'Bleach Legendado',
       episodeLabel: 'EP 2',
-      url: 'https://topanimes.net/episodio/anime-leg-episodio-2/',
+      url: 'https://topanimes.net/episodio/bleach-legendado-episodio-2/',
       kind: 'episode',
       poster: 'https://example.com/leg.jpg',
       audioType: 'LEG',
@@ -388,7 +388,7 @@ test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismat
     nowIso: '2026-11-22T10:00:00Z',
   });
   assert.equal(mutedRun.newAlerts.length, 1);
-  assert.equal(mutedRun.newAlerts[0].animeTitle, 'Anime Legendado');
+  assert.equal(mutedRun.newAlerts[0].animeTitle, 'Bleach Legendado');
   assert.equal(mutedRun.nextBaselines[dubFav.url].lastEpisodeNumber, 2);
 
   // Filter to DUB only -> only dubFav alerts
@@ -401,8 +401,57 @@ test('detectNewFavoriteEpisodes suppresses alerts for muted favorites and mismat
     nowIso: '2026-11-22T10:00:00Z',
   });
   assert.equal(audioFilteredRun.newAlerts.length, 1);
-  assert.equal(audioFilteredRun.newAlerts[0].animeTitle, 'Anime Dublado');
+  assert.equal(audioFilteredRun.newAlerts[0].animeTitle, 'Naruto Dublado');
   assert.equal(audioFilteredRun.nextBaselines[legFav.url].lastEpisodeNumber, 2);
+});
+
+test('favorites treat DUB, LEG, and cross-provider URLs of the same anime as one unified favorite', () => {
+  const legFav: CatalogMediaItem = {
+    id: 'https://topanimes.net/animes/demons-crest/',
+    title: "Demons' Crest",
+    url: 'https://topanimes.net/animes/demons-crest/',
+    kind: 'anime',
+    poster: 'https://example.com/dc.jpg',
+    audioType: 'LEG',
+    externalIds: { tvdbId: 470001 },
+  };
+
+  // Same anime in Dublado on TopAnimes
+  assert.equal(
+    isItemFavorited('https://topanimes.net/animes/demons-crest-dublado/', [legFav], {
+      title: "Demons' Crest Dublado",
+    }),
+    true
+  );
+  // Same anime on Hinata Soul (both LEG and DUB)
+  assert.equal(
+    isItemFavorited('https://www.hinatasoul.com/animes/demons-crest', [legFav], {
+      title: "Demons' Crest",
+    }),
+    true
+  );
+  assert.equal(
+    isItemFavorited('https://www.hinatasoul.com/anime-dublado/demons-crest-dublado', [legFav], {
+      title: "Demons' Crest Dublado",
+    }),
+    true
+  );
+  // Same anime via TheTVDB URI matched by externalIds.tvdbId
+  assert.equal(
+    isItemFavorited('anisync://anime/thetvdb/470001', [legFav], {
+      title: 'Demons Crest',
+      externalIds: { tvdbId: 470001 },
+    }),
+    true
+  );
+  // Unrelated anime must NOT match
+  assert.equal(
+    isItemFavorited('https://topanimes.net/animes/sousou-no-frieren/', [legFav], {
+      title: 'Sousou no Frieren',
+      externalIds: { tvdbId: 424536 },
+    }),
+    false
+  );
 });
 
 

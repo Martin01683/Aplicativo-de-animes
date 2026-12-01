@@ -13,6 +13,7 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Maximize2,
   Minus,
   Pause,
   Play,
@@ -33,6 +34,11 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import {
+  DEFAULT_VIDEO_SCALE,
+  VIDEO_SCALE_OPTIONS,
+  type VideoScaleMode,
+} from '../lib/playbackProgress';
 import type { PlayerOption } from '../lib/types';
 import {
   addManualTvCastDevice,
@@ -96,10 +102,13 @@ export interface TvCastSubtitleChoice {
 interface TvCastModalProps {
   open: boolean;
   onClose: () => void;
+  onContinueInBackground?: () => void;
   castState: TvCastStateSnapshot;
   mediaPayload: TvCastMediaPayload | null;
   deliveryPref?: TvCastDeliveryPreference;
   onChangeDeliveryPref?: (pref: TvCastDeliveryPreference) => void;
+  videoScale?: VideoScaleMode;
+  onChangeVideoScale?: (scale: VideoScaleMode) => Promise<void> | void;
   serverOptions?: PlayerOption[];
   loadingServers?: boolean;
   activeServerNume?: string;
@@ -132,10 +141,13 @@ interface TvCastModalProps {
 export function TvCastModal({
   open,
   onClose,
+  onContinueInBackground,
   castState,
   mediaPayload,
   deliveryPref: controlledDeliveryPref,
   onChangeDeliveryPref,
+  videoScale = DEFAULT_VIDEO_SCALE,
+  onChangeVideoScale,
   serverOptions = [],
   loadingServers = false,
   activeServerNume = '',
@@ -478,7 +490,7 @@ export function TvCastModal({
 
   const commitVolumeLevel = (level: number) => {
     const clamped = Math.max(0, Math.min(1, level));
-    setPendingVolume({ level: clamped, expiresAt: Date.now() + 2500 });
+    setPendingVolume({ level: clamped, expiresAt: Date.now() + 1400 });
     void tvCastSetVolume(clamped);
   };
 
@@ -772,7 +784,7 @@ export function TvCastModal({
               <h2 className="truncate text-sm font-bold text-white sm:text-base">
                 Transmitir para TV
               </h2>
-              <p className="truncate text-[11px] text-slate-400">
+              <p className="text-[11px] leading-snug text-slate-400">
                 {castState.active
                   ? `${castState.deviceName} · ${formatCastStatusLabel(castState.status)}`
                   : 'Chromecast, Android TV e Smart TVs na mesma rede Wi-Fi'}
@@ -1091,7 +1103,8 @@ export function TvCastModal({
                 (onSelectCastQuality && qualityOptions.length > 0) ||
                 (onSelectCastAudio && audioOptions.length > 0) ||
                 subtitleOptions.length > 0 ||
-                Boolean(subtitleEmptyHint)) && (
+                Boolean(subtitleEmptyHint) ||
+                Boolean(onChangeVideoScale)) && (
                 <div className="space-y-3 border-t border-white/10 pt-3">
                   {/* 1. Servidor */}
                   {onSelectCastServer && (serverOptions.length > 0 || loadingServers) && (
@@ -1288,6 +1301,35 @@ export function TvCastModal({
                           </span>
                         )}
                       </div>
+
+                      {onChangeVideoScale && (
+                        <div data-cast-video-scale-selector="true" className="space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                            <Maximize2 className="h-3.5 w-3.5 text-[#f97316]" />
+                            <span>Modo de tela</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {VIDEO_SCALE_OPTIONS.map((opt) => {
+                              const isActive = videoScale === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  data-selected={isActive ? 'true' : undefined}
+                                  onClick={() => void onChangeVideoScale(opt.id)}
+                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                    isActive
+                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
+                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{opt.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1297,7 +1339,8 @@ export function TvCastModal({
               <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={onClose}
+                  data-cast-continue-background="true"
+                  onClick={onContinueInBackground ?? onClose}
                   className="inline-flex min-h-[40px] flex-1 items-center justify-center rounded-xl border border-white/12 bg-white/5 px-3 text-xs font-semibold text-slate-200 hover:bg-white/10"
                 >
                   Continuar em 2º plano
@@ -1518,6 +1561,35 @@ export function TvCastModal({
                           </span>
                         )}
                       </div>
+
+                      {onChangeVideoScale && (
+                        <div data-cast-video-scale-selector="true" className="space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                            <Maximize2 className="h-3.5 w-3.5 text-[#f97316]" />
+                            <span>Modo de tela</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {VIDEO_SCALE_OPTIONS.map((opt) => {
+                              const isActive = videoScale === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  data-selected={isActive ? 'true' : undefined}
+                                  onClick={() => void onChangeVideoScale(opt.id)}
+                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                    isActive
+                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
+                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                  }`}
+                                >
+                                  <span>{opt.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )
                 )}

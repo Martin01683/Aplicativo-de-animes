@@ -55,6 +55,7 @@ export interface MediaNavigationSeed {
   nextUrl?: string;
   seasonNumber?: number;
   episodeNumber?: number;
+  initialSeasonNumber?: number;
   isMovie?: boolean;
   tvdbEpisodeId?: number;
 }
@@ -1036,44 +1037,97 @@ export function buildOptimisticAnimeDetails(
   };
 }
 
+function normalizeMediaUrlForCompare(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (isAnisyncUri(trimmed)) return trimmed.replace(/\/+$/, '').toLowerCase();
+  if (isHinataSoulUrl(trimmed)) {
+    return (normalizeHinataSoulUrl(trimmed) || trimmed).replace(/\/+$/, '').toLowerCase();
+  }
+  return (normalizeTopAnimesUrl(trimmed) || trimmed).replace(/\/+$/, '').toLowerCase();
+}
+
+function doesParentAnimeMatchEpisode(
+  parentAnime: AnimeDetails | null | undefined,
+  episodeUrl: string,
+  seed?: MediaNavigationSeed | null
+): boolean {
+  if (!parentAnime) return false;
+  const normEp = normalizeMediaUrlForCompare(episodeUrl);
+  const normSeedSeries = normalizeMediaUrlForCompare(seed?.seriesUrl);
+  const parentUrls = [
+    parentAnime.url,
+    parentAnime.audioTracks?.DUB?.sourceUrl,
+    parentAnime.audioTracks?.LEG?.sourceUrl,
+  ]
+    .map(normalizeMediaUrlForCompare)
+    .filter(Boolean);
+
+  if (normSeedSeries) {
+    if (parentUrls.includes(normSeedSeries)) return true;
+  }
+
+  if (normEp) {
+    const allParentEps = [
+      ...(parentAnime.episodes || []),
+      ...(parentAnime.audioTracks?.DUB?.episodes || []),
+      ...(parentAnime.audioTracks?.LEG?.episodes || []),
+    ];
+    if (allParentEps.some((ep) => normalizeMediaUrlForCompare(ep.url) === normEp)) {
+      return true;
+    }
+  }
+
+  // If the caller explicitly provided a different seriesUrl (e.g. tapping a notification for
+  // Anime B while viewing Anime A), NEVER inherit parentAnime's metadata/externalIds!
+  if (normSeedSeries) {
+    return false;
+  }
+
+  return false;
+}
+
 export function buildOptimisticEpisodeDetails(
   url: string,
   seed?: MediaNavigationSeed | null,
   parentAnime?: AnimeDetails | null
 ): EpisodeDetails | null {
+  const matchedParent = doesParentAnimeMatchEpisode(parentAnime, url, seed) ? parentAnime : null;
   const title = seed?.title?.trim();
-  const seriesTitle = seed?.seriesTitle?.trim() || parentAnime?.title || title || '';
+  const seriesTitle = seed?.seriesTitle?.trim() || matchedParent?.title || title || '';
   if (!title && !seriesTitle) return null;
 
   const isMovie = Boolean(
-    seed?.isMovie ?? (seed?.kind === 'movie' || parentAnime?.kind === 'movie' || /\/filmes?\//i.test(url))
+    seed?.isMovie ?? (seed?.kind === 'movie' || matchedParent?.kind === 'movie' || /\/filmes?\//i.test(url))
   );
-  const poster = seed?.poster || parentAnime?.poster || '';
-  const backdrop = seed?.backdrop || seed?.poster || parentAnime?.backdrop || parentAnime?.poster || '';
+  const poster = seed?.poster || matchedParent?.poster || '';
+  const backdrop =
+    seed?.backdrop || seed?.poster || matchedParent?.backdrop || matchedParent?.poster || '';
 
   return {
     title: title || seriesTitle,
     seriesTitle: seriesTitle || title || 'Episódio',
-    seriesUrl: seed?.seriesUrl || parentAnime?.url || '',
+    seriesUrl: seed?.seriesUrl || matchedParent?.url || '',
     url,
     episodeLabel: seed?.episodeLabel || (isMovie ? 'Filme' : undefined),
     mediaType:
-      parentAnime?.kind === 'series'
+      matchedParent?.kind === 'series'
         ? 'series'
         : isMovie
           ? 'movie'
           : 'anime',
     seasonNumber: seed?.seasonNumber,
     episodeNumber: seed?.episodeNumber,
-    originalTitle: parentAnime?.originalTitle,
-    alternativeTitles: parentAnime?.alternativeTitles,
-    year: seed?.year || parentAnime?.year,
-    catalogSource: seed?.catalogSource || parentAnime?.catalogSource,
-    externalIds: seed?.externalIds || parentAnime?.externalIds,
+    originalTitle: matchedParent?.originalTitle,
+    alternativeTitles: matchedParent?.alternativeTitles,
+    year: seed?.year || matchedParent?.year,
+    catalogSource: seed?.catalogSource || matchedParent?.catalogSource,
+    externalIds: seed?.externalIds || matchedParent?.externalIds,
     poster,
     backdrop,
     synopsis: seed?.synopsis || '',
-    genres: seed?.genres || parentAnime?.genres || [],
+    genres: seed?.genres || matchedParent?.genres || [],
     prevUrl: seed?.prevUrl,
     nextUrl: seed?.nextUrl,
     options: [],
