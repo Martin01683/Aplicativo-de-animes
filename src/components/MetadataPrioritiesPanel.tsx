@@ -88,6 +88,7 @@ export function MetadataPrioritiesPanel({
   const [confirmRestoreDefaults, setConfirmRestoreDefaults] = useState(false);
   const [confirmDeleteAllRules, setConfirmDeleteAllRules] = useState(false);
   const [addRuleMenuOpen, setAddRuleMenuOpen] = useState(false);
+  const [desktopPopoverStyle, setDesktopPopoverStyle] = useState<React.CSSProperties | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -196,16 +197,54 @@ export function MetadataPrioritiesPanel({
     return () => window.removeEventListener('resize', syncViewport);
   }, []);
 
-  // Close Desktop popover on outside click
+  // Position Desktop popover with fixed viewport coordinates so scroll containers never clip it
   useEffect(() => {
-    if (!addRuleMenuOpen || isMobileViewport) return;
+    if (!addRuleMenuOpen || isMobileViewport) {
+      setDesktopPopoverStyle(null);
+      return;
+    }
+    const updatePosition = () => {
+      const anchor = addRuleContainerRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const popoverWidth = Math.min(320, vw - 32);
+      const rightOffset = Math.max(16, Math.min(vw - rect.right, vw - popoverWidth - 16));
+      const spaceAbove = rect.top - 20;
+      const spaceBelow = vh - rect.bottom - 20;
+      if (spaceAbove >= 260 || spaceAbove >= spaceBelow) {
+        setDesktopPopoverStyle({
+          position: 'fixed',
+          right: `${rightOffset}px`,
+          bottom: `${Math.max(16, vh - rect.top + 8)}px`,
+          width: `${popoverWidth}px`,
+          maxHeight: `${Math.max(180, Math.min(460, spaceAbove - 8))}px`,
+        });
+      } else {
+        setDesktopPopoverStyle({
+          position: 'fixed',
+          right: `${rightOffset}px`,
+          top: `${Math.min(vh - 200, rect.bottom + 8)}px`,
+          width: `${popoverWidth}px`,
+          maxHeight: `${Math.max(180, Math.min(460, spaceBelow - 8))}px`,
+        });
+      }
+    };
+    updatePosition();
     const onOutsidePointer = (ev: PointerEvent) => {
       if (addRuleContainerRef.current && !addRuleContainerRef.current.contains(ev.target as Node)) {
         setAddRuleMenuOpen(false);
       }
     };
     window.addEventListener('pointerdown', onOutsidePointer);
-    return () => window.removeEventListener('pointerdown', onOutsidePointer);
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('pointerdown', onOutsidePointer);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
   }, [addRuleMenuOpen, isMobileViewport]);
 
   // Clear highlight animation on newly created custom rule
@@ -662,7 +701,7 @@ export function MetadataPrioritiesPanel({
                         step.detail ? ` (${step.detail})` : ''
                       }`
                 }
-                className={`flex min-h-[36px] w-full min-w-0 select-none items-center justify-between gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-all md:min-h-[32px] md:w-auto md:justify-start md:gap-1.5 md:px-2.5 ${
+                className={`flex min-h-[36px] w-full min-w-0 select-none items-center justify-between gap-0.5 rounded-lg border px-1.5 py-1 text-[10.5px] font-medium transition-all sm:text-[11px] md:min-h-[32px] md:w-auto md:justify-start md:gap-1.5 md:px-2.5 md:text-[11px] ${
                   isDragging
                     ? 'z-10 scale-[1.02] border-[#f97316] bg-[#3a2518] text-white shadow-lg shadow-[#f97316]/20 ring-1 ring-[#f97316]/60'
                     : step.isGloballyDisabled
@@ -672,7 +711,7 @@ export function MetadataPrioritiesPanel({
                         : 'border-white/10 bg-[#151921] text-slate-200 hover:border-white/20'
                 }`}
               >
-                <div className="flex min-w-0 items-center gap-1 md:gap-1.5">
+                <div className="flex min-w-0 items-center gap-0.5 md:gap-1.5">
                   {isReorderable && (
                     <button
                       type="button"
@@ -690,14 +729,14 @@ export function MetadataPrioritiesPanel({
                           onReorder(idx, idx + 1);
                         }
                       }}
-                      className="-ml-0.5 inline-flex h-6 w-5 shrink-0 touch-none cursor-grab items-center justify-center rounded text-current opacity-55 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] active:cursor-grabbing"
+                      className="-ml-0.5 inline-flex h-6 w-4 shrink-0 touch-none cursor-grab items-center justify-center rounded text-current opacity-55 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] active:cursor-grabbing md:w-5"
                     >
                       <GripVertical aria-hidden="true" className="h-3 w-3" />
                     </button>
                   )}
 
                   {step.rank !== null && (
-                    <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-75">
+                    <span className="shrink-0 font-mono text-[9.5px] tabular-nums opacity-75 md:text-[10px]">
                       {step.rank}º
                     </span>
                   )}
@@ -705,7 +744,7 @@ export function MetadataPrioritiesPanel({
                   <span className="truncate">{step.label}</span>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
                   {statusDotClass && (
                     <span
                       aria-label={
@@ -726,7 +765,7 @@ export function MetadataPrioritiesPanel({
                       aria-label={`Ignorar ${step.label} apenas em ${rowLabel}`}
                       title={`Ignorar ${step.label} só nesta linha`}
                       onClick={() => onToggleLineSource(step.sourceId)}
-                      className="-mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-current opacity-55 transition-colors hover:bg-white/10 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316]"
+                      className="-mr-0.5 inline-flex h-5 w-4 shrink-0 items-center justify-center rounded text-current opacity-55 transition-colors hover:bg-white/10 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] md:w-5"
                     >
                       <X aria-hidden="true" className="h-3 w-3" />
                     </button>
@@ -979,7 +1018,7 @@ export function MetadataPrioritiesPanel({
               <div
                 key={svc.id}
                 data-catalog-service-row={svc.id}
-                className="flex items-center justify-between gap-2.5 px-3.5 py-3 md:grid md:grid-cols-[minmax(130px,1.15fr)_minmax(66px,auto)_minmax(110px,1fr)_minmax(120px,1.4fr)_auto] md:items-center md:gap-3 md:px-4"
+                className="flex items-center justify-between gap-2.5 px-3.5 py-3 md:grid md:grid-cols-[minmax(112px,0.9fr)_60px_minmax(96px,0.85fr)_minmax(185px,1.65fr)_auto] md:items-center md:gap-3 md:px-4"
               >
                 {/* Col 1: Name + Mobile status/lock info */}
                 <div className="min-w-0 flex-1 md:flex-none">
@@ -992,22 +1031,23 @@ export function MetadataPrioritiesPanel({
                       />
                     )}
                     <span
-                      className={`truncate text-xs font-semibold md:text-[13px] ${
+                      className={`shrink-0 text-xs font-semibold md:text-[13px] ${
                         svc.globallyEnabled ? 'text-slate-100' : 'text-slate-500'
                       }`}
                     >
                       {svc.name}
                     </span>
-                    {isLocked && svc.globalLockLabelCompact && (
-                      <span
-                        data-source-lock-mobile={svc.id}
-                        className="inline-flex min-w-0 items-center gap-1 truncate text-[10.5px] font-medium text-slate-400 md:hidden"
-                      >
-                        <Lock aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
-                        <span className="truncate">{svc.globalLockLabelCompact}</span>
-                      </span>
-                    )}
                   </div>
+
+                  {isLocked && svc.globalLockLabelCompact && (
+                    <p
+                      data-source-lock-mobile={svc.id}
+                      className="mt-0.5 flex items-center gap-1 text-[10.5px] font-medium text-slate-400 md:hidden"
+                    >
+                      <Lock aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                      <span className="truncate">{svc.globalLockLabelCompact}</span>
+                    </p>
+                  )}
 
                   {/* Mobile feedback line (shown ONLY while testing or after tested) */}
                   {isTesting && (
@@ -1223,23 +1263,23 @@ export function MetadataPrioritiesPanel({
 
         {/* B) REGRAS PERSONALIZADAS Subsection */}
         <div className="space-y-2.5 border-t border-white/8 pt-3.5">
-          <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between md:gap-3">
+            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span
                 data-custom-rules-heading="true"
-                className="text-[11px] font-semibold uppercase tracking-wider text-sky-400/90"
+                className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-sky-400/90"
               >
                 {vm.customRulesCount > 0
                   ? `REGRAS PERSONALIZADAS (${vm.customRulesCount})`
                   : 'REGRAS PERSONALIZADAS'}
               </span>
-              <span className="hidden text-[11px] text-slate-500 md:inline">
+              <span className="hidden truncate text-[11px] text-slate-500 md:inline">
                 Sobrescrevem os grupos padrão para campos específicos
               </span>
             </div>
 
             {/* Grouped compact buttons: ALWAYS [+ Nova regra] FIRST, [Apagar todas] SECOND */}
-            <div ref={addRuleContainerRef} className="relative flex items-center gap-2">
+            <div ref={addRuleContainerRef} className="relative flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 data-add-custom-rule-btn="true"
@@ -1252,9 +1292,9 @@ export function MetadataPrioritiesPanel({
                     : 'Adicionar regra personalizada por campo'
                 }
                 onClick={() => setAddRuleMenuOpen((prev) => !prev)}
-                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#723a15] bg-[#2a1c14] px-3 py-1 text-xs font-semibold text-[#fdba74] transition-colors hover:border-[#f97316]/75 hover:bg-[#3a2518] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#723a15] bg-[#2a1c14] px-3 py-1 text-xs font-semibold text-[#fdba74] transition-colors hover:border-[#f97316]/75 hover:bg-[#3a2518] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+                <Plus aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                 <span>Nova regra</span>
               </button>
 
@@ -1264,24 +1304,25 @@ export function MetadataPrioritiesPanel({
                   type="button"
                   data-delete-all-rules-btn="true"
                   onClick={handleConfirmDeleteAllRules}
-                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium transition-colors ${
+                  className={`inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1 text-xs font-medium transition-colors ${
                     confirmDeleteAllRules
                       ? 'border-rose-500/75 bg-rose-500/25 text-rose-100'
                       : 'border-rose-500/30 bg-rose-500/[0.08] text-rose-300/90 hover:border-rose-400/55 hover:text-rose-200'
                   }`}
                 >
-                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                   <span>{confirmDeleteAllRules ? 'Confirmar?' : 'Apagar todas'}</span>
                 </button>
               )}
 
-              {/* Desktop Upward Floating Popover */}
+              {/* Desktop Upward Floating Popover (viewport-fixed so scroll containers never clip it) */}
               {addRuleMenuOpen && !isMobileViewport && (
                 <div
                   role="dialog"
                   aria-label="Adicionar regra por campo"
                   data-add-rule-popover="true"
-                  className="absolute right-0 bottom-full z-40 mb-2 w-[310px] rounded-xl border border-white/12 bg-[#141820] p-3.5 shadow-2xl shadow-black/70"
+                  style={desktopPopoverStyle ?? undefined}
+                  className="z-[60] w-[320px] overflow-y-auto rounded-xl border border-white/12 bg-[#141820] p-3.5 shadow-2xl shadow-black/80"
                 >
                   <div className="mb-2.5">
                     <p className="text-xs font-semibold text-white">Adicionar regra por campo</p>
@@ -1329,9 +1370,9 @@ export function MetadataPrioritiesPanel({
                 type="button"
                 aria-label="Fechar menu de nova regra"
                 onClick={closeAddRuleMenu}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#1b202b] text-slate-300 transition-colors hover:text-white"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#1b202b] text-slate-300 transition-colors hover:text-white"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4.5 w-4.5" />
               </button>
             </div>
             {renderAddRuleMenuItems(true)}
