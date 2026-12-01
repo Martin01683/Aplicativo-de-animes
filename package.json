@@ -11,7 +11,10 @@
     "clean": "rm -rf dist server.js",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/*.test.ts",
+    "test": "vitest run && node scripts/run-node-tests.mjs",
+    "test:vitest": "vitest run",
+    "test:watch": "vitest",
+    "test:node": "node scripts/run-node-tests.mjs",
     "format": "prettier --write .",
     "validate": "npx gitleaks detect --redact && npm run typecheck && npm run lint && npm run test && npm run build",
     "prepare": "husky",
@@ -41,6 +44,9 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@nogoo9/gitleaks": "^8.30.1-post.2",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.13",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
@@ -51,6 +57,7 @@
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.14.0",
+    "happy-dom": "^21.0.4",
     "husky": "^9.1.7",
     "prettier": "^3.10.1",
     "tailwindcss": "^4.3.5",
@@ -58,6 +65,7 @@
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.74.0",
     "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2",
     "yaml": "^2.9.1"
   },
   "overrides": {

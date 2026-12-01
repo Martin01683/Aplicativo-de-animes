@@ -43,7 +43,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['server.ts', 'vite.config.ts', 'eslint.config.js', 'scripts/**/*.mjs'],
+    files: ['server.ts', 'vite.config.ts', 'vitest.config.ts', 'eslint.config.js', 'scripts/**/*.mjs'],
     languageOptions: {
       globals: {
         ...globals.node,
