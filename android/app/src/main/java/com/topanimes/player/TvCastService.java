@@ -99,6 +99,7 @@ public class TvCastService extends Service {
     public static final String ACTION_SEEK_BY = "com.topanimes.player.cast.SEEK_BY";
     public static final String ACTION_SET_VOLUME = "com.topanimes.player.cast.SET_VOLUME";
     public static final String ACTION_SET_TRACKS = "com.topanimes.player.cast.SET_TRACKS";
+    public static final String ACTION_SET_VIDEO_SCALE = "com.topanimes.player.cast.SET_VIDEO_SCALE";
     public static final String ACTION_NEXT_EPISODE = "com.topanimes.player.cast.NEXT_EP";
     public static final String ACTION_PREV_EPISODE = "com.topanimes.player.cast.PREV_EP";
     public static final String ACTION_STOP_CAST = "com.topanimes.player.cast.STOP";
@@ -111,6 +112,7 @@ public class TvCastService extends Service {
     public static final String EXTRA_DELIVERY_MODE = "deliveryMode";
     public static final String EXTRA_PRESERVE_ACTIVE_CONTROLLER = "preserveActiveController";
     public static final String EXTRA_TRACKS_JSON = "tracksJson";
+    public static final String EXTRA_VIDEO_SCALE = "videoScale";
 
     public interface StateListener {
         void onCastStateChanged(JSONObject stateSnapshot);
@@ -255,6 +257,7 @@ public class TvCastService extends Service {
             o.put("subtitleLabel", "");
             o.put("mediaTracks", new JSONArray());
             o.put("activeTrackIds", new JSONArray());
+            o.put("videoScale", "best-fit");
             o.put("errorMessage", "");
         } catch (Exception ignored) {
         }
@@ -334,6 +337,7 @@ public class TvCastService extends Service {
     private String lanStreamUrl = "";
     private volatile JSONArray activeMediaTracksJson = new JSONArray();
     private volatile JSONArray activeTrackIdsJson = new JSONArray();
+    private volatile String videoScale = "best-fit";
 
     private volatile long positionMs = 0L;
     private volatile long durationMs = 0L;
@@ -354,12 +358,15 @@ public class TvCastService extends Service {
     private volatile long hlsRelayFirstRawPosMs = -1L;
     private volatile long hlsRelayLastRawPosMs = -1L;
     private volatile boolean hlsRelayRawPosAdvancing = false;
+    private volatile int hlsRelayFrozenRawPolls = 0;
     private volatile long hlsRelayAnchorPosMs = 0L;
     private volatile long hlsRelayAnchorWallMs = 0L;
     private final AtomicInteger hlsRelaySeekSeq = new AtomicInteger(0);
     private final AtomicInteger hlsRelayStreamSeq = new AtomicInteger(0);
     private final AtomicInteger hlsTimeSeekRequestCount = new AtomicInteger(0);
     private volatile boolean hlsTimeSeekFailedForDevice = false;
+    private volatile boolean hlsTimeSeekConfirmedForDevice = false;
+    private volatile long hlsTimeSeekProbeSeenAtMs = 0L;
     private volatile long hlsPendingTimeSeekTargetMs = -1L;
     private volatile int hlsPendingTimeSeekSegIdx = -1;
     private volatile long hlsPendingTimeSeekAtMs = 0L;
@@ -463,6 +470,11 @@ public class TvCastService extends Service {
                 ioExecutor.execute(() -> performSetTracks(tracksRaw));
                 break;
             }
+            case ACTION_SET_VIDEO_SCALE: {
+                String scale = intent.getStringExtra(EXTRA_VIDEO_SCALE);
+                ioExecutor.execute(() -> performSetVideoScale(scale));
+                break;
+            }
             case ACTION_NEXT_EPISODE:
                 ioExecutor.execute(() -> switchEpisodeInBackground(nextUrl));
                 break;
@@ -551,6 +563,7 @@ public class TvCastService extends Service {
             volumeSynced = false;
             lastVolumeSetAtMs = 0L;
             hlsTimeSeekFailedForDevice = false;
+            hlsTimeSeekConfirmedForDevice = false;
         }
         dlnaNeedsPostPlayVolumeResync = true;
         activeDlnaHlsPlan = null;
@@ -676,8 +689,10 @@ public class TvCastService extends Service {
         hlsRelayFirstRawPosMs = -1L;
         hlsRelayLastRawPosMs = -1L;
         hlsRelayRawPosAdvancing = false;
+        hlsRelayFrozenRawPolls = 0;
         hlsRelayAnchorPosMs = 0L;
         hlsRelayAnchorWallMs = 0L;
+        hlsTimeSeekProbeSeenAtMs = 0L;
         hlsPendingTimeSeekTargetMs = -1L;
         hlsPendingTimeSeekSegIdx = -1;
         hlsPendingTimeSeekAtMs = 0L;
@@ -1049,26 +1064,59 @@ public class TvCastService extends Service {
             ? Math.min(plan.segments.size() - 1, explicitSegIdx)
             : TvCastProtocol.findHlsSegmentIndexForTimeMs(plan.segments, startPosMs);
         long snappedStartMs = segIdx > 0 ? plan.segments.get(segIdx).startMs : 0L;
+        // When starting a fresh session with a resume offset (> 2s) and the TV has not failed
+        // TimeSeekRange, load from seg 0 with DLNA.ORG_OP=10 and issue an in-session Seek once
+        // PLAYING so the TV displays the true resumed timestamp on its HUD instead of 00:00:00.
+        boolean useInitialTimeSeekResume = explicitSegIdx < 0
+            && snappedStartMs > 2000L
+            && !hlsTimeSeekFailedForDevice
+            && plan.totalDurationMs > 0L;
+        int initialSegIdx = useInitialTimeSeekResume ? 0 : segIdx;
+        long initialOffsetMs = initialSegIdx > 0 ? plan.segments.get(initialSegIdx).startMs : 0L;
+        boolean allowTimeSeek = !hlsTimeSeekFailedForDevice && plan.totalDurationMs > 0L;
+        boolean wasActiveRelay = hlsTsRelayActive;
+
         int seekSeq = hlsRelaySeekSeq.incrementAndGet();
         hlsRelayStreamSeq.incrementAndGet();
-        String relayUrl = buildActiveLanRelayUrl(gen, seekSeq, segIdx, isFmp4);
+        String relayUrl = buildActiveLanRelayUrl(gen, seekSeq, initialSegIdx, isFmp4);
         if (relayUrl.isEmpty()) {
             throw new IOException("Proxy Wi-Fi indisponível para stream HLS.");
         }
+        String effectiveSubSrtUrl = lanSubtitleSrtUrl;
+        if (effectiveSubSrtUrl != null && !effectiveSubSrtUrl.isEmpty() && !allowTimeSeek && initialOffsetMs > 0L) {
+            String shifted = buildLanSubtitleSrtUrl(initialOffsetMs);
+            if (!shifted.isEmpty()) {
+                effectiveSubSrtUrl = shifted;
+            }
+        }
         hlsRelaySwitching = true;
         try {
-            closeActiveHlsRelaySockets();
+            // Always Stop the TV BEFORE closing the relay socket and give LG webOS / Smart TVs
+            // a brief settle window so the previous DMR player tears down cleanly instead of
+            // stacking two overlapping players on screen.
+            if (wasActiveRelay) {
+                dlna.stopForReload();
+                closeActiveHlsRelaySockets();
+                try {
+                    Thread.sleep(280L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                closeActiveHlsRelaySockets();
+            }
             hlsTsRelayActive = true;
-            hlsTsBaseOffsetMs = snappedStartMs;
-            hlsTsRelayStartMs = snappedStartMs;
+            hlsTsBaseOffsetMs = initialOffsetMs;
+            hlsTsRelayStartMs = initialOffsetMs;
             hlsRelayInitialLoadAtMs = System.currentTimeMillis();
             hlsRelayFirstRawPosMs = -1L;
             hlsRelayLastRawPosMs = -1L;
             hlsRelayRawPosAdvancing = false;
-            hlsRelayAnchorPosMs = snappedStartMs;
+            hlsRelayFrozenRawPolls = 0;
+            hlsRelayAnchorPosMs = initialOffsetMs;
             hlsRelayAnchorWallMs = 0L;
-            positionMs = snappedStartMs;
-            lastSeekTargetMs = snappedStartMs;
+            positionMs = useInitialTimeSeekResume ? snappedStartMs : initialOffsetMs;
+            lastSeekTargetMs = useInitialTimeSeekResume ? snappedStartMs : initialOffsetMs;
             lastSeekRequestedAtMs = System.currentTimeMillis();
             if (plan.totalDurationMs > 0L) {
                 durationMs = plan.totalDurationMs;
@@ -1081,13 +1129,57 @@ public class TvCastService extends Service {
                 seriesTitle,
                 posterUrl,
                 0L,
-                lanSubtitleSrtUrl,
+                effectiveSubSrtUrl,
                 plan.totalDurationMs,
-                true
+                true,
+                allowTimeSeek,
+                wasActiveRelay
             );
             lastSeekRequestedAtMs = System.currentTimeMillis();
         } finally {
             hlsRelaySwitching = false;
+        }
+
+        if (useInitialTimeSeekResume && gen == castSessionGen.get()) {
+            boolean resumedViaTimeSeek = false;
+            int beforeCount = hlsTimeSeekRequestCount.get();
+            long seekStartWallMs = System.currentTimeMillis();
+            hlsPendingTimeSeekTargetMs = snappedStartMs;
+            hlsPendingTimeSeekSegIdx = segIdx;
+            hlsPendingTimeSeekAtMs = seekStartWallMs;
+            hlsRelaySwitching = true;
+            try {
+                dlna.waitForPlayingBeforeSeek(4000L);
+                if (gen != castSessionGen.get()) return;
+                dlna.seek(snappedStartMs);
+                long deadline = System.currentTimeMillis() + 3200L;
+                while (System.currentTimeMillis() < deadline && gen == castSessionGen.get()) {
+                    if (hlsTimeSeekRequestCount.get() > beforeCount) {
+                        resumedViaTimeSeek = true;
+                        hlsTimeSeekConfirmedForDevice = true;
+                        break;
+                    }
+                    if (hlsTimeSeekProbeSeenAtMs >= seekStartWallMs) {
+                        deadline = Math.max(deadline, hlsTimeSeekProbeSeenAtMs + 2200L);
+                    }
+                    try {
+                        Thread.sleep(80L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            } catch (Exception seekErr) {
+                Log.i(TAG, "Initial DLNA TimeSeekRange resume unsupported (" + seekErr.getMessage() + ")");
+            } finally {
+                hlsRelaySwitching = false;
+            }
+            if (!resumedViaTimeSeek && gen == castSessionGen.get()) {
+                hlsTimeSeekFailedForDevice = true;
+                hlsPendingTimeSeekTargetMs = -1L;
+                hlsPendingTimeSeekSegIdx = -1;
+                loadDlnaViaHlsContinuousRelay(dlna, gen, plan, snappedStartMs, segIdx, lanSubtitleSrtUrl);
+            }
         }
     }
 
@@ -1186,17 +1278,23 @@ public class TvCastService extends Service {
                     boolean handledByTimeSeek = false;
                     if (!hlsTimeSeekFailedForDevice && plan.totalDurationMs > 0L) {
                         int beforeCount = hlsTimeSeekRequestCount.get();
+                        long seekStartWallMs = System.currentTimeMillis();
                         hlsPendingTimeSeekTargetMs = snappedPreviewMs;
                         hlsPendingTimeSeekSegIdx = targetSegIdx;
-                        hlsPendingTimeSeekAtMs = System.currentTimeMillis();
+                        hlsPendingTimeSeekAtMs = seekStartWallMs;
                         hlsRelaySwitching = true;
                         try {
                             dlnaController.seek(snappedPreviewMs);
-                            long deadline = System.currentTimeMillis() + 1800L;
+                            long baseWaitMs = hlsTimeSeekConfirmedForDevice ? 4000L : 3200L;
+                            long deadline = System.currentTimeMillis() + baseWaitMs;
                             while (System.currentTimeMillis() < deadline && reqSeq == seekRequestGen.get()) {
                                 if (hlsTimeSeekRequestCount.get() > beforeCount) {
                                     handledByTimeSeek = true;
+                                    hlsTimeSeekConfirmedForDevice = true;
                                     break;
+                                }
+                                if (hlsTimeSeekProbeSeenAtMs >= seekStartWallMs) {
+                                    deadline = Math.max(deadline, hlsTimeSeekProbeSeenAtMs + 2200L);
                                 }
                                 try {
                                     Thread.sleep(80L);
@@ -1207,6 +1305,7 @@ public class TvCastService extends Service {
                             }
                         } catch (Exception seekErr) {
                             Log.i(TAG, "DLNA TimeSeekRange seek unsupported (" + seekErr.getMessage() + "); falling back to URI reload");
+                            hlsTimeSeekFailedForDevice = true;
                         } finally {
                             hlsRelaySwitching = false;
                         }
@@ -1220,7 +1319,7 @@ public class TvCastService extends Service {
                     if (!handledByTimeSeek) {
                         if (reqSeq != seekRequestGen.get()) return;
                         String lanSubSrt = (!subtitleDisabled && !subtitleUrl.isEmpty())
-                            ? buildLanSubtitleSrtUrl()
+                            ? buildLanSubtitleSrtUrl(snappedPreviewMs)
                             : "";
                         loadDlnaViaHlsContinuousRelay(
                             dlnaController,
@@ -1330,6 +1429,19 @@ public class TvCastService extends Service {
         }
     }
 
+    private void performSetVideoScale(String rawScale) {
+        String normalized = TvCastProtocol.normalizeVideoScale(rawScale);
+        videoScale = normalized;
+        DlnaController dc;
+        synchronized (sessionLock) {
+            dc = dlnaController;
+        }
+        if (dc != null) {
+            dc.applyVideoScaleBestEffort(normalized);
+        }
+        publishCurrentState();
+    }
+
     private void switchEpisodeInBackground(String targetEpisodeUrl) {
         if (!sessionActive || activeDevice == null || targetEpisodeUrl == null || targetEpisodeUrl.trim().isEmpty()) {
             return;
@@ -1347,7 +1459,24 @@ public class TvCastService extends Service {
             if (gen != castSessionGen.get()) return;
             if (offline != null && offline.playbackUrl != null && !offline.playbackUrl.isEmpty()) {
                 episodeUrl = offline.episodeUrl;
-                episodeTitle = offline.title;
+                String offlineBaseTitle = offline.title != null ? offline.title.trim() : "";
+                String offlineBadge = offline.episodeLabel != null ? offline.episodeLabel.trim() : "";
+                if (offlineBadge.isEmpty() && offline.episodeNumber > 0) {
+                    if (offline.seasonNumber == 0) {
+                        offlineBadge = "ESP " + offline.episodeNumber;
+                    } else if (offline.seasonNumber > 1) {
+                        offlineBadge = "T" + offline.seasonNumber + " · EP " + offline.episodeNumber;
+                    } else {
+                        offlineBadge = "EP " + offline.episodeNumber;
+                    }
+                }
+                if (!offlineBadge.isEmpty()
+                    && !offlineBaseTitle.toLowerCase(Locale.ROOT).startsWith(offlineBadge.toLowerCase(Locale.ROOT))
+                    && !Pattern.compile("(?i)(?:epis[oó]dio|episode|\\bep\\.?|\\besp\\.?|\\bova\\b)\\s*\\d+").matcher(offlineBaseTitle).find()) {
+                    episodeTitle = offlineBaseTitle.isEmpty() ? offlineBadge : (offlineBadge + " — " + offlineBaseTitle);
+                } else {
+                    episodeTitle = offlineBaseTitle.isEmpty() ? "Episódio" : offlineBaseTitle;
+                }
                 if (offline.seriesUrl != null && !offline.seriesUrl.isEmpty()) {
                     seriesUrl = offline.seriesUrl;
                 }
@@ -1366,6 +1495,10 @@ public class TvCastService extends Service {
                     subtitleUrl = "";
                     subtitleLabel = "";
                 }
+                activeSubtitleSourceUrl = subtitleUrl;
+                activeSubtitleReferer = referer;
+                activeMediaTracksJson = new JSONArray();
+                activeTrackIdsJson = new JSONArray();
                 positionMs = 0L;
                 durationMs = 0L;
                 lastSeekTargetMs = -1L;
@@ -1414,6 +1547,10 @@ public class TvCastService extends Service {
                 subtitleUrl = "";
                 subtitleLabel = "";
             }
+            activeSubtitleSourceUrl = subtitleUrl;
+            activeSubtitleReferer = referer;
+            activeMediaTracksJson = new JSONArray();
+            activeTrackIdsJson = new JSONArray();
             positionMs = 0L;
             durationMs = 0L;
             lastSeekTargetMs = -1L;
@@ -1696,8 +1833,15 @@ public class TvCastService extends Service {
     }
 
     private String buildLanSubtitleSrtUrl() {
+        return buildLanSubtitleSrtUrl(0L);
+    }
+
+    private String buildLanSubtitleSrtUrl(long offsetMs) {
         String base = ensureLanProxyBaseUrl();
         if (base.isEmpty() || lanSecretToken.isEmpty() || subtitleDisabled || subtitleUrl.isEmpty()) return "";
+        if (offsetMs > 0L) {
+            return base + "/cast/" + lanSecretToken + "/subtitle-o" + offsetMs + ".srt";
+        }
         return base + "/cast/" + lanSecretToken + "/subtitle.srt";
     }
 
@@ -1762,11 +1906,21 @@ public class TvCastService extends Service {
 
             String relPath = pathOnly.substring(expectedPrefix.length());
             if ("subtitle.vtt".equals(relPath)) {
-                serveLanSubtitle(out, method, activeSubtitleSourceUrl, false);
+                serveLanSubtitle(out, method, activeSubtitleSourceUrl, false, 0L);
                 return;
             }
             if ("subtitle.srt".equals(relPath)) {
-                serveLanSubtitle(out, method, activeSubtitleSourceUrl, true);
+                serveLanSubtitle(out, method, activeSubtitleSourceUrl, true, 0L);
+                return;
+            }
+            if (relPath.startsWith("subtitle-o") && relPath.endsWith(".srt")) {
+                long shiftMs = 0L;
+                try {
+                    long offMs = Long.parseLong(relPath.substring("subtitle-o".length(), relPath.length() - 4));
+                    if (offMs > 0L) shiftMs = -offMs;
+                } catch (NumberFormatException ignored) {
+                }
+                serveLanSubtitle(out, method, activeSubtitleSourceUrl, true, shiftMs);
                 return;
             }
             if (relPath.startsWith("subtitles/")) {
@@ -1778,7 +1932,7 @@ public class TvCastService extends Service {
                     try {
                         int subIdx = Integer.parseInt(numPart);
                         if (subIdx >= 0 && subIdx < subtitleEntries.size()) {
-                            serveLanSubtitle(out, method, subtitleEntries.get(subIdx).url, wantSrt);
+                            serveLanSubtitle(out, method, subtitleEntries.get(subIdx).url, wantSrt, 0L);
                             return;
                         }
                     } catch (NumberFormatException ignored) {
@@ -2118,25 +2272,32 @@ public class TvCastService extends Service {
 
         String rawTimeSeek = reqHeaders != null ? reqHeaders.get("timeseekrange.dlna.org") : null;
         long reqTimeSeekMs = TvCastProtocol.parseDlnaTimeSeekRangeStartMs(rawTimeSeek);
+        boolean clientRequestedTimeSeek = reqTimeSeekMs >= 0L;
         boolean useClockNpt = rawTimeSeek != null && rawTimeSeek.contains(":");
         long nowMs = System.currentTimeMillis();
 
         int startIdx;
         boolean isTimeSeekEvent = false;
         boolean matchedPhoneSeek = false;
-        if (reqTimeSeekMs >= 0L) {
+        if (clientRequestedTimeSeek) {
             boolean isInitialZeroProbeOnResumedUri = reqStartIdx > 0
                 && reqTimeSeekMs == 0L
                 && (nowMs - hlsRelayInitialLoadAtMs) < 5000L
                 && hlsPendingTimeSeekTargetMs != 0L;
+            boolean isInitialZeroStart = reqStartIdx <= 0
+                && reqTimeSeekMs == 0L
+                && (nowMs - hlsRelayInitialLoadAtMs) < 5000L
+                && hlsPendingTimeSeekTargetMs < 0L;
             if (isInitialZeroProbeOnResumedUri) {
                 startIdx = Math.min(plan.segments.size() - 1, reqStartIdx);
+            } else if (isInitialZeroStart) {
+                startIdx = 0;
             } else {
                 isTimeSeekEvent = true;
                 int pendingIdx = hlsPendingTimeSeekSegIdx;
                 long pendingTarget = hlsPendingTimeSeekTargetMs;
                 if (pendingIdx >= 0
-                    && (nowMs - hlsPendingTimeSeekAtMs) < 5000L
+                    && (nowMs - hlsPendingTimeSeekAtMs) < 6000L
                     && Math.abs(reqTimeSeekMs - pendingTarget) <= 15_000L) {
                     startIdx = Math.min(plan.segments.size() - 1, pendingIdx);
                     matchedPhoneSeek = true;
@@ -2155,15 +2316,36 @@ public class TvCastService extends Service {
         }
 
         long snappedStartMs = startIdx > 0 ? plan.segments.get(startIdx).startMs : 0L;
-        String timeSeekRespHeader = plan.totalDurationMs > 0L
+        boolean allowTimeSeek = !hlsTimeSeekFailedForDevice && plan.totalDurationMs > 0L;
+        // Per DLNA Guidelines §7.5.4.3.2.15, only include TimeSeekRange.dlna.org in the HTTP
+        // response when the TV actually sent TimeSeekRange.dlna.org in the request, while
+        // advertising DLNA.ORG_OP=10 in contentFeatures.dlna.org whenever allowTimeSeek is true.
+        String timeSeekRespHeader = (clientRequestedTimeSeek && plan.totalDurationMs > 0L)
             ? TvCastProtocol.formatDlnaTimeSeekRangeHeader(snappedStartMs, plan.totalDurationMs, useClockNpt)
             : "";
 
         String mime = isFmp4 ? "video/mp4" : "video/mp2t";
         String captionHeaderUrl = (!subtitleDisabled && !activeSubtitleSourceUrl.isEmpty())
-            ? (lanBase + "/cast/" + lanSecretToken + "/subtitle.srt")
+            ? ((!allowTimeSeek && snappedStartMs > 0L)
+                ? (lanBase + "/cast/" + lanSecretToken + "/subtitle-o" + snappedStartMs + ".srt")
+                : (lanBase + "/cast/" + lanSecretToken + "/subtitle.srt"))
             : null;
-        writeLanHeaders(out, 200, "OK", mime, -1L, null, "none", captionHeaderUrl, true, timeSeekRespHeader);
+        if ("HEAD".equals(method) && clientRequestedTimeSeek) {
+            hlsTimeSeekProbeSeenAtMs = nowMs;
+        }
+        writeLanHeaders(
+            out,
+            200,
+            "OK",
+            mime,
+            -1L,
+            null,
+            "none",
+            captionHeaderUrl,
+            true,
+            allowTimeSeek,
+            timeSeekRespHeader
+        );
         out.flush();
         if ("HEAD".equals(method)) {
             return;
@@ -2175,11 +2357,13 @@ public class TvCastService extends Service {
             hlsRelayFirstRawPosMs = -1L;
             hlsRelayLastRawPosMs = -1L;
             hlsRelayRawPosAdvancing = false;
+            hlsRelayFrozenRawPolls = 0;
             hlsRelayAnchorPosMs = snappedStartMs;
             hlsRelayAnchorWallMs = nowMs;
             positionMs = snappedStartMs;
             lastSeekTargetMs = snappedStartMs;
             lastSeekRequestedAtMs = nowMs;
+            hlsTimeSeekConfirmedForDevice = true;
             hlsTimeSeekRequestCount.incrementAndGet();
             if (matchedPhoneSeek) {
                 hlsPendingTimeSeekTargetMs = -1L;
@@ -2513,7 +2697,13 @@ public class TvCastService extends Service {
         out.flush();
     }
 
-    private void serveLanSubtitle(OutputStream out, String method, String subUrl, boolean asSrt) throws IOException {
+    private void serveLanSubtitle(
+        OutputStream out,
+        String method,
+        String subUrl,
+        boolean asSrt,
+        long shiftMs
+    ) throws IOException {
         if (subUrl == null || subUrl.isEmpty() || !TvCastProtocol.isSupportedCastSourceUrl(subUrl)) {
             writeLanSimpleError(out, 404, "Not Found", "No subtitle");
             return;
@@ -2559,6 +2749,9 @@ public class TvCastService extends Service {
         }
 
         String body = asSrt ? TvCastProtocol.convertVttToSrt(raw) : TvCastProtocol.convertSrtToVtt(raw);
+        if (asSrt && shiftMs != 0L) {
+            body = TvCastProtocol.shiftSrtTimestamps(body, shiftMs);
+        }
         String ct = asSrt ? "text/srt; charset=utf-8" : "text/vtt; charset=utf-8";
         byte[] payload = body.getBytes(StandardCharsets.UTF_8);
         writeLanHeaders(out, 200, "OK", ct, payload.length, null, null, null);
@@ -2588,6 +2781,7 @@ public class TvCastService extends Service {
             acceptRanges,
             captionInfoUrl,
             false,
+            false,
             null
         );
     }
@@ -2602,6 +2796,7 @@ public class TvCastService extends Service {
         String acceptRanges,
         String captionInfoUrl,
         boolean continuousRelay,
+        boolean allowTimeSeek,
         String timeSeekRangeHeader
     ) throws IOException {
         StringBuilder sb = new StringBuilder(448);
@@ -2612,7 +2807,7 @@ public class TvCastService extends Service {
         sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, TimeSeekRange.dlna.org\r\n");
         boolean hasTimeSeek = timeSeekRangeHeader != null && !timeSeekRangeHeader.isEmpty();
         boolean isHlsCt = contentType != null && contentType.toLowerCase(Locale.ROOT).contains("mpegurl");
-        String dlnaOp = continuousRelay ? (hasTimeSeek ? "10" : "00") : (isHlsCt ? "10" : "01");
+        String dlnaOp = continuousRelay ? ((allowTimeSeek || hasTimeSeek) ? "10" : "00") : (isHlsCt ? "10" : "01");
         String dlnaCi = continuousRelay ? "1" : "0";
         sb.append("transferMode.dlna.org: Streaming\r\n");
         sb.append("contentFeatures.dlna.org: DLNA.ORG_OP=")
@@ -3220,6 +3415,8 @@ public class TvCastService extends Service {
             sendJson("receiver-0", TvCastProtocol.CAST_NS_RECEIVER, cmd.toString());
         }
 
+        private int receiverPollTick = 0;
+
         void pollStatus() {
             if (closed || reconnecting.get()) return;
             long now = System.currentTimeMillis();
@@ -3233,6 +3430,13 @@ public class TvCastService extends Service {
                 if (now - lastPingSentMs >= 4500L) {
                     lastPingSentMs = now;
                     sendJson("receiver-0", TvCastProtocol.CAST_NS_HEARTBEAT, "{\"type\":\"PING\"}");
+                }
+                receiverPollTick++;
+                if ((receiverPollTick % 2 == 0) && (now - lastVolumeSetAtMs) >= 1200L) {
+                    JSONObject recvSt = new JSONObject();
+                    recvSt.put("type", "GET_STATUS");
+                    recvSt.put("requestId", requestIdSeq.getAndIncrement());
+                    sendJson("receiver-0", TvCastProtocol.CAST_NS_RECEIVER, recvSt.toString());
                 }
                 if (!transportId.isEmpty()) {
                     JSONObject st = new JSONObject();
@@ -3320,6 +3524,8 @@ public class TvCastService extends Service {
         private int consecutiveStoppedPolls = 0;
         private int consecutivePollFailures = 0;
         private long lastControlRefreshAtMs = 0L;
+        private long nonHlsLastRawPosMs = -1L;
+        private int nonHlsFrozenRawPolls = 0;
 
         DlnaController(TvCastProtocol.CastDevice device) {
             this.device = device;
@@ -3373,23 +3579,55 @@ public class TvCastService extends Service {
             long mediaDurationMs,
             boolean continuousRelay
         ) throws IOException {
+            loadAndPlay(
+                mediaUrl,
+                mimeType,
+                title,
+                series,
+                poster,
+                startPosMs,
+                subtitleSrtUrl,
+                mediaDurationMs,
+                continuousRelay,
+                mediaDurationMs > 0L,
+                false
+            );
+        }
+
+        void loadAndPlay(
+            String mediaUrl,
+            String mimeType,
+            String title,
+            String series,
+            String poster,
+            long startPosMs,
+            String subtitleSrtUrl,
+            long mediaDurationMs,
+            boolean continuousRelay,
+            boolean allowTimeSeek,
+            boolean skipInitialStop
+        ) throws IOException {
             mediaLoadCompleted = false;
             sawPlaying = false;
             consecutiveStoppedPolls = 0;
             consecutivePollFailures = 0;
+            nonHlsLastRawPosMs = -1L;
+            nonHlsFrozenRawPolls = 0;
 
-            try {
-                sendSoap(
-                    avTransportUrl,
-                    TvCastProtocol.UPNP_AV_TRANSPORT_SERVICE,
-                    "Stop",
-                    singletonInstanceArgs(),
-                    3000,
-                    3000,
-                    1,
-                    false
-                );
-            } catch (Exception ignored) {
+            if (!skipInitialStop) {
+                try {
+                    sendSoap(
+                        avTransportUrl,
+                        TvCastProtocol.UPNP_AV_TRANSPORT_SERVICE,
+                        "Stop",
+                        singletonInstanceArgs(),
+                        3000,
+                        3000,
+                        1,
+                        false
+                    );
+                } catch (Exception ignored) {
+                }
             }
 
             boolean hasSub = subtitleSrtUrl != null && !subtitleSrtUrl.isEmpty();
@@ -3401,7 +3639,8 @@ public class TvCastService extends Service {
                 mimeType,
                 hasSub ? subtitleSrtUrl : "",
                 mediaDurationMs,
-                continuousRelay
+                continuousRelay,
+                allowTimeSeek
             );
             String minimalDidl = TvCastProtocol.buildMinimalDidlLiteMetadata(
                 title,
@@ -3424,7 +3663,8 @@ public class TvCastService extends Service {
                             mimeType,
                             "",
                             mediaDurationMs,
-                            continuousRelay
+                            continuousRelay,
+                            allowTimeSeek
                         );
                         setUriAndPlayWithMetadata(mediaUrl, plainDidl);
                         loadedFallback = true;
@@ -3450,33 +3690,80 @@ public class TvCastService extends Service {
                 lastSeekTargetMs = startPosMs;
                 lastSeekRequestedAtMs = System.currentTimeMillis();
                 try {
-                    long deadline = System.currentTimeMillis() + 4500L;
-                    while (System.currentTimeMillis() < deadline) {
-                        Thread.sleep(350L);
-                        try {
-                            String tXml = sendSoap(
-                                avTransportUrl,
-                                TvCastProtocol.UPNP_AV_TRANSPORT_SERVICE,
-                                "GetTransportInfo",
-                                singletonInstanceArgs(),
-                                2500,
-                                3000,
-                                1,
-                                true
-                            );
-                            String tState = TvCastProtocol.extractXmlTagValue(tXml, "CurrentTransportState")
-                                .toUpperCase(Locale.ROOT);
-                            if ("PLAYING".equals(tState)) {
-                                break;
-                            }
-                        } catch (Exception ignored) {
-                            break;
-                        }
-                    }
+                    waitForPlayingBeforeSeek(4500L);
                     lastSeekRequestedAtMs = System.currentTimeMillis();
                     seek(startPosMs);
                 } catch (Exception ignored) {
                 }
+            }
+        }
+
+        void stopForReload() {
+            try {
+                sendSoap(
+                    avTransportUrl,
+                    TvCastProtocol.UPNP_AV_TRANSPORT_SERVICE,
+                    "Stop",
+                    singletonInstanceArgs(),
+                    2500,
+                    2500,
+                    1,
+                    false
+                );
+            } catch (Exception ignored) {
+            }
+        }
+
+        void waitForPlayingBeforeSeek(long maxWaitMs) {
+            long deadline = System.currentTimeMillis() + Math.max(500L, maxWaitMs);
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(320L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                try {
+                    String tXml = sendSoap(
+                        avTransportUrl,
+                        TvCastProtocol.UPNP_AV_TRANSPORT_SERVICE,
+                        "GetTransportInfo",
+                        singletonInstanceArgs(),
+                        2500,
+                        3000,
+                        1,
+                        true
+                    );
+                    String tState = TvCastProtocol.extractXmlTagValue(tXml, "CurrentTransportState")
+                        .toUpperCase(Locale.ROOT);
+                    if ("PLAYING".equals(tState)) {
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    return;
+                }
+            }
+        }
+
+        void applyVideoScaleBestEffort(String normalizedScale) {
+            if (renderingControlUrl == null || renderingControlUrl.isEmpty()) return;
+            String dlnaAspect = TvCastProtocol.mapVideoScaleToDlnaAspect(normalizedScale);
+            try {
+                Map<String, String> args = new LinkedHashMap<>();
+                args.put("InstanceID", "0");
+                args.put("AspectRatio", dlnaAspect);
+                sendSoap(
+                    renderingControlUrl,
+                    TvCastProtocol.UPNP_RENDERING_CONTROL_SERVICE,
+                    "X_SetAspectRatio",
+                    args,
+                    2000,
+                    2500,
+                    1,
+                    true
+                );
+            } catch (Exception e) {
+                Log.d(TAG, "DLNA X_SetAspectRatio not supported by TV (ignored): " + e.getMessage());
             }
         }
 
@@ -3731,7 +4018,9 @@ public class TvCastService extends Service {
             consecutivePollFailures = 0;
 
             long nowMs = System.currentTimeMillis();
-            if (!transportOk && posOk && "buffering".equals(status) && (nowMs - lastSeekRequestedAtMs) > 2500L) {
+            if (!transportOk && posOk && "buffering".equals(status) && (nowMs - lastSeekRequestedAtMs) > 2500L
+                && rawReportedPos > 0L
+                && (hlsTsRelayActive ? rawReportedPos > hlsRelayLastRawPosMs : rawReportedPos > nonHlsLastRawPosMs)) {
                 transportState = "PLAYING";
             }
 
@@ -3740,9 +4029,14 @@ public class TvCastService extends Service {
                 sawPlaying = true;
                 consecutiveStoppedPolls = 0;
                 status = "playing";
-            } else if ("PAUSED_PLAYBACK".equals(transportState)) {
+            } else if ("PAUSED_PLAYBACK".equals(transportState)
+                || "PAUSED_RECORDING".equals(transportState)
+                || "PAUSED".equals(transportState)
+                || transportState.startsWith("PAUSED")) {
                 consecutiveStoppedPolls = 0;
                 status = "paused";
+                hlsRelayFrozenRawPolls = 0;
+                nonHlsFrozenRawPolls = 0;
             } else if ("TRANSITIONING".equals(transportState)) {
                 consecutiveStoppedPolls = 0;
                 status = "buffering";
@@ -3770,6 +4064,7 @@ public class TvCastService extends Service {
                         // Ignore sudden bogus reset-to-zero mid-playback glitches on LG webOS
                         validRawSample = false;
                     }
+                    boolean stalledByFrozenRaw = false;
                     if (validRawSample) {
                         if (hlsRelayFirstRawPosMs < 0L) {
                             if (rawReportedPos <= 5_000L) {
@@ -3787,26 +4082,41 @@ public class TvCastService extends Service {
                             && rawReportedPos > hlsRelayLastRawPosMs
                             && (rawReportedPos - hlsRelayLastRawPosMs) <= 15_000L) {
                             hlsRelayRawPosAdvancing = true;
+                            hlsRelayFrozenRawPolls = 0;
+                        } else if (hlsRelayRawPosAdvancing && rawReportedPos == hlsRelayLastRawPosMs) {
+                            hlsRelayFrozenRawPolls++;
+                            if (hlsRelayFrozenRawPolls >= 3) {
+                                stalledByFrozenRaw = true;
+                            }
                         }
                         hlsRelayLastRawPosMs = rawReportedPos;
                     }
-                    long effectiveRaw = validRawSample ? rawReportedPos : -1L;
-                    long nextPos = TvCastProtocol.resolveHlsRelayPositionMs(
-                        hlsTsBaseOffsetMs,
-                        effectiveRaw,
-                        hlsRelayFirstRawPosMs,
-                        hlsRelayRawPosAdvancing && validRawSample,
-                        hlsRelayAnchorPosMs,
-                        hlsRelayAnchorWallMs,
-                        nowMs,
-                        durationMs,
-                        true
-                    );
-                    positionMs = nextPos;
-                    hlsRelayAnchorPosMs = nextPos;
-                    hlsRelayAnchorWallMs = nowMs;
-                    if (lastSeekTargetMs >= 0L && Math.abs(nextPos - lastSeekTargetMs) <= 8000L) {
-                        lastSeekTargetMs = -1L;
+                    if (stalledByFrozenRaw) {
+                        // TV previously reported advancing RelTime but stopped advancing for >= 3 polls
+                        // (TV paused or stalled buffering without flipping CurrentTransportState):
+                        // freeze the app clock so it never drifts ahead of the TV.
+                        status = "buffering";
+                        hlsRelayAnchorPosMs = Math.max(hlsTsBaseOffsetMs, positionMs);
+                        hlsRelayAnchorWallMs = 0L;
+                    } else {
+                        long effectiveRaw = validRawSample ? rawReportedPos : -1L;
+                        long nextPos = TvCastProtocol.resolveHlsRelayPositionMs(
+                            hlsTsBaseOffsetMs,
+                            effectiveRaw,
+                            hlsRelayFirstRawPosMs,
+                            hlsRelayRawPosAdvancing && validRawSample,
+                            hlsRelayAnchorPosMs,
+                            hlsRelayAnchorWallMs,
+                            nowMs,
+                            durationMs,
+                            true
+                        );
+                        positionMs = nextPos;
+                        hlsRelayAnchorPosMs = nextPos;
+                        hlsRelayAnchorWallMs = nowMs;
+                        if (lastSeekTargetMs >= 0L && Math.abs(nextPos - lastSeekTargetMs) <= 8000L) {
+                            lastSeekTargetMs = -1L;
+                        }
                     }
                 } else if ("paused".equals(status) || "buffering".equals(status)) {
                     hlsRelayAnchorPosMs = Math.max(hlsTsBaseOffsetMs, positionMs);
@@ -3823,6 +4133,17 @@ public class TvCastService extends Service {
                 boolean ignoreStaleSeekPoll = withinSeekGrace
                     && Math.abs(reportedPos - lastSeekTargetMs) > 12_000L;
                 if (reportedPos >= 0L && !ignoreZeroReset && !ignoreStaleSeekPoll) {
+                    if ("playing".equals(status) && !withinSeekGrace) {
+                        if (nonHlsLastRawPosMs > 0L && reportedPos == nonHlsLastRawPosMs) {
+                            nonHlsFrozenRawPolls++;
+                            if (nonHlsFrozenRawPolls >= 4) {
+                                status = "buffering";
+                            }
+                        } else if (reportedPos != nonHlsLastRawPosMs) {
+                            nonHlsFrozenRawPolls = 0;
+                        }
+                        nonHlsLastRawPosMs = reportedPos;
+                    }
                     positionMs = reportedPos;
                     if (withinSeekGrace && Math.abs(reportedPos - lastSeekTargetMs) <= 8000L) {
                         lastSeekTargetMs = -1L;
@@ -3834,9 +4155,12 @@ public class TvCastService extends Service {
             }
 
             pollCount++;
-            if ((justStartedPlaying || dlnaNeedsPostPlayVolumeResync || !volumeSynced || pollCount <= 6 || (pollCount % 3 == 0))
-                && (System.currentTimeMillis() - lastVolumeSetAtMs) >= 2500L) {
-                syncVolumeFromTv();
+            if ((System.currentTimeMillis() - lastVolumeSetAtMs) >= 1200L) {
+                if (justStartedPlaying) {
+                    syncVolumeFromTv(false);
+                } else {
+                    syncVolumeFromTv();
+                }
             }
             persistProgressIfNeeded(false, false);
             updateNotification();
@@ -4491,6 +4815,7 @@ public class TvCastService extends Service {
             o.put("subtitleLabel", subtitleDisabled ? "" : (subtitleLabel != null ? subtitleLabel : ""));
             o.put("mediaTracks", new JSONArray(activeMediaTracksJson.toString()));
             o.put("activeTrackIds", new JSONArray(activeTrackIdsJson.toString()));
+            o.put("videoScale", videoScale != null ? videoScale : "best-fit");
             o.put("errorMessage", errorMessage != null ? errorMessage : "");
         } catch (Exception ignored) {
         }
@@ -4519,6 +4844,11 @@ public class TvCastService extends Service {
             subtitleDisabled = m.optBoolean("subtitleDisabled", false);
             subtitleUrl = subtitleDisabled ? "" : m.optString("subtitleUrl", "").trim();
             subtitleLabel = subtitleDisabled ? "" : m.optString("subtitleLabel", "Legenda").trim();
+            activeSubtitleSourceUrl = subtitleDisabled ? "" : subtitleUrl;
+            activeSubtitleReferer = referer;
+            if (m.has("videoScale")) {
+                videoScale = TvCastProtocol.normalizeVideoScale(m.optString("videoScale", videoScale));
+            }
             qualityLabel = m.optString("qualityLabel", "").trim();
             audioLabel = m.optString("audioLabel", "").trim();
             selectedServerNume = m.optString("selectedServerNume", "").trim();

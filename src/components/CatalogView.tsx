@@ -20,7 +20,13 @@ import {
   Compass,
   Server,
 } from 'lucide-react';
-import { extractMediaSlug, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
+import {
+  extractCanonicalFavoriteSlug,
+  extractMediaSlug,
+  normalizeFavoriteTitleKey,
+  normalizeTopAnimesUrl,
+  type FavoriteMatchHints,
+} from '../lib/favoriteAlerts';
 import {
   cleanDisplayTitle,
   inferAudioTypeFromText,
@@ -601,21 +607,51 @@ export function CatalogView({
   const favoriteLookup = useMemo(() => {
     const urls = new Set<string>();
     const slugs = new Set<string>();
+    const canonSlugs = new Set<string>();
+    const titleKeys = new Set<string>();
+    const tvdbIds = new Set<number>();
+    const aniListIds = new Set<number>();
+    const malIds = new Set<number>();
     for (const fav of favorites) {
       const norm = normalizeTopAnimesUrl(fav.url);
       if (norm) urls.add(norm);
       const slug = extractMediaSlug(fav.url);
       if (slug) slugs.add(slug);
+      const canonSlug = extractCanonicalFavoriteSlug(fav.url);
+      if (canonSlug) canonSlugs.add(canonSlug);
+      const tKey = normalizeFavoriteTitleKey(fav.title);
+      if (tKey && tKey.length >= 3) titleKeys.add(tKey);
+      const pKey = normalizeFavoriteTitleKey(fav.providerTitle);
+      if (pKey && pKey.length >= 3) titleKeys.add(pKey);
+      if (fav.externalIds?.tvdbId) tvdbIds.add(fav.externalIds.tvdbId);
+      if (fav.externalIds?.aniListId) aniListIds.add(fav.externalIds.aniListId);
+      if (fav.externalIds?.malId) malIds.add(fav.externalIds.malId);
     }
-    return { urls, slugs };
+    return { urls, slugs, canonSlugs, titleKeys, tvdbIds, aniListIds, malIds };
   }, [favorites]);
 
-  const isUrlFavorited = (url: string): boolean => {
+  const isUrlFavorited = (url: string, hints?: FavoriteMatchHints): boolean => {
     const norm = normalizeTopAnimesUrl(url);
+    if (norm && favoriteLookup.urls.has(norm)) return true;
     const slug = extractMediaSlug(url);
-    return Boolean(
-      (norm && favoriteLookup.urls.has(norm)) || (slug && favoriteLookup.slugs.has(slug))
-    );
+    if (slug && favoriteLookup.slugs.has(slug)) return true;
+    const canonSlug = extractCanonicalFavoriteSlug(url);
+    if (canonSlug && favoriteLookup.canonSlugs.has(canonSlug)) return true;
+    if (hints?.externalIds?.tvdbId && favoriteLookup.tvdbIds.has(hints.externalIds.tvdbId)) {
+      return true;
+    }
+    if (
+      hints?.externalIds?.aniListId &&
+      favoriteLookup.aniListIds.has(hints.externalIds.aniListId)
+    ) {
+      return true;
+    }
+    if (hints?.externalIds?.malId && favoriteLookup.malIds.has(hints.externalIds.malId)) {
+      return true;
+    }
+    const tKey = normalizeFavoriteTitleKey(hints?.title);
+    if (tKey && tKey.length >= 3 && favoriteLookup.titleKeys.has(tKey)) return true;
+    return false;
   };
 
   const renderCard = (
@@ -632,7 +668,12 @@ export function CatalogView({
     priority = false,
     seedOverride?: Partial<MediaNavigationSeed>
   ) => {
-    const favActive = isUrlFavorited(item.url);
+    const favTargetUrl = seedOverride?.seriesUrl || item.url;
+    const favTargetTitle = seedOverride?.seriesTitle || item.title;
+    const favActive = isUrlFavorited(favTargetUrl, {
+      title: favTargetTitle,
+      externalIds: item.externalIds,
+    });
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
     const displayTitle = cleanDisplayTitle(item.title);
     const displayAudioType = item.audioType ?? inferAudioTypeFromText(item.title);
@@ -1746,7 +1787,10 @@ export function CatalogView({
                           year: movie.year,
                           isMovie: true,
                         };
-                        const favActive = isUrlFavorited(movie.url);
+                        const favActive = isUrlFavorited(movie.url, {
+                          title: movie.title,
+                          externalIds: movie.externalIds,
+                        });
                         return (
                           <div
                             key={movie.url}

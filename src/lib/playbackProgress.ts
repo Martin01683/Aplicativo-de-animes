@@ -996,28 +996,34 @@ export function groupEpisodesBySeason<
   const groups = new Map<number, SeasonEpisodeGroup<T>>();
 
   for (const ep of episodes) {
-    let seasonNumber =
+    let seasonNumber: number | null =
       typeof ep.seasonNumber === 'number' &&
       Number.isFinite(ep.seasonNumber) &&
-      ep.seasonNumber > 0
+      ep.seasonNumber >= 0
         ? Math.floor(ep.seasonNumber)
-        : 0;
+        : null;
 
-    if (!seasonNumber && ep.numberLabel) {
-      const m = ep.numberLabel.trim().match(/^(\d+)\s*[-–/]\s*\d+/);
-      if (m?.[1]) {
-        const parsed = Number.parseInt(m[1], 10);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          seasonNumber = parsed;
+    if (seasonNumber === null && ep.numberLabel) {
+      if (/^(?:esp\.?|especial|special|ova|oad|0\s*x\s*\d+)/i.test(ep.numberLabel.trim())) {
+        seasonNumber = 0;
+      } else {
+        const m = ep.numberLabel.trim().match(/^(\d+)\s*[-–/]\s*\d+/);
+        if (m?.[1]) {
+          const parsed = Number.parseInt(m[1], 10);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            seasonNumber = parsed;
+          }
         }
       }
     }
 
-    if (!seasonNumber) {
+    if (seasonNumber === null) {
       seasonNumber = 1;
     }
 
-    const label = ep.seasonLabel?.trim() || `Temporada ${seasonNumber}`;
+    const label =
+      ep.seasonLabel?.trim() ||
+      (seasonNumber === 0 ? 'Especiais' : `Temporada ${seasonNumber}`);
     const existing = groups.get(seasonNumber);
     if (existing) {
       existing.episodes.push(ep);
@@ -1030,7 +1036,11 @@ export function groupEpisodesBySeason<
     }
   }
 
-  return Array.from(groups.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
+  return Array.from(groups.values()).sort((a, b) => {
+    const sa = a.seasonNumber === 0 ? Number.MAX_SAFE_INTEGER : a.seasonNumber;
+    const sb = b.seasonNumber === 0 ? Number.MAX_SAFE_INTEGER : b.seasonNumber;
+    return sa - sb;
+  });
 }
 
 function normalizeHistorySeriesKey(raw: string): string {

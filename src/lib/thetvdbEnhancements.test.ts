@@ -285,10 +285,12 @@ describe('TheTVDB and TheXEM metadata enhancements', () => {
     });
 
     assert.ok(details);
-    assert.equal(details.episodes.length, 3); // page 0 + page 1, excluding Season 0 Special
+    assert.equal(details.episodes.length, 4); // page 0 + page 1 regular episodes + Season 0 Special sorted last
     assert.equal(details.episodes[0].thumb, undefined); // -940. fanart rejected!
     assert.equal(details.episodes[1].absoluteNumber, 2);
     assert.equal(details.episodes[2].finaleType, 'series');
+    assert.equal(details.episodes[3].seasonNumber, 0);
+    assert.equal(details.episodes[3].seasonLabel, 'Especiais');
     assert.equal(details.contentRating, '14');
     assert.equal(details.airsTime, '23:00');
     assert.equal(details.originalCountry, 'Japão');
@@ -445,7 +447,7 @@ describe('TheTVDB and TheXEM metadata enhancements', () => {
     );
     assert.equal(formatSeasonDisplayHeading(1, 'Temporada 1', parsed.seasonNames), 'Temporada 1');
 
-    // Verify allseasons HTML skips fanart thumbs and Season 0 Specials
+    // Verify allseasons HTML skips fanart thumbs while including Season 0 Specials sorted after regular seasons
     const allSeasonsHtml = `
       <li class="list-group-item"><span class="episode-label">S00E01</span><h4><a href="/episodes/1">Special</a></h4></li>
       <li class="list-group-item">
@@ -455,9 +457,12 @@ describe('TheTVDB and TheXEM metadata enhancements', () => {
       </li>
     `;
     const eps = parseTvdbAllSeasonsHtml(allSeasonsHtml, 348545, 'anime');
-    assert.equal(eps.length, 1);
+    assert.equal(eps.length, 2);
     assert.equal(eps[0].seasonNumber, 1);
     assert.equal(eps[0].thumb, undefined);
+    assert.equal(eps[1].seasonNumber, 0);
+    assert.equal(eps[1].seasonLabel, 'Especiais');
+    assert.equal(eps[1].numberLabel, 'ESP 1');
   });
 
   it('rejects mismatched preloaded TheTVDB profiles while accepting legitimate title variants', () => {

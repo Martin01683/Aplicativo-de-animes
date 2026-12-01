@@ -1,5 +1,5 @@
 import { apiFetch, clearNativeApiCaches } from './apiClient.ts';
-import { inferMediaKindFromTarget, isAnisyncUri } from './catalog/idCodec.ts';
+import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './catalog/idCodec.ts';
 import { computeAdaptiveMediaCacheTtlMs } from './episodeAvailability.ts';
 import {
   createEmbedCacheEntry,
@@ -58,6 +58,7 @@ export interface MediaNavigationSeed {
   nextUrl?: string;
   seasonNumber?: number;
   episodeNumber?: number;
+  initialSeasonNumber?: number;
   isMovie?: boolean;
   tvdbEpisodeId?: number;
 }
@@ -1155,24 +1156,35 @@ export function buildOptimisticAnimeDetails(
 function normalizeMediaLookupUrl(raw?: string | null): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
+  if (isAnisyncUri(trimmed)) return trimmed.replace(/\/+$/, '').toLowerCase();
   if (isHinataSoulUrl(trimmed)) {
-    return (normalizeHinataSoulUrl(trimmed) || trimmed).toLowerCase();
+    return (normalizeHinataSoulUrl(trimmed) || trimmed).replace(/\/+$/, '').toLowerCase();
   }
-  return (normalizeTopAnimesUrl(trimmed) || trimmed).toLowerCase();
+  return (normalizeTopAnimesUrl(trimmed) || trimmed).replace(/\/+$/, '').toLowerCase();
 }
 
 function extractMediaSeriesSlug(raw?: string | null): string {
   const norm = normalizeMediaLookupUrl(raw);
   if (!norm) return '';
+  if (isAnisyncUri(norm)) {
+    const parsed = parseAnisyncUri(norm);
+    if (parsed.kind === 'media' || parsed.kind === 'episode') {
+      return `anisync:${parsed.source}:${parsed.externalId}`.toLowerCase();
+    }
+    return '';
+  }
   try {
     const parsed = new URL(norm);
     const parts = parsed.pathname.split('/').filter(Boolean);
-    const slug = (parts[parts.length - 1] || '').toLowerCase();
-    return slug
+    const rawSlug = (parts[parts.length - 1] || '').toLowerCase();
+    const cleaned = rawSlug
+      .replace(/-\d+x\d+(?:[-a-z0-9]*)?$/i, '')
       .replace(/-episodio-\d+(?:[-a-z0-9]*)?$/i, '')
       .replace(/-ep-\d+(?:[-a-z0-9]*)?$/i, '')
       .replace(/-(?:dublado|legendado|online|hd)$/i, '')
       .trim();
+    if (!cleaned || /^\d+$/.test(cleaned)) return '';
+    return cleaned;
   } catch {
     return '';
   }
@@ -1193,10 +1205,14 @@ function isMatchingEpisodeUrlKey(a?: string | null, b?: string | null): boolean 
 export function doesParentAnimeMatchEpisode(
   parentAnime: AnimeDetails | null | undefined,
   episodeUrl: string,
-  seedSeriesUrl?: string | null
+  seedSeriesUrlOrSeed?: string | MediaNavigationSeed | null
 ): boolean {
   if (!parentAnime) return false;
 
+  const seedSeriesUrl =
+    typeof seedSeriesUrlOrSeed === 'string'
+      ? seedSeriesUrlOrSeed
+      : seedSeriesUrlOrSeed?.seriesUrl;
   const normParentUrl = normalizeMediaLookupUrl(parentAnime.url);
   const normSeedSeries = normalizeMediaLookupUrl(seedSeriesUrl);
   if (normSeedSeries) {
@@ -1217,8 +1233,9 @@ export function doesParentAnimeMatchEpisode(
     return true;
   }
 
-  // If the seed explicitly points to a different series URL, reject fallback slug heuristics
-  if (normSeedSeries && normParentUrl && normSeedSeries !== normParentUrl) {
+  // If the caller explicitly provided a different seriesUrl (e.g. tapping a notification for
+  // Anime B while viewing Anime A), NEVER inherit parentAnime's metadata/externalIds!
+  if (normSeedSeries) {
     return false;
   }
 
@@ -1282,7 +1299,8 @@ export function buildOptimisticEpisodeDetails(
     seed?.isMovie ?? (seed?.kind === 'movie' || matchedParent?.kind === 'movie' || /\/filmes?\//i.test(url))
   );
   const poster = seed?.poster || matchedParent?.poster || '';
-  const backdrop = seed?.backdrop || seed?.poster || matchedParent?.backdrop || matchedParent?.poster || '';
+  const backdrop =
+    seed?.backdrop || seed?.poster || matchedParent?.backdrop || matchedParent?.poster || '';
 
   return {
     title: title || seriesTitle,

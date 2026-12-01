@@ -1238,17 +1238,47 @@ export function AnimePlayer({
     }
   }, []);
 
-  // Keep an open Android LibVLC player synced when background secondary servers (e.g. Hinata Soul)
-  // finish resolving after the user already entered fullscreen playback.
+  const nativeVlcOpenRef = useRef(false);
+  const lastPushedNativeOptionsSigRef = useRef('');
+
+  // Push newly-hydrated cross-provider servers into the active Android LibVLC player
+  // so servers that finish loading after opening fullscreen appear immediately without exiting.
   useEffect(() => {
-    if (!nativeLaunching || !episodeUrl || !playerOptions || playerOptions.length === 0) return;
+    if (!useNativeVlc || !nativeVlcOpenRef.current || !episodeUrl || !playerOptions.length) {
+      return;
+    }
+    const sig = `${episodeUrl}::${playerOptions.map((o) => `${o.nume}:${o.embedUrl || ''}`).join('|')}`;
+    if (lastPushedNativeOptionsSigRef.current === sig) return;
+    lastPushedNativeOptionsSigRef.current = sig;
     void updateNativeVlcServerOptions(episodeUrl, playerOptions);
-  }, [episodeUrl, nativeLaunching, playerOptions]);
+  }, [episodeUrl, nativeLaunching, playerOptions, useNativeVlc]);
+
+  const effectiveDisplayTitle = useMemo(() => {
+    const base = (title || '').trim();
+    if (isMovie || !offlineDownload) return base;
+    if (/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(base)) {
+      return base;
+    }
+    let badge = (offlineDownload.episodeLabel || '').trim();
+    if (!badge && typeof offlineDownload.episodeNumber === 'number' && offlineDownload.episodeNumber > 0) {
+      if (offlineDownload.seasonNumber === 0) {
+        badge = `ESP ${offlineDownload.episodeNumber}`;
+      } else if (typeof offlineDownload.seasonNumber === 'number' && offlineDownload.seasonNumber > 1) {
+        badge = `T${offlineDownload.seasonNumber} · EP ${offlineDownload.episodeNumber}`;
+      } else {
+        badge = `EP ${offlineDownload.episodeNumber}`;
+      }
+    }
+    if (!badge) return base;
+    if (!base) return badge;
+    return base.toLowerCase().startsWith(badge.toLowerCase()) ? base : `${badge} — ${base}`;
+  }, [isMovie, offlineDownload, title]);
 
   const launchNativeVlc = useCallback(
     async (startMs?: number) => {
       if (!sortedStreams.length || nativeLaunchingRef.current) return;
       nativeLaunchingRef.current = true;
+      nativeVlcOpenRef.current = true;
       setNativeLaunching(true);
       const explicitStart = typeof startMs === 'number';
       const targetStartMs = explicitStart ? startMs : nativeResumeMs;
@@ -1284,7 +1314,7 @@ export function AnimePlayer({
           }
         }
         const res = await playWithNativeVlc({
-          title,
+          title: effectiveDisplayTitle,
           episodeUrl,
           seriesUrl,
           seriesTitle,
@@ -1347,7 +1377,7 @@ export function AnimePlayer({
                   seriesUrl,
                   seasonNumber,
                   episodeNumber,
-                  title,
+                  title: effectiveDisplayTitle,
                   kind: isMovie ? 'movie' : 'episode',
                 }) * 1000
               )
@@ -1368,12 +1398,14 @@ export function AnimePlayer({
       } catch {
         onToast('Não foi possível abrir o player LibVLC.');
       } finally {
+        nativeVlcOpenRef.current = false;
         nativeLaunchingRef.current = false;
         setNativeLaunching(false);
       }
     },
     [
       autoPlayNextEpisode,
+      effectiveDisplayTitle,
       effectiveVideoScale,
       episodeNumber,
       episodeUrl,
@@ -1404,7 +1436,6 @@ export function AnimePlayer({
       skipIntroSeconds,
       sortedStreams,
       subtitles,
-      title,
       upcomingNextEpisode,
       watchedUrls,
     ]
@@ -1695,7 +1726,7 @@ export function AnimePlayer({
           referer: referer || 'https://topanimes.net/',
           preferDirect,
           episodeUrl,
-          title,
+          title: effectiveDisplayTitle,
           seriesTitle,
           seriesUrl,
           poster,
@@ -1704,6 +1735,7 @@ export function AnimePlayer({
           prevUrl,
           nextUrl,
           autoPlayNextEpisode,
+          videoScale: effectiveVideoScale,
           startPositionMs: useNativeVlc ? nativeResumeMs : Math.round(currentTime * 1000),
           durationMs: useNativeVlc ? nativeDurationMs : Math.round(duration * 1000),
         })
@@ -1736,6 +1768,8 @@ export function AnimePlayer({
     autoPlayNextEpisode,
     currentTime,
     duration,
+    effectiveDisplayTitle,
+    effectiveVideoScale,
     episodeUrl,
     isMovie,
     nativeDurationMs,
@@ -2554,9 +2588,9 @@ export function AnimePlayer({
         >
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-white drop-shadow sm:text-base">
-              {title}
+              {effectiveDisplayTitle}
             </h2>
-            {seriesTitle && seriesTitle !== title && (
+            {seriesTitle && seriesTitle !== effectiveDisplayTitle && (
               <p className="truncate text-[11px] text-slate-300/80">{seriesTitle}</p>
             )}
           </div>
@@ -2846,12 +2880,12 @@ export function AnimePlayer({
               type="button"
               onClick={togglePlay}
               aria-label={playing ? 'Pausar' : 'Reproduzir'}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
             >
               {playing ? (
-                <Pause className="h-4 w-4" />
+                <Pause className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               ) : (
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-3.5 w-3.5 fill-current sm:h-4 sm:w-4" />
               )}
             </button>
 
@@ -2859,12 +2893,14 @@ export function AnimePlayer({
               type="button"
               onClick={toggleMute}
               aria-label={muted ? 'Ativar som' : 'Silenciar'}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
+              className={`${
+                useNativeVlc ? 'hidden sm:flex' : 'flex'
+              } h-6 w-6 shrink-0 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9`}
             >
               {muted || volume === 0 ? (
-                <VolumeX className="h-4 w-4" />
+                <VolumeX className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               ) : (
-                <Volume2 className="h-4 w-4" />
+                <Volume2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               )}
             </button>
 
@@ -2886,8 +2922,8 @@ export function AnimePlayer({
             )}
 
             <span className="whitespace-nowrap px-0.5 font-mono text-[10px] tabular-nums text-slate-200 sm:px-1.5 sm:text-xs">
-              {formatTime(displayCurrentSec)}{' '}
-              <span className="text-slate-500">/</span>{' '}
+              {formatTime(displayCurrentSec)}
+              <span className="mx-0.5 text-slate-500 sm:mx-1">/</span>
               {formatTime(displayDurationSec)}
             </span>
 
@@ -2932,9 +2968,9 @@ export function AnimePlayer({
                     onClick={triggerPrevEpisode}
                     aria-label="Episódio anterior"
                     title="Episódio anterior"
-                    className="flex h-7 w-7 items-center justify-center rounded-lg text-white hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9 sm:w-9"
+                    className="flex h-6 w-6 items-center justify-center rounded-lg text-white hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9 sm:w-9"
                   >
-                    <SkipBack className="h-4 w-4" />
+                    <SkipBack className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   </button>
                 )}
 
@@ -2949,11 +2985,11 @@ export function AnimePlayer({
                     aria-label="Selecionar episódio"
                     aria-expanded={episodesOpen}
                     title="Selecionar episódio"
-                    className={`inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-40 sm:h-9 sm:px-2 ${
+                    className={`inline-flex h-6 items-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-40 sm:h-9 sm:px-2 ${
                       episodesOpen ? 'bg-[#f97316]/20 text-[#fb923c]' : 'text-white'
                     }`}
                   >
-                    <ListVideo className="h-4 w-4 text-[#f97316]" />
+                    <ListVideo className="h-3.5 w-3.5 text-[#f97316] sm:h-4 sm:w-4" />
                     <span className="hidden md:inline">Episódios</span>
                   </button>
                 )}
@@ -2974,11 +3010,11 @@ export function AnimePlayer({
                         ? formatUpcomingEpisodeNotice(upcomingNextEpisode, scheduleNowMs)
                         : 'Próximo episódio'
                     }
-                    className={`flex h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9 sm:w-9 ${
+                    className={`flex h-6 w-6 items-center justify-center rounded-lg hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9 sm:w-9 ${
                       !hasNext && upcomingNextEpisode ? 'text-slate-400 hover:text-slate-200' : 'text-white'
                     }`}
                   >
-                    <SkipForward className="h-4 w-4" />
+                    <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   </button>
                 )}
               </div>
@@ -3022,11 +3058,11 @@ export function AnimePlayer({
                     ? `Transmitindo em ${castState.deviceName}`
                     : 'Transmitir para TV (sem precisar deixar o app aberto)'
                 }
-                className={`flex h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10 sm:h-9 sm:w-9 ${
+                className={`flex h-6 w-6 items-center justify-center rounded-lg hover:bg-white/10 sm:h-9 sm:w-9 ${
                   castState?.active ? 'text-[#f97316]' : 'text-white'
                 }`}
               >
-                <Cast className="h-4 w-4" />
+                <Cast className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               </button>
             )}
 
@@ -3038,9 +3074,9 @@ export function AnimePlayer({
                 setMenuOpen((o) => !o);
               }}
               aria-label="Configurações do player"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
+              className="flex h-6 w-6 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
             >
-              <Settings className="h-4 w-4" />
+              <Settings className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             </button>
 
             {!useNativeVlc && (
@@ -3058,12 +3094,12 @@ export function AnimePlayer({
               type="button"
               onClick={toggleFullscreen}
               aria-label={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
+              className="flex h-6 w-6 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
             >
               {isFullscreen ? (
-                <Minimize className="h-4 w-4" />
+                <Minimize className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               ) : (
-                <Maximize className="h-4 w-4" />
+                <Maximize className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               )}
             </button>
 
