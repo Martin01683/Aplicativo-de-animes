@@ -238,14 +238,18 @@ export function AnimeDetailView({
     setSortDesc(false);
   }, [anime.url]);
 
-  // Fetch TheTVDB anime synopsis (PT-BR -> Google Translate -> EN fallback) & artwork when needed
+  const animeSynopsisCacheKey = metadataPriorityKey
+    ? `${anime.url}::p=${metadataPriorityKey}`
+    : anime.url;
+
+  // Fetch localized anime synopsis & artwork obeying active metadata priorities when needed
   useEffect(() => {
-    // Wait until real server/enriched metadata arrives before requesting TheTVDB synopsis
+    // Wait until real server/enriched metadata arrives before requesting external synopsis
     if (loadingStage === 'seed' || loadingStage === 'quick') {
-      const cached = getCachedAnimeSynopsis(anime.url);
+      const cached = getCachedAnimeSynopsis(animeSynopsisCacheKey);
       if (cached.hit) {
         setLocalizedSynopsisState({
-          animeUrl: anime.url,
+          animeUrl: animeSynopsisCacheKey,
           loading: false,
           result: cached.value,
         });
@@ -268,9 +272,9 @@ export function AnimeDetailView({
         tvdbId: anime.externalIds?.tvdbId,
         tvdbSlug: anime.externalIds?.tvdbSlug,
       };
-      setCachedAnimeSynopsis(anime.url, result);
+      setCachedAnimeSynopsis(animeSynopsisCacheKey, result);
       setLocalizedSynopsisState({
-        animeUrl: anime.url,
+        animeUrl: animeSynopsisCacheKey,
         loading: false,
         result,
       });
@@ -283,17 +287,17 @@ export function AnimeDetailView({
       anime.synopsisSource !== 'thetvdb-en'
     ) {
       setLocalizedSynopsisState({
-        animeUrl: anime.url,
+        animeUrl: animeSynopsisCacheKey,
         loading: false,
         result: null,
       });
       return;
     }
 
-    const cached = getCachedAnimeSynopsis(anime.url);
+    const cached = getCachedAnimeSynopsis(animeSynopsisCacheKey);
     if (cached.hit) {
       setLocalizedSynopsisState({
-        animeUrl: anime.url,
+        animeUrl: animeSynopsisCacheKey,
         loading: false,
         result: cached.value,
       });
@@ -302,8 +306,10 @@ export function AnimeDetailView({
 
     const tvdbId = anime.externalIds?.tvdbId;
     const tvdbSlug = anime.externalIds?.tvdbSlug;
-    if (!anime.title && !anime.originalTitle && !tvdbId && !tvdbSlug) {
-      setLocalizedSynopsisState({ animeUrl: anime.url, loading: false, result: null });
+    const aniListId = anime.externalIds?.aniListId;
+    const malId = anime.externalIds?.malId;
+    if (!anime.title && !anime.originalTitle && !tvdbId && !tvdbSlug && !aniListId && !malId) {
+      setLocalizedSynopsisState({ animeUrl: animeSynopsisCacheKey, loading: false, result: null });
       return;
     }
 
@@ -314,21 +320,26 @@ export function AnimeDetailView({
     if (anime.kind) params.set('mediaType', anime.kind);
     if (tvdbId && tvdbId > 0) params.set('tvdbId', String(tvdbId));
     if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
+    if (aniListId && aniListId > 0) params.set('aniListId', String(aniListId));
+    if (malId && malId > 0) params.set('malId', String(malId));
+    if (anime.synopsisSource === 'provider' && anime.synopsis) {
+      params.set('providerSynopsis', anime.synopsis.slice(0, 1800));
+    }
     if (anime.synopsisSource === 'thetvdb-en' && anime.synopsis) {
       params.set('englishOverview', anime.synopsis.slice(0, 1800));
     }
 
     let cancelled = false;
-    setLocalizedSynopsisState({ animeUrl: anime.url, loading: true, result: null });
+    setLocalizedSynopsisState({ animeUrl: animeSynopsisCacheKey, loading: true, result: null });
 
     apiFetch(`/api/anime-synopsis?${params.toString()}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((payload: { result?: AnimeSynopsisResult | null } | null) => {
         if (cancelled) return;
         const resolvedResult = payload?.result ?? null;
-        setCachedAnimeSynopsis(anime.url, resolvedResult);
+        setCachedAnimeSynopsis(animeSynopsisCacheKey, resolvedResult);
         setLocalizedSynopsisState({
-          animeUrl: anime.url,
+          animeUrl: animeSynopsisCacheKey,
           loading: false,
           result: resolvedResult,
         });
@@ -336,7 +347,7 @@ export function AnimeDetailView({
       .catch(() => {
         if (!cancelled) {
           setLocalizedSynopsisState({
-            animeUrl: anime.url,
+            animeUrl: animeSynopsisCacheKey,
             loading: false,
             result: null,
           });
@@ -349,6 +360,8 @@ export function AnimeDetailView({
   }, [
     anime.backdrop,
     anime.enrichmentSources,
+    anime.externalIds?.aniListId,
+    anime.externalIds?.malId,
     anime.externalIds?.tvdbId,
     anime.externalIds?.tvdbSlug,
     anime.kind,
@@ -360,14 +373,15 @@ export function AnimeDetailView({
     anime.title,
     anime.url,
     anime.year,
+    animeSynopsisCacheKey,
     loadingStage,
   ]);
 
   const scopedSynopsis =
-    localizedSynopsisState.animeUrl === anime.url
+    localizedSynopsisState.animeUrl === animeSynopsisCacheKey
       ? localizedSynopsisState
       : (() => {
-          const cached = getCachedAnimeSynopsis(anime.url);
+          const cached = getCachedAnimeSynopsis(animeSynopsisCacheKey);
           return cached.hit
             ? { loading: false, result: cached.value }
             : { loading: false, result: null };

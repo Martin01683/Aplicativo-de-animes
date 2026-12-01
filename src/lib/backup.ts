@@ -370,30 +370,18 @@ export function mergeAnisyncBackupData(
   ]);
 
   // Merge settings: keep current settings, letting non-default incoming settings override defaults
+  // Legacy credential keys are silently discarded by sanitizeAppSettings.
   const sanitizedCurrent = sanitizeAppSettings(current.settings);
   const sanitizedIncoming = sanitizeAppSettings(incoming.settings);
   const mergedSettings: AppSettings = sanitizeAppSettings({
     ...sanitizedCurrent,
     ...Object.fromEntries(
-      Object.entries(sanitizedIncoming).filter(([k, v]) => {
-        if (k === 'catalogCredentials') {
-          return Boolean(
-            (v as AppSettings['catalogCredentials'])?.tvdbApiKey ||
-              sanitizedCurrent.catalogCredentials?.tvdbApiKey
-          );
-        }
-        return JSON.stringify(v) !== JSON.stringify((DEFAULT_APP_SETTINGS as unknown as Record<string, unknown>)[k]);
-      })
+      Object.entries(sanitizedIncoming).filter(
+        ([k, v]) =>
+          JSON.stringify(v) !==
+          JSON.stringify((DEFAULT_APP_SETTINGS as unknown as Record<string, unknown>)[k])
+      )
     ),
-    catalogCredentials: {
-      ...(sanitizedIncoming.catalogCredentials || {}),
-      ...(sanitizedCurrent.catalogCredentials?.tvdbApiKey
-        ? { tvdbApiKey: sanitizedCurrent.catalogCredentials.tvdbApiKey }
-        : {}),
-      ...(sanitizedCurrent.catalogCredentials?.tvdbPin
-        ? { tvdbPin: sanitizedCurrent.catalogCredentials.tvdbPin }
-        : {}),
-    },
   });
 
   return {

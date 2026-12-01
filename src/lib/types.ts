@@ -90,18 +90,45 @@ export interface CatalogSourceCredentials {
   tvdbPin?: string;
 }
 
+export type CatalogMetadataFieldRuleId =
+  | 'title'
+  | 'synopsis'
+  | 'artwork'
+  | 'seasonsAndEpisodes'
+  | 'details'
+  | 'specials'
+  | 'episodeTitles';
+
+export type CatalogMetadataSourceId =
+  | 'thetvdb'
+  | 'anilist'
+  | 'myanimelist'
+  | 'livechart'
+  | 'providers';
+
+export type CatalogMetadataServiceId = Exclude<CatalogMetadataSourceId, 'providers'>;
+
 export interface CatalogPreferences {
-  credentials?: CatalogSourceCredentials;
   metadataPriorities?: Partial<
     Record<
       'generalInfo' | 'genres' | 'ratings' | 'tags' | 'calendar',
-      Array<'thetvdb' | 'anilist' | 'myanimelist' | 'livechart' | 'providers'>
+      CatalogMetadataSourceId[]
     >
   >;
   metadataDisabledCapabilities?: Partial<
     Record<
-      'thetvdb' | 'anilist' | 'myanimelist' | 'livechart' | 'providers',
+      CatalogMetadataSourceId,
       Array<'generalInfo' | 'genres' | 'ratings' | 'tags' | 'calendar'>
+    >
+  >;
+  metadataGlobalDisabledSources?: CatalogMetadataServiceId[];
+  metadataFieldRules?: Partial<
+    Record<
+      CatalogMetadataFieldRuleId,
+      {
+        order: CatalogMetadataSourceId[];
+        disabledSources?: CatalogMetadataServiceId[];
+      }
     >
   >;
 }

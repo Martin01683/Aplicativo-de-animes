@@ -863,11 +863,28 @@ test('POST /api/catalog/test verifies connectivity for TheTVDB, AniList, MyAnime
       { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
     );
     assert.equal(res.status, 200);
-    const body = res.body as { ok: boolean; sourceId: string; message: string };
+    const body = res.body as { ok: boolean; sourceId: string; statusCode?: number; message: string };
     assert.equal(body.ok, true);
     assert.equal(body.sourceId, serviceId);
-    assert.match(body.message, /Conexão OK/);
+    assert.equal(body.statusCode, 200);
+    assert.match(body.message, /OK · HTTP 200/);
   }
+
+  // Error statuses return clear PT-BR messages (e.g. 504 timeout, 429 rate limit)
+  const timeoutRes = await dispatchAnisyncApiRequest(
+    '/api/catalog/test',
+    { method: 'POST', jsonBody: { serviceId: 'myanimelist' } },
+    {
+      fetchHttp: async (url) => ({ status: 504, ok: false, finalUrl: url, body: '' }),
+      serviceName: 'test',
+      useCache: false,
+    }
+  );
+  assert.equal(timeoutRes.status, 200);
+  const timeoutBody = timeoutRes.body as { ok: boolean; statusCode?: number; message: string };
+  assert.equal(timeoutBody.ok, false);
+  assert.equal(timeoutBody.statusCode, 504);
+  assert.equal(timeoutBody.message, 'Erro · Tempo esgotado (504)');
 
   assert.equal(seenUrls.some((u) => u.includes('thetvdb.com')), true);
   assert.equal(seenUrls.some((u) => u.includes('graphql.anilist.co')), true);

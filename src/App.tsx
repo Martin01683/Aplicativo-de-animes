@@ -878,11 +878,13 @@ export default function App() {
     }
     if (
       patch.metadataPriorities !== undefined ||
-      patch.metadataDisabledCapabilities !== undefined
+      patch.metadataDisabledCapabilities !== undefined ||
+      patch.metadataGlobalDisabledSources !== undefined ||
+      patch.metadataFieldRules !== undefined
     ) {
       clearPrefetchCaches('all');
     }
-    if (patch.catalogCredentials || patch.episodeSources) {
+    if (patch.episodeSources) {
       clearPrefetchCaches('catalog');
       setArchiveState((prev) => ({
         animes: { ...prev.animes, initialized: false },
@@ -2865,23 +2867,44 @@ export default function App() {
     () =>
       serializeMetadataPrioritiesKey(
         settings.metadataPriorities,
-        settings.metadataDisabledCapabilities
+        settings.metadataDisabledCapabilities,
+        settings.metadataGlobalDisabledSources,
+        settings.metadataFieldRules
       ),
-    [settings.metadataPriorities, settings.metadataDisabledCapabilities]
+    [
+      settings.metadataPriorities,
+      settings.metadataDisabledCapabilities,
+      settings.metadataGlobalDisabledSources,
+      settings.metadataFieldRules,
+    ]
   );
   const generalInfoPrioritySignature = useMemo(
     () =>
       getGeneralInfoPrioritySignature(
         settings.metadataPriorities,
-        settings.metadataDisabledCapabilities
+        settings.metadataDisabledCapabilities,
+        settings.metadataGlobalDisabledSources,
+        settings.metadataFieldRules
       ),
-    [settings.metadataPriorities, settings.metadataDisabledCapabilities]
+    [
+      settings.metadataPriorities,
+      settings.metadataDisabledCapabilities,
+      settings.metadataGlobalDisabledSources,
+      settings.metadataFieldRules,
+    ]
   );
   const prevMetadataPriorityKeyRef = useRef(metadataPriorityKey);
 
   useEffect(() => {
     if (prevMetadataPriorityKeyRef.current === metadataPriorityKey) return;
     prevMetadataPriorityKeyRef.current = metadataPriorityKey;
+
+    if (weeklyCalendarInitialized) {
+      setWeeklyCalendarInitialized(false);
+      if (activeSection === 'calendar') {
+        void fetchWeeklyCalendar({ refresh: true });
+      }
+    }
 
     const currentRoute = routeRef.current;
     if (currentRoute.view === 'anime' && currentRoute.url) {
@@ -2909,7 +2932,14 @@ export default function App() {
         preserveExisting: true,
       });
     }
-  }, [loadAnimeDetailsForRoute, loadEpisodeDetailsForRoute, metadataPriorityKey]);
+  }, [
+    activeSection,
+    fetchWeeklyCalendar,
+    loadAnimeDetailsForRoute,
+    loadEpisodeDetailsForRoute,
+    metadataPriorityKey,
+    weeklyCalendarInitialized,
+  ]);
 
   const handleRefreshEpisodeSources = useCallback(() => {
     const currentRoute = routeRef.current;
@@ -5051,9 +5081,7 @@ export default function App() {
   const openSettingsModal = useCallback(
     (section: SettingsFocusTarget = 'general', openToCategory = false) => {
       settingsSnapshotOnOpenRef.current = {
-        catalog: JSON.stringify({
-          creds: settingsRef.current.catalogCredentials,
-        }),
+        catalog: '',
         sources: JSON.stringify(settingsRef.current.episodeSources),
       };
       setSettingsFocusSection(section);
@@ -5108,11 +5136,8 @@ export default function App() {
     const snap = settingsSnapshotOnOpenRef.current;
     settingsSnapshotOnOpenRef.current = null;
     if (snap) {
-      const nextCatalogSnap = JSON.stringify({
-        creds: settingsRef.current.catalogCredentials,
-      });
       const nextSourcesSnap = JSON.stringify(settingsRef.current.episodeSources);
-      if (nextCatalogSnap !== snap.catalog || nextSourcesSnap !== snap.sources) {
+      if (nextSourcesSnap !== snap.sources) {
         void fetchCatalog();
       }
       if (nextSourcesSnap !== snap.sources && routeRef.current.view === 'episode') {

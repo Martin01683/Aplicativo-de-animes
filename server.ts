@@ -199,8 +199,28 @@ function decodeCatalogPrefsHeader(req: Request): CatalogPreferences | undefined 
   if (!raw || raw.length > 8192) return undefined;
   try {
     const decoded = Buffer.from(raw, 'base64').toString('utf8');
-    const parsed = JSON.parse(decoded) as CatalogPreferences;
-    if (parsed && typeof parsed === 'object') return parsed;
+    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: CatalogPreferences = {};
+      if (parsed.metadataPriorities && typeof parsed.metadataPriorities === 'object') {
+        out.metadataPriorities = parsed.metadataPriorities as CatalogPreferences['metadataPriorities'];
+      }
+      if (
+        parsed.metadataDisabledCapabilities &&
+        typeof parsed.metadataDisabledCapabilities === 'object'
+      ) {
+        out.metadataDisabledCapabilities =
+          parsed.metadataDisabledCapabilities as CatalogPreferences['metadataDisabledCapabilities'];
+      }
+      if (Array.isArray(parsed.metadataGlobalDisabledSources)) {
+        out.metadataGlobalDisabledSources =
+          parsed.metadataGlobalDisabledSources as CatalogPreferences['metadataGlobalDisabledSources'];
+      }
+      if (parsed.metadataFieldRules && typeof parsed.metadataFieldRules === 'object') {
+        out.metadataFieldRules = parsed.metadataFieldRules as CatalogPreferences['metadataFieldRules'];
+      }
+      return out;
+    }
   } catch {
     // ignore malformed header
   }

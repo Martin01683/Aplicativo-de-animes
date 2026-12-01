@@ -33,11 +33,15 @@ import {
   matchTitlesAgainstProviderIndex,
   registerProviderIndexItems,
 } from './providerIndex.ts';
-import { resolveActivePriorityRules } from './metadataPriorities.ts';
+import {
+  resolveActivePriorityRules,
+  resolveEffectiveFieldOrder,
+} from './metadataPriorities.ts';
 import {
   discoverAniListCatalog,
   fetchAniListMediaById,
   fetchAniListTaxonomy,
+  fetchAniListWeeklySchedule,
   type LiveAvailabilityVerifier,
 } from './providers/anilistProvider.ts';
 import {
@@ -90,19 +94,62 @@ export async function getAggregatedRecentEpisodes(
 }
 
 /**
- * Weekly Anime Schedule powered exclusively by LiveChart.me (with exact times, Dub/Sub, and streaming services).
+ * Weekly Anime Schedule driven dynamically by the active `weeklyCalendar` priority chain
+ * (default: LiveChart.me > AniList), automatically falling back to the next configured source
+ * if the primary fails or returns an empty schedule.
  */
 export async function getAggregatedWeeklyCalendar(
   fetchHttp: HttpFetcher,
   options: {
     mode?: LiveChartScheduleMode;
     tzOffsetMinutes?: number;
+    catalogPrefs?: CatalogPreferences;
   } = {}
 ): Promise<WeeklyCalendarResponse> {
-  return fetchLiveChartWeeklySchedule(fetchHttp, {
-    mode: options.mode || 'streams',
-    tzOffsetMinutes: options.tzOffsetMinutes,
-  });
+  const mode = options.mode || 'streams';
+  const order = resolveEffectiveFieldOrder('weeklyCalendar', options.catalogPrefs);
+  if (order.length === 0) {
+    return {
+      days: [],
+      sourceMode: 'live',
+      scheduleMode: mode,
+      fetchedAt: new Date().toISOString(),
+      catalogSources: [],
+    };
+  }
+
+  let lastError: unknown = null;
+  for (const sourceId of order) {
+    try {
+      if (sourceId === 'livechart') {
+        const res = await fetchLiveChartWeeklySchedule(fetchHttp, {
+          mode,
+          tzOffsetMinutes: options.tzOffsetMinutes,
+        });
+        if (res.days.length > 0 || sourceId === order[order.length - 1]) {
+          return res;
+        }
+        continue;
+      }
+      if (sourceId === 'anilist') {
+        const res = await fetchAniListWeeklySchedule(fetchHttp, {
+          mode,
+          tzOffsetMinutes: options.tzOffsetMinutes,
+        });
+        if (res.days.length > 0 || sourceId === order[order.length - 1]) {
+          return res;
+        }
+        continue;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (lastError instanceof Error) {
+    throw lastError;
+  }
+  throw new Error('Não foi possível carregar o calendário semanal nas fontes ativas.');
 }
 
 /**
@@ -423,7 +470,8 @@ export async function getAggregatedMediaDetails(
 ): Promise<AnimeDetails | null> {
   const priorityRules = resolveActivePriorityRules(
     prefs?.metadataPriorities,
-    prefs?.metadataDisabledCapabilities
+    prefs?.metadataDisabledCapabilities,
+    prefs?.metadataGlobalDisabledSources
   );
   const parsed = parseAnisyncUri(targetUri);
 
@@ -444,7 +492,6 @@ export async function getAggregatedMediaDetails(
     if (Number.isFinite(tvdbId) && tvdbId > 0) {
       const directDetails = await fetchTheTvdbDetails(fetchHttp, tvdbId, {
         mediaType,
-        credentials: prefs?.credentials,
         slugHint: options?.hintTvdbSlug,
         titleHint: options?.hintTitle,
         includeEpisodes: true,
@@ -500,7 +547,7 @@ export async function getAggregatedMediaDetails(
               const enriched = await enrichServerDetailsWithTheTvdb(
                 fetchHttp,
                 serverMatch.details,
-                prefs?.credentials,
+                undefined,
                 {
                   skipEpisodePageHydration: options?.skipEpisodePageHydration,
                   preloadedTvdb: { bestMatch: preloadedMatch, fullTvdb: directDetails },
@@ -528,7 +575,6 @@ export async function getAggregatedMediaDetails(
       if (tvdbMatch) {
         const recovered = await fetchTheTvdbDetails(fetchHttp, tvdbMatch.tvdbId, {
           mediaType: tvdbMatch.mediaType,
-          credentials: prefs?.credentials,
           slugHint: tvdbMatch.slug,
           titleHint: fallbackTerms[0],
           includeEpisodes: true,
@@ -554,7 +600,6 @@ export async function getAggregatedMediaDetails(
     if (!searchTerms.length && options?.hintTvdbId && options.hintTvdbId > 0) {
       const directByHint = await fetchTheTvdbDetails(fetchHttp, options.hintTvdbId, {
         mediaType: options.hintMediaType || 'anime',
-        credentials: prefs?.credentials,
         slugHint: options.hintTvdbSlug,
         includeEpisodes: true,
         skipEpisodePageHydration: options.skipEpisodePageHydration,
@@ -606,7 +651,7 @@ export async function getAggregatedMediaDetails(
       const enriched = await enrichServerDetailsWithTheTvdb(
         fetchHttp,
         resolvedServerMatch.details,
-        prefs?.credentials,
+        undefined,
         {
           livechartId: lc.livechartId || undefined,
           skipEpisodePageHydration: options?.skipEpisodePageHydration,
@@ -630,7 +675,6 @@ export async function getAggregatedMediaDetails(
     if (tvdbMatch) {
       const fullTvdb = await fetchTheTvdbDetails(fetchHttp, tvdbMatch.tvdbId, {
         mediaType: tvdbMatch.mediaType,
-        credentials: prefs?.credentials,
         slugHint: tvdbMatch.slug,
         titleHint: searchTerms[0],
         includeEpisodes: true,
@@ -752,7 +796,7 @@ export async function getAggregatedMediaDetails(
       const enriched = await enrichServerDetailsWithTheTvdb(
         fetchHttp,
         serverMatch.details,
-        prefs?.credentials,
+        undefined,
         {
           skipEpisodePageHydration: options?.skipEpisodePageHydration,
           priorityRules,
@@ -775,7 +819,6 @@ export async function getAggregatedMediaDetails(
     if (tvdbMatch) {
       const fullTvdb = await fetchTheTvdbDetails(fetchHttp, tvdbMatch.tvdbId, {
         mediaType: tvdbMatch.mediaType,
-        credentials: prefs?.credentials,
         slugHint: tvdbMatch.slug,
         titleHint: searchTerms[0],
         includeEpisodes: true,
@@ -853,7 +896,6 @@ export async function getAggregatedMediaDetails(
       options?.hintTvdbId && options.hintTvdbId > 0
         ? fetchTheTvdbDetails(fetchHttp, options.hintTvdbId, {
             mediaType: resolvedMediaType,
-            credentials: prefs?.credentials,
             slugHint: options.hintTvdbSlug,
             titleHint: searchTerms[0],
             includeEpisodes: true,
@@ -881,7 +923,7 @@ export async function getAggregatedMediaDetails(
     ]);
 
     if (serverMatch) {
-      return enrichServerDetailsWithTheTvdb(fetchHttp, serverMatch.details, prefs?.credentials, {
+      return enrichServerDetailsWithTheTvdb(fetchHttp, serverMatch.details, undefined, {
         skipEpisodePageHydration: options?.skipEpisodePageHydration,
         priorityRules,
       }).catch(() => serverMatch.details);
@@ -892,7 +934,6 @@ export async function getAggregatedMediaDetails(
     if (tvdbMatch) {
       const fullTvdb = await fetchTheTvdbDetails(fetchHttp, tvdbMatch.tvdbId, {
         mediaType: tvdbMatch.mediaType,
-        credentials: prefs?.credentials,
         slugHint: tvdbMatch.slug,
         titleHint: searchTerms[0],
         includeEpisodes: true,

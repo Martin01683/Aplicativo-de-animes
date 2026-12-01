@@ -6,11 +6,14 @@ import type {
   AnimeDetails,
   AnimeMediaTag,
   AudioType,
+  CalendarDaySection,
   CatalogMediaItem,
   DiscoverAudioFilter,
   DiscoverCatalogResponse,
   DiscoverTaxonomyResponse,
+  LiveChartScheduleMode,
   ProviderAvailabilityInfo,
+  WeeklyCalendarResponse,
 } from '../../types.ts';
 import {
   ANILIST_AUDIO_FILTERS,
@@ -106,6 +109,31 @@ interface RawAniListTag {
   isAdult?: boolean | null;
 }
 
+interface RawAniListStreamingEpisode {
+  title?: string | null;
+  thumbnail?: string | null;
+  url?: string | null;
+  site?: string | null;
+}
+
+interface RawAniListRelationEdge {
+  relationType?: string | null;
+  node?: {
+    id?: number | null;
+    title?: {
+      romaji?: string | null;
+      english?: string | null;
+      native?: string | null;
+    } | null;
+    format?: string | null;
+    episodes?: number | null;
+    status?: string | null;
+    coverImage?: {
+      large?: string | null;
+    } | null;
+  } | null;
+}
+
 interface RawAniListMedia {
   id: number;
   idMal?: number | null;
@@ -136,6 +164,15 @@ interface RawAniListMedia {
     nodes?: Array<{ name?: string | null }> | null;
   } | null;
   tags?: RawAniListTag[] | null;
+  nextAiringEpisode?: {
+    airingAt?: number | null;
+    episode?: number | null;
+    timeUntilAiring?: number | null;
+  } | null;
+  streamingEpisodes?: RawAniListStreamingEpisode[] | null;
+  relations?: {
+    edges?: RawAniListRelationEdge[] | null;
+  } | null;
 }
 
 interface RawAniListPageResponse {
@@ -275,6 +312,72 @@ const MEDIA_DETAILS_FIELDS = `
     isGeneralSpoiler
     isAdult
   }
+  nextAiringEpisode {
+    airingAt
+    episode
+    timeUntilAiring
+  }
+  streamingEpisodes {
+    title
+    thumbnail
+    site
+  }
+  relations {
+    edges {
+      relationType
+      node {
+        id
+        format
+        episodes
+        status
+        title {
+          romaji
+          english
+          native
+        }
+        coverImage {
+          large
+        }
+      }
+    }
+  }
+`;
+
+const WEEKLY_SCHEDULE_QUERY = `
+query AnisyncWeeklySchedule($page: Int!, $perPage: Int!, $start: Int!, $end: Int!) {
+  Page(page: $page, perPage: $perPage) {
+    pageInfo {
+      currentPage
+      hasNextPage
+    }
+    airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+      id
+      airingAt
+      episode
+      media {
+        id
+        idMal
+        isAdult
+        format
+        status
+        episodes
+        averageScore
+        genres
+        title {
+          romaji
+          english
+          native
+          userPreferred
+        }
+        coverImage {
+          extraLarge
+          large
+        }
+        bannerImage
+      }
+    }
+  }
+}
 `;
 
 const MEDIA_BY_ID_QUERY = `
@@ -766,6 +869,20 @@ export async function discoverAniListCatalog(
   };
 }
 
+export interface AniListStreamingEpisodeInfo {
+  episodeNumber: number | null;
+  title: string;
+  thumbnail?: string;
+}
+
+export interface AniListSpecialRelationInfo {
+  aniListId: number;
+  title: string;
+  format: 'OVA' | 'SPECIAL';
+  episodes?: number;
+  poster?: string;
+}
+
 export interface AniListMediaLookupDetails {
   aniListId: number;
   malId?: number;
@@ -785,6 +902,13 @@ export interface AniListMediaLookupDetails {
   averageDuration?: string;
   studio?: string;
   status?: string;
+  nextAiringEpisode?: {
+    airingAt: number;
+    episode: number;
+    timeUntilAiring?: number;
+  };
+  streamingEpisodes?: AniListStreamingEpisodeInfo[];
+  specials?: AniListSpecialRelationInfo[];
 }
 
 function formatAniListStatusPt(raw?: string | null): string | undefined {
@@ -833,6 +957,94 @@ export function mapRawAniListMediaTags(rawTags?: readonly RawAniListTag[] | null
   return mapped.slice(0, 18);
 }
 
+function parseAniListStreamingEpisodeTitle(
+  rawTitle?: string | null
+): { episodeNumber: number | null; title: string } | null {
+  const clean = (rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  const epMatch = clean.match(
+    /^(?:episode|epis[oó]dio|ep\.?)\s*0*(\d+)(?:\s*[-–—:]\s*(.+))?$/i
+  );
+  if (epMatch) {
+    const epNum = Number.parseInt(epMatch[1], 10);
+    const titlePart = (epMatch[2] || '').trim();
+    if (!titlePart || /^(?:episode|epis[oó]dio|ep\.?)\s*\d+$/i.test(titlePart)) {
+      return null;
+    }
+    return {
+      episodeNumber: Number.isFinite(epNum) && epNum > 0 ? epNum : null,
+      title: titlePart,
+    };
+  }
+  const numPrefix = clean.match(/^0*(\d+)\s*[-–—:]\s*(.+)$/);
+  if (numPrefix) {
+    const epNum = Number.parseInt(numPrefix[1], 10);
+    const titlePart = numPrefix[2].trim();
+    if (titlePart.length >= 2) {
+      return {
+        episodeNumber: Number.isFinite(epNum) && epNum > 0 ? epNum : null,
+        title: titlePart,
+      };
+    }
+  }
+  return null;
+}
+
+function mapRawAniListStreamingEpisodes(
+  rawList?: readonly RawAniListStreamingEpisode[] | null
+): AniListStreamingEpisodeInfo[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const out: AniListStreamingEpisodeInfo[] = [];
+  const seen = new Set<number>();
+  for (const raw of rawList) {
+    const parsed = parseAniListStreamingEpisodeTitle(raw?.title);
+    if (!parsed || parsed.episodeNumber === null || seen.has(parsed.episodeNumber)) continue;
+    seen.add(parsed.episodeNumber);
+    out.push({
+      episodeNumber: parsed.episodeNumber,
+      title: parsed.title,
+      ...(raw?.thumbnail?.trim() ? { thumbnail: raw.thumbnail.trim() } : {}),
+    });
+  }
+  out.sort((a, b) => (a.episodeNumber ?? 0) - (b.episodeNumber ?? 0));
+  return out;
+}
+
+function mapRawAniListSpecials(
+  edges?: readonly RawAniListRelationEdge[] | null
+): AniListSpecialRelationInfo[] {
+  if (!Array.isArray(edges) || edges.length === 0) return [];
+  const out: AniListSpecialRelationInfo[] = [];
+  const seen = new Set<number>();
+  for (const edge of edges) {
+    const node = edge?.node;
+    if (!node || typeof node.id !== 'number' || node.id <= 0 || seen.has(node.id)) continue;
+    const fmt = (node.format || '').toUpperCase();
+    if (fmt !== 'OVA' && fmt !== 'SPECIAL') continue;
+    const relType = (edge.relationType || '').toUpperCase();
+    if (relType && !['SIDE_STORY', 'SPIN_OFF', 'SEQUEL', 'PREQUEL', 'OTHER', 'SUMMARY', 'ALTERNATIVE'].includes(relType)) {
+      continue;
+    }
+    const title =
+      node.title?.english?.trim() ||
+      node.title?.romaji?.trim() ||
+      node.title?.native?.trim() ||
+      '';
+    if (!title) continue;
+    seen.add(node.id);
+    out.push({
+      aniListId: node.id,
+      title,
+      format: fmt as 'OVA' | 'SPECIAL',
+      ...(typeof node.episodes === 'number' && node.episodes > 0
+        ? { episodes: node.episodes }
+        : {}),
+      ...(node.coverImage?.large?.trim() ? { poster: node.coverImage.large.trim() } : {}),
+    });
+  }
+  return out;
+}
+
 function mapRawAniListMediaToLookupDetails(media: RawAniListMedia): AniListMediaLookupDetails {
   const { primaryTitle, englishTitle, allTitles } = collectAniListTitles(media);
   const yearNum = media.seasonYear || media.startDate?.year;
@@ -844,6 +1056,22 @@ function mapRawAniListMediaToLookupDetails(media: RawAniListMedia): AniListMedia
         .filter(Boolean)
     )
   );
+  const nextAiring =
+    media.nextAiringEpisode &&
+    typeof media.nextAiringEpisode.airingAt === 'number' &&
+    media.nextAiringEpisode.airingAt > 0 &&
+    typeof media.nextAiringEpisode.episode === 'number' &&
+    media.nextAiringEpisode.episode > 0
+      ? {
+          airingAt: media.nextAiringEpisode.airingAt,
+          episode: media.nextAiringEpisode.episode,
+          ...(typeof media.nextAiringEpisode.timeUntilAiring === 'number'
+            ? { timeUntilAiring: media.nextAiringEpisode.timeUntilAiring }
+            : {}),
+        }
+      : undefined;
+  const streamingEpisodes = mapRawAniListStreamingEpisodes(media.streamingEpisodes);
+  const specials = mapRawAniListSpecials(media.relations?.edges);
 
   return {
     aniListId: media.id,
@@ -868,6 +1096,9 @@ function mapRawAniListMediaToLookupDetails(media: RawAniListMedia): AniListMedia
       typeof media.duration === 'number' && media.duration > 0 ? `${media.duration} min` : undefined,
     studio: studioNames.length > 0 ? studioNames.join(', ') : undefined,
     status: formatAniListStatusPt(media.status),
+    ...(nextAiring ? { nextAiringEpisode: nextAiring } : {}),
+    ...(streamingEpisodes.length > 0 ? { streamingEpisodes } : {}),
+    ...(specials.length > 0 ? { specials } : {}),
   };
 }
 
@@ -1545,5 +1776,214 @@ export async function fetchAniListTaxonomy(
 
 export function clearAniListTaxonomyCache(): void {
   cachedTaxonomy = null;
+}
+
+const ANILIST_WEEKDAY_NAMES_PT = [
+  'Domingo',
+  'Segunda',
+  'Terça',
+  'Quarta',
+  'Quinta',
+  'Sexta',
+  'Sábado',
+];
+
+const ANILIST_MONTH_ABBR_PT = [
+  'jan',
+  'fev',
+  'mar',
+  'abr',
+  'mai',
+  'jun',
+  'jul',
+  'ago',
+  'set',
+  'out',
+  'nov',
+  'dez',
+];
+
+interface RawAniListAiringScheduleNode {
+  id: number;
+  airingAt: number;
+  episode: number;
+  media?: (RawAniListMedia & { isAdult?: boolean | null }) | null;
+}
+
+/**
+ * Fetches the 7-day weekly anime airing schedule from AniList (`Page.airingSchedules`)
+ * formatted into the same `WeeklyCalendarResponse` contract as LiveChart.me so the
+ * Calendar tab seamlessly supports both sources (`LiveChart.me` ↔ `AniList`).
+ */
+export async function fetchAniListWeeklySchedule(
+  fetchHttp: HttpFetcher,
+  options: {
+    mode?: LiveChartScheduleMode;
+    tzOffsetMinutes?: number;
+    nowMs?: number;
+  } = {}
+): Promise<WeeklyCalendarResponse> {
+  const tzOffsetMin =
+    typeof options.tzOffsetMinutes === 'number' && Number.isFinite(options.tzOffsetMinutes)
+      ? options.tzOffsetMinutes
+      : -180;
+  const nowMs = options.nowMs ?? Date.now();
+  const mode: LiveChartScheduleMode = options.mode || 'streams';
+
+  const localNowMs = nowMs + tzOffsetMin * 60_000;
+  const localNow = new Date(localNowMs);
+  const startOfTodayLocalMs = Date.UTC(
+    localNow.getUTCFullYear(),
+    localNow.getUTCMonth(),
+    localNow.getUTCDate()
+  );
+  const startSec = Math.floor((startOfTodayLocalMs - tzOffsetMin * 60_000) / 1000);
+  const endSec = startSec + 7 * 86_400 - 1;
+
+  const allNodes: RawAniListAiringScheduleNode[] = [];
+  const maxPages = 3;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
+      method: 'POST',
+      contentType: 'application/json',
+      accept: 'application/json',
+      body: JSON.stringify({
+        query: WEEKLY_SCHEDULE_QUERY,
+        variables: { page, perPage: 50, start: startSec, end: endSec },
+      }),
+      timeoutMs: 10000,
+    });
+    if (!res.ok) {
+      if (page === 1) {
+        throw new Error(`AniList retornou HTTP ${res.status} ao consultar calendário.`);
+      }
+      break;
+    }
+    let parsed: {
+      data?: {
+        Page?: {
+          pageInfo?: { hasNextPage?: boolean };
+          airingSchedules?: RawAniListAiringScheduleNode[];
+        };
+      };
+    };
+    try {
+      parsed = JSON.parse(res.body);
+    } catch {
+      if (page === 1) throw new Error('Resposta inválida do AniList ao consultar calendário.');
+      break;
+    }
+    const schedules = Array.isArray(parsed.data?.Page?.airingSchedules)
+      ? parsed.data!.Page!.airingSchedules!
+      : [];
+    allNodes.push(...schedules);
+    if (!parsed.data?.Page?.pageInfo?.hasNextPage || schedules.length === 0) {
+      break;
+    }
+  }
+
+  const dayBuckets = new Map<string, CalendarDaySection>();
+  const dayOrder: string[] = [];
+  for (let offset = 0; offset < 7; offset += 1) {
+    const d = new Date(startOfTodayLocalMs + offset * 86_400_000);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const iso = `${yyyy}-${mm}-${dd}`;
+    const weekdayIdx = d.getUTCDay();
+    const weekdayName = ANILIST_WEEKDAY_NAMES_PT[weekdayIdx] || 'Dia';
+    const monthAbbr = ANILIST_MONTH_ABBR_PT[d.getUTCMonth()] || '';
+    const dateLabel = `${d.getUTCDate()} ${monthAbbr}`;
+    dayOrder.push(iso);
+    dayBuckets.set(iso, {
+      id: iso,
+      label: offset === 0 ? `Hoje · ${weekdayName}` : weekdayName,
+      dateIso: iso,
+      dateLabel,
+      isToday: offset === 0,
+      items: [],
+    });
+  }
+
+  const seenPerDay = new Set<string>();
+  for (const node of allNodes) {
+    const media = node?.media;
+    if (!media || media.isAdult) continue;
+    const fmt = (media.format || '').toUpperCase();
+    if (fmt === 'MUSIC') continue;
+    if (typeof node.airingAt !== 'number' || node.airingAt <= 0) continue;
+
+    const itemLocal = new Date(node.airingAt * 1000 + tzOffsetMin * 60_000);
+    const iso = `${itemLocal.getUTCFullYear()}-${String(itemLocal.getUTCMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(itemLocal.getUTCDate()).padStart(2, '0')}`;
+    const bucket = dayBuckets.get(iso);
+    if (!bucket) continue;
+
+    const dedupeKey = `${iso}:${media.id}:${node.episode}`;
+    if (seenPerDay.has(dedupeKey)) continue;
+    seenPerDay.add(dedupeKey);
+
+    const { primaryTitle, englishTitle, allTitles } = collectAniListTitles(media);
+    const mediaKind = fmt === 'MOVIE' ? 'movie' : 'anime';
+    const score =
+      typeof media.averageScore === 'number' && media.averageScore > 0
+        ? (media.averageScore / 10).toFixed(1)
+        : undefined;
+    const epLabel = node.episode > 0 ? `EP ${node.episode}` : undefined;
+    const releaseLabel = epLabel ? `${epLabel} · Transmissão (JP)` : 'Transmissão (JP)';
+
+    const item: CatalogMediaItem = {
+      id: `anilist-air-${node.id}`,
+      title: primaryTitle,
+      englishTitle,
+      alternativeTitles: allTitles,
+      episodeLabel: epLabel,
+      url: buildAniListMediaUri(media.id, primaryTitle, englishTitle, mediaKind),
+      kind: mediaKind,
+      poster: media.coverImage?.extraLarge || media.coverImage?.large || '',
+      audioType: 'LEG',
+      rating: score,
+      catalogSource: 'anilist',
+      externalIds: {
+        aniListId: media.id,
+        ...(media.idMal && media.idMal > 0 ? { malId: media.idMal } : {}),
+      },
+      mediaFormat: formatAniListMediaFormat(media.format),
+      genres: (media.genres || []).map(translateAniListGenreToPt),
+      airingAt: node.airingAt,
+      scheduleMeta: {
+        livechartId: 0,
+        releaseLabel,
+        hasDub: false,
+        hasSub: true,
+        isJapaneseBroadcast: true,
+        serviceName: 'AniList',
+        totalEpisodes:
+          typeof media.episodes === 'number' && media.episodes > 0 ? media.episodes : undefined,
+        englishTitle,
+        nativeTitle: media.title?.native?.trim() || undefined,
+        format: formatAniListMediaFormat(media.format),
+      },
+    };
+    bucket.items.push(item);
+  }
+
+  const days = dayOrder
+    .map((iso) => {
+      const bucket = dayBuckets.get(iso)!;
+      bucket.items.sort((a, b) => (a.airingAt || 0) - (b.airingAt || 0));
+      return bucket;
+    })
+    .filter((d) => d.items.length > 0);
+
+  return {
+    days,
+    sourceMode: 'live',
+    scheduleMode: mode,
+    fetchedAt: new Date().toISOString(),
+    catalogSources: ['anilist'],
+  };
 }
 

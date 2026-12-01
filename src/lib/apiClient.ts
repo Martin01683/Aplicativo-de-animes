@@ -370,13 +370,25 @@ function getStoredRuntimePreferences(): {
     const hasDisabledCapabilities =
       Boolean(settings.metadataDisabledCapabilities) &&
       Object.keys(settings.metadataDisabledCapabilities).length > 0;
+    const hasGlobalDisabled =
+      Array.isArray(settings.metadataGlobalDisabledSources) &&
+      settings.metadataGlobalDisabledSources.length > 0;
+    const hasFieldRules =
+      Boolean(settings.metadataFieldRules) &&
+      Object.keys(settings.metadataFieldRules).length > 0;
+    if (!hasPriorities && !hasDisabledCapabilities && !hasGlobalDisabled && !hasFieldRules) {
+      return {};
+    }
     return {
       catalogPrefs: {
-        credentials: settings.catalogCredentials,
         ...(hasPriorities ? { metadataPriorities: settings.metadataPriorities } : {}),
         ...(hasDisabledCapabilities
           ? { metadataDisabledCapabilities: settings.metadataDisabledCapabilities }
           : {}),
+        ...(hasGlobalDisabled
+          ? { metadataGlobalDisabledSources: settings.metadataGlobalDisabledSources }
+          : {}),
+        ...(hasFieldRules ? { metadataFieldRules: settings.metadataFieldRules } : {}),
       },
     };
   } catch {
@@ -403,14 +415,25 @@ function encodeBase64Json(value: unknown): string | null {
 
 function encodeCatalogConfigHeader(prefs?: CatalogPreferences): string | null {
   if (!prefs) return null;
-  const hasCreds = Object.values(prefs.credentials || {}).some((v) => Boolean(v));
   const hasPriorities =
     Boolean(prefs.metadataPriorities) && Object.keys(prefs.metadataPriorities || {}).length > 0;
   const hasDisabled =
     Boolean(prefs.metadataDisabledCapabilities) &&
     Object.keys(prefs.metadataDisabledCapabilities || {}).length > 0;
-  if (!hasCreds && !hasPriorities && !hasDisabled) return null;
-  return encodeBase64Json(prefs);
+  const hasGlobalDisabled =
+    Array.isArray(prefs.metadataGlobalDisabledSources) &&
+    prefs.metadataGlobalDisabledSources.length > 0;
+  const hasFieldRules =
+    Boolean(prefs.metadataFieldRules) && Object.keys(prefs.metadataFieldRules || {}).length > 0;
+  if (!hasPriorities && !hasDisabled && !hasGlobalDisabled && !hasFieldRules) return null;
+  return encodeBase64Json({
+    ...(hasPriorities ? { metadataPriorities: prefs.metadataPriorities } : {}),
+    ...(hasDisabled ? { metadataDisabledCapabilities: prefs.metadataDisabledCapabilities } : {}),
+    ...(hasGlobalDisabled
+      ? { metadataGlobalDisabledSources: prefs.metadataGlobalDisabledSources }
+      : {}),
+    ...(hasFieldRules ? { metadataFieldRules: prefs.metadataFieldRules } : {}),
+  });
 }
 
 const defaultBrowserSnapshotReader: SnapshotFetcher = async () => null;
