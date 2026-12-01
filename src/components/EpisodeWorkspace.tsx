@@ -121,7 +121,11 @@ interface EpisodeWorkspaceProps {
   loadingExtraServerNames?: string[];
   onToggleFavorite: (item: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => void;
   onToggleMuteFavorite?: (animeUrl: string) => void;
-  onToggleEpisodeWatched?: (episode: EpisodeDetails, watched: boolean) => void;
+  onToggleEpisodeWatched?: (
+    episode: EpisodeDetails,
+    watched: boolean,
+    catalogUrl?: string
+  ) => void;
   onBack: () => void;
   onNavigateUrl: (
     url: string,
@@ -2131,11 +2135,26 @@ export function EpisodeWorkspace({
             >
               <div className="flex items-center gap-2 sm:contents">
                 {onToggleEpisodeWatched && (() => {
-                  const watched = isEpisodeMarkedWatched(episode.url, progressMap, watchedUrls);
+                  const watched =
+                    isEpisodeMarkedWatched(episode.url, progressMap, watchedUrls) ||
+                    Boolean(
+                      matchedSeriesEpisode?.catalogUrl &&
+                        isEpisodeMarkedWatched(
+                          matchedSeriesEpisode.catalogUrl,
+                          progressMap,
+                          watchedUrls
+                        )
+                    );
                   return (
                     <button
                       type="button"
-                      onClick={() => onToggleEpisodeWatched(episode, !watched)}
+                      onClick={() =>
+                        onToggleEpisodeWatched(
+                          episode,
+                          !watched,
+                          matchedSeriesEpisode?.catalogUrl
+                        )
+                      }
                       aria-pressed={watched}
                       aria-label={watched ? 'Visto' : 'Marcar como visto'}
                       title={watched ? 'Visto' : 'Marcar como visto'}

@@ -3074,6 +3074,7 @@ export default function App() {
     (
       episodes: Array<{
         url: string;
+        catalogUrl?: string;
         episodeNumber?: number | null;
         title?: string;
         numberLabel?: string;
@@ -3081,7 +3082,21 @@ export default function App() {
       watched: boolean,
       options?: { animeUrl?: string; toastMessage?: string }
     ) => {
-      const urls = episodes.map((ep) => ep.url).filter(Boolean);
+      const validEpisodes = episodes.filter((ep) => Boolean(ep.url));
+      if (validEpisodes.length === 0) return;
+
+      const urls: string[] = [];
+      const seenUrls = new Set<string>();
+      for (const ep of validEpisodes) {
+        if (ep.url && !seenUrls.has(ep.url)) {
+          seenUrls.add(ep.url);
+          urls.push(ep.url);
+        }
+        if (ep.catalogUrl && !seenUrls.has(ep.catalogUrl)) {
+          seenUrls.add(ep.catalogUrl);
+          urls.push(ep.catalogUrl);
+        }
+      }
       if (urls.length === 0) return;
 
       const { map: nextMap, history: nextHistory } = setEpisodesWatched(urls, watched);
@@ -3108,7 +3123,7 @@ export default function App() {
           if (favMatch) {
             const nextBaselines = advanceBaselineWithWatchedEpisodes({
               animeUrl: favMatch.url,
-              episodes,
+              episodes: validEpisodes,
               baselines: baselinesRef.current,
             });
             if (nextBaselines !== baselinesRef.current) {
@@ -3119,14 +3134,15 @@ export default function App() {
         }
       }
 
+      const episodeCount = validEpisodes.length;
       const defaultMsg =
-        urls.length === 1
+        episodeCount === 1
           ? watched
             ? 'Episódio marcado como visto.'
             : 'Episódio desmarcado como visto.'
           : watched
-            ? `${urls.length} episódios marcados como vistos.`
-            : `${urls.length} episódios desmarcados.`;
+            ? `${episodeCount} episódios marcados como vistos.`
+            : `${episodeCount} episódios desmarcados.`;
       showToast(options?.toastMessage || defaultMsg);
     },
     [showToast]
@@ -4980,11 +4996,12 @@ export default function App() {
                   }
                   onToggleFavorite={toggleFavorite}
                   onToggleMuteFavorite={handleToggleMuteFavorite}
-                  onToggleEpisodeWatched={(ep, watched) =>
+                  onToggleEpisodeWatched={(ep, watched, catalogUrl) =>
                     handleToggleEpisodesWatched(
                       [
                         {
                           url: ep.url,
+                          catalogUrl,
                           title: ep.title,
                           numberLabel: ep.episodeLabel || '',
                         },

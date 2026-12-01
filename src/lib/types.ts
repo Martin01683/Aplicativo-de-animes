@@ -185,6 +185,7 @@ export interface AnimeEpisodeLink {
   finaleType?: 'season' | 'series' | 'midseason';
   title: string;
   url: string;
+  catalogUrl?: string;
   audioType?: AudioType;
   date?: string;
   thumb?: string;

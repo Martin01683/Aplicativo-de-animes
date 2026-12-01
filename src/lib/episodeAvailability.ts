@@ -291,6 +291,47 @@ export function isEpisodeAvailableOnServer(
   return ep ? ep.availableOnServer !== false : false;
 }
 
+/**
+ * Returns true when an episode can be marked as watched:
+ * - Always true when available/playable on a server.
+ * - Also true when unavailable on servers if it has already aired (countdown state `'pending'` or `'now'`).
+ * - False for unreleased/upcoming episodes (`'future'` or `'tba'`).
+ */
+export function isEpisodeMarkableAsWatched(
+  ep: Pick<AnimeEpisodeLink, 'availableOnServer' | 'airingAt' | 'date'> | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!ep) return false;
+  if (isEpisodeAvailableOnServer(ep)) return true;
+  const countdown = formatEpisodeCountdown(ep.airingAt, nowMs, ep.date);
+  return countdown.state === 'pending' || countdown.state === 'now';
+}
+
+/**
+ * Formats the season/anime watched progress badge while also exposing the total episode count
+ * (including unreleased/upcoming episodes) in parentheses whenever total > markable:
+ * - e.g. 0 watched of 9 released out of 12 total -> "0/9 (12)"
+ * - e.g. 9 watched of 9 released out of 12 total -> "9/9 (12)"
+ * - e.g. 4 watched of 12 released out of 12 total -> "4/12"
+ * - e.g. 0 released out of 12 upcoming -> "0/12"
+ */
+export function formatSeasonProgressBadge(
+  watchedCount: number,
+  markableCount: number,
+  totalCount: number
+): string {
+  const safeWatched = Math.max(0, Math.floor(watchedCount));
+  const safeMarkable = Math.max(0, Math.floor(markableCount));
+  const safeTotal = Math.max(safeMarkable, Math.floor(totalCount));
+  if (safeMarkable <= 0) {
+    return `0/${safeTotal}`;
+  }
+  if (safeTotal > safeMarkable) {
+    return `${safeWatched}/${safeMarkable} (${safeTotal})`;
+  }
+  return `${safeWatched}/${safeMarkable}`;
+}
+
 export function parseEpisodeNumberFromLabel(label?: string): number | null {
   if (!label) return null;
   const cleaned = label.trim();
@@ -1226,6 +1267,7 @@ export function mergeServerAndCatalogEpisodes(params: {
       merged.push({
         ...catEp,
         url: matchedServer.url,
+        ...(catEp.url && catEp.url !== matchedServer.url ? { catalogUrl: catEp.url } : {}),
         ...(matchedServer.audioType ? { audioType: matchedServer.audioType } : {}),
         title: preferCatalogTitle ? catEp.title : matchedServer.title,
         ...(preferCatalogTitle && catEp.titleLocalized ? { titleLocalized: true } : {}),
