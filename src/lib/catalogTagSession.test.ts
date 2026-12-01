@@ -1,5 +1,5 @@
-import assert from 'node:assert/strict';
-import { beforeEach, describe, it } from 'node:test';
+// @vitest-environment happy-dom
+import { beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_ANILIST_MIN_TAG_RANK } from './catalog/providers/anilistProvider';
 import {
   isCatalogTagSessionEmpty,
@@ -9,49 +9,22 @@ import {
   saveCatalogTagSession,
 } from './catalogTagSession';
 
-function createMemoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear() {
-      map.clear();
-    },
-    getItem(key: string) {
-      return map.has(key) ? (map.get(key) ?? null) : null;
-    },
-    key(index: number) {
-      return Array.from(map.keys())[index] ?? null;
-    },
-    removeItem(key: string) {
-      map.delete(key);
-    },
-    setItem(key: string, value: string) {
-      map.set(key, String(value));
-    },
-  };
-}
-
 describe('catalogTagSession', () => {
-  let mockSessionStorage: Storage;
-
   beforeEach(() => {
-    mockSessionStorage = createMemoryStorage();
-    (globalThis as { sessionStorage?: Storage }).sessionStorage = mockSessionStorage;
+    window.sessionStorage.clear();
     resetCatalogTagSessionForTests();
   });
 
   it('starts empty by default', () => {
     const state = loadCatalogTagSession();
-    assert.deepEqual(state, {
+    expect(state).toEqual({
       selectedGenres: [],
       excludedGenres: [],
       selectedTags: [],
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
     });
-    assert.equal(isCatalogTagSessionEmpty(state), true);
+    expect(isCatalogTagSessionEmpty(state)).toBe(true);
   });
 
   it('persists selected/excluded genres, tags, and minimumTagRank across remounts in the same session', () => {
@@ -64,14 +37,14 @@ describe('catalogTagSession', () => {
     });
 
     const loaded = loadCatalogTagSession();
-    assert.deepEqual(loaded, {
+    expect(loaded).toEqual({
       selectedGenres: ['Action', 'Fantasy'],
       excludedGenres: ['Horror'],
       selectedTags: ['Isekai', 'Magic'],
       excludedTags: ['Ecchi'],
       minimumTagRank: 75,
     });
-    assert.equal(mockSessionStorage.length, 1);
+    expect(window.sessionStorage.length).toBe(1);
   });
 
   it('removes storage entry when user manually clears all tags and resets rank', () => {
@@ -82,7 +55,7 @@ describe('catalogTagSession', () => {
       excludedTags: [],
       minimumTagRank: 80,
     });
-    assert.equal(mockSessionStorage.length, 1);
+    expect(window.sessionStorage.length).toBe(1);
 
     saveCatalogTagSession({
       selectedGenres: [],
@@ -91,8 +64,8 @@ describe('catalogTagSession', () => {
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
     });
-    assert.equal(mockSessionStorage.length, 0);
-    assert.equal(isCatalogTagSessionEmpty(loadCatalogTagSession()), true);
+    expect(window.sessionStorage.length).toBe(0);
+    expect(isCatalogTagSessionEmpty(loadCatalogTagSession())).toBe(true);
   });
 
   it('sanitizes duplicates, overlapping include/exclude entries, and out-of-range ranks', () => {
@@ -103,7 +76,7 @@ describe('catalogTagSession', () => {
       excludedTags: ['Isekai', 'Mecha'],
       minimumTagRank: 180,
     });
-    assert.deepEqual(sanitized, {
+    expect(sanitized).toEqual({
       selectedGenres: ['Action'],
       excludedGenres: ['Drama'],
       selectedTags: ['Isekai'],
@@ -121,7 +94,7 @@ describe('catalogTagSession', () => {
       minimumTagRank: 70,
     });
     resetCatalogTagSessionForTests();
-    mockSessionStorage.clear();
-    assert.equal(isCatalogTagSessionEmpty(loadCatalogTagSession()), true);
+    window.sessionStorage.clear();
+    expect(isCatalogTagSessionEmpty(loadCatalogTagSession())).toBe(true);
   });
 });
