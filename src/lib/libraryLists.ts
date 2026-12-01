@@ -2,6 +2,7 @@ import {
   canonicalEpisodeKey,
   extractEpisodeNumber,
   extractMediaSlug,
+  extractSeasonNumberFromTextOrUrl,
   normalizeTopAnimesUrl,
 } from './favoriteAlerts';
 import type { OfflineDownloadRecord } from './offlineDownloads';
@@ -238,6 +239,8 @@ function collectSeriesLookupKeys(input: {
 interface SeriesWatchStats {
   completedTokens: Set<string>;
   highestCompletedEp: number | null;
+  highestCompletedBySeason: Map<number, number>;
+  highestCompletedSeason: number;
   hasCompletedMovie: boolean;
   lastActivityTs: number;
 }
@@ -325,9 +328,17 @@ export function buildPendingListItems(params: {
       typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber)
         ? entry.episodeNumber
         : (extractEpisodeNumber(entry.url) ?? extractEpisodeNumber(entry.title || ''));
+    const seasonNum =
+      typeof entry.seasonNumber === 'number' &&
+      Number.isFinite(entry.seasonNumber) &&
+      entry.seasonNumber >= 0
+        ? Math.floor(entry.seasonNumber)
+        : (extractSeasonNumberFromTextOrUrl(entry.url) ??
+          extractSeasonNumberFromTextOrUrl(entry.title) ??
+          1);
     const token =
       epNum !== null
-        ? `ep:${entry.seasonNumber ?? 1}:${epNum}`
+        ? `ep:${seasonNum}:${epNum}`
         : `url:${canonicalEpisodeKey(entry.url) || entry.url}`;
     const isMovie = entry.kind === 'movie' || /\/filmes\//i.test(entry.url);
 
@@ -337,14 +348,25 @@ export function buildPendingListItems(params: {
         bucket = {
           completedTokens: new Set<string>(),
           highestCompletedEp: null,
+          highestCompletedBySeason: new Map<number, number>(),
+          highestCompletedSeason: 0,
           hasCompletedMovie: false,
           lastActivityTs: 0,
         };
         seriesStatsByKey.set(key, bucket);
       }
       bucket.completedTokens.add(token);
-      if (epNum !== null && (bucket.highestCompletedEp === null || epNum > bucket.highestCompletedEp)) {
-        bucket.highestCompletedEp = epNum;
+      if (epNum !== null && seasonNum > 0) {
+        const prevSeasonMax = bucket.highestCompletedBySeason.get(seasonNum);
+        if (prevSeasonMax === undefined || epNum > prevSeasonMax) {
+          bucket.highestCompletedBySeason.set(seasonNum, epNum);
+        }
+        if (seasonNum > bucket.highestCompletedSeason) {
+          bucket.highestCompletedSeason = seasonNum;
+        }
+        if (bucket.highestCompletedEp === null || epNum > bucket.highestCompletedEp) {
+          bucket.highestCompletedEp = epNum;
+        }
       }
       if (isMovie) {
         bucket.hasCompletedMovie = true;
@@ -396,6 +418,8 @@ export function buildPendingListItems(params: {
   const getSeriesWatchStats = (fav: CatalogMediaItem): {
     completedCount: number;
     highestCompletedEp: number | null;
+    highestCompletedBySeason: Map<number, number>;
+    highestCompletedSeason: number;
     hasCompletedMovie: boolean;
     lastActivityTs: number;
   } => {
@@ -405,6 +429,8 @@ export function buildPendingListItems(params: {
       extraTitles: [fav.providerTitle],
     });
     const mergedTokens = new Set<string>();
+    const highestCompletedBySeason = new Map<number, number>();
+    let highestCompletedSeason = 0;
     let highestCompletedEp: number | null = null;
     let hasCompletedMovie = false;
     let lastActivityTs = 0;
@@ -413,6 +439,15 @@ export function buildPendingListItems(params: {
       const bucket = seriesStatsByKey.get(key);
       if (!bucket) continue;
       for (const tok of bucket.completedTokens) mergedTokens.add(tok);
+      for (const [sNum, sMax] of bucket.highestCompletedBySeason.entries()) {
+        const prev = highestCompletedBySeason.get(sNum);
+        if (prev === undefined || sMax > prev) {
+          highestCompletedBySeason.set(sNum, sMax);
+        }
+        if (sNum > highestCompletedSeason) {
+          highestCompletedSeason = sNum;
+        }
+      }
       if (
         bucket.highestCompletedEp !== null &&
         (highestCompletedEp === null || bucket.highestCompletedEp > highestCompletedEp)
@@ -426,6 +461,8 @@ export function buildPendingListItems(params: {
     return {
       completedCount: mergedTokens.size,
       highestCompletedEp,
+      highestCompletedBySeason,
+      highestCompletedSeason,
       hasCompletedMovie,
       lastActivityTs,
     };
@@ -437,6 +474,7 @@ export function buildPendingListItems(params: {
     seriesTitle?: string;
     title?: string;
     numberLabel?: string;
+    seasonNumber?: number;
     episodeNumber?: number | null;
     kind?: MediaKind;
   }): boolean => {
@@ -533,6 +571,9 @@ export function buildPendingListItems(params: {
 
     const epCanon = canonicalEpisodeKey(entry.url);
     if (epCanon) continueEpisodeKeys.add(epCanon);
+    for (const ik of getEpisodeIdentityKeys(entry)) {
+      continueEpisodeKeys.add(ik);
+    }
     for (const k of entryKeys) {
       continueSeriesKeys.add(k);
     }
@@ -569,28 +610,39 @@ export function buildPendingListItems(params: {
   const newEpisodeSeriesKeys = new Set<string>();
 
   for (const alert of alerts) {
-    const epCanon = canonicalEpisodeKey(alert.episodeUrl);
-    if (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) {
-      continue;
-    }
     const epNum =
       extractEpisodeNumber(alert.episodeLabel || '') ??
       extractEpisodeNumber(alert.episodeTitle || '') ??
       extractEpisodeNumber(alert.episodeUrl);
+    const epSeason =
+      alert.seasonNumber ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeTitle) ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeUrl) ??
+      undefined;
+    const alertEpIdentity = {
+      url: alert.episodeUrl,
+      seriesUrl: alert.animeUrl,
+      seriesTitle: alert.animeTitle,
+      title: alert.episodeTitle,
+      numberLabel: alert.episodeLabel,
+      seasonNumber: epSeason,
+      episodeNumber: epNum,
+    };
+    const alertIdKeys = getEpisodeIdentityKeys(alertEpIdentity);
+    const epCanon = canonicalEpisodeKey(alert.episodeUrl);
     if (
-      isEpisodeAlreadyWatched({
-        url: alert.episodeUrl,
-        seriesUrl: alert.animeUrl,
-        seriesTitle: alert.animeTitle,
-        title: alert.episodeTitle,
-        numberLabel: alert.episodeLabel,
-        episodeNumber: epNum,
-      })
+      (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) ||
+      alertIdKeys.some((k) => seenNewEpisodeKeys.has(k) || continueEpisodeKeys.has(k))
     ) {
+      continue;
+    }
+    if (isEpisodeAlreadyWatched(alertEpIdentity)) {
       continue;
     }
 
     if (epCanon) seenNewEpisodeKeys.add(epCanon);
+    for (const k of alertIdKeys) seenNewEpisodeKeys.add(k);
     const alertKeys = collectSeriesLookupKeys({
       seriesUrl: alert.animeUrl,
       title: alert.animeTitle,
@@ -734,33 +786,47 @@ export function buildPendingListItems(params: {
 
     if (!chosenUrl) continue;
 
+    const chosenSeason =
+      baseline?.lastSeasonNumber ??
+      extractSeasonNumberFromTextOrUrl(chosenLabel) ??
+      extractSeasonNumberFromTextOrUrl(chosenTitle) ??
+      extractSeasonNumberFromTextOrUrl(chosenUrl) ??
+      1;
+    const chosenIdentity = {
+      url: chosenUrl,
+      seriesUrl: fav.url,
+      seriesTitle: fav.title,
+      title: chosenTitle,
+      numberLabel: chosenLabel,
+      seasonNumber: chosenSeason,
+      episodeNumber: chosenNumber,
+    };
+    const chosenIdKeys = getEpisodeIdentityKeys(chosenIdentity);
     const epCanon = canonicalEpisodeKey(chosenUrl);
-    if (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) {
-      continue;
-    }
-
     if (
-      isEpisodeAlreadyWatched({
-        url: chosenUrl,
-        seriesUrl: fav.url,
-        seriesTitle: fav.title,
-        title: chosenTitle,
-        numberLabel: chosenLabel,
-        episodeNumber: chosenNumber,
-      })
+      (epCanon && (seenNewEpisodeKeys.has(epCanon) || continueEpisodeKeys.has(epCanon))) ||
+      chosenIdKeys.some((k) => seenNewEpisodeKeys.has(k) || continueEpisodeKeys.has(k))
     ) {
       continue;
     }
 
+    if (isEpisodeAlreadyWatched(chosenIdentity)) {
+      continue;
+    }
+
+    const highestInChosenSeason = stats.highestCompletedBySeason.get(chosenSeason);
+    const alreadyPassedSeason = stats.highestCompletedSeason > chosenSeason;
     if (
-      stats.highestCompletedEp !== null &&
-      chosenNumber !== null &&
-      stats.highestCompletedEp >= chosenNumber
+      alreadyPassedSeason ||
+      (highestInChosenSeason !== undefined &&
+        chosenNumber !== null &&
+        highestInChosenSeason >= chosenNumber)
     ) {
       continue;
     }
 
     if (epCanon) seenNewEpisodeKeys.add(epCanon);
+    for (const k of chosenIdKeys) seenNewEpisodeKeys.add(k);
     for (const k of favSeriesKeys) newEpisodeSeriesKeys.add(k);
 
     const displayFavTitle = cleanDisplayTitle(fav.title);
@@ -893,11 +959,28 @@ export function buildPendingListItems(params: {
       continue;
     }
 
-    // User watched some episodes — check if more episodes remain unwatched
-    const hasRemainingByCount =
+    // User watched some episodes — check if more episodes remain unwatched (multi-season aware)
+    const baselineSeason =
+      baseline?.lastSeasonNumber ??
+      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeUrl) ??
+      1;
+    const isMultiSeason = baselineSeason > 1 || stats.highestCompletedSeason > 1;
+    const highestInBaselineSeason = stats.highestCompletedBySeason.get(baselineSeason);
+    const hasRemainingBySingleSeasonMax =
+      !isMultiSeason &&
       knownAvailableEpisodes > 0 &&
       stats.highestCompletedEp !== null &&
       stats.highestCompletedEp < knownAvailableEpisodes;
+    const hasRemainingByMultiSeasonCount =
+      isMultiSeason &&
+      typeof fav.episodesCount === 'number' &&
+      fav.episodesCount > 0 &&
+      stats.completedCount < fav.episodesCount &&
+      (baselineSeason > stats.highestCompletedSeason ||
+        baselineEpNum === null ||
+        highestInBaselineSeason === undefined ||
+        baselineEpNum > highestInBaselineSeason);
 
     const hasUnwatchedBaselineEpisode = Boolean(
       baseline?.lastEpisodeUrl &&
@@ -907,28 +990,45 @@ export function buildPendingListItems(params: {
           seriesTitle: fav.title,
           title: baseline.lastEpisodeTitle,
           numberLabel: baseline.lastEpisodeLabel,
+          seasonNumber: baselineSeason,
           episodeNumber: baselineEpNum,
         }) &&
-        (baselineEpNum === null ||
-          stats.highestCompletedEp === null ||
-          baselineEpNum > stats.highestCompletedEp)
+        (baselineSeason > stats.highestCompletedSeason ||
+          baselineEpNum === null ||
+          highestInBaselineSeason === undefined ||
+          baselineEpNum > highestInBaselineSeason)
     );
 
-    if (!hasRemainingByCount && !hasUnwatchedBaselineEpisode) {
+    if (
+      !hasRemainingBySingleSeasonMax &&
+      !hasRemainingByMultiSeasonCount &&
+      !hasUnwatchedBaselineEpisode
+    ) {
       continue;
     }
 
     for (const k of favSeriesKeys) seenUnwatchedSeriesKeys.add(k);
-    const remainingCount =
-      hasRemainingByCount && stats.highestCompletedEp !== null
-        ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
-        : undefined;
+    const remainingCount = hasRemainingBySingleSeasonMax && stats.highestCompletedEp !== null
+      ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
+      : isMultiSeason &&
+          baselineSeason === stats.highestCompletedSeason &&
+          baselineEpNum !== null &&
+          highestInBaselineSeason !== undefined &&
+          baselineEpNum > highestInBaselineSeason
+        ? Math.max(1, baselineEpNum - highestInBaselineSeason)
+        : hasRemainingByMultiSeasonCount && fav.episodesCount
+          ? Math.max(1, fav.episodesCount - stats.completedCount)
+          : undefined;
 
     const subtitle =
       remainingCount !== undefined && stats.highestCompletedEp !== null
-        ? `Viu até o EP ${stats.highestCompletedEp} · ${remainingCount} ${
-            remainingCount === 1 ? 'episódio restante' : 'episódios restantes'
-          }`
+        ? isMultiSeason
+          ? `${stats.completedCount} assistidos · ${remainingCount} ${
+              remainingCount === 1 ? 'episódio restante' : 'episódios restantes'
+            }`
+          : `Viu até o EP ${stats.highestCompletedEp} · ${remainingCount} ${
+              remainingCount === 1 ? 'episódio restante' : 'episódios restantes'
+            }`
         : baseline?.lastEpisodeLabel
           ? `Disponível até ${baseline.lastEpisodeLabel}`
           : 'Episódios pendentes para assistir';
@@ -992,7 +1092,7 @@ export function inferDownloadSeasonNumber(record: OfflineDownloadRecord): number
   if (
     typeof record.seasonNumber === 'number' &&
     Number.isFinite(record.seasonNumber) &&
-    record.seasonNumber >= 1
+    record.seasonNumber >= 0
   ) {
     return Math.trunc(record.seasonNumber);
   }
@@ -1000,10 +1100,13 @@ export function inferDownloadSeasonNumber(record: OfflineDownloadRecord): number
   const haystacks = [record.episodeLabel || '', record.title || '', record.seriesTitle || ''];
   for (const text of haystacks) {
     if (!text) continue;
+    if (/^(?:esp\.?|especial|special|ova|oad)\b/i.test(text.trim())) {
+      return 0;
+    }
     const sxe = text.match(/\b[ST](\d{1,2})\s*[·\-:\s]*E?\d+/i);
     if (sxe) {
       const n = Number.parseInt(sxe[1], 10);
-      if (Number.isFinite(n) && n >= 1) return n;
+      if (Number.isFinite(n) && n >= 0) return n;
     }
     const ptSeason = text.match(/\b(\d{1,2})\s*(?:ª|a)?\s*temporada\b/i);
     if (ptSeason) {
@@ -1041,7 +1144,7 @@ function inferDownloadEpisodeSortNumber(record: OfflineDownloadRecord): number {
 
 function buildDownloadSeriesKey(record: OfflineDownloadRecord): string {
   if (record.seriesUrl && record.seriesUrl.trim()) {
-    return `url:${normalizeTopAnimesUrl(record.seriesUrl.trim())}`;
+    return `url:${normalizeAudioAgnosticSeriesUrlKey(record.seriesUrl.trim()) || normalizeTopAnimesUrl(record.seriesUrl.trim())}`;
   }
   const cleanTitle = normalizeSearchFold(
     stripAudioTagsFromText(record.seriesTitle || record.title) || record.seriesTitle || record.title
@@ -1134,9 +1237,11 @@ export function groupOfflineDownloadsByAnime(
         : 'single';
     const seasonLabel = rec.isMovie
       ? 'Filme'
-      : inferredSeason !== null
-        ? `Temporada ${inferredSeason}`
-        : 'Temporada única';
+      : inferredSeason === 0
+        ? 'Especiais'
+        : inferredSeason !== null
+          ? `Temporada ${inferredSeason}`
+          : 'Temporada única';
 
     let seasonBucket = seriesBucket.seasonMap.get(seasonKey);
     if (!seasonBucket) {
@@ -1175,8 +1280,8 @@ export function groupOfflineDownloadsByAnime(
     });
 
     seasons.sort((a, b) => {
-      const sa = a.seasonNumber ?? (a.isMovie ? 9999 : 9998);
-      const sb = b.seasonNumber ?? (b.isMovie ? 9999 : 9998);
+      const sa = a.seasonNumber === 0 ? 9997 : (a.seasonNumber ?? (a.isMovie ? 9999 : 9998));
+      const sb = b.seasonNumber === 0 ? 9997 : (b.seasonNumber ?? (b.isMovie ? 9999 : 9998));
       if (sa !== sb) return sa - sb;
       return a.seasonLabel.localeCompare(b.seasonLabel, 'pt-BR', { sensitivity: 'base' });
     });

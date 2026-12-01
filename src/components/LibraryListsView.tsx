@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatBytes } from '../lib/appUpdater';
+import { inferMediaKindFromTarget } from '../lib/catalog/idCodec';
 import {
   buildPendingListItems,
   filterFavoriteItems,
@@ -65,10 +66,6 @@ interface LibraryListsViewProps {
   lastEpisodeCheckAt: string | null;
   notificationPermission: NotificationPermissionStatus;
   onCheckFavoriteUpdates: () => void;
-  onMarkAllAlertsRead: () => void;
-  onMarkAlertRead: (alertId: string) => void;
-  onDismissAlert: (alertId: string) => void;
-  onClearReadAlerts: () => void;
   onOpenAlert: (alert: FavoriteAlertEntry) => void;
   onMarkEpisodeWatched?: (episode: {
     url: string;
@@ -522,13 +519,17 @@ export function LibraryListsView({
                           {item.animeUrl && (
                             <button
                               type="button"
-                              onClick={() =>
-                                onOpenItem(item.animeUrl!, 'anime', {
+                              onClick={() => {
+                                const targetKind =
+                                  item.favoriteItem?.kind && item.favoriteItem.kind !== 'episode'
+                                    ? item.favoriteItem.kind
+                                    : inferMediaKindFromTarget(item.animeUrl!);
+                                onOpenItem(item.animeUrl!, targetKind, {
                                   title: item.title,
                                   poster: item.poster,
-                                  kind: 'anime',
-                                })
-                              }
+                                  kind: targetKind,
+                                });
+                              }}
                               aria-label={`Abrir página de ${item.title}`}
                               title="Abrir página do anime"
                               className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
@@ -723,13 +724,17 @@ export function LibraryListsView({
                         {entry.seriesUrl && (
                           <button
                             type="button"
-                            onClick={() =>
-                              onOpenItem(entry.seriesUrl!, 'anime', {
+                            onClick={() => {
+                              const targetKind =
+                                entry.kind === 'movie'
+                                  ? 'movie'
+                                  : inferMediaKindFromTarget(entry.seriesUrl!);
+                              onOpenItem(entry.seriesUrl!, targetKind, {
                                 title: item.title,
                                 poster: entry.poster,
-                                kind: 'anime',
-                              })
-                            }
+                                kind: targetKind,
+                              });
+                            }}
                             aria-label={`Abrir página de ${item.title}`}
                             title="Abrir página do anime"
                             className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
@@ -1227,10 +1232,10 @@ export function LibraryListsView({
                                     <div
                                       key={ep.id}
                                       data-download-episode-row={ep.id}
-                                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                                      className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 sm:flex-nowrap sm:gap-3"
                                     >
-                                      <div className="min-w-0 flex-1">
-                                        <p className="truncate text-xs font-medium text-white">
+                                      <div className="min-w-[160px] flex-1">
+                                        <p className="line-clamp-2 text-xs font-medium text-white sm:truncate">
                                           {ep.episodeLabel && !ep.title.includes(ep.episodeLabel)
                                             ? `${ep.episodeLabel} · ${ep.title}`
                                             : ep.title}

@@ -402,12 +402,14 @@ export const ANILIST_TAG_PT_TRANSLATIONS: Record<string, string> = {
 };
 
 export function translateAniListTagName(name: string): string {
-  return ANILIST_TAG_PT_TRANSLATIONS[name] || name;
+  return Object.hasOwn(ANILIST_TAG_PT_TRANSLATIONS, name)
+    ? ANILIST_TAG_PT_TRANSLATIONS[name]
+    : name;
 }
 
 export function translateAniListCategory(category: string): string {
   if (!category) return '';
-  if (ANILIST_CATEGORY_PT_LABELS[category]) {
+  if (Object.hasOwn(ANILIST_CATEGORY_PT_LABELS, category)) {
     return ANILIST_CATEGORY_PT_LABELS[category];
   }
   const parts = category.split('-');
@@ -418,7 +420,7 @@ export function translateAniListTagDescription(
   name: string,
   fallbackDescription?: string
 ): string | undefined {
-  if (ANILIST_TAG_PT_DESCRIPTIONS[name]) {
+  if (Object.hasOwn(ANILIST_TAG_PT_DESCRIPTIONS, name)) {
     return ANILIST_TAG_PT_DESCRIPTIONS[name];
   }
   const cleanFallback = (fallbackDescription || '').trim();

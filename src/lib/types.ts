@@ -528,6 +528,7 @@ export interface FavoriteAlertEntry {
   episodeTitle: string;
   episodeLabel: string;
   episodeUrl: string;
+  seasonNumber?: number;
   poster: string;
   detectedAt: string;
   read: boolean;
@@ -538,6 +539,7 @@ export interface FavoriteAlertEntry {
 export interface FavoriteEpisodeBaseline {
   lastEpisodeUrl: string;
   lastEpisodeNumber: number | null;
+  lastSeasonNumber?: number;
   lastEpisodeLabel?: string;
   lastEpisodeTitle?: string;
   poster?: string;
@@ -555,6 +557,7 @@ export interface FavoriteLatestInfo {
   episodeTitle: string;
   episodeLabel: string;
   episodeNumber: number | null;
+  seasonNumber?: number;
   poster?: string;
   audioType?: AudioType;
   sourceServerName?: string;
@@ -563,6 +566,7 @@ export interface FavoriteLatestInfo {
     episodeTitle: string;
     episodeLabel: string;
     episodeNumber: number | null;
+    seasonNumber?: number;
     poster?: string;
     audioType?: AudioType;
     sourceServerName?: string;

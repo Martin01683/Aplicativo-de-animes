@@ -124,7 +124,16 @@ export async function getAggregatedCatalogPage(
 }
 
 const LIVE_VERIFY_NEGATIVE_TTL_MS = 20 * 60 * 1000;
-const liveVerifyNegativeCache = new Map<string, number>();
+const liveVerifyNegativeCacheByFetcher = new WeakMap<HttpFetcher, Map<string, number>>();
+
+function getLiveVerifyNegativeCache(fetchHttp: HttpFetcher): Map<string, number> {
+  let map = liveVerifyNegativeCacheByFetcher.get(fetchHttp);
+  if (!map) {
+    map = new Map<string, number>();
+    liveVerifyNegativeCacheByFetcher.set(fetchHttp, map);
+  }
+  return map;
+}
 
 function isLiveSearchCandidateTitleMatch(
   queryTitles: readonly string[],
@@ -164,12 +173,18 @@ function isLiveSearchCandidateTitleMatch(
   return false;
 }
 
-function createLiveDiscoverVerifier(fetchHttp: HttpFetcher): LiveAvailabilityVerifier {
+function createLiveDiscoverVerifier(
+  fetchHttp: HttpFetcher,
+  options: { forceRefresh?: boolean } = {}
+): LiveAvailabilityVerifier {
+  const negativeCache = getLiveVerifyNegativeCache(fetchHttp);
   return async ({ aniListId, titles, mediaKind, audioFilter }) => {
     const negKey = `${aniListId}:${audioFilter}`;
-    const negExp = liveVerifyNegativeCache.get(negKey);
-    if (negExp && negExp > Date.now()) {
-      return null;
+    if (!options.forceRefresh) {
+      const negExp = negativeCache.get(negKey);
+      if (negExp && negExp > Date.now()) {
+        return null;
+      }
     }
 
     const latinQueries: string[] = [];
@@ -194,9 +209,16 @@ function createLiveDiscoverVerifier(fetchHttp: HttpFetcher): LiveAvailabilityVer
       audioType?: 'LEG' | 'DUB' | null;
       sourceServerName?: string;
     }> = [];
+    let hadSuccessfulQuery = false;
 
     for (const q of latinQueries) {
-      const suggest = await getServerSearchSuggest(fetchHttp, q).catch(() => null);
+      let suggest: SearchSuggestResponse;
+      try {
+        suggest = await getServerSearchSuggest(fetchHttp, q);
+        hadSuccessfulQuery = true;
+      } catch {
+        continue;
+      }
       if (!suggest?.results?.length) continue;
 
       for (const r of suggest.results) {
@@ -225,15 +247,17 @@ function createLiveDiscoverVerifier(fetchHttp: HttpFetcher): LiveAvailabilityVer
         audioFilter,
       });
       if (updated.available) {
-        liveVerifyNegativeCache.delete(negKey);
+        negativeCache.delete(negKey);
         return updated;
       }
     }
 
-    if (liveVerifyNegativeCache.size > 400) {
-      liveVerifyNegativeCache.clear();
+    if (hadSuccessfulQuery) {
+      if (negativeCache.size > 400) {
+        negativeCache.clear();
+      }
+      negativeCache.set(negKey, Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
     }
-    liveVerifyNegativeCache.set(negKey, Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
     return null;
   };
 }
@@ -244,10 +268,11 @@ function createLiveDiscoverVerifier(fetchHttp: HttpFetcher): LiveAvailabilityVer
  */
 export async function getAggregatedDiscoverCatalog(
   fetchHttp: HttpFetcher,
-  filters: AniListDiscoverFilters = {}
+  filters: AniListDiscoverFilters = {},
+  options: { forceRefresh?: boolean } = {}
 ): Promise<DiscoverCatalogResponse> {
   return discoverAniListCatalog(fetchHttp, filters, {
-    liveVerifier: createLiveDiscoverVerifier(fetchHttp),
+    liveVerifier: createLiveDiscoverVerifier(fetchHttp, { forceRefresh: options.forceRefresh }),
   });
 }
 

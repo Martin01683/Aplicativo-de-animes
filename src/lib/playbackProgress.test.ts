@@ -1142,4 +1142,58 @@ test('countAnimeTrackedEpisodes deduplicates accurately and runs fast on 30 hist
   assert.ok(elapsedMs < 250, `Expected fast execution (<250ms), got ${elapsedMs.toFixed(1)}ms`);
 });
 
+test('batch marking 40 episodes collapses history to the highest episode and preserves in-progress items', () => {
+  const inProgress: WatchHistoryEntry = {
+    url: 'https://topanimes.net/episodio/dandadan-episodio-3/',
+    title: 'Dandadan — Episódio 3',
+    seriesTitle: 'Dandadan',
+    seriesUrl: 'https://topanimes.net/animes/dandadan/',
+    episodeNumber: 3,
+    poster: 'https://img/dandadan.jpg',
+    kind: 'episode',
+    watchedAt: '2026-11-28T10:00:00.000Z',
+    positionSec: 420,
+    durationSec: 1440,
+    completed: false,
+  };
+  const episodes = Array.from({ length: 40 }, (_, i) => ({
+    url: `https://topanimes.net/episodio/one-piece-episodio-${i + 1}/`,
+    seasonNumber: 1,
+    episodeNumber: i + 1,
+    title: `Episódio ${i + 1}`,
+    seriesTitle: 'One Piece',
+    seriesUrl: 'https://topanimes.net/animes/one-piece/',
+  }));
+
+  const nextHistory = syncWatchedEpisodesInHistory(
+    [inProgress],
+    episodes,
+    true,
+    '2026-11-29T12:00:00.000Z'
+  );
+
+  // In-progress item must remain intact and One Piece batch collapses to a single highest-episode entry (EP 40)
+  assert.equal(nextHistory.length, 2);
+  assert.equal(nextHistory[0].episodeNumber, 40);
+  assert.equal(nextHistory[1].seriesTitle, 'Dandadan');
+  assert.equal(nextHistory[1].positionSec, 420);
+
+  // Season 0 specials keep distinct unified keys from Season 1 regular episodes
+  const specialEp1 = {
+    url: 'https://topanimes.net/episodio/frieren-esp-1/',
+    seriesTitle: 'Sousou no Frieren',
+    seasonNumber: 0,
+    episodeNumber: 1,
+    numberLabel: 'ESP 1',
+  };
+  const regularEp1 = {
+    url: 'https://topanimes.net/episodio/frieren-episodio-1/',
+    seriesTitle: 'Sousou no Frieren',
+    seasonNumber: 1,
+    episodeNumber: 1,
+    numberLabel: 'EP 1',
+  };
+  assert.equal(isSameUnifiedEpisode(specialEp1, regularEp1), false);
+});
+
 

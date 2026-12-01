@@ -248,3 +248,70 @@ test('ProviderIndexStore matches romaji word-spacing drift, apostrophe slugs, an
   assert.equal(konosuba.available, true);
   assert.equal(konosuba.legUrl, 'https://www.hinatasoul.com/animes/konosuba');
 });
+
+test('ProviderIndexStore strips -sem-censura before -dublado, tolerates bad percent-encoding, honors explicit LEG, and falls back to Pass 2 for DUB', async () => {
+  const dubUncensored = parseTopAnimesSitemapUrl(
+    'https://topanimes.net/animes/chiyu-mahou-dublado-sem-censura/'
+  );
+  assert.ok(dubUncensored);
+  assert.equal(dubUncensored.audioType, 'DUB');
+  assert.equal(dubUncensored.normalizedTitle, 'chiyu mahou');
+
+  // Malformed percent encoding should not throw
+  const badPercent = parseTopAnimesSitemapUrl('https://topanimes.net/animes/100%-hero/');
+  assert.ok(badPercent);
+
+  const store = createProviderIndexStore();
+  // Explicit audioType: 'LEG' must not be overridden by "dub" substring in a title
+  store.registerPassiveItems([
+    {
+      title: 'Dub Step Chronicles',
+      url: 'https://www.hinatasoul.com/animes/dub-step-chronicles',
+      kind: 'anime',
+      audioType: 'LEG',
+      sourceServerName: 'Hinata Soul',
+    },
+  ]);
+  const explicitLeg = store.matchTitles({
+    titles: ['Dub Step Chronicles'],
+    mediaKind: 'anime',
+  });
+  assert.equal(explicitLeg.hasLeg, true);
+  assert.equal(explicitLeg.hasDub, false);
+
+  // Pass 1 LEG-only match on season-specific slug must still allow Pass 2 base DUB match
+  store.upsertEntry({
+    displayTitle: 'Frieren 2nd Season',
+    url: 'https://topanimes.net/animes/frieren-2nd-season/',
+    kind: 'anime',
+    audioType: 'LEG',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+  store.upsertEntry({
+    displayTitle: 'Frieren',
+    url: 'https://topanimes.net/animes/frieren-dublado/',
+    kind: 'anime',
+    audioType: 'DUB',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+  const dubSeason2 = store.matchTitles({
+    titles: ['Frieren 2nd Season'],
+    mediaKind: 'anime',
+    audioFilter: 'DUB',
+  });
+  assert.equal(dubSeason2.available, true);
+  assert.equal(dubSeason2.dubUrl, 'https://topanimes.net/animes/frieren-dublado/');
+
+  // Backoff after 429 prevents immediate repeat hammering
+  const rlStore = createProviderIndexStore();
+  let calls = 0;
+  const rlFetch: HttpFetcher = async (url) => {
+    calls += 1;
+    return { status: 429, ok: false, finalUrl: url, body: '' };
+  };
+  await rlStore.ensureLoaded(rlFetch, { delayMs: 0 });
+  await rlStore.ensureLoaded(rlFetch, { delayMs: 0 });
+  assert.equal(calls, 1);
+});

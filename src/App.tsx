@@ -543,7 +543,7 @@ export default function App() {
     });
   const [history, setHistory] = useState<WatchHistoryEntry[]>(() => loadHistory());
   const [pendingHistoryRemoval, setPendingHistoryRemoval] = useState<
-    | { kind: 'all'; count: number }
+    | { kind: 'all'; count: number; progressCount: number }
     | {
         kind: 'anime';
         entry: WatchHistoryEntry;
@@ -553,6 +553,9 @@ export default function App() {
       }
     | null
   >(null);
+  const [episodeWorkspaceSessionId, setEpisodeWorkspaceSessionId] = useState(0);
+  const inFlightFavoriteSyncRef = useRef<Set<string>>(new Set());
+  const favoriteSyncRunIdRef = useRef(0);
   const [progressMap, setProgressMap] = useState<EpisodeProgressMap>(() =>
     loadEpisodeProgressMap()
   );
@@ -694,10 +697,24 @@ export default function App() {
     return map;
   }, [offlineDownloads]);
 
-  const refreshProgressState = useCallback(() => {
-    setProgressMap(loadEpisodeProgressMap());
-    setHistory(loadHistory());
-  }, []);
+  const refreshProgressState = useCallback(
+    (saved?: { map: EpisodeProgressMap; history: WatchHistoryEntry[] | null } | null) => {
+      if (saved) {
+        setProgressMap(saved.map);
+        if (saved.history) {
+          historyRef.current = saved.history;
+          setHistory(saved.history);
+        }
+        return;
+      }
+      const nextProgress = loadEpisodeProgressMap();
+      const nextHist = loadHistory();
+      historyRef.current = nextHist;
+      setProgressMap(nextProgress);
+      setHistory(nextHist);
+    },
+    []
+  );
 
   useEffect(() => {
     const sync = () => {
@@ -921,7 +938,12 @@ export default function App() {
       const current = collectUserBackupData();
       const nextData = mergeAnisyncBackupData(current, payload.data, mode);
       const persisted = persistUserBackupData(nextData);
-      clearPrefetchCaches('catalog');
+      clearPrefetchCaches('all');
+      setOfflineDownloadConcurrency(persisted.settings.maxConcurrentDownloads);
+      favoritesRef.current = persisted.favorites;
+      historyRef.current = persisted.history;
+      mutedFavoriteUrlsRef.current = persisted.mutedFavoriteUrls;
+      settingsRef.current = persisted.settings;
       setFavorites(persisted.favorites);
       setHistory(persisted.history);
       setProgressMap(persisted.progressMap);
@@ -1040,19 +1062,21 @@ export default function App() {
 
   const checkFavoriteUpdates = useCallback(
     async (options: { manual?: boolean; currentReleases?: CatalogMediaItem[] } = {}) => {
-      const currentFavs = favoritesRef.current;
+      if (checkingAlertsRef.current) return;
+      const initialFavs = favoritesRef.current;
       const currentReleases = options.currentReleases || releasesRef.current;
-      if (!currentFavs.length) {
+      if (!initialFavs.length) {
         if (options.manual) {
           showToast('Favorite um título primeiro para verificar novos episódios.');
         }
         return;
       }
 
+      checkingAlertsRef.current = true;
       setCheckingAlerts(true);
       try {
         let latestByAnimeUrl: Record<string, FavoriteLatestInfo> = {};
-        const seriesUrls = currentFavs
+        const seriesUrls = initialFavs
           .filter((f) => f.kind !== 'movie' && !/\/filmes\//i.test(f.url))
           .map((f) => f.url)
           .slice(0, 30);
@@ -1075,6 +1099,8 @@ export default function App() {
           }
         }
 
+        // Re-read favoritesRef after await so removals during fetch don't get resurrected
+        const currentFavs = favoritesRef.current;
         const detection = detectNewFavoriteEpisodes({
           favorites: currentFavs,
           releases: currentReleases,
@@ -1086,8 +1112,10 @@ export default function App() {
           notifyAudioFilter: settingsRef.current.notifyAudioFilter,
         });
 
+        baselinesRef.current = detection.nextBaselines;
         setBaselines(detection.nextBaselines);
         saveFavoriteBaselines(detection.nextBaselines);
+        alertsRef.current = detection.nextAlerts;
         setAlerts(detection.nextAlerts);
         saveFavoriteAlerts(detection.nextAlerts);
 
@@ -1143,6 +1171,7 @@ export default function App() {
           showToast('Nenhum novo episódio encontrado agora.');
         }
       } finally {
+        checkingAlertsRef.current = false;
         setCheckingAlerts(false);
       }
     },
@@ -2320,15 +2349,38 @@ export default function App() {
       } = {}
     ) => {
       preloadRouteChunk('episode');
-      const openedEpKey = canonicalEpisodeKey(url);
-      if (openedEpKey) {
-        const hasMatchingUnread = alertsRef.current.some(
-          (a) => !a.read && canonicalEpisodeKey(a.episodeUrl) === openedEpKey
-        );
+      if (!options.preserveExisting) {
+        setEpisodeWorkspaceSessionId((prev) => prev + 1);
+      }
+      const openedEpKeys = new Set(
+        getEpisodeIdentityKeys({
+          url,
+          seriesUrl: options.seed?.seriesUrl,
+          seriesTitle: options.seed?.seriesTitle,
+          title: options.seed?.title,
+          numberLabel: options.seed?.episodeLabel,
+          seasonNumber: options.seed?.seasonNumber,
+          episodeNumber: options.seed?.episodeNumber,
+          kind: options.seed?.isMovie ? 'movie' : 'episode',
+        })
+      );
+      if (openedEpKeys.size > 0) {
+        const alertMatchesOpened = (a: FavoriteAlertEntry) =>
+          openedEpKeys.has(canonicalEpisodeKey(a.episodeUrl)) ||
+          getEpisodeIdentityKeys({
+            url: a.episodeUrl,
+            seriesUrl: a.animeUrl,
+            seriesTitle: a.animeTitle,
+            title: a.episodeTitle,
+            numberLabel: a.episodeLabel,
+            seasonNumber: a.seasonNumber,
+          }).some((k) => openedEpKeys.has(k));
+        const hasMatchingUnread = alertsRef.current.some((a) => !a.read && alertMatchesOpened(a));
         if (hasMatchingUnread) {
           const nextAlerts = alertsRef.current.map((a) =>
-            canonicalEpisodeKey(a.episodeUrl) === openedEpKey ? { ...a, read: true } : a
+            alertMatchesOpened(a) ? { ...a, read: true } : a
           );
+          alertsRef.current = nextAlerts;
           setAlerts(nextAlerts);
           saveFavoriteAlerts(nextAlerts);
         }
@@ -2685,20 +2737,35 @@ export default function App() {
         '';
       if (!resolvedSeriesTitle) return;
 
-      const seasonMatch = (event.title || targetUrl).match(
-        /(?:temporada|season|\bT|\bS)\s*0?(\d{1,2})\b/i
-      );
+      const urlSeasonXEp = targetUrl.match(/-0?(\d{1,2})x0?(\d{1,4})(?:[-/?#]|$)/i);
+      const seasonMatch =
+        (event.title || '').match(/(?:temporada|season|\bT|\bS)\s*0?(\d{1,2})\b/i) ||
+        targetUrl.match(/(?:temporada|season|\/s)0?(\d{1,2})\b/i);
       const epMatch =
         targetUrl.match(/(?:episodio|episode|ep)[-_]?0?(\d{1,4})\b/i) ||
         (event.title || '').match(/(?:epis[oó]dio|ep\.?)\s*0?(\d{1,4})\b/i);
+      const parsedSeasonFromText = urlSeasonXEp
+        ? Number.parseInt(urlSeasonXEp[1], 10)
+        : seasonMatch
+          ? Number.parseInt(seasonMatch[1], 10)
+          : undefined;
+      const parsedEpFromText = urlSeasonXEp
+        ? Number.parseInt(urlSeasonXEp[2], 10)
+        : epMatch
+          ? Number.parseInt(epMatch[1], 10)
+          : undefined;
       const seasonNumber =
-        cachedEp?.seasonNumber ||
-        (seasonMatch ? Number.parseInt(seasonMatch[1], 10) : 1) ||
-        1;
+        typeof cachedEp?.seasonNumber === 'number'
+          ? cachedEp.seasonNumber
+          : typeof parsedSeasonFromText === 'number' && Number.isFinite(parsedSeasonFromText)
+            ? parsedSeasonFromText
+            : 1;
       const episodeNumber =
-        cachedEp?.episodeNumber ||
-        (epMatch ? Number.parseInt(epMatch[1], 10) : 1) ||
-        1;
+        typeof cachedEp?.episodeNumber === 'number'
+          ? cachedEp.episodeNumber
+          : typeof parsedEpFromText === 'number' && Number.isFinite(parsedEpFromText)
+            ? parsedEpFromText
+            : 1;
 
       void apiFetch('/api/sources/resolve', {
         method: 'POST',
@@ -3040,6 +3107,7 @@ export default function App() {
 
       if (existing) {
         const nextFavs = favoritesRef.current.filter((f) => f.url !== existing.url);
+        favoritesRef.current = nextFavs;
         setFavorites(nextFavs);
         saveFavorites(nextFavs);
 
@@ -3047,12 +3115,14 @@ export default function App() {
         delete nextBaselines[normalizeTopAnimesUrl(existing.url)];
         delete nextBaselines[existing.url];
         delete nextBaselines[normalizeTopAnimesUrl(normalizedItem.url)];
+        baselinesRef.current = nextBaselines;
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
 
         let prunedAlerts = pruneAlertsForRemovedFavorite(alertsRef.current, existing.url);
         prunedAlerts = pruneAlertsForRemovedFavorite(prunedAlerts, normalizedItem.url);
         if (prunedAlerts.length !== alertsRef.current.length) {
+          alertsRef.current = prunedAlerts;
           setAlerts(prunedAlerts);
           saveFavoriteAlerts(prunedAlerts);
         }
@@ -3060,6 +3130,7 @@ export default function App() {
         let nextMuted = removeFavoriteMutedUrl(existing.url, mutedFavoriteUrlsRef.current);
         nextMuted = removeFavoriteMutedUrl(normalizedItem.url, nextMuted);
         if (nextMuted !== mutedFavoriteUrlsRef.current) {
+          mutedFavoriteUrlsRef.current = nextMuted;
           setMutedFavoriteUrls(nextMuted);
           saveMutedFavoriteUrls(nextMuted);
         }
@@ -3069,6 +3140,7 @@ export default function App() {
       }
 
       const nextFavs = [normalizedItem, ...favoritesRef.current];
+      favoritesRef.current = nextFavs;
       setFavorites(nextFavs);
       saveFavorites(nextFavs);
 
@@ -3083,6 +3155,7 @@ export default function App() {
           ...baselinesRef.current,
           [key]: seeded,
         };
+        baselinesRef.current = nextBaselines;
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
       }
@@ -3168,6 +3241,7 @@ export default function App() {
         baselines: baselinesRef.current,
       });
       if (nextBaselines !== baselinesRef.current) {
+        baselinesRef.current = nextBaselines;
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
       }
@@ -3183,6 +3257,7 @@ export default function App() {
         const nextFavs = favoritesRef.current.map((f) =>
           f.url === favMatch.url ? updatedFav : f
         );
+        favoritesRef.current = nextFavs;
         setFavorites(nextFavs);
         saveFavorites(nextFavs);
       }
@@ -3192,6 +3267,7 @@ export default function App() {
         poster: updatedFav.poster,
       });
       if (nextAlerts !== alertsRef.current) {
+        alertsRef.current = nextAlerts;
         setAlerts(nextAlerts);
         saveFavoriteAlerts(nextAlerts);
       }
@@ -3202,6 +3278,7 @@ export default function App() {
         { poster: updatedFav.poster }
       );
       if (nextBaselinesMeta !== baselinesRef.current) {
+        baselinesRef.current = nextBaselinesMeta;
         setBaselines(nextBaselinesMeta);
         saveFavoriteBaselines(nextBaselinesMeta);
       }
@@ -3209,38 +3286,26 @@ export default function App() {
   }, [animeDetails, animeDetailStage, generalInfoPrioritySignature]);
 
   // Keep favorited anime titles/posters (used across Listas -> Pendentes, Favoritos, and Notificações)
-  // synchronized with the user's configured "Metadados e Prioridades" order for Informações gerais.
-  const staleFavoriteSyncKey = useMemo(
-    () =>
-      favorites
-        .filter((fav) => needsFavoriteMetadataSync(fav, generalInfoPrioritySignature))
-        .map((fav) => fav.url)
-        .join('|'),
-    [favorites, generalInfoPrioritySignature]
-  );
-
+  // synchronized with the user's configured "Metadados e Prioridades" order.
+  // Decoupled from per-commit cancellation so parallel workers finish cleanly without aborting each other.
   useEffect(() => {
-    if (!staleFavoriteSyncKey) return;
+    if (!isOnline) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
-    let cancelled = false;
+    const currentSig = generalInfoPrioritySignature;
     const primarySource = getPrimaryGeneralInfoSource(
       settingsRef.current.metadataPriorities,
       settingsRef.current.metadataDisabledCapabilities
     );
-    const pendingFavs = favoritesRef.current.filter((fav) =>
-      needsFavoriteMetadataSync(fav, generalInfoPrioritySignature)
-    );
-    if (!pendingFavs.length) return;
 
     const commitFavoriteUpdate = (targetUrl: string, updatedFav: CatalogMediaItem) => {
-      if (cancelled) return;
       const current = favoritesRef.current;
       const idx = current.findIndex((f) => f.url === targetUrl);
       if (idx < 0) return;
       if (current[idx] === updatedFav) return;
       const nextFavs = [...current];
       nextFavs[idx] = updatedFav;
+      favoritesRef.current = nextFavs;
       setFavorites(nextFavs);
       saveFavorites(nextFavs);
 
@@ -3249,6 +3314,7 @@ export default function App() {
         poster: updatedFav.poster,
       });
       if (nextAlerts !== alertsRef.current) {
+        alertsRef.current = nextAlerts;
         setAlerts(nextAlerts);
         saveFavoriteAlerts(nextAlerts);
       }
@@ -3257,15 +3323,23 @@ export default function App() {
         poster: updatedFav.poster,
       });
       if (nextBaselines !== baselinesRef.current) {
+        baselinesRef.current = nextBaselines;
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
       }
     };
 
+    const pendingFavs = favoritesRef.current.filter(
+      (fav) =>
+        needsFavoriteMetadataSync(fav, currentSig) &&
+        !inFlightFavoriteSyncRef.current.has(`${currentSig}::${fav.url}`)
+    );
+    if (!pendingFavs.length) return;
+
     const toFetch: CatalogMediaItem[] = [];
     for (const fav of pendingFavs) {
       if (primarySource === 'providers') {
-        const restored = restoreProviderMetadataForFavorite(fav, generalInfoPrioritySignature);
+        const restored = restoreProviderMetadataForFavorite(fav, currentSig);
         if (restored) {
           commitFavoriteUpdate(fav.url, restored);
           continue;
@@ -3276,27 +3350,39 @@ export default function App() {
 
     if (!toFetch.length) return;
 
+    const runId = ++favoriteSyncRunIdRef.current;
+    for (const fav of toFetch) {
+      inFlightFavoriteSyncRef.current.add(`${currentSig}::${fav.url}`);
+    }
+
     const runSync = async () => {
       const concurrency = 3;
       let cursor = 0;
 
       const worker = async () => {
-        while (!cancelled && cursor < toFetch.length) {
+        while (cursor < toFetch.length) {
           const fav = toFetch[cursor++];
           if (!fav) break;
+          const flightKey = `${currentSig}::${fav.url}`;
           try {
             const resolved = await fetchAnimeDetailsMetadata(fav.url, {
               hints: buildFavoriteMetadataLookupHints(fav),
+              throwOnTransientError: true,
             });
-            if (cancelled) return;
-            const latestFav =
-              favoritesRef.current.find((f) => f.url === fav.url) || fav;
+            // Ignore stale results if the user already changed metadata priorities
+            if (favoriteSyncRunIdRef.current !== runId && generalInfoPrioritySignature !== currentSig) {
+              continue;
+            }
+            const latestFav = favoritesRef.current.find((f) => f.url === fav.url);
+            if (!latestFav) continue;
             const updatedFav = resolved
-              ? applyResolvedMetadataToFavorite(latestFav, resolved, generalInfoPrioritySignature)
-              : markFavoriteMetadataSyncedWithoutChanges(latestFav, generalInfoPrioritySignature);
+              ? applyResolvedMetadataToFavorite(latestFav, resolved, currentSig)
+              : markFavoriteMetadataSyncedWithoutChanges(latestFav, currentSig);
             commitFavoriteUpdate(fav.url, updatedFav);
           } catch {
-            // Keep existing favorite untouched if offline/transient error so it can retry later
+            // Keep existing favorite untouched on transient network/5xx errors so it retries later
+          } finally {
+            inFlightFavoriteSyncRef.current.delete(flightKey);
           }
         }
       };
@@ -3307,11 +3393,7 @@ export default function App() {
     };
 
     void runSync();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [generalInfoPrioritySignature, staleFavoriteSyncKey]);
+  }, [favorites, generalInfoPrioritySignature, isOnline]);
 
   const handleToggleMuteFavorite = useCallback(
     (animeUrl: string) => {
@@ -4814,7 +4896,7 @@ export default function App() {
           completed !== prev.completed
         ) {
           lastCastSyncedRef.current = { url: next.episodeUrl, sec: posSec, completed };
-          saveEpisodeProgress({
+          const saved = saveEpisodeProgress({
             url: next.episodeUrl,
             positionSec: posSec,
             durationSec: durSec,
@@ -4831,7 +4913,7 @@ export default function App() {
                 }
               : undefined,
           });
-          refreshProgressState();
+          refreshProgressState(saved);
         }
       }
     };
@@ -4897,17 +4979,19 @@ export default function App() {
     if (!pendingHistoryRemoval) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         setPendingHistoryRemoval(null);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [pendingHistoryRemoval]);
 
   const requestClearAllHistory = useCallback(() => {
-    if (history.length === 0) return;
-    setPendingHistoryRemoval({ kind: 'all', count: history.length });
-  }, [history.length]);
+    const progressCount = Object.keys(progressMap).length;
+    if (history.length === 0 && progressCount === 0) return;
+    setPendingHistoryRemoval({ kind: 'all', count: history.length, progressCount });
+  }, [history.length, progressMap]);
 
   const requestRemoveHistoryAnime = useCallback(
     (entry: WatchHistoryEntry) => {
@@ -5218,10 +5302,6 @@ export default function App() {
             onToggleFavorite={toggleFavorite}
             onToggleMuteFavorite={handleToggleMuteFavorite}
             onCheckFavoriteUpdates={() => void checkFavoriteUpdates({ manual: true })}
-            onMarkAllAlertsRead={handleMarkAllAlertsRead}
-            onMarkAlertRead={handleMarkAlertRead}
-            onDismissAlert={handleDismissAlert}
-            onClearReadAlerts={handleClearReadAlerts}
             onOpenAlert={handleOpenAlert}
             onMarkEpisodeWatched={(ep) =>
               handleToggleEpisodesWatched(
@@ -5406,6 +5486,7 @@ export default function App() {
                   onCancelOfflineDownload={handleCancelOfflineDownload}
                   onDeleteOfflineDownload={handleDeleteOfflineDownload}
                   onLoadingStateChange={setAnimeViewHydrating}
+                  metadataPriorityKey={metadataPriorityKey}
                   onBack={() => navigateBackStep()}
                 />
               </Suspense>
@@ -5458,14 +5539,9 @@ export default function App() {
                         normalizeTopAnimesUrl(animeDetails.url) ===
                           normalizeTopAnimesUrl(episodeDetails.seriesUrl)
                     );
-                  const workspaceSeriesKey =
-                    normalizeTopAnimesUrl(episodeDetails.seriesUrl || '') ||
-                    episodeDetails.seriesUrl ||
-                    normalizeTopAnimesUrl(episodeDetails.url) ||
-                    episodeDetails.url;
                   return (
                     <EpisodeWorkspace
-                      key={workspaceSeriesKey}
+                      key={`ep-ws-${episodeWorkspaceSessionId}`}
                       episode={episodeDetails}
                       metadataPriorityKey={metadataPriorityKey}
                       isFavorite={isItemFavorited(
@@ -5768,7 +5844,15 @@ export default function App() {
                   {pendingHistoryRemoval.kind === 'all'
                     ? `Isso vai remover ${pendingHistoryRemoval.count} ${
                         pendingHistoryRemoval.count === 1 ? 'item' : 'itens'
-                      } do histórico, apagar o progresso salvo e desmarcar todos os episódios vistos.`
+                      } do histórico e apagar o progresso salvo${
+                        pendingHistoryRemoval.progressCount > 0
+                          ? ` (${pendingHistoryRemoval.progressCount} ${
+                              pendingHistoryRemoval.progressCount === 1
+                                ? 'episódio rastreado'
+                                : 'episódios rastreados'
+                            })`
+                          : ''
+                      }, desmarcando todos os episódios vistos.`
                     : pendingHistoryRemoval.count > 1
                       ? `Isso vai remover "${pendingHistoryRemoval.animeName}" do histórico, apagar o progresso salvo e desmarcar todos os ${pendingHistoryRemoval.count} episódios desse anime como vistos.`
                       : `Isso vai remover "${pendingHistoryRemoval.animeName}" do histórico, apagar o progresso salvo e desmarcar o episódio como visto.`}

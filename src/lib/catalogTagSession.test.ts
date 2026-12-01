@@ -97,4 +97,29 @@ describe('catalogTagSession', () => {
     window.sessionStorage.clear();
     expect(isCatalogTagSessionEmpty(loadCatalogTagSession())).toBe(true);
   });
+
+  it('resets in-memory state when sessionStorage is cleared externally and rejects invalid/duplicate tags', () => {
+    saveCatalogTagSession({
+      selectedGenres: ['Action'],
+      excludedGenres: [],
+      selectedTags: ['Isekai'],
+      excludedTags: [],
+      minimumTagRank: 55,
+    });
+    // Clearing sessionStorage without calling resetCatalogTagSessionForTests must not return stale memory state
+    window.sessionStorage.clear();
+    expect(isCatalogTagSessionEmpty(loadCatalogTagSession())).toBe(true);
+
+    const sanitized = sanitizeCatalogTagSession({
+      selectedGenres: ['Action', 'action', '<script>alert(1)</script>'],
+      excludedGenres: ['ACTION', 'Drama'],
+      selectedTags: ['Isekai', 'isekai', 'Bad<tag>'],
+      excludedTags: ['ISEKAI', 'Mecha'],
+      minimumTagRank: 40,
+    });
+    expect(sanitized.selectedGenres).toEqual(['Action']);
+    expect(sanitized.excludedGenres).toEqual(['Drama']);
+    expect(sanitized.selectedTags).toEqual(['Isekai']);
+    expect(sanitized.excludedTags).toEqual(['Mecha']);
+  });
 });

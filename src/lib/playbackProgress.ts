@@ -54,6 +54,8 @@ export interface EpisodePlaybackProgress {
   seriesTitle?: string;
   seasonNumber?: number;
   episodeNumber?: number;
+  kind?: MediaKind;
+  catalogUrl?: string;
 }
 
 export type EpisodeProgressMap = Record<string, EpisodePlaybackProgress>;
@@ -166,6 +168,7 @@ function extractAudioAgnosticEpisodeSlug(rawUrl: string): string {
   clean = clean
     .replace(/-episodio-\d+(?:-\d+)?$/i, '')
     .replace(/-ep-\d+(?:-\d+)?$/i, '')
+    .replace(/-\d{1,2}x\d+(?:\.\d+)?$/i, '')
     .trim();
   clean = stripAudioTagsFromSlug(clean);
 
@@ -209,20 +212,25 @@ function extractEpisodeNumberFromTextOrUrl(raw: string): number | null {
 function extractSeasonNumberFromText(raw: string): number | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  const dashMatch = trimmed.match(/^(\d+)\s*[-–/]\s*\d+/);
+  if (/^(?:esp\.?|especial|special|ova|oad)(?:\s+\d+|\b)/i.test(trimmed)) {
+    return 0;
+  }
+  const dashMatch = trimmed.match(/^(\d{1,2})\s*[-–/]\s*\d+/);
   if (dashMatch?.[1]) {
     const n = Number.parseInt(dashMatch[1], 10);
-    if (Number.isFinite(n) && n > 0) return n;
+    if (Number.isFinite(n) && n >= 0 && n < 100) return n;
   }
-  const tMatch = trimmed.match(/(?:\bT|Temporada\s*|Season\s*|S)(\d+)(?=\s*(?:[·\-:xE]|Epis[oó]dio|Ep\.?|\b))/i);
+  const tMatch = trimmed.match(
+    /(?:\bT|Temporada\s*|Season\s*|S)0?(\d{1,2})(?=\s*(?:[·\-:xE]|Epis[oó]dio|Ep\.?|\b))/i
+  );
   if (tMatch?.[1]) {
     const n = Number.parseInt(tMatch[1], 10);
-    if (Number.isFinite(n) && n > 0) return n;
+    if (Number.isFinite(n) && n >= 0 && n < 100) return n;
   }
-  const xMatch = trimmed.match(/\b(\d+)\s*x\s*\d+/i);
+  const xMatch = trimmed.match(/\b0?(\d{1,2})\s*x\s*\d+/i);
   if (xMatch?.[1]) {
     const n = Number.parseInt(xMatch[1], 10);
-    if (Number.isFinite(n) && n > 0) return n;
+    if (Number.isFinite(n) && n >= 0 && n < 100) return n;
   }
   return null;
 }
@@ -262,7 +270,7 @@ function extractEpisodeCoordinates(input: EpisodeIdentityInput): {
   if (
     typeof input.episodeNumber === 'number' &&
     Number.isFinite(input.episodeNumber) &&
-    input.episodeNumber > 0
+    input.episodeNumber >= 0
   ) {
     episodeNumber = input.episodeNumber;
   } else if (parsedUri.kind === 'episode') {
@@ -270,17 +278,17 @@ function extractEpisodeCoordinates(input: EpisodeIdentityInput): {
   } else {
     if (input.numberLabel) {
       const labelTrimmed = input.numberLabel.trim();
-      const dashEp = labelTrimmed.match(/^\d+\s*[-–/]\s*(\d+(?:\.\d+)?)/);
+      const dashEp = labelTrimmed.match(/^\d{1,2}\s*[-–/]\s*(\d+(?:\.\d+)?)/);
       if (dashEp?.[1]) {
         const n = Number.parseFloat(dashEp[1]);
-        if (Number.isFinite(n) && n > 0) episodeNumber = n;
+        if (Number.isFinite(n) && n >= 0) episodeNumber = n;
       }
       if (episodeNumber === null) {
         episodeNumber = extractEpisodeNumberFromTextOrUrl(labelTrimmed);
       }
       if (episodeNumber === null && /^\d+(?:\.\d+)?$/.test(labelTrimmed)) {
         const n = Number.parseFloat(labelTrimmed);
-        if (Number.isFinite(n) && n > 0) episodeNumber = n;
+        if (Number.isFinite(n) && n >= 0) episodeNumber = n;
       }
     }
     if (episodeNumber === null && input.title) {
@@ -322,7 +330,13 @@ export function getUnifiedEpisodeKeys(input: EpisodeIdentityInput): string[] {
   const cleanSlug = extractAudioAgnosticEpisodeSlug(url);
   if (cleanSlug) {
     if (episodeNumber !== null) {
-      keys.add(`ep:slug:${cleanSlug}:e${episodeNumber}`);
+      if (seasonNumber === 0) {
+        keys.add(`ep:slug:${cleanSlug}:s0:e${episodeNumber}`);
+      } else if (/-\d{1,2}x\d+/i.test(url)) {
+        keys.add(`ep:slug:${cleanSlug}:s${seasonNumber}:e${episodeNumber}`);
+      } else {
+        keys.add(`ep:slug:${cleanSlug}:e${episodeNumber}`);
+      }
     } else if (isMovie) {
       keys.add(`ep:movie:slug:${cleanSlug}`);
     }
@@ -380,10 +394,66 @@ export function isSameUnifiedEpisode(
   return false;
 }
 
+export interface ProgressLookupIndex {
+  byExactKey: Map<string, EpisodePlaybackProgress>;
+  byUnifiedKey: Map<string, EpisodePlaybackProgress>;
+  keysByUnifiedKey: Map<string, string[]>;
+}
+
+const progressIndexCache = new WeakMap<EpisodeProgressMap, ProgressLookupIndex>();
+
+export function createProgressLookupIndex(
+  progressMap: EpisodeProgressMap | undefined
+): ProgressLookupIndex {
+  const byExactKey = new Map<string, EpisodePlaybackProgress>();
+  const byUnifiedKey = new Map<string, EpisodePlaybackProgress>();
+  const keysByUnifiedKey = new Map<string, string[]>();
+  if (!progressMap) {
+    return { byExactKey, byUnifiedKey, keysByUnifiedKey };
+  }
+
+  const bestTsByUnified = new Map<string, number>();
+
+  for (const [mapKey, entry] of Object.entries(progressMap)) {
+    if (!entry?.url) continue;
+    const exactKey = canonicalEpisodeProgressKey(entry.url) || mapKey;
+    if (exactKey) byExactKey.set(exactKey, entry);
+    if (mapKey && mapKey !== exactKey) byExactKey.set(mapKey, entry);
+    if (entry.catalogUrl) {
+      const catKey = canonicalEpisodeProgressKey(entry.catalogUrl);
+      if (catKey && !byExactKey.has(catKey)) byExactKey.set(catKey, entry);
+    }
+
+    const ts = Date.parse(entry.updatedAt || '') || 0;
+    const entryKeys = getUnifiedEpisodeKeys(entry);
+    for (const k of entryKeys) {
+      const prevTs = bestTsByUnified.get(k);
+      if (prevTs === undefined || ts >= prevTs) {
+        byUnifiedKey.set(k, entry);
+        bestTsByUnified.set(k, ts);
+      }
+      const list = keysByUnifiedKey.get(k);
+      if (list) list.push(mapKey);
+      else keysByUnifiedKey.set(k, [mapKey]);
+    }
+  }
+
+  return { byExactKey, byUnifiedKey, keysByUnifiedKey };
+}
+
+function getOrBuildProgressLookupIndex(progressMap: EpisodeProgressMap): ProgressLookupIndex {
+  const cached = progressIndexCache.get(progressMap);
+  if (cached) return cached;
+  const built = createProgressLookupIndex(progressMap);
+  progressIndexCache.set(progressMap, built);
+  return built;
+}
+
 export function findEpisodeProgressInMap(
   progressMap: EpisodeProgressMap | undefined,
   url: string,
-  meta?: Omit<EpisodeIdentityInput, 'url'>
+  meta?: Omit<EpisodeIdentityInput, 'url'>,
+  precomputedIndex?: ProgressLookupIndex
 ): EpisodePlaybackProgress | undefined {
   if (!progressMap) return undefined;
   const exactKey = canonicalEpisodeProgressKey(url);
@@ -391,26 +461,24 @@ export function findEpisodeProgressInMap(
     return progressMap[exactKey];
   }
 
-  const targetKeys = new Set(getUnifiedEpisodeKeys({ url, ...meta }));
-  if (targetKeys.size === 0) return undefined;
+  const index = precomputedIndex || getOrBuildProgressLookupIndex(progressMap);
+  if (exactKey) {
+    const exactIndexed = index.byExactKey.get(exactKey);
+    if (exactIndexed) return exactIndexed;
+  }
+
+  const targetKeys = getUnifiedEpisodeKeys({ url, ...meta });
+  if (targetKeys.length === 0) return undefined;
 
   let best: EpisodePlaybackProgress | undefined;
   let bestTime = -1;
 
-  for (const entry of Object.values(progressMap)) {
-    if (!entry?.url) continue;
-    const entryKeys = getUnifiedEpisodeKeys(entry);
-    let matched = false;
-    for (const k of entryKeys) {
-      if (targetKeys.has(k)) {
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) continue;
-    const ts = Date.parse(entry.updatedAt || '') || 0;
+  for (const k of targetKeys) {
+    const candidate = index.byUnifiedKey.get(k);
+    if (!candidate) continue;
+    const ts = Date.parse(candidate.updatedAt || '') || 0;
     if (!best || ts >= bestTime) {
-      best = entry;
+      best = candidate;
       bestTime = ts;
     }
   }
@@ -468,6 +536,8 @@ export function computeProgressSnapshot(params: {
   seasonNumber?: number;
   episodeNumber?: number | null;
   title?: string;
+  kind?: MediaKind;
+  catalogUrl?: string;
 }): EpisodePlaybackProgress | null {
   const key = canonicalEpisodeProgressKey(params.url);
   if (!key) return null;
@@ -480,6 +550,9 @@ export function computeProgressSnapshot(params: {
   const seriesUrl =
     (params.seriesUrl || parentSeriesUriFromEpisode(params.url) || '').trim() || undefined;
   const seriesTitle = (params.seriesTitle || '').trim() || undefined;
+  const kind =
+    params.kind || (/\/filmes\//i.test(params.url) ? ('movie' as const) : undefined);
+  const catalogUrl = (params.catalogUrl || '').trim() || undefined;
   const coords = extractEpisodeCoordinates({
     url: params.url,
     seriesUrl,
@@ -487,12 +560,15 @@ export function computeProgressSnapshot(params: {
     title: params.title,
     seasonNumber: params.seasonNumber,
     episodeNumber: params.episodeNumber,
+    kind,
   });
   const seriesMeta = {
     ...(seriesUrl ? { seriesUrl } : {}),
     ...(seriesTitle ? { seriesTitle } : {}),
     ...(coords.explicitSeason ? { seasonNumber: coords.seasonNumber } : {}),
     ...(coords.episodeNumber !== null ? { episodeNumber: coords.episodeNumber } : {}),
+    ...(kind ? { kind } : {}),
+    ...(catalogUrl ? { catalogUrl } : {}),
   };
 
   if (params.forceReset) {
@@ -541,17 +617,21 @@ export function upsertEpisodeProgressMap(
   if (!key) return map;
 
   const existing = map[key];
-  const entryUnifiedKeys = new Set(getUnifiedEpisodeKeys(entry));
+  const entryUnifiedKeys = getUnifiedEpisodeKeys(entry);
 
-  // Find any counterpart DUB/LEG entries in map that represent the same episode
-  const counterpartKeys: string[] = [];
+  // Find any counterpart DUB/LEG entries in map that represent the same episode using O(1) index
+  const counterpartKeysSet = new Set<string>();
   let counterpartMeta: EpisodePlaybackProgress | undefined;
-  if (entryUnifiedKeys.size > 0) {
-    for (const [otherKey, otherEntry] of Object.entries(map)) {
-      if (otherKey === key || !otherEntry) continue;
-      const otherUnified = getUnifiedEpisodeKeys(otherEntry);
-      if (otherUnified.some((k) => entryUnifiedKeys.has(k))) {
-        counterpartKeys.push(otherKey);
+  if (entryUnifiedKeys.length > 0) {
+    const index = getOrBuildProgressLookupIndex(map);
+    for (const uk of entryUnifiedKeys) {
+      const matchedMapKeys = index.keysByUnifiedKey.get(uk);
+      if (!matchedMapKeys) continue;
+      for (const otherKey of matchedMapKeys) {
+        if (otherKey === key) continue;
+        const otherEntry = map[otherKey];
+        if (!otherEntry) continue;
+        counterpartKeysSet.add(otherKey);
         if (
           !counterpartMeta ||
           (Date.parse(otherEntry.updatedAt || '') || 0) >=
@@ -562,6 +642,7 @@ export function upsertEpisodeProgressMap(
       }
     }
   }
+  const counterpartKeys = Array.from(counterpartKeysSet);
 
   const fallbackMeta = existing || counterpartMeta;
   const mergedSeriesUrl =
@@ -581,6 +662,8 @@ export function upsertEpisodeProgressMap(
     typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber)
       ? entry.episodeNumber
       : fallbackMeta?.episodeNumber;
+  const mergedKind = entry.kind || fallbackMeta?.kind;
+  const mergedCatalogUrl = (entry.catalogUrl || fallbackMeta?.catalogUrl || '').trim() || undefined;
   const mergedDurationSec =
     entry.durationSec > 0
       ? entry.durationSec
@@ -595,6 +678,8 @@ export function upsertEpisodeProgressMap(
     ...(mergedSeriesTitle ? { seriesTitle: mergedSeriesTitle } : {}),
     ...(typeof mergedSeasonNumber === 'number' ? { seasonNumber: mergedSeasonNumber } : {}),
     ...(typeof mergedEpisodeNumber === 'number' ? { episodeNumber: mergedEpisodeNumber } : {}),
+    ...(mergedKind ? { kind: mergedKind } : {}),
+    ...(mergedCatalogUrl ? { catalogUrl: mergedCatalogUrl } : {}),
   };
 
   const next: EpisodeProgressMap = {
@@ -660,9 +745,15 @@ export function sanitizeEpisodeProgressMap(raw: unknown): EpisodeProgressMap {
     const episodeNumber =
       typeof rec.episodeNumber === 'number' &&
       Number.isFinite(rec.episodeNumber) &&
-      rec.episodeNumber > 0
+      rec.episodeNumber >= 0
         ? rec.episodeNumber
         : undefined;
+    const kind: MediaKind | undefined =
+      rec.kind === 'movie' || rec.kind === 'series' || rec.kind === 'anime' || rec.kind === 'episode'
+        ? rec.kind
+        : undefined;
+    const catalogUrl =
+      typeof rec.catalogUrl === 'string' && rec.catalogUrl.trim() ? rec.catalogUrl.trim() : undefined;
     out[key] = {
       url,
       positionSec: completed ? 0 : positionSec,
@@ -673,6 +764,8 @@ export function sanitizeEpisodeProgressMap(raw: unknown): EpisodeProgressMap {
       ...(seriesTitle ? { seriesTitle } : {}),
       ...(typeof seasonNumber === 'number' ? { seasonNumber } : {}),
       ...(typeof episodeNumber === 'number' ? { episodeNumber } : {}),
+      ...(kind ? { kind } : {}),
+      ...(catalogUrl ? { catalogUrl } : {}),
     };
   }
   return out;
@@ -724,7 +817,7 @@ export function buildWatchedProgressMap(
     episodes?: WatchedEpisodeHistoryItem[];
   }
 ): EpisodeProgressMap {
-  let next: EpisodeProgressMap = { ...currentMap };
+  const next: EpisodeProgressMap = { ...currentMap };
   const cleanMetaSeriesUrl = (meta?.seriesUrl || '').trim() || undefined;
   const cleanMetaSeriesTitle = (meta?.seriesTitle || '').trim() || undefined;
 
@@ -736,6 +829,40 @@ export function buildWatchedProgressMap(
         epMetaByKey.set(k, ep);
       }
     }
+  }
+
+  // Build O(P) mutable inverted index once for the entire batch so marking 100+ episodes is O(P + U)
+  const keysByUnified = new Map<string, Set<string>>();
+  const keyByCatalog = new Map<string, string>();
+  const registerInIndex = (mapKey: string, entry: EpisodePlaybackProgress) => {
+    for (const uk of getUnifiedEpisodeKeys(entry)) {
+      let bucket = keysByUnified.get(uk);
+      if (!bucket) {
+        bucket = new Set<string>();
+        keysByUnified.set(uk, bucket);
+      }
+      bucket.add(mapKey);
+    }
+    if (entry.catalogUrl) {
+      const ck = canonicalEpisodeProgressKey(entry.catalogUrl);
+      if (ck) keyByCatalog.set(ck, mapKey);
+    }
+  };
+  const removeFromIndex = (mapKey: string) => {
+    const oldEntry = next[mapKey];
+    if (!oldEntry) return;
+    for (const uk of getUnifiedEpisodeKeys(oldEntry)) {
+      keysByUnified.get(uk)?.delete(mapKey);
+    }
+    if (oldEntry.catalogUrl) {
+      const ck = canonicalEpisodeProgressKey(oldEntry.catalogUrl);
+      if (ck && keyByCatalog.get(ck) === mapKey) keyByCatalog.delete(ck);
+    }
+    delete next[mapKey];
+  };
+
+  for (const [k, entry] of Object.entries(next)) {
+    if (entry?.url) registerInIndex(k, entry);
   }
 
   for (const rawUrl of urls) {
@@ -754,9 +881,35 @@ export function buildWatchedProgressMap(
       episodeNumber: epMeta?.episodeNumber,
       kind: epMeta?.kind,
     };
+    const targetUnified = getUnifiedEpisodeKeys(identityInput);
+
+    const matchedKeys = new Set<string>();
+    if (next[key]) matchedKeys.add(key);
+    const catOwner = keyByCatalog.get(key);
+    if (catOwner && next[catOwner]) matchedKeys.add(catOwner);
+    for (const uk of targetUnified) {
+      const bucket = keysByUnified.get(uk);
+      if (!bucket) continue;
+      for (const mk of bucket) {
+        if (next[mk]) matchedKeys.add(mk);
+      }
+    }
 
     if (watched) {
-      const existing = findEpisodeProgressInMap(next, url, identityInput);
+      let existing: EpisodePlaybackProgress | undefined = next[key];
+      if (!existing) {
+        let bestTs = -1;
+        for (const mk of matchedKeys) {
+          const cand = next[mk];
+          if (!cand) continue;
+          const ts = Date.parse(cand.updatedAt || '') || 0;
+          if (!existing || ts >= bestTs) {
+            existing = cand;
+            bestTs = ts;
+          }
+        }
+      }
+
       const seriesUrl =
         identityInput.seriesUrl || existing?.seriesUrl || parentSeriesUriFromEpisode(url) || undefined;
       const seriesTitle = identityInput.seriesTitle || existing?.seriesTitle || undefined;
@@ -764,40 +917,57 @@ export function buildWatchedProgressMap(
       const seasonNumber = coords.explicitSeason ? coords.seasonNumber : existing?.seasonNumber;
       const episodeNumber =
         coords.episodeNumber !== null ? coords.episodeNumber : existing?.episodeNumber;
-      next = upsertEpisodeProgressMap(
-        next,
-        {
-          url,
-          positionSec: 0,
-          durationSec: existing?.durationSec ?? 0,
-          completed: true,
-          updatedAt: nowIso,
-          ...(seriesUrl ? { seriesUrl } : {}),
-          ...(seriesTitle ? { seriesTitle } : {}),
-          ...(typeof seasonNumber === 'number' ? { seasonNumber } : {}),
-          ...(typeof episodeNumber === 'number' ? { episodeNumber } : {}),
-        },
-        maxEntries
-      );
+      const kind = identityInput.kind || existing?.kind;
+      const catalogUrl = (epMeta?.catalogUrl || existing?.catalogUrl || '').trim() || undefined;
+
+      for (const staleKey of matchedKeys) {
+        if (staleKey !== key) removeFromIndex(staleKey);
+      }
+      if (next[key]) removeFromIndex(key);
+
+      const mergedEntry: EpisodePlaybackProgress = {
+        url,
+        positionSec: 0,
+        durationSec: existing?.durationSec ?? 0,
+        completed: true,
+        updatedAt: nowIso,
+        ...(seriesUrl ? { seriesUrl } : {}),
+        ...(seriesTitle ? { seriesTitle } : {}),
+        ...(typeof seasonNumber === 'number' ? { seasonNumber } : {}),
+        ...(typeof episodeNumber === 'number' ? { episodeNumber } : {}),
+        ...(kind ? { kind } : {}),
+        ...(catalogUrl ? { catalogUrl } : {}),
+      };
+      next[key] = mergedEntry;
+      registerInIndex(key, mergedEntry);
     } else {
-      delete next[key];
-      const targetKeys = new Set(getUnifiedEpisodeKeys(identityInput));
-      if (targetKeys.size > 0) {
-        for (const [entryKey, entry] of Object.entries(next)) {
-          if (!entry) continue;
-          const entryUnified = getUnifiedEpisodeKeys(entry);
-          if (entryUnified.some((k) => targetKeys.has(k))) {
-            delete next[entryKey];
-          }
-        }
+      for (const staleKey of matchedKeys) {
+        removeFromIndex(staleKey);
       }
     }
   }
-  return next;
+
+  const allKeys = Object.keys(next);
+  if (allKeys.length <= maxEntries) {
+    return next;
+  }
+
+  allKeys.sort((a, b) => {
+    const ta = Date.parse(next[a]?.updatedAt || '') || 0;
+    const tb = Date.parse(next[b]?.updatedAt || '') || 0;
+    return tb - ta;
+  });
+
+  const trimmed: EpisodeProgressMap = {};
+  for (const k of allKeys.slice(0, maxEntries)) {
+    trimmed[k] = next[k];
+  }
+  return trimmed;
 }
 
 export interface WatchedEpisodeHistoryItem {
   url: string;
+  catalogUrl?: string;
   title?: string;
   numberLabel?: string;
   seasonNumber?: number;
@@ -831,13 +1001,15 @@ function formatWatchedEpisodeHistoryTitle(
 
   if (typeof ep.episodeNumber === 'number' && Number.isFinite(ep.episodeNumber)) {
     const seasonNum =
-      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber > 0
+      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
         ? Math.floor(ep.seasonNumber)
         : 1;
     const epPrefix =
-      seasonNum > 1
-        ? `T${seasonNum} · Episódio ${ep.episodeNumber}`
-        : `Episódio ${ep.episodeNumber}`;
+      seasonNum === 0
+        ? `Especial ${ep.episodeNumber}`
+        : seasonNum > 1
+          ? `T${seasonNum} · Episódio ${ep.episodeNumber}`
+          : `Episódio ${ep.episodeNumber}`;
     const combined =
       cleanTitle && cleanTitle.toLowerCase() !== cleanSeries.toLowerCase()
         ? `${epPrefix} — ${cleanTitle}`
@@ -864,15 +1036,19 @@ export function syncWatchedEpisodesInHistory(
   nowIso: string = new Date().toISOString(),
   maxItems = 30
 ): WatchHistoryEntry[] {
+  // Deduplicate input targets in O(U) using identity-key Set instead of O(U^2)
+  const seenInputKeys = new Set<string>();
   const deduped: Array<{ key: string; ep: WatchedEpisodeHistoryItem; index: number }> = [];
 
   episodes.forEach((ep, index) => {
     const url = (ep.url || '').trim();
     if (!url) return;
     const normalizedEp: WatchedEpisodeHistoryItem = { ...ep, url };
-    if (deduped.some((existing) => isSameUnifiedEpisode(existing.ep, normalizedEp))) {
+    const epKeys = getEpisodeIdentityKeys(normalizedEp);
+    if (epKeys.some((k) => seenInputKeys.has(k))) {
       return;
     }
+    for (const k of epKeys) seenInputKeys.add(k);
     const key = canonicalEpisodeProgressKey(url) || url;
     deduped.push({ key, ep: normalizedEp, index });
   });
@@ -881,8 +1057,9 @@ export function syncWatchedEpisodesInHistory(
     return currentHistory;
   }
 
+  const targetIdentitySet = new Set<string>(seenInputKeys);
   const matchesAnyTarget = (item: WatchHistoryEntry) =>
-    deduped.some(({ ep }) => isSameUnifiedEpisode(item, ep));
+    getEpisodeIdentityKeys(item).some((k) => targetIdentitySet.has(k));
 
   if (!watched) {
     return currentHistory.filter((item) => !matchesAnyTarget(item));
@@ -917,9 +1094,41 @@ export function syncWatchedEpisodesInHistory(
         })
       : deduped;
 
+  // For large batch marks (>3 episodes, e.g. marking a whole season or full anime), keep only
+  // the single highest episode per series in Watch History so other animes & "Continuar Assistindo"
+  // are never evicted by the 30-entry history cap (all episodes are already persisted in progressMap).
+  const entriesForHistory =
+    ordered.length > 3
+      ? (() => {
+          const seenSeries = new Set<string>();
+          const collapsed: typeof ordered = [];
+          for (const item of ordered) {
+            const sUrl = item.ep.seriesUrl || parentSeriesUriFromEpisode(item.ep.url) || '';
+            const seriesBucketKey = sUrl
+              ? `u:${normalizeAudioAgnosticSeriesUrlKey(sUrl)}`
+              : item.ep.seriesTitle
+                ? `t:${normalizeHistorySeriesKey(item.ep.seriesTitle)}`
+                : `k:${item.key}`;
+            if (seenSeries.has(seriesBucketKey)) continue;
+            seenSeries.add(seriesBucketKey);
+            collapsed.push(item);
+          }
+          return collapsed;
+        })()
+      : ordered;
+
+  const existingByKey = new Map<string, WatchHistoryEntry>();
+  for (const item of currentHistory) {
+    for (const k of getEpisodeIdentityKeys(item)) {
+      if (!existingByKey.has(k)) existingByKey.set(k, item);
+    }
+  }
+
   const baseMs = Date.parse(nowIso) || Date.now();
-  const nextMarkedEntries: WatchHistoryEntry[] = ordered.map(({ ep }, idx) => {
-    const existing = currentHistory.find((item) => isSameUnifiedEpisode(item, ep));
+  const nextMarkedEntries: WatchHistoryEntry[] = entriesForHistory.map(({ ep }, idx) => {
+    const existing = getEpisodeIdentityKeys(ep)
+      .map((k) => existingByKey.get(k))
+      .find(Boolean);
     const seriesTitle = (ep.seriesTitle || existing?.seriesTitle || '').trim() || undefined;
     const seriesUrl =
       (ep.seriesUrl || existing?.seriesUrl || parentSeriesUriFromEpisode(ep.url) || '').trim() ||
@@ -954,15 +1163,43 @@ export function syncWatchedEpisodesInHistory(
   });
 
   const remaining = currentHistory.filter((item) => !matchesAnyTarget(item));
+  const combined = [...nextMarkedEntries, ...remaining];
+  if (combined.length <= maxItems) {
+    return combined;
+  }
 
-  return [...nextMarkedEntries, ...remaining].slice(0, maxItems);
+  // When trimming to maxItems, preserve active in-progress ("Continuar Assistindo") items over oldest completed items
+  const kept = combined.slice(0, maxItems);
+  const droppedInProgress = combined
+    .slice(maxItems)
+    .filter((entry) => !entry.completed && (entry.positionSec ?? 0) >= MIN_RESUME_SECONDS);
+  if (droppedInProgress.length === 0) {
+    return kept;
+  }
+
+  const protectedSlots = Math.min(droppedInProgress.length, Math.max(0, maxItems - nextMarkedEntries.length));
+  if (protectedSlots <= 0) {
+    return kept;
+  }
+  const result = [...kept];
+  let toReplace = protectedSlots;
+  for (let i = result.length - 1; i >= nextMarkedEntries.length && toReplace > 0; i--) {
+    const entry = result[i];
+    const isInProgress = !entry.completed && (entry.positionSec ?? 0) >= MIN_RESUME_SECONDS;
+    if (!isInProgress) {
+      result.splice(i, 1);
+      toReplace -= 1;
+    }
+  }
+  return [...result, ...droppedInProgress.slice(0, maxItems - result.length)].slice(0, maxItems);
 }
 
 export function isEpisodeMarkedWatched(
   url: string,
   progressMap?: EpisodeProgressMap,
   watchedUrls?: Set<string>,
-  meta?: Omit<EpisodeIdentityInput, 'url'>
+  meta?: Omit<EpisodeIdentityInput, 'url'>,
+  precomputedIndex?: ProgressLookupIndex
 ): boolean {
   const key = canonicalEpisodeProgressKey(url);
   if (key && progressMap?.[key]?.completed) return true;
@@ -976,8 +1213,8 @@ export function isEpisodeMarkedWatched(
     }
   }
 
-  if (progressMap && unifiedKeys.length > 0) {
-    const matched = findEpisodeProgressInMap(progressMap, url, meta);
+  if (progressMap && (unifiedKeys.length > 0 || key)) {
+    const matched = findEpisodeProgressInMap(progressMap, url, meta, precomputedIndex);
     if (matched?.completed) return true;
   }
 
@@ -1092,7 +1329,15 @@ export function isSameHistoryAnime(a: WatchHistoryEntry, b: WatchHistoryEntry): 
 
   const nameKeyA = normalizeHistorySeriesKey(getHistoryEntrySeriesName(a));
   const nameKeyB = normalizeHistorySeriesKey(getHistoryEntrySeriesName(b));
-  if (nameKeyA && nameKeyB && nameKeyA === nameKeyB) return true;
+  if (
+    nameKeyA &&
+    nameKeyB &&
+    !GENERIC_SERIES_NAME_RE.test(nameKeyA) &&
+    !GENERIC_SERIES_NAME_RE.test(nameKeyB) &&
+    nameKeyA === nameKeyB
+  ) {
+    return true;
+  }
 
   if (!seriesUrlA || !seriesUrlB) {
     const slugA = stripAudioTagsFromSlug(extractMediaSlug(a.url));

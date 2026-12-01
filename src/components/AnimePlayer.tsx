@@ -148,7 +148,10 @@ interface AnimePlayerProps {
   onSelectEpisode?: (episodeUrl: string) => void;
   onSelectServer?: (nume: string) => void;
   onChangeVideoScale?: (scale: VideoScaleMode) => void;
-  onPlaybackProgress?: () => void;
+  onPlaybackProgress?: (saved?: {
+    map: import('../lib/playbackProgress').EpisodeProgressMap;
+    history: import('../lib/types').WatchHistoryEntry[] | null;
+  }) => void;
   onServerPlaybackFailed?: (failedNume: string, resumeTimeSec: number) => void;
   onRetryEpisodePlayback?: () => void;
   onNativeSessionSync?: (result: NativeVlcPlayResult) => void;
@@ -591,7 +594,7 @@ export function AnimePlayer({
       });
       lastSavedProgressWallRef.current = Date.now();
       if (res.history || ended || opts?.forceReset || positionSec >= 2) {
-        onPlaybackProgressRef.current?.();
+        onPlaybackProgressRef.current?.(res);
       }
     },
     []

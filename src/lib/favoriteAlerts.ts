@@ -115,9 +115,18 @@ export function extractEpisodeNumber(textOrUrl: string): number | null {
   if (anisync.kind === 'episode') {
     return anisync.episodeNumber;
   }
-  const slugMatch = textOrUrl.match(/-episodio-(\d+(?:\.\d+)?)(?:\/|$|\?)/i);
+  const slugMatch = textOrUrl.match(
+    /-episodio-(\d+(?:\.\d+)?)(?:-(?:dublad[oa]|legendad[oa]|dual-audio|pt-br|dub|leg|sem-censura))?(?:\/|$|\?)/i
+  );
   if (slugMatch?.[1]) {
     const n = Number.parseFloat(slugMatch[1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  const seasonXEpSlugMatch = textOrUrl.match(
+    /-\d{1,2}x(\d+(?:\.\d+)?)(?:-(?:dublad[oa]|legendad[oa]|dual-audio|pt-br|dub|leg|sem-censura))?(?:\/|$|\?)/i
+  );
+  if (seasonXEpSlugMatch?.[1]) {
+    const n = Number.parseFloat(seasonXEpSlugMatch[1]);
     return Number.isFinite(n) ? n : null;
   }
   const labelMatch = textOrUrl.match(/(?:epis[oó]dio|ep\.?)\s*(\d+(?:\.\d+)?)/i);
@@ -126,6 +135,52 @@ export function extractEpisodeNumber(textOrUrl: string): number | null {
     return Number.isFinite(n) ? n : null;
   }
   return null;
+}
+
+export function extractSeasonNumberFromTextOrUrl(textOrUrl?: string): number | null {
+  if (!textOrUrl) return null;
+  const anisync = parseAnisyncUri(textOrUrl);
+  if (anisync.kind === 'episode') {
+    return anisync.seasonNumber;
+  }
+  const trimmed = textOrUrl.trim();
+  if (/^(?:esp\.?|especial|special|ova|oad)\b/i.test(trimmed)) {
+    return 0;
+  }
+  const tMatch = trimmed.match(
+    /(?:\bT|Temporada\s*|Season\s*|S)0?(\d{1,2})(?=\s*(?:[·\-:xE]|Epis[oó]dio|Ep\.?|\b))/i
+  );
+  if (tMatch?.[1]) {
+    const n = Number.parseInt(tMatch[1], 10);
+    if (Number.isFinite(n) && n >= 0 && n < 100) return n;
+  }
+  const xMatch = trimmed.match(/(?:^|[\s\-_/])0?(\d{1,2})\s*x\s*\d+(?:\.\d+)?(?:\/|$|\?|\b)/i);
+  if (xMatch?.[1]) {
+    const n = Number.parseInt(xMatch[1], 10);
+    if (Number.isFinite(n) && n >= 0 && n < 100) return n;
+  }
+  return null;
+}
+
+function compareSeasonEpisodeCoords(
+  a: { seasonNumber?: number | null; episodeNumber: number | null },
+  b: { seasonNumber?: number | null; episodeNumber: number | null }
+): number {
+  const sa =
+    typeof a.seasonNumber === 'number' && Number.isFinite(a.seasonNumber) && a.seasonNumber >= 0
+      ? Math.floor(a.seasonNumber)
+      : 1;
+  const sb =
+    typeof b.seasonNumber === 'number' && Number.isFinite(b.seasonNumber) && b.seasonNumber >= 0
+      ? Math.floor(b.seasonNumber)
+      : 1;
+  if (sa !== sb) return sa - sb;
+  if (a.episodeNumber !== null && b.episodeNumber !== null) {
+    return a.episodeNumber - b.episodeNumber;
+  }
+  if (a.episodeNumber !== null) return 1;
+  if (b.episodeNumber !== null) return -1;
+  return 0;
 }
 
 function cleanEpisodeSeriesTitle(rawTitle: string): string {
@@ -191,6 +246,97 @@ export function toSeriesFavoriteItem(item: CatalogMediaItem): CatalogMediaItem {
   };
 }
 
+export interface FavoriteLookupIndex {
+  has: (url: string, hints?: FavoriteMatchHints) => boolean;
+  find: (url: string, hints?: FavoriteMatchHints) => CatalogMediaItem | undefined;
+}
+
+export function createFavoriteLookup(favorites: CatalogMediaItem[]): FavoriteLookupIndex {
+  const byUrl = new Map<string, CatalogMediaItem>();
+  const bySlug = new Map<string, CatalogMediaItem>();
+  const byCanonicalSlug = new Map<string, CatalogMediaItem>();
+  const byTvdbId = new Map<number, CatalogMediaItem>();
+  const byAniListId = new Map<number, CatalogMediaItem>();
+  const byMalId = new Map<number, CatalogMediaItem>();
+  const byTitleKey = new Map<string, CatalogMediaItem>();
+
+  for (const fav of favorites) {
+    const norm = normalizeTopAnimesUrl(fav.url);
+    if (norm && !byUrl.has(norm)) byUrl.set(norm, fav);
+    const slug = extractMediaSlug(fav.url);
+    if (slug && !bySlug.has(slug)) bySlug.set(slug, fav);
+    const canon = extractCanonicalFavoriteSlug(fav.url);
+    if (canon && !byCanonicalSlug.has(canon)) byCanonicalSlug.set(canon, fav);
+    if (fav.externalIds?.tvdbId && fav.externalIds.tvdbId > 0 && !byTvdbId.has(fav.externalIds.tvdbId)) {
+      byTvdbId.set(fav.externalIds.tvdbId, fav);
+    }
+    if (
+      fav.externalIds?.aniListId &&
+      fav.externalIds.aniListId > 0 &&
+      !byAniListId.has(fav.externalIds.aniListId)
+    ) {
+      byAniListId.set(fav.externalIds.aniListId, fav);
+    }
+    if (fav.externalIds?.malId && fav.externalIds.malId > 0 && !byMalId.has(fav.externalIds.malId)) {
+      byMalId.set(fav.externalIds.malId, fav);
+    }
+    for (const rawTitle of [fav.title, fav.providerTitle]) {
+      const tk = normalizeFavoriteTitleKey(rawTitle);
+      if (tk.length >= 4 && !byTitleKey.has(tk)) {
+        byTitleKey.set(tk, fav);
+      }
+    }
+  }
+
+  const find = (url: string, hints?: FavoriteMatchHints): CatalogMediaItem | undefined => {
+    const norm = normalizeTopAnimesUrl(url);
+    if (norm) {
+      const hit = byUrl.get(norm);
+      if (hit) return hit;
+    }
+    const slug = extractMediaSlug(url);
+    if (slug) {
+      const hit = bySlug.get(slug);
+      if (hit) return hit;
+    }
+    const canon = extractCanonicalFavoriteSlug(url);
+    if (canon) {
+      const hit = byCanonicalSlug.get(canon);
+      if (hit) return hit;
+    }
+    if (hints?.externalIds?.tvdbId && hints.externalIds.tvdbId > 0) {
+      const hit = byTvdbId.get(hints.externalIds.tvdbId);
+      if (hit) return hit;
+    }
+    if (hints?.externalIds?.aniListId && hints.externalIds.aniListId > 0) {
+      const hit = byAniListId.get(hints.externalIds.aniListId);
+      if (hit) return hit;
+    }
+    if (hints?.externalIds?.malId && hints.externalIds.malId > 0) {
+      const hit = byMalId.get(hints.externalIds.malId);
+      if (hit) return hit;
+    }
+    const candidates = [
+      hints?.title,
+      hints?.originalTitle,
+      ...(hints?.alternativeTitles || []),
+    ];
+    for (const t of candidates) {
+      const tk = normalizeFavoriteTitleKey(t);
+      if (tk.length >= 4) {
+        const hit = byTitleKey.get(tk);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+
+  return {
+    find,
+    has: (url, hints) => Boolean(find(url, hints)),
+  };
+}
+
 export function findMatchingFavorite(
   url: string,
   favorites: CatalogMediaItem[],
@@ -201,6 +347,12 @@ export function findMatchingFavorite(
   const canonicalSlug = extractCanonicalFavoriteSlug(url);
   const targetTvdbId =
     hints?.externalIds?.tvdbId && hints.externalIds.tvdbId > 0 ? hints.externalIds.tvdbId : undefined;
+  const targetAniListId =
+    hints?.externalIds?.aniListId && hints.externalIds.aniListId > 0
+      ? hints.externalIds.aniListId
+      : undefined;
+  const targetMalId =
+    hints?.externalIds?.malId && hints.externalIds.malId > 0 ? hints.externalIds.malId : undefined;
   const targetTitleKeys = new Set<string>();
   const addTargetTitle = (t?: string) => {
     const k = normalizeFavoriteTitleKey(t);
@@ -221,10 +373,22 @@ export function findMatchingFavorite(
     if (targetTvdbId && fav.externalIds?.tvdbId && fav.externalIds.tvdbId === targetTvdbId) {
       return true;
     }
+    if (
+      targetAniListId &&
+      fav.externalIds?.aniListId &&
+      fav.externalIds.aniListId === targetAniListId
+    ) {
+      return true;
+    }
+    if (targetMalId && fav.externalIds?.malId && fav.externalIds.malId === targetMalId) {
+      return true;
+    }
     if (targetTitleKeys.size > 0) {
-      const favTitleKey = normalizeFavoriteTitleKey(fav.title);
-      if (favTitleKey.length >= 4 && targetTitleKeys.has(favTitleKey)) {
-        return true;
+      for (const rawTitle of [fav.title, fav.providerTitle]) {
+        const favTitleKey = normalizeFavoriteTitleKey(rawTitle);
+        if (favTitleKey.length >= 4 && targetTitleKeys.has(favTitleKey)) {
+          return true;
+        }
       }
     }
     return false;
@@ -273,6 +437,11 @@ function findMatchingReleasesForFavorite(
       extractEpisodeNumber(rel.episodeLabel || '') ??
       extractEpisodeNumber(rel.title) ??
       extractEpisodeNumber(rel.url);
+    const seasonNum =
+      extractSeasonNumberFromTextOrUrl(rel.episodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(rel.title) ??
+      extractSeasonNumberFromTextOrUrl(rel.url) ??
+      undefined;
 
     matches.push({
       episodeUrl: normUrl,
@@ -281,20 +450,14 @@ function findMatchingReleasesForFavorite(
         : rel.title,
       episodeLabel: rel.episodeLabel || (epNum !== null ? `EP ${epNum}` : 'Novo episódio'),
       episodeNumber: epNum,
+      ...(typeof seasonNum === 'number' ? { seasonNumber: seasonNum } : {}),
       poster: rel.poster || favorite.poster,
       audioType: rel.audioType ?? favorite.audioType ?? null,
       sourceServerName: rel.sourceServerName || favorite.sourceServerName,
     });
   }
 
-  return matches.sort((a, b) => {
-    if (a.episodeNumber !== null && b.episodeNumber !== null) {
-      return b.episodeNumber - a.episodeNumber;
-    }
-    if (b.episodeNumber !== null) return 1;
-    if (a.episodeNumber !== null) return -1;
-    return 0;
-  });
+  return matches.sort((a, b) => compareSeasonEpisodeCoords(b, a));
 }
 
 function findLatestReleaseForFavorite(
@@ -345,18 +508,25 @@ export function pickRecentAnimeEpisodes(
 ): FavoriteLatestInfo[] {
   const playableEpisodes = episodes.filter((ep) => ep.availableOnServer !== false);
   if (!playableEpisodes.length) return [];
+  // Exclude Season 0 (OVAs/Specials) from regular episode alerts whenever standard seasons exist
+  const regularEpisodes = playableEpisodes.filter((ep) => ep.seasonNumber !== 0);
+  const sourceEpisodes = regularEpisodes.length > 0 ? regularEpisodes : playableEpisodes;
   const mapped: Array<{ info: FavoriteLatestInfo; seasonNumber: number; orderIndex: number }> =
-    playableEpisodes.map((ep, idx) => {
+    sourceEpisodes.map((ep, idx) => {
       const num = ep.episodeNumber ?? extractEpisodeNumber(ep.url) ?? extractEpisodeNumber(ep.title);
       const seasonNum =
-        ep.seasonNumber && Number.isFinite(ep.seasonNumber) && ep.seasonNumber > 0
-          ? ep.seasonNumber
-          : 1;
+        typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+          ? Math.floor(ep.seasonNumber)
+          : (extractSeasonNumberFromTextOrUrl(ep.numberLabel) ??
+            extractSeasonNumberFromTextOrUrl(ep.url) ??
+            1);
       const formattedLabel =
         num !== null
-          ? seasonNum > 1
-            ? `T${seasonNum} · EP ${num}`
-            : `EP ${num}`
+          ? seasonNum === 0
+            ? `ESP ${num}`
+            : seasonNum > 1
+              ? `T${seasonNum} · EP ${num}`
+              : `EP ${num}`
           : ep.numberLabel || ep.title;
       return {
         seasonNumber: seasonNum,
@@ -366,6 +536,7 @@ export function pickRecentAnimeEpisodes(
           episodeTitle: `${seriesTitle} — ${ep.title}`,
           episodeLabel: formattedLabel,
           episodeNumber: num,
+          seasonNumber: seasonNum,
           poster: ep.thumb || fallbackPoster,
           audioType: meta?.audioType ?? null,
           sourceServerName: meta?.sourceServerName,
@@ -405,9 +576,15 @@ export function buildFavoriteBaseline(
   const fromReleases = findLatestReleaseForFavorite(favorite, releases);
   const chosen = pickNewerCandidate(knownLatest || null, fromReleases);
   if (!chosen) return null;
+  const seasonNum =
+    chosen.seasonNumber ??
+    extractSeasonNumberFromTextOrUrl(chosen.episodeLabel) ??
+    extractSeasonNumberFromTextOrUrl(chosen.episodeUrl) ??
+    undefined;
   return {
     lastEpisodeUrl: normalizeTopAnimesUrl(chosen.episodeUrl),
     lastEpisodeNumber: chosen.episodeNumber,
+    ...(typeof seasonNum === 'number' ? { lastSeasonNumber: seasonNum } : {}),
     lastEpisodeLabel: chosen.episodeLabel || undefined,
     lastEpisodeTitle: chosen.episodeTitle || undefined,
     poster: chosen.poster || favorite.poster || undefined,
@@ -423,11 +600,8 @@ function pickNewerCandidate(
 ): FavoriteLatestInfo | null {
   if (!a) return b;
   if (!b) return a;
-  if (a.episodeNumber !== null && b.episodeNumber !== null) {
-    return a.episodeNumber >= b.episodeNumber ? a : b;
-  }
-  if (b.episodeNumber !== null && a.episodeNumber === null) return b;
-  return a;
+  const cmp = compareSeasonEpisodeCoords(a, b);
+  return cmp >= 0 ? a : b;
 }
 
 function isFavoriteEntryMuted(favorite: CatalogMediaItem, mutedFavoriteUrls?: string[]): boolean {
@@ -459,6 +633,7 @@ export function advanceBaselineWithWatchedEpisodes(params: {
   animeUrl: string;
   episodes: Array<{
     url: string;
+    seasonNumber?: number;
     episodeNumber?: number | null;
     title?: string;
     numberLabel?: string;
@@ -472,12 +647,22 @@ export function advanceBaselineWithWatchedEpisodes(params: {
   const baselineKey = normalizeTopAnimesUrl(animeUrl) || animeUrl;
   let bestEp: {
     url: string;
+    seasonNumber: number | null;
     episodeNumber: number | null;
     label?: string;
     title?: string;
   } | null = null;
   for (const ep of episodes) {
     if (!ep.url) continue;
+    const seasonNum =
+      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+        ? Math.floor(ep.seasonNumber)
+        : (extractSeasonNumberFromTextOrUrl(ep.numberLabel) ??
+          extractSeasonNumberFromTextOrUrl(ep.url) ??
+          extractSeasonNumberFromTextOrUrl(ep.title) ??
+          null);
+    // Ignore Season 0 (Specials/OVAs) when advancing regular season baseline
+    if (seasonNum === 0) continue;
     const epNum =
       ep.episodeNumber ??
       extractEpisodeNumber(ep.url) ??
@@ -485,27 +670,37 @@ export function advanceBaselineWithWatchedEpisodes(params: {
       extractEpisodeNumber(ep.numberLabel || '');
     const candidate = {
       url: normalizeTopAnimesUrl(ep.url),
+      seasonNumber: seasonNum,
       episodeNumber: epNum,
-      label: ep.numberLabel || (epNum !== null ? `EP ${epNum}` : undefined),
+      label:
+        ep.numberLabel ||
+        (epNum !== null
+          ? seasonNum && seasonNum > 1
+            ? `T${seasonNum} · EP ${epNum}`
+            : `EP ${epNum}`
+          : undefined),
       title: ep.title || undefined,
     };
-    if (!bestEp) {
-      bestEp = candidate;
-    } else if (
-      epNum !== null &&
-      (bestEp.episodeNumber === null || epNum >= bestEp.episodeNumber)
-    ) {
+    if (!bestEp || compareSeasonEpisodeCoords(candidate, bestEp) >= 0) {
       bestEp = candidate;
     }
   }
   if (!bestEp) return baselines;
 
   const current = baselines[baselineKey] || baselines[animeUrl];
+  const currentSeason =
+    current?.lastSeasonNumber ??
+    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeLabel) ??
+    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeUrl) ??
+    1;
   if (
     current &&
     current.lastEpisodeNumber !== null &&
     bestEp.episodeNumber !== null &&
-    bestEp.episodeNumber < current.lastEpisodeNumber
+    compareSeasonEpisodeCoords(
+      { seasonNumber: bestEp.seasonNumber ?? 1, episodeNumber: bestEp.episodeNumber },
+      { seasonNumber: currentSeason, episodeNumber: current.lastEpisodeNumber }
+    ) < 0
   ) {
     return baselines;
   }
@@ -516,6 +711,11 @@ export function advanceBaselineWithWatchedEpisodes(params: {
       ...current,
       lastEpisodeUrl: bestEp.url,
       lastEpisodeNumber: bestEp.episodeNumber ?? current?.lastEpisodeNumber ?? null,
+      ...(bestEp.seasonNumber !== null
+        ? { lastSeasonNumber: bestEp.seasonNumber }
+        : current?.lastSeasonNumber !== undefined
+          ? { lastSeasonNumber: current.lastSeasonNumber }
+          : {}),
       lastEpisodeLabel: bestEp.label || current?.lastEpisodeLabel,
       lastEpisodeTitle: bestEp.title || current?.lastEpisodeTitle,
       updatedAt: nowIso,
@@ -556,11 +756,26 @@ export function preserveAlertsInBaselines(params: {
       extractEpisodeNumber(alert.episodeTitle || '') ??
       extractEpisodeNumber(alert.episodeUrl);
 
+    const alertSeasonNum =
+      alert.seasonNumber ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeTitle) ??
+      extractSeasonNumberFromTextOrUrl(alert.episodeUrl) ??
+      1;
+    const currentSeasonNum =
+      current?.lastSeasonNumber ??
+      extractSeasonNumberFromTextOrUrl(current?.lastEpisodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(current?.lastEpisodeUrl) ??
+      1;
+
     const isAlertOlder =
       current &&
       current.lastEpisodeNumber !== null &&
       alertEpNum !== null &&
-      alertEpNum < current.lastEpisodeNumber;
+      compareSeasonEpisodeCoords(
+        { seasonNumber: alertSeasonNum, episodeNumber: alertEpNum },
+        { seasonNumber: currentSeasonNum, episodeNumber: current.lastEpisodeNumber }
+      ) < 0;
 
     if (isAlertOlder) continue;
 
@@ -569,6 +784,7 @@ export function preserveAlertsInBaselines(params: {
       ...current,
       lastEpisodeUrl: epNormUrl,
       lastEpisodeNumber: alertEpNum ?? current?.lastEpisodeNumber ?? null,
+      lastSeasonNumber: alertSeasonNum,
       lastEpisodeLabel:
         alert.episodeLabel ||
         current?.lastEpisodeLabel ||
@@ -585,6 +801,7 @@ export function preserveAlertsInBaselines(params: {
       current &&
       normalizeTopAnimesUrl(current.lastEpisodeUrl) === normalizeTopAnimesUrl(nextEntry.lastEpisodeUrl) &&
       current.lastEpisodeNumber === nextEntry.lastEpisodeNumber &&
+      current.lastSeasonNumber === nextEntry.lastSeasonNumber &&
       current.lastEpisodeLabel === nextEntry.lastEpisodeLabel &&
       current.lastDetectedNewEpisodeAt === nextEntry.lastDetectedNewEpisodeAt;
 
@@ -635,13 +852,26 @@ export function syncBaselineFromAnimeDetails(params: {
   const baselineKey = normalizeTopAnimesUrl(favorite.url) || favorite.url;
   const current = baselines[baselineKey] || baselines[favorite.url];
   const latestUrl = normalizeTopAnimesUrl(latest.episodeUrl);
-  const playableCount = playableEpisodes.length;
+  const playableCount = playableEpisodes.filter((ep) => ep.seasonNumber !== 0).length || playableEpisodes.length;
+  const latestSeason =
+    latest.seasonNumber ??
+    extractSeasonNumberFromTextOrUrl(latest.episodeLabel) ??
+    extractSeasonNumberFromTextOrUrl(latest.episodeUrl) ??
+    1;
+  const currentSeason =
+    current?.lastSeasonNumber ??
+    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeLabel) ??
+    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeUrl) ??
+    1;
 
   const shouldKeepExistingNumber =
     current &&
     current.lastEpisodeNumber !== null &&
     latest.episodeNumber !== null &&
-    latest.episodeNumber < current.lastEpisodeNumber;
+    compareSeasonEpisodeCoords(
+      { seasonNumber: latestSeason, episodeNumber: latest.episodeNumber },
+      { seasonNumber: currentSeason, episodeNumber: current.lastEpisodeNumber }
+    ) < 0;
 
   const nextEntry: FavoriteEpisodeBaseline = shouldKeepExistingNumber
     ? {
@@ -652,6 +882,7 @@ export function syncBaselineFromAnimeDetails(params: {
         ...current,
         lastEpisodeUrl: latestUrl,
         lastEpisodeNumber: latest.episodeNumber ?? current?.lastEpisodeNumber ?? null,
+        lastSeasonNumber: latestSeason,
         lastEpisodeLabel: latest.episodeLabel || current?.lastEpisodeLabel,
         lastEpisodeTitle: latest.episodeTitle || current?.lastEpisodeTitle,
         poster: latest.poster || current?.poster || favorite.poster || undefined,
@@ -667,6 +898,7 @@ export function syncBaselineFromAnimeDetails(params: {
     normalizeTopAnimesUrl(current.lastEpisodeUrl) ===
       normalizeTopAnimesUrl(nextEntry.lastEpisodeUrl) &&
     current.lastEpisodeNumber === nextEntry.lastEpisodeNumber &&
+    current.lastSeasonNumber === nextEntry.lastSeasonNumber &&
     current.lastEpisodeLabel === nextEntry.lastEpisodeLabel &&
     current.totalEpisodesCount === nextEntry.totalEpisodesCount;
 
@@ -746,14 +978,17 @@ export function detectNewFavoriteEpisodes(params: {
       addCandidate(rel);
     }
 
-    const candidates = Array.from(candidateMap.values()).sort((a, b) => {
-      if (a.episodeNumber !== null && b.episodeNumber !== null) {
-        return b.episodeNumber - a.episodeNumber;
-      }
-      if (b.episodeNumber !== null) return 1;
-      if (a.episodeNumber !== null) return -1;
-      return 0;
-    });
+    const candidates = Array.from(candidateMap.values())
+      .map((cand) => ({
+        ...cand,
+        seasonNumber:
+          cand.seasonNumber ??
+          extractSeasonNumberFromTextOrUrl(cand.episodeLabel) ??
+          extractSeasonNumberFromTextOrUrl(cand.episodeTitle) ??
+          extractSeasonNumberFromTextOrUrl(cand.episodeUrl) ??
+          1,
+      }))
+      .sort((a, b) => compareSeasonEpisodeCoords(b, a));
 
     const latest = candidates[0] || null;
     if (!latest) continue;
@@ -767,6 +1002,7 @@ export function detectNewFavoriteEpisodes(params: {
       nextBaselines[baselineKey] = {
         lastEpisodeUrl: latestEpUrl,
         lastEpisodeNumber: latest.episodeNumber,
+        lastSeasonNumber: latest.seasonNumber,
         lastEpisodeLabel: latest.episodeLabel || undefined,
         lastEpisodeTitle: latest.episodeTitle || undefined,
         poster: latest.poster || fav.poster || undefined,
@@ -780,10 +1016,14 @@ export function detectNewFavoriteEpisodes(params: {
     const baselineUrl = normalizeTopAnimesUrl(existingBaseline.lastEpisodeUrl);
     if (latestEpUrl === baselineUrl) {
       // Backfill optional metadata on legacy baselines without creating alerts
-      if (!existingBaseline.lastEpisodeLabel && latest.episodeLabel) {
+      if (
+        (!existingBaseline.lastEpisodeLabel && latest.episodeLabel) ||
+        existingBaseline.lastSeasonNumber === undefined
+      ) {
         nextBaselines[baselineKey] = {
           ...existingBaseline,
-          lastEpisodeLabel: latest.episodeLabel,
+          lastSeasonNumber: existingBaseline.lastSeasonNumber ?? latest.seasonNumber,
+          lastEpisodeLabel: existingBaseline.lastEpisodeLabel || latest.episodeLabel,
           lastEpisodeTitle: existingBaseline.lastEpisodeTitle || latest.episodeTitle,
           poster: existingBaseline.poster || latest.poster || fav.poster || undefined,
           audioType: existingBaseline.audioType ?? latest.audioType ?? fav.audioType ?? null,
@@ -797,10 +1037,18 @@ export function detectNewFavoriteEpisodes(params: {
       continue;
     }
 
+    const baselineSeason =
+      existingBaseline.lastSeasonNumber ??
+      extractSeasonNumberFromTextOrUrl(existingBaseline.lastEpisodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(existingBaseline.lastEpisodeUrl) ??
+      1;
     const isLatestOlderOrEqual =
       latest.episodeNumber !== null &&
       existingBaseline.lastEpisodeNumber !== null &&
-      latest.episodeNumber <= existingBaseline.lastEpisodeNumber;
+      compareSeasonEpisodeCoords(
+        { seasonNumber: latest.seasonNumber, episodeNumber: latest.episodeNumber },
+        { seasonNumber: baselineSeason, episodeNumber: existingBaseline.lastEpisodeNumber }
+      ) <= 0;
 
     if (isLatestOlderOrEqual) continue;
 
@@ -809,6 +1057,7 @@ export function detectNewFavoriteEpisodes(params: {
       ...existingBaseline,
       lastEpisodeUrl: latestEpUrl,
       lastEpisodeNumber: latest.episodeNumber,
+      lastSeasonNumber: latest.seasonNumber,
       lastEpisodeLabel: latest.episodeLabel || undefined,
       lastEpisodeTitle: latest.episodeTitle || undefined,
       poster: latest.poster || fav.poster || existingBaseline.poster || undefined,
@@ -836,7 +1085,12 @@ export function detectNewFavoriteEpisodes(params: {
           cand.episodeNumber !== null &&
           existingBaseline.lastEpisodeNumber !== null
         ) {
-          return cand.episodeNumber > existingBaseline.lastEpisodeNumber;
+          return (
+            compareSeasonEpisodeCoords(
+              { seasonNumber: cand.seasonNumber, episodeNumber: cand.episodeNumber },
+              { seasonNumber: baselineSeason, episodeNumber: existingBaseline.lastEpisodeNumber }
+            ) > 0
+          );
         }
         return candUrl === latestEpUrl;
       })
@@ -845,11 +1099,19 @@ export function detectNewFavoriteEpisodes(params: {
     for (const cand of newerCandidates) {
       const candEpUrl = normalizeTopAnimesUrl(cand.episodeUrl);
       const candCanonicalKey = canonicalEpisodeKey(cand.episodeUrl);
+      const candSlugKey =
+        cand.episodeNumber !== null
+          ? (() => {
+              const s = extractCanonicalFavoriteSlug(cand.episodeUrl);
+              return s && !s.includes('/') ? `ep:slug:${s}:e${cand.episodeNumber}` : '';
+            })()
+          : '';
       const alreadyWatched = Boolean(
         watchedEpisodeKeys &&
           (watchedEpisodeKeys.has(candCanonicalKey) ||
             watchedEpisodeKeys.has(candEpUrl) ||
-            watchedEpisodeKeys.has(cand.episodeUrl))
+            watchedEpisodeKeys.has(cand.episodeUrl) ||
+            (candSlugKey && watchedEpisodeKeys.has(candSlugKey)))
       );
       if (alreadyWatched) continue;
 
@@ -866,6 +1128,7 @@ export function detectNewFavoriteEpisodes(params: {
           episodeTitle: cand.episodeTitle,
           episodeLabel: cand.episodeLabel,
           episodeUrl: cand.episodeUrl,
+          ...(typeof cand.seasonNumber === 'number' ? { seasonNumber: cand.seasonNumber } : {}),
           poster: cand.poster || fav.poster,
           detectedAt: nowIso,
           read: false,

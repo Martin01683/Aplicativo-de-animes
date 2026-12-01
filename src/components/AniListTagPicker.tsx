@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { Check, ChevronDown, Info, Loader2, Minus, Plus, Search, Tag, X } from 'lucide-react';
-import { DEFAULT_ANILIST_MIN_TAG_RANK } from '../lib/catalog/providers/anilistProvider';
+import { DEFAULT_ANILIST_MIN_TAG_RANK } from '../lib/catalog/anilistConstants';
 import type { AniListTagItem } from '../lib/types';
 
 interface AniListTagPickerProps {
@@ -37,6 +45,127 @@ function formatShortCategory(category: string): string {
   return parts.length > 1 ? parts.slice(1).join(' ') : category;
 }
 
+interface TagPickerRowProps {
+  tagItem: AniListTagItem;
+  filterState: 'include' | 'exclude' | 'none';
+  isDisabled: boolean;
+  isPreviewActive: boolean;
+  onHoverTag: (tag: AniListTagItem) => void;
+  onToggleTag: (tagName: string) => void;
+  onTogglePreview: (tag: AniListTagItem) => void;
+}
+
+const TagPickerRow = memo(function TagPickerRow({
+  tagItem,
+  filterState,
+  isDisabled,
+  isPreviewActive,
+  onHoverTag,
+  onToggleTag,
+  onTogglePreview,
+}: TagPickerRowProps) {
+  const isSelected = filterState === 'include';
+  const isExcluded = filterState === 'exclude';
+  const shortCat = formatShortCategory(tagItem.category);
+  const hasDistinctEnglish = tagItem.label.toLowerCase() !== tagItem.name.toLowerCase();
+  const rightSideText = hasDistinctEnglish ? tagItem.name : shortCat;
+  const stateHint = isSelected
+    ? 'Incluída (clique novamente para excluir)'
+    : isExcluded
+      ? 'Excluída (clique novamente para limpar)'
+      : 'Clique para incluir, 2× para excluir';
+  const tooltipText = [
+    hasDistinctEnglish ? `${tagItem.label} (${tagItem.name})` : tagItem.label,
+    stateHint,
+    shortCat ? `[${shortCat}]` : '',
+    tagItem.description || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <div
+      className={`flex items-center gap-1 rounded-lg transition-colors ${
+        isSelected
+          ? 'bg-[#f97316]/18'
+          : isExcluded
+            ? 'bg-rose-500/15 hover:bg-rose-500/20'
+            : isDisabled
+              ? ''
+              : 'hover:bg-white/6'
+      }`}
+    >
+      <button
+        type="button"
+        disabled={isDisabled}
+        data-tag-item={tagItem.name}
+        data-filter-state={filterState}
+        aria-pressed={isSelected ? 'true' : isExcluded ? 'mixed' : 'false'}
+        title={tooltipText}
+        onMouseEnter={() => onHoverTag(tagItem)}
+        onFocus={() => onHoverTag(tagItem)}
+        onClick={() => {
+          onHoverTag(tagItem);
+          onToggleTag(tagItem.name);
+        }}
+        className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+          isSelected
+            ? 'font-semibold text-white'
+            : isExcluded
+              ? 'font-medium text-rose-200'
+              : isDisabled
+                ? 'cursor-not-allowed text-slate-600'
+                : 'text-slate-200 hover:text-white'
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span
+            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+              isSelected
+                ? 'border-[#f97316] bg-[#f97316] text-[#0d0f12]'
+                : isExcluded
+                  ? 'border-rose-500 bg-rose-500 text-white'
+                  : 'border-white/20 bg-[#0d0f12]'
+            }`}
+          >
+            {isSelected ? (
+              <Check className="h-3 w-3 stroke-[2.75]" />
+            ) : isExcluded ? (
+              <Minus className="h-3 w-3 stroke-[2.75]" />
+            ) : null}
+          </span>
+          <span className={`truncate ${isExcluded ? 'line-through' : ''}`}>{tagItem.label}</span>
+        </span>
+        {rightSideText && (
+          <span
+            className={`max-w-[44%] shrink-0 truncate text-[10px] ${
+              isExcluded ? 'text-rose-300/60' : 'text-slate-400'
+            }`}
+          >
+            {rightSideText}
+          </span>
+        )}
+      </button>
+
+      {tagItem.description && (
+        <button
+          type="button"
+          aria-label={`Ver descrição de ${tagItem.label}`}
+          aria-pressed={isPreviewActive}
+          onClick={() => onTogglePreview(tagItem)}
+          className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+            isPreviewActive
+              ? 'bg-[#f97316]/25 text-[#fb923c]'
+              : 'text-slate-500 hover:bg-white/10 hover:text-slate-200'
+          }`}
+        >
+          <Info className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+});
+
 export function AniListTagPicker({
   genres,
   tags,
@@ -60,6 +189,7 @@ export function AniListTagPicker({
   const [query, setQuery] = useState('');
   const [hoveredTag, setHoveredTag] = useState<AniListTagItem | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const clampedMinTagRank = Math.min(100, Math.max(0, Math.round(minimumTagRank)));
@@ -69,7 +199,6 @@ export function AniListTagPicker({
 
   const holdTimeoutRef = useRef<number | null>(null);
   const holdIntervalRef = useRef<number | null>(null);
-  const pointerTriggeredRef = useRef(false);
 
   const stopHoldRepeat = useCallback(() => {
     if (holdTimeoutRef.current !== null) {
@@ -101,7 +230,6 @@ export function AniListTagPicker({
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       event.preventDefault();
       stopHoldRepeat();
-      pointerTriggeredRef.current = true;
       stepMinimumTagRank(delta);
 
       holdTimeoutRef.current = window.setTimeout(() => {
@@ -112,6 +240,14 @@ export function AniListTagPicker({
     },
     [stepMinimumTagRank, stopHoldRepeat]
   );
+
+  const handleHoverTag = useCallback((tag: AniListTagItem) => {
+    setHoveredTag(tag);
+  }, []);
+
+  const handleTogglePreview = useCallback((tag: AniListTagItem) => {
+    setHoveredTag((prev) => (prev?.name === tag.name ? null : tag));
+  }, []);
 
   useEffect(() => {
     const handleGlobalRelease = () => stopHoldRepeat();
@@ -147,11 +283,17 @@ export function AniListTagPicker({
       return;
     }
 
-    const focusTimer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 10);
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const focusTimer = isCoarsePointer
+      ? null
+      : window.setTimeout(() => {
+          inputRef.current?.focus();
+        }, 10);
 
-    const handleMouseDown = (event: MouseEvent) => {
+    const handlePointerDownOutside = (event: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false);
       }
@@ -159,43 +301,62 @@ export function AniListTagPicker({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
 
-    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('pointerdown', handlePointerDownOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.clearTimeout(focusTimer);
-      document.removeEventListener('mousedown', handleMouseDown);
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      document.removeEventListener('pointerdown', handlePointerDownOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [open]);
 
   const normalizedQuery = useMemo(() => normalizeSearchToken(query), [query]);
 
+  const indexedGenres = useMemo(
+    () =>
+      genres.map((item) => ({
+        item,
+        en: normalizeSearchToken(item.value),
+        pt: normalizeSearchToken(item.label),
+      })),
+    [genres]
+  );
+
+  const indexedTags = useMemo(
+    () =>
+      tags.map((item) => ({
+        item,
+        name: normalizeSearchToken(item.name),
+        label: normalizeSearchToken(item.label),
+        cat: normalizeSearchToken(item.category),
+      })),
+    [tags]
+  );
+
   const filteredGenres = useMemo(() => {
     if (!normalizedQuery) return genres;
-    return genres.filter((g) => {
-      const en = normalizeSearchToken(g.value);
-      const pt = normalizeSearchToken(g.label);
-      return en.includes(normalizedQuery) || pt.includes(normalizedQuery);
-    });
-  }, [genres, normalizedQuery]);
+    return indexedGenres
+      .filter((entry) => entry.en.includes(normalizedQuery) || entry.pt.includes(normalizedQuery))
+      .map((entry) => entry.item);
+  }, [genres, indexedGenres, normalizedQuery]);
 
   const filteredTags = useMemo(() => {
     if (!normalizedQuery) return tags;
-    return tags.filter((t) => {
-      const name = normalizeSearchToken(t.name);
-      const label = normalizeSearchToken(t.label);
-      const cat = normalizeSearchToken(t.category);
-      return (
-        name.includes(normalizedQuery) ||
-        label.includes(normalizedQuery) ||
-        cat.includes(normalizedQuery)
-      );
-    });
-  }, [tags, normalizedQuery]);
+    return indexedTags
+      .filter(
+        (entry) =>
+          entry.name.includes(normalizedQuery) ||
+          entry.label.includes(normalizedQuery) ||
+          entry.cat.includes(normalizedQuery)
+      )
+      .map((entry) => entry.item);
+  }, [tags, indexedTags, normalizedQuery]);
 
   const buttonLabel = useMemo(() => {
     if (totalSelected === 0) return 'Gêneros & Tags';
@@ -242,8 +403,9 @@ export function AniListTagPicker({
   return (
     <div ref={containerRef} className="relative col-span-2 sm:col-span-1">
       <button
+        ref={triggerRef}
         type="button"
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="Selecionar gêneros e tags do AniList"
         onClick={() => setOpen((prev) => !prev)}
@@ -326,7 +488,7 @@ export function AniListTagPicker({
                 data-testid="min-tag-rank-control"
                 className="space-y-1.5 rounded-lg border border-white/8 bg-[#0d0f12]/80 px-2.5 py-2"
               >
-                <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
                   <span className="font-medium text-slate-200">
                     Porcentagem mínima da tag
                   </span>
@@ -368,11 +530,8 @@ export function AniListTagPicker({
                     onPointerUp={stopHoldRepeat}
                     onPointerLeave={stopHoldRepeat}
                     onPointerCancel={stopHoldRepeat}
-                    onClick={() => {
-                      if (pointerTriggeredRef.current) {
-                        pointerTriggeredRef.current = false;
-                        return;
-                      }
+                    onClick={(e) => {
+                      if (e.detail !== 0) return;
                       stepMinimumTagRank(-1);
                     }}
                     className="flex h-7 w-7 shrink-0 touch-none select-none items-center justify-center rounded-md border border-white/12 bg-[#151921] text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white active:bg-[#f97316]/20 disabled:cursor-not-allowed disabled:opacity-40"
@@ -406,11 +565,8 @@ export function AniListTagPicker({
                     onPointerUp={stopHoldRepeat}
                     onPointerLeave={stopHoldRepeat}
                     onPointerCancel={stopHoldRepeat}
-                    onClick={() => {
-                      if (pointerTriggeredRef.current) {
-                        pointerTriggeredRef.current = false;
-                        return;
-                      }
+                    onClick={(e) => {
+                      if (e.detail !== 0) return;
                       stepMinimumTagRank(1);
                     }}
                     className="flex h-7 w-7 shrink-0 touch-none select-none items-center justify-center rounded-md border border-white/12 bg-[#151921] text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white active:bg-[#f97316]/20 disabled:cursor-not-allowed disabled:opacity-40"
@@ -549,117 +705,18 @@ export function AniListTagPicker({
                           filterState === 'none' &&
                           tagLimitReached &&
                           excludedTagLimitReached;
-                        const shortCat = formatShortCategory(tagItem.category);
-                        const hasDistinctEnglish =
-                          tagItem.label.toLowerCase() !== tagItem.name.toLowerCase();
-                        const rightSideText = hasDistinctEnglish ? tagItem.name : shortCat;
-                        const stateHint = isSelected
-                          ? 'Incluída (clique novamente para excluir)'
-                          : isExcluded
-                            ? 'Excluída (clique novamente para limpar)'
-                            : 'Clique para incluir, 2× para excluir';
-                        const tooltipText = [
-                          hasDistinctEnglish
-                            ? `${tagItem.label} (${tagItem.name})`
-                            : tagItem.label,
-                          stateHint,
-                          shortCat ? `[${shortCat}]` : '',
-                          tagItem.description || '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ');
-
-                        const isPreviewActive = hoveredTag?.name === tagItem.name;
 
                         return (
-                          <div
+                          <TagPickerRow
                             key={tagItem.name}
-                            className={`flex items-center gap-1 rounded-lg transition-colors ${
-                              isSelected
-                                ? 'bg-[#f97316]/18'
-                                : isExcluded
-                                  ? 'bg-rose-500/15 hover:bg-rose-500/20'
-                                  : isDisabled
-                                    ? ''
-                                    : 'hover:bg-white/6'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              disabled={isDisabled}
-                              data-tag-item={tagItem.name}
-                              data-filter-state={filterState}
-                              aria-pressed={
-                                isSelected ? 'true' : isExcluded ? 'mixed' : 'false'
-                              }
-                              title={tooltipText}
-                              onMouseEnter={() => setHoveredTag(tagItem)}
-                              onFocus={() => setHoveredTag(tagItem)}
-                              onClick={() => {
-                                setHoveredTag(tagItem);
-                                onToggleTag(tagItem.name);
-                              }}
-                              className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                isSelected
-                                  ? 'font-semibold text-white'
-                                  : isExcluded
-                                    ? 'font-medium text-rose-200'
-                                    : isDisabled
-                                      ? 'cursor-not-allowed text-slate-600'
-                                      : 'text-slate-200 hover:text-white'
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <span
-                                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
-                                    isSelected
-                                      ? 'border-[#f97316] bg-[#f97316] text-[#0d0f12]'
-                                      : isExcluded
-                                        ? 'border-rose-500 bg-rose-500 text-white'
-                                        : 'border-white/20 bg-[#0d0f12]'
-                                  }`}
-                                >
-                                  {isSelected ? (
-                                    <Check className="h-3 w-3 stroke-[2.75]" />
-                                  ) : isExcluded ? (
-                                    <Minus className="h-3 w-3 stroke-[2.75]" />
-                                  ) : null}
-                                </span>
-                                <span className={`truncate ${isExcluded ? 'line-through' : ''}`}>
-                                  {tagItem.label}
-                                </span>
-                              </span>
-                              {rightSideText && (
-                                <span
-                                  className={`max-w-[44%] shrink-0 truncate text-[10px] ${
-                                    isExcluded ? 'text-rose-300/60' : 'text-slate-400'
-                                  }`}
-                                >
-                                  {rightSideText}
-                                </span>
-                              )}
-                            </button>
-
-                            {tagItem.description && (
-                              <button
-                                type="button"
-                                aria-label={`Ver descrição de ${tagItem.label}`}
-                                aria-pressed={isPreviewActive}
-                                onClick={() =>
-                                  setHoveredTag((prev) =>
-                                    prev?.name === tagItem.name ? null : tagItem
-                                  )
-                                }
-                                className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
-                                  isPreviewActive
-                                    ? 'bg-[#f97316]/25 text-[#fb923c]'
-                                    : 'text-slate-500 hover:bg-white/10 hover:text-slate-200'
-                                }`}
-                              >
-                                <Info className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
+                            tagItem={tagItem}
+                            filterState={filterState}
+                            isDisabled={isDisabled}
+                            isPreviewActive={hoveredTag?.name === tagItem.name}
+                            onHoverTag={handleHoverTag}
+                            onToggleTag={onToggleTag}
+                            onTogglePreview={handleTogglePreview}
+                          />
                         );
                       })}
                     </div>

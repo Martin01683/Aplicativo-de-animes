@@ -531,3 +531,51 @@ test('favorites treat DUB, LEG, and cross-provider URLs of the same anime as one
   );
 });
 
+test('multi-season favorite alert detection triggers for Season 2 EP 1 after Season 1 EP 24 and extracts dublado/NxM URLs', () => {
+  assert.equal(
+    extractEpisodeNumber('https://topanimes.net/episodio/frieren-episodio-12-dublado/'),
+    12
+  );
+  assert.equal(extractEpisodeNumber('https://topanimes.net/episodio/frieren-2x05/'), 5);
+
+  const fav: CatalogMediaItem = {
+    id: 'fav-frieren',
+    title: 'Sousou no Frieren',
+    url: 'https://topanimes.net/animes/sousou-no-frieren/',
+    kind: 'anime',
+    poster: 'https://img/frieren.jpg',
+    audioType: 'LEG',
+  };
+  const baselines: FavoriteBaselineMap = {
+    [fav.url]: {
+      lastEpisodeUrl: 'https://topanimes.net/episodio/sousou-no-frieren-1x24/',
+      lastSeasonNumber: 1,
+      lastEpisodeNumber: 24,
+      lastEpisodeLabel: 'EP 24',
+      updatedAt: '2026-11-20T00:00:00Z',
+    },
+  };
+  const releases: CatalogMediaItem[] = [
+    {
+      id: 'rel-s2e1',
+      title: 'Sousou no Frieren',
+      episodeLabel: 'T2 · EP 1',
+      url: 'https://topanimes.net/episodio/sousou-no-frieren-2x01/',
+      kind: 'episode',
+      poster: 'https://img/frieren.jpg',
+      audioType: 'LEG',
+    },
+  ];
+  const detected = detectNewFavoriteEpisodes({
+    favorites: [fav],
+    releases,
+    baselines,
+    existingAlerts: [],
+    nowIso: '2026-12-01T12:00:00Z',
+  });
+  assert.equal(detected.newAlerts.length, 1);
+  assert.equal(detected.newAlerts[0].seasonNumber, 2);
+  assert.equal(detected.nextBaselines[fav.url].lastSeasonNumber, 2);
+  assert.equal(detected.nextBaselines[fav.url].lastEpisodeNumber, 1);
+});
+

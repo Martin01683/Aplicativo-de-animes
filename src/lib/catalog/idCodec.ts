@@ -110,7 +110,10 @@ export function buildEpisodeUri(
     typeof seasonNumber === 'number' && Number.isFinite(seasonNumber) && seasonNumber >= 0
       ? Math.floor(seasonNumber)
       : 1;
-  const e = Math.max(1, Math.floor(episodeNumber || 1));
+  const e =
+    typeof episodeNumber === 'number' && Number.isFinite(episodeNumber) && episodeNumber >= 0
+      ? Math.floor(episodeNumber)
+      : 1;
   return `anisync://episode/${mediaType}/${source}/${cleanId}/s${s}/e${e}`;
 }
 
