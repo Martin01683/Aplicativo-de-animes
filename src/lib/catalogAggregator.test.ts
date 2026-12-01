@@ -256,11 +256,15 @@ test('TheTVDB provider searches publicly without API key, parses PT-BR series/mo
       </li>
     </ul>`;
   const eps = parseTvdbAllSeasonsHtml(allSeasonsHtml, 424536, 'anime');
-  assert.equal(eps.length, 1);
+  assert.equal(eps.length, 2);
   assert.equal(eps[0].episodeNumber, 1);
   assert.equal(eps[0].seasonNumber, 1);
   assert.equal(eps[0].thumb, 'https://artworks.thetvdb.com/banners/ep1.jpg');
   assert.equal(eps[0].url, 'anisync://episode/anime/thetvdb/424536/s1/e1');
+  assert.equal(eps[1].seasonNumber, 0);
+  assert.equal(eps[1].seasonLabel, 'Especiais');
+  assert.equal(eps[1].numberLabel, 'ESP 1');
+  assert.equal(eps[1].url, 'anisync://episode/anime/thetvdb/424536/s0/e1');
 
   // Keyless web search + enrichment of a server page
   const mockFetcher: HttpFetcher = async (url, opts) => {
@@ -350,20 +354,24 @@ test('TheTVDB provider searches publicly without API key, parses PT-BR series/mo
   );
   assert.equal(enriched.synopsisSource, 'thetvdb-pt-br');
   assert.equal(enriched.synopsisLanguage, 'pt-BR');
-  // Preserves playable server episodes untouched while upgrading to TheTVDB episode thumbnail!
-  assert.equal(enriched.episodes.length, 1);
+  // Preserves playable server episodes untouched while upgrading to TheTVDB episode thumbnail
+  // and surfacing TheTVDB Season 0 Specials alongside regular seasons!
+  assert.equal(enriched.episodes.length, 2);
   assert.equal(
     enriched.episodes[0].url,
     'https://topanimes.net/episodio/sousou-no-frieren-dublado-episodio-1/'
   );
   assert.equal(enriched.episodes[0].thumb, 'https://artworks.thetvdb.com/banners/ep1.jpg');
+  assert.equal(enriched.episodes[1].seasonNumber, 0);
+  assert.equal(enriched.episodes[1].seasonLabel, 'Especiais');
 
-  // Direct anisync://anime/thetvdb/424536 lookup returns full TheTVDB metadata + episodes
+  // Direct anisync://anime/thetvdb/424536 lookup returns full TheTVDB metadata + episodes + specials
   const directTvdb = await getAggregatedMediaDetails(mockFetcher, 'anisync://anime/thetvdb/424536');
   assert.ok(directTvdb);
   assert.equal(directTvdb.title, 'Frieren e a Jornada para o Além');
-  assert.equal(directTvdb.episodes.length, 1);
+  assert.equal(directTvdb.episodes.length, 2);
   assert.equal(directTvdb.episodes[0].url, 'anisync://episode/anime/thetvdb/424536/s1/e1');
+  assert.equal(directTvdb.episodes[1].url, 'anisync://episode/anime/thetvdb/424536/s0/e1');
 });
 
 test('enrichServerDetailsWithTheTvdb translates English-only TheTVDB synopsis via Google Translate and prioritizes TheTVDB images', async () => {

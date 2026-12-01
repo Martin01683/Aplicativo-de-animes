@@ -104,6 +104,9 @@ public class OfflineDownloadsPlugin extends Plugin {
         public final String title;
         public final String seriesTitle;
         public final String seriesUrl;
+        public final String episodeLabel;
+        public final int seasonNumber;
+        public final int episodeNumber;
         public final String poster;
         public final String playbackUrl;
         public final String format;
@@ -116,6 +119,9 @@ public class OfflineDownloadsPlugin extends Plugin {
             String title,
             String seriesTitle,
             String seriesUrl,
+            String episodeLabel,
+            int seasonNumber,
+            int episodeNumber,
             String poster,
             String playbackUrl,
             String format,
@@ -127,6 +133,9 @@ public class OfflineDownloadsPlugin extends Plugin {
             this.title = title;
             this.seriesTitle = seriesTitle;
             this.seriesUrl = seriesUrl;
+            this.episodeLabel = episodeLabel != null ? episodeLabel : "";
+            this.seasonNumber = Math.max(0, seasonNumber);
+            this.episodeNumber = Math.max(0, episodeNumber);
             this.poster = poster;
             this.playbackUrl = playbackUrl;
             this.format = format;
@@ -519,6 +528,9 @@ public class OfflineDownloadsPlugin extends Plugin {
                     meta.optString("title", "Episódio offline"),
                     meta.optString("seriesTitle", ""),
                     meta.optString("seriesUrl", ""),
+                    meta.optString("episodeLabel", ""),
+                    meta.optInt("seasonNumber", 0),
+                    meta.optInt("episodeNumber", 0),
                     meta.optString("poster", ""),
                     playbackUrl,
                     meta.optString("format", "mp4"),

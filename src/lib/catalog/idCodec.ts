@@ -77,7 +77,10 @@ export function buildEpisodeUri(
   episodeNumber = 1
 ): string {
   const cleanId = encodeURIComponent(String(externalId).trim());
-  const s = Math.max(0, Math.floor(seasonNumber || 1));
+  const s =
+    typeof seasonNumber === 'number' && Number.isFinite(seasonNumber) && seasonNumber >= 0
+      ? Math.floor(seasonNumber)
+      : 1;
   const e = Math.max(1, Math.floor(episodeNumber || 1));
   return `anisync://episode/${mediaType}/${source}/${cleanId}/s${s}/e${e}`;
 }

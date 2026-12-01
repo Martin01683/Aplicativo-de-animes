@@ -71,6 +71,7 @@ import {
   type BackupImportMode,
 } from './lib/backup';
 import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './lib/catalog/idCodec';
+import { inferRequestedSeasonNumberFromTitle } from './lib/catalog/seasonUnifier';
 import {
   advanceBaselineWithWatchedEpisodes,
   buildFavoriteBaseline,
@@ -132,8 +133,10 @@ import {
   canonicalEpisodeProgressKey,
   countAnimeEpisodesInHistory,
   getHistoryEntrySeriesName,
+  getVideoScaleLabel,
   sanitizeVideoScaleMode,
   type EpisodeProgressMap,
+  type VideoScaleMode,
 } from './lib/playbackProgress';
 import {
   pushRouteFrame,
@@ -197,6 +200,7 @@ import {
   resolveActiveTvCastDevice,
   startNativeTvCast,
   tvCastSetTracks,
+  tvCastSetVideoScale,
   type CastClockState,
   type TvCastDeliveryPreference,
   type TvCastDevice,
@@ -349,6 +353,7 @@ export default function App() {
   );
   const [activeCastServerNume, setActiveCastServerNume] = useState<string>('');
   const [switchingCastServerNume, setSwitchingCastServerNume] = useState<string>('');
+  const [castBarHiddenInBackground, setCastBarHiddenInBackground] = useState(false);
   const [castAvailableStreams, setCastAvailableStreams] = useState<StreamQuality[]>([]);
   const [castAvailableSubtitles, setCastAvailableSubtitles] = useState<SubtitleTrack[]>([]);
   const [castHlsParsedVariants, setCastHlsParsedVariants] = useState<{
@@ -2664,10 +2669,23 @@ export default function App() {
       }
 
       const reqGen = ++navRequestGenRef.current;
+      const requestedSeason = opensDetailPage
+        ? typeof seed?.initialSeasonNumber === 'number'
+          ? seed.initialSeasonNumber
+          : inferRequestedSeasonNumberFromTitle(seed?.title, url)
+        : undefined;
       const nextFrame: ActiveRoute = opensDetailPage
-        ? { view: 'anime', url }
+        ? {
+            view: 'anime',
+            url,
+            ...(typeof requestedSeason === 'number'
+              ? { initialSeasonNumber: requestedSeason }
+              : {}),
+          }
         : { view: 'episode', url };
 
+      const prevRoute = routeRef.current;
+      const prevEp = episodeDetailsRef.current;
       const prevStack = routeStackRef.current;
       const nextStack = pushRouteFrame(prevStack, nextFrame);
       routeStackRef.current = nextStack;
@@ -2679,8 +2697,26 @@ export default function App() {
         return;
       }
 
-      const preserveExisting = routeRef.current.view === 'episode';
-      await loadEpisodeDetailsForRoute(url, reqGen, { preserveExisting, seed });
+      const normSeedSeries = seed?.seriesUrl
+        ? (normalizeTopAnimesUrl(seed.seriesUrl) || seed.seriesUrl).toLowerCase()
+        : '';
+      const normPrevSeries = prevEp?.seriesUrl
+        ? (normalizeTopAnimesUrl(prevEp.seriesUrl) || prevEp.seriesUrl).toLowerCase()
+        : '';
+      const isDirectAdjacent = Boolean(
+        prevEp &&
+          ((prevEp.prevUrl && isSameEpisodeUrl(prevEp.prevUrl, url)) ||
+            (prevEp.nextUrl && isSameEpisodeUrl(prevEp.nextUrl, url)))
+      );
+      const isSameSeriesEpisodeTransition =
+        prevRoute.view === 'episode' &&
+        Boolean(prevEp) &&
+        (isDirectAdjacent ||
+          (Boolean(normSeedSeries) && Boolean(normPrevSeries) && normSeedSeries === normPrevSeries));
+      await loadEpisodeDetailsForRoute(url, reqGen, {
+        preserveExisting: isSameSeriesEpisodeTransition,
+        seed,
+      });
     },
     [loadAnimeDetailsForRoute, loadEpisodeDetailsForRoute, pushBrowserHistoryIfNeeded]
   );
@@ -2803,7 +2839,10 @@ export default function App() {
   const toggleFavorite = useCallback(
     (rawItem: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => {
       const normalizedItem = toSeriesFavoriteItem(rawItem);
-      const existing = findMatchingFavorite(normalizedItem.url, favoritesRef.current);
+      const existing = findMatchingFavorite(normalizedItem.url, favoritesRef.current, {
+        title: normalizedItem.title,
+        externalIds: normalizedItem.externalIds,
+      });
 
       if (existing) {
         const nextFavs = favoritesRef.current.filter((f) => f.url !== existing.url);
@@ -2813,16 +2852,19 @@ export default function App() {
         const nextBaselines = { ...baselinesRef.current };
         delete nextBaselines[normalizeTopAnimesUrl(existing.url)];
         delete nextBaselines[existing.url];
+        delete nextBaselines[normalizeTopAnimesUrl(normalizedItem.url)];
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
 
-        const prunedAlerts = pruneAlertsForRemovedFavorite(alertsRef.current, existing.url);
+        let prunedAlerts = pruneAlertsForRemovedFavorite(alertsRef.current, existing.url);
+        prunedAlerts = pruneAlertsForRemovedFavorite(prunedAlerts, normalizedItem.url);
         if (prunedAlerts.length !== alertsRef.current.length) {
           setAlerts(prunedAlerts);
           saveFavoriteAlerts(prunedAlerts);
         }
 
-        const nextMuted = removeFavoriteMutedUrl(existing.url, mutedFavoriteUrlsRef.current);
+        let nextMuted = removeFavoriteMutedUrl(existing.url, mutedFavoriteUrlsRef.current);
+        nextMuted = removeFavoriteMutedUrl(normalizedItem.url, nextMuted);
         if (nextMuted !== mutedFavoriteUrlsRef.current) {
           setMutedFavoriteUrls(nextMuted);
           saveMutedFavoriteUrls(nextMuted);
@@ -3262,12 +3304,12 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [tvCastState.active, tvCastState.status]);
 
-  // Safety live-state sync while the TV Cast modal is open so missed bridge events recover quickly
+  // Safety live-state sync while casting is active so TV remote pause/play/volume changes stay synced
   useEffect(() => {
-    if (!tvCastModalOpen || !tvCastState.active) return;
+    if (!tvCastState.active) return;
     const id = window.setInterval(() => {
       void handleRefreshLiveTvCastState();
-    }, 2500);
+    }, tvCastModalOpen ? 1500 : 2500);
     return () => window.clearInterval(id);
   }, [handleRefreshLiveTvCastState, tvCastModalOpen, tvCastState.active]);
 
@@ -3450,6 +3492,7 @@ export default function App() {
       }
 
       setSwitchingCastServerNume(opt.nume);
+      setCastAvailableSubtitles([]);
       try {
         let targetDevice: TvCastDevice | null = null;
         if (isCasting) {
@@ -3515,6 +3558,14 @@ export default function App() {
             : opt.audioType === 'LEG' || /\blegendad[oa]\b/i.test(epAudioHintText)
               ? 'Japonês (Legendado)'
               : '';
+        const targetEpUrl =
+          ep?.url || (curState.active ? curState.episodeUrl : '') || tvCastMediaPayload?.episodeUrl;
+        const payloadMatchesEp = Boolean(
+          tvCastMediaPayload?.episodeUrl &&
+            targetEpUrl &&
+            isSameEpisodeUrl(tvCastMediaPayload.episodeUrl, targetEpUrl)
+        );
+        const epHasTvdb = ep?.catalogSource === 'thetvdb';
         const nextPayload = buildCastMediaPayload({
           stream: bestStream,
           subtitles: resolved.subtitles,
@@ -3524,14 +3575,15 @@ export default function App() {
           audioLabel,
           referer: resolved.referer || 'https://topanimes.net/',
           preferDirect: resolved.preferDirect,
-          episodeUrl:
-            ep?.url || (curState.active ? curState.episodeUrl : '') || tvCastMediaPayload?.episodeUrl,
+          episodeUrl: targetEpUrl,
           title:
+            (payloadMatchesEp && !epHasTvdb ? tvCastMediaPayload?.title : '') ||
             ep?.title ||
             (curState.active ? curState.episodeTitle : '') ||
             tvCastMediaPayload?.title ||
             'Episódio',
           seriesTitle:
+            (payloadMatchesEp && !epHasTvdb ? tvCastMediaPayload?.seriesTitle : '') ||
             ep?.seriesTitle ||
             (curState.active ? curState.seriesTitle : '') ||
             tvCastMediaPayload?.seriesTitle,
@@ -3540,6 +3592,7 @@ export default function App() {
             (curState.active ? curState.seriesUrl : '') ||
             tvCastMediaPayload?.seriesUrl,
           poster:
+            (payloadMatchesEp && !epHasTvdb ? tvCastMediaPayload?.poster : '') ||
             ep?.backdrop ||
             ep?.poster ||
             (curState.active ? curState.poster : '') ||
@@ -3552,6 +3605,7 @@ export default function App() {
           autoPlayNextEpisode: settingsRef.current.autoPlayNextEpisode,
           startPositionMs: livePositionMs,
           durationMs: liveDurationMs || tvCastMediaPayload?.durationMs || 0,
+          videoScale: settingsRef.current.videoScale,
         });
 
         setTvCastMediaPayload(nextPayload);
@@ -4024,6 +4078,7 @@ export default function App() {
             autoPlayNextEpisode: settingsRef.current.autoPlayNextEpisode,
             startPositionMs: livePosMs,
             durationMs: liveDurMs,
+            videoScale: settingsRef.current.videoScale,
           });
           setTvCastMediaPayload(nextPayload);
           setActiveCastServerNume(chosenOpt.nume);
@@ -4067,10 +4122,19 @@ export default function App() {
   );
 
   const castModalSubtitleOptions = useMemo<TvCastSubtitleChoice[]>(() => {
+    if (switchingCastServerNume) return [];
+
+    // Strictly use the active server's subtitles — never bleed tracks from a previous server
+    const payloadMatchesActiveServer =
+      !activeCastServerNume ||
+      !tvCastMediaPayload?.selectedServerNume ||
+      tvCastMediaPayload.selectedServerNume === activeCastServerNume;
     const subsSource =
       castAvailableSubtitles.length > 0
         ? castAvailableSubtitles.map((s) => ({ label: s.label, url: s.url }))
-        : (tvCastMediaPayload?.subtitles || []).map((s) => ({ label: s.label, url: s.url }));
+        : payloadMatchesActiveServer
+          ? (tvCastMediaPayload?.subtitles || []).map((s) => ({ label: s.label, url: s.url }))
+          : [];
 
     const realTracks: TvCastSubtitleChoice[] = [];
     subsSource.forEach((s, idx) => {
@@ -4084,9 +4148,15 @@ export default function App() {
       });
     });
 
+    const castStreamMatchesPayload =
+      !tvCastMediaPayload?.streamUrl ||
+      !syncedTvCastState.streamUrl ||
+      syncedTvCastState.streamUrl === tvCastMediaPayload.streamUrl;
+
     if (
       syncedTvCastState.active &&
       syncedTvCastState.deviceProtocol === 'chromecast' &&
+      castStreamMatchesPayload &&
       Array.isArray(syncedTvCastState.mediaTracks)
     ) {
       for (const tr of syncedTvCastState.mediaTracks) {
@@ -4108,10 +4178,15 @@ export default function App() {
 
     return [{ id: 'off', label: 'Desativada', url: '', disabled: true }, ...realTracks];
   }, [
+    activeCastServerNume,
     castAvailableSubtitles,
+    switchingCastServerNume,
     syncedTvCastState.active,
     syncedTvCastState.deviceProtocol,
     syncedTvCastState.mediaTracks,
+    syncedTvCastState.streamUrl,
+    tvCastMediaPayload?.selectedServerNume,
+    tvCastMediaPayload?.streamUrl,
     tvCastMediaPayload?.subtitles,
   ]);
 
@@ -4212,6 +4287,20 @@ export default function App() {
     [activeCastSubtitleId, clearStaleCastError, showToast]
   );
 
+  const handleSelectCastVideoScale = useCallback(
+    async (nextScale: VideoScaleMode) => {
+      const normalized = sanitizeVideoScaleMode(nextScale);
+      updateSettings({ videoScale: normalized });
+      setTvCastMediaPayload((prev) => (prev ? { ...prev, videoScale: normalized } : prev));
+      const curState = syncedTvCastStateRef.current;
+      if (curState.active) {
+        await tvCastSetVideoScale(normalized);
+      }
+      showToast(`Modo de tela: ${getVideoScaleLabel(normalized)}.`);
+    },
+    [showToast, updateSettings]
+  );
+
   // Sync live native background TV Cast state and persist watch progress even after reopening the app
   useEffect(() => {
     let cancelled = false;
@@ -4225,6 +4314,9 @@ export default function App() {
       setTvCastClock(nextClock);
       setTvCastTickNow(now);
       setTvCastState(next);
+      if (!next.active) {
+        setCastBarHiddenInBackground(false);
+      }
       if (next.active && next.selectedServerNume) {
         setActiveCastServerNume(next.selectedServerNume);
       }
@@ -4300,6 +4392,7 @@ export default function App() {
   useEffect(() => {
     window.__topAnimesHandleAndroidBack = () => {
       if (tvCastModalOpenRef.current) {
+        setCastBarHiddenInBackground(false);
         setTvCastModalOpen(false);
         return true;
       }
@@ -4565,7 +4658,11 @@ export default function App() {
 
       <main
         ref={mainRef}
-        className={syncedTvCastState.active ? 'pb-40 md:pb-24' : 'pb-24 md:pb-16'}
+        className={
+          syncedTvCastState.active && !castBarHiddenInBackground
+            ? 'pb-40 md:pb-24'
+            : 'pb-24 md:pb-16'
+        }
       >
         <div className={route.view === 'catalog' ? '' : 'hidden'} aria-hidden={route.view !== 'catalog'}>
           <CatalogView
@@ -4742,7 +4839,13 @@ export default function App() {
               >
                 <AnimeDetailView
                   anime={animeDetails}
-                  isFavorite={isItemFavorited(animeDetails.url, favorites)}
+                  initialSeasonNumber={route.view === 'anime' ? route.initialSeasonNumber : undefined}
+                  isFavorite={isItemFavorited(animeDetails.url, favorites, {
+                    title: animeDetails.title,
+                    originalTitle: animeDetails.originalTitle,
+                    alternativeTitles: animeDetails.alternativeTitles,
+                    externalIds: animeDetails.externalIds,
+                  })}
                   isMuted={isFavoriteMuted(animeDetails.url, mutedFavoriteUrls)}
                   watchedUrls={watchedUrls}
                   progressMap={progressMap}
@@ -4827,7 +4930,15 @@ export default function App() {
                       episode={episodeDetails}
                       isFavorite={isItemFavorited(
                         episodeDetails.seriesUrl || episodeDetails.url,
-                        favorites
+                        favorites,
+                        {
+                          title: episodeDetails.seriesTitle || episodeDetails.title,
+                          originalTitle: episodeDetails.originalTitle,
+                          alternativeTitles: episodeDetails.alternativeTitles,
+                          externalIds:
+                            episodeDetails.externalIds ||
+                            (matchesLoadedAnime ? animeDetails?.externalIds : undefined),
+                        }
                       )}
                       isMuted={isFavoriteMuted(
                         episodeDetails.seriesUrl || episodeDetails.url,
@@ -4944,11 +5055,13 @@ export default function App() {
         )}
       </main>
 
-      <ActiveCastBar
-        castState={syncedTvCastState}
-        onOpenControls={() => setTvCastModalOpen(true)}
-        onStop={() => showToast('Transmissão encerrada na TV.')}
-      />
+      {!castBarHiddenInBackground && (
+        <ActiveCastBar
+          castState={syncedTvCastState}
+          onOpenControls={() => setTvCastModalOpen(true)}
+          onStop={() => showToast('Transmissão encerrada na TV.')}
+        />
+      )}
 
       <MobileTabBar
         activeSection={activeSection}
@@ -4960,6 +5073,12 @@ export default function App() {
       <TvCastModal
         open={tvCastModalOpen}
         onClose={() => {
+          setCastBarHiddenInBackground(false);
+          setTvCastModalOpen(false);
+          clearStaleCastError();
+        }}
+        onContinueInBackground={() => {
+          setCastBarHiddenInBackground(true);
           setTvCastModalOpen(false);
           clearStaleCastError();
         }}
@@ -4967,6 +5086,12 @@ export default function App() {
         mediaPayload={tvCastMediaPayload}
         deliveryPref={tvCastDeliveryPref}
         onChangeDeliveryPref={setTvCastDeliveryPref}
+        videoScale={
+          syncedTvCastState.active && syncedTvCastState.videoScale
+            ? syncedTvCastState.videoScale
+            : settings.videoScale
+        }
+        onChangeVideoScale={handleSelectCastVideoScale}
         serverOptions={castModalServerOptions}
         loadingServers={loadingCastEpisodeServers}
         activeServerNume={activeCastServerNume}
@@ -4988,6 +5113,7 @@ export default function App() {
         onRefreshCastState={handleRefreshLiveTvCastState}
         onDismissError={clearStaleCastError}
         onDeviceConnected={(device) => {
+          setCastBarHiddenInBackground(false);
           setActiveTvCastDevice(device);
           if (tvCastMediaPayload?.selectedServerNume) {
             setActiveCastServerNume(tvCastMediaPayload.selectedServerNume);

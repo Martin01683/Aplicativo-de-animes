@@ -937,12 +937,76 @@ function buildProgressiveServerSearchTerms(titles: string[]): string[] {
     }
   }
 
-  return out.slice(0, 6);
+  return out.slice(0, 8);
+}
+
+const SERVER_MATCH_SPINOFF_TOKENS = new Set([
+  'movie',
+  'filme',
+  'film',
+  'gekijouban',
+  'ova',
+  'oad',
+  'special',
+  'specials',
+  'especial',
+  'especiais',
+  'recap',
+  'resumo',
+  'summary',
+  'chibi',
+  'mini',
+  'omake',
+  'gaiden',
+  'vigilantes',
+  'vigilante',
+  'shippuden',
+  'boruto',
+  'alternative',
+  'spinoff',
+]);
+
+function extractColonPrefixNormalized(raw: string): { prefix: string; subtitle: string } | null {
+  const cleaned = stripSeasonFromTitle(cleanText(raw));
+  const match = cleaned.match(/^(.{4,}?)\s*(?::|–|—|\s-\s)\s*(.+)$/);
+  if (!match?.[1] || !match?.[2]) return null;
+  const prefix = normalizeTitleForMatch(match[1]);
+  const subtitle = normalizeTitleForMatch(match[2]);
+  if (!prefix || !subtitle) return null;
+  return { prefix, subtitle };
+}
+
+function scoreTitleOrColonPrefixMatch(ref: string, cand: string): number {
+  let sim = scoreTitleSimilarity(ref, cand);
+  if (sim >= 0.85) return sim;
+
+  const refColon = extractColonPrefixNormalized(ref);
+  const candColon = extractColonPrefixNormalized(cand);
+  const refPrefix = refColon?.prefix || normalizeTitleForMatch(stripSeasonFromTitle(ref));
+  const candPrefix = candColon?.prefix || normalizeTitleForMatch(stripSeasonFromTitle(cand));
+
+  if (
+    refPrefix &&
+    candPrefix &&
+    refPrefix === candPrefix &&
+    (refPrefix.length >= 8 || refPrefix.split(' ').filter(Boolean).length >= 2)
+  ) {
+    const refSubTokens = new Set((refColon?.subtitle || '').split(' ').filter(Boolean));
+    const candSubTokens = (candColon?.subtitle || '').split(' ').filter(Boolean);
+    const introducesSpinoff = candSubTokens.some(
+      (t) => !refSubTokens.has(t) && SERVER_MATCH_SPINOFF_TOKENS.has(t)
+    );
+    if (!introducesSpinoff) {
+      sim = Math.max(sim, 0.84);
+    }
+  }
+  return sim;
 }
 
 /**
- * Checks whether a calendar anime title (e.g. from LiveChart.me) already exists on any
- * integrated server (TopAnimes or Hinata Soul) so clicking a calendar card can immediately load playable episodes!
+ * Checks whether a calendar/TheTVDB anime title already exists on any integrated server
+ * (TopAnimes or Hinata Soul) so clicking a card immediately loads playable episodes, skipping
+ * 0-episode placeholder pages when another matched candidate has playable episodes.
  */
 export async function findServerAnimePageForTitles(
   fetchHttp: HttpFetcher,
@@ -965,7 +1029,7 @@ export async function findServerAnimePageForTitles(
   }
   const latinTerms = expandedTerms.filter((t) => /[a-z]/i.test(t));
   const otherTerms = expandedTerms.filter((t) => !/[a-z]/i.test(t));
-  const cleanTerms = [...latinTerms, ...otherTerms].slice(0, 6);
+  const cleanTerms = [...latinTerms, ...otherTerms].slice(0, 10);
   if (!cleanTerms.length) return null;
 
   const targetSeason = extractHinataSoulSeasonNumber(cleanTerms[0] || '');
@@ -977,18 +1041,16 @@ export async function findServerAnimePageForTitles(
     score: number;
     isHinataSoul: boolean;
   };
-  let best: MatchedServerCandidate | null = null;
+  const candidatesByUrl = new Map<string, MatchedServerCandidate>();
 
-  const evaluateResults = (
-    results: SearchResultItem[],
-    currentBest: MatchedServerCandidate | null
-  ): MatchedServerCandidate | null => {
-    let nextBest = currentBest;
+  const recordResults = (results: SearchResultItem[]): void => {
     for (const r of results) {
-      if (r.kind === 'episode') continue;
+      if (r.kind === 'episode' || !r.url) continue;
       const candVariants = expandTitleVariantsForMatch(r.title);
       const rawSim = Math.max(
-        ...cleanTerms.flatMap((ref) => candVariants.map((cv) => scoreTitleSimilarity(ref, cv)))
+        ...cleanTerms.flatMap((ref) =>
+          candVariants.map((cv) => scoreTitleOrColonPrefixMatch(ref, cv))
+        )
       );
       const candSeason = extractHinataSoulSeasonNumber(r.title);
       let adjusted = rawSim;
@@ -999,16 +1061,42 @@ export async function findServerAnimePageForTitles(
         adjusted -= 0.25;
       }
 
-      if (rawSim >= 0.6 && adjusted >= 0.65 && (!nextBest || adjusted > nextBest.score)) {
-        nextBest = {
-          url: r.url,
-          title: r.title,
-          score: adjusted,
-          isHinataSoul: isHinataSoulUrl(r.url),
-        };
+      if (rawSim >= 0.6 && adjusted >= 0.65) {
+        const isHs = isHinataSoulUrl(r.url);
+        const normKey = (
+          isHs ? normalizeHinataSoulUrl(r.url) || r.url : normalizeTopAnimesUrl(r.url) || r.url
+        )
+          .toLowerCase()
+          .replace(/\/+$/, '');
+        const existing = candidatesByUrl.get(normKey);
+        if (!existing || adjusted > existing.score) {
+          candidatesByUrl.set(normKey, {
+            url: r.url,
+            title: r.title,
+            score: adjusted,
+            isHinataSoul: isHs,
+          });
+        }
       }
     }
-    return nextBest;
+  };
+
+  const getTopCandidate = (): MatchedServerCandidate | null => {
+    let best: MatchedServerCandidate | null = null;
+    for (const cand of candidatesByUrl.values()) {
+      if (!best || cand.score > best.score) best = cand;
+    }
+    return best;
+  };
+
+  const hasBothProviders = (): boolean => {
+    let hasTop = false;
+    let hasHs = false;
+    for (const cand of candidatesByUrl.values()) {
+      if (cand.isHinataSoul) hasHs = true;
+      else hasTop = true;
+    }
+    return hasTop && hasHs;
   };
 
   for (const term of searchTerms) {
@@ -1017,55 +1105,92 @@ export async function findServerAnimePageForTitles(
       results: [] as SearchResultItem[],
       sourceMode: 'fallback' as const,
     }));
-    best = evaluateResults(suggest.results, best);
-    if (best && best.score >= 0.92) break;
+    recordResults(suggest.results);
+    const topNow = getTopCandidate();
+    if (topNow && topNow.score >= 0.92 && hasBothProviders()) break;
   }
 
-  // Fallback to full server search HTML (/?s=... + Hinata Soul) if fast suggest missed a valid match
-  if (!best || best.score < 0.8) {
-    const fallbackTerms = searchTerms.slice(0, 2);
+  // Fallback to full server search HTML (/?s=... + Hinata Soul) if fast suggest missed a strong
+  // match or only found one provider (protects against 0-episode placeholder pages on one site!)
+  const topAfterSuggest = getTopCandidate();
+  if (!topAfterSuggest || topAfterSuggest.score < 0.8 || !hasBothProviders()) {
+    const fallbackTerms = searchTerms.slice(0, 3);
     for (const term of fallbackTerms) {
       const full = await getServerSearch(fetchHttp, term, 1).catch(() => null);
       if (full?.results?.length) {
-        best = evaluateResults(full.results, best);
+        recordResults(full.results);
       }
-      if (best && best.score >= 0.92) break;
+      const topNow = getTopCandidate();
+      if (topNow && topNow.score >= 0.92 && hasBothProviders()) break;
     }
   }
 
-  if (!best) return null;
+  if (candidatesByUrl.size === 0) return null;
 
-  try {
-    if (best.isHinataSoul) {
-      const details = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, best.url, {
-        maxPages: 6,
-        timeoutMs: 9000,
-      });
-      if (!details) return null;
-      return {
-        details: {
-          ...details,
-          sourceServerName: hsSource.name,
-        },
-        serverName: hsSource.name,
-      };
-    }
-
-    const res = await fetchHttp(best.url, {
-      referer: `${topSource.baseUrl.replace(/\/+$/, '')}/`,
-      timeoutMs: 9000,
-    });
-    if (!res.ok) return null;
-    const details = parseAnimePageHtml(res.body, best.url);
-    return {
-      details: {
-        ...details,
-        kind: inferMediaKindFromUrl(best.url),
-        sourceServerName: topSource.name,
-      },
-      serverName: topSource.name,
-    };
-  } catch {
-    return null;
+  const ranked = Array.from(candidatesByUrl.values()).sort((a, b) => b.score - a.score);
+  // Ensure top candidates include the best match from the alternate provider too
+  const toTry: MatchedServerCandidate[] = [];
+  const seenTry = new Set<string>();
+  const pushTry = (cand?: MatchedServerCandidate) => {
+    if (!cand || seenTry.has(cand.url)) return;
+    seenTry.add(cand.url);
+    toTry.push(cand);
+  };
+  pushTry(ranked[0]);
+  pushTry(ranked.find((c) => c.isHinataSoul !== ranked[0].isHinataSoul));
+  for (const cand of ranked) {
+    if (toTry.length >= 4) break;
+    pushTry(cand);
   }
+
+  let fallbackEmpty: { details: AnimeDetails; serverName: string } | null = null;
+
+  for (const cand of toTry) {
+    try {
+      let fetched: { details: AnimeDetails; serverName: string } | null = null;
+      if (cand.isHinataSoul) {
+        const details = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, cand.url, {
+          maxPages: 6,
+          timeoutMs: 9000,
+        });
+        if (details) {
+          fetched = {
+            details: {
+              ...details,
+              sourceServerName: hsSource.name,
+            },
+            serverName: hsSource.name,
+          };
+        }
+      } else {
+        const res = await fetchHttp(cand.url, {
+          referer: `${topSource.baseUrl.replace(/\/+$/, '')}/`,
+          timeoutMs: 9000,
+        });
+        if (res.ok) {
+          const details = parseAnimePageHtml(res.body, cand.url);
+          fetched = {
+            details: {
+              ...details,
+              kind: inferMediaKindFromUrl(cand.url),
+              sourceServerName: topSource.name,
+            },
+            serverName: topSource.name,
+          };
+        }
+      }
+
+      if (!fetched) continue;
+      if (fetched.details.episodes.length > 0) {
+        return fetched;
+      }
+      if (!fallbackEmpty) {
+        fallbackEmpty = fetched;
+      }
+    } catch {
+      // Try next matched candidate
+    }
+  }
+
+  return fallbackEmpty;
 }

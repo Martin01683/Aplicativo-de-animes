@@ -65,6 +65,17 @@ const MONTH_NAME_MAP: Record<string, number> = {
 
 const WEEK_SECONDS = 7 * 24 * 60 * 60;
 
+function normalizeSeasonNum(seasonNumber?: number | null): number {
+  return typeof seasonNumber === 'number' && Number.isFinite(seasonNumber) && seasonNumber >= 0
+    ? Math.floor(seasonNumber)
+    : 1;
+}
+
+function seasonSortKey(seasonNumber?: number | null): number {
+  const s = normalizeSeasonNum(seasonNumber);
+  return s === 0 ? 9999 : s;
+}
+
 /**
  * Rejects series-wide fanart / background banners mistakenly surfaced as episode screenshots
  * (blocks `-940.` fanart thumbnails and series background/poster paths).
@@ -102,7 +113,7 @@ export function adjustMultiEpisodeAirTimes(
 
   const groups = new Map<string, number[]>();
   episodes.forEach((ep, idx) => {
-    const s = ep.seasonNumber || 1;
+    const s = normalizeSeasonNum(ep.seasonNumber);
     if (s <= 0 || !ep.airingAt || !Number.isFinite(ep.airingAt)) return;
     const dayKey = ep.date && /^\d{4}-\d{2}-\d{2}$/.test(ep.date.trim())
       ? ep.date.trim()
@@ -180,7 +191,7 @@ export function inferSeriesFinaleType(
 
   let latestSeason = 0;
   for (const ep of episodes) {
-    const s = ep.seasonNumber || 1;
+    const s = normalizeSeasonNum(ep.seasonNumber);
     if (s > latestSeason) latestSeason = s;
   }
   if (latestSeason <= 0) return episodes as AnimeEpisodeLink[];
@@ -191,7 +202,7 @@ export function inferSeriesFinaleType(
   let maxEpNum = 0;
 
   episodes.forEach((ep, idx) => {
-    if ((ep.seasonNumber || 1) !== latestSeason) return;
+    if (normalizeSeasonNum(ep.seasonNumber) !== latestSeason) return;
     latestSeasonIndices.push(idx);
     if (ep.finaleType) hasExplicitFinale = true;
     const epNum = ep.episodeNumber || 0;
@@ -567,7 +578,12 @@ export function formatEpisodeCardBadge(
     Number.isFinite(ep.episodeNumber) &&
     ep.episodeNumber > 0
   ) {
-    const sNum = ep.seasonNumber && ep.seasonNumber > 1 ? ep.seasonNumber : 1;
+    const sNum = normalizeSeasonNum(ep.seasonNumber);
+    if (sNum === 0) {
+      const cleanedRaw = stripUncensoredTag(ep.numberLabel || '');
+      if (/\bova\b/i.test(cleanedRaw)) return `OVA ${ep.episodeNumber}`;
+      return `ESP ${ep.episodeNumber}`;
+    }
     return sNum > 1 ? `T${sNum} · EP ${ep.episodeNumber}` : `EP ${ep.episodeNumber}`;
   }
   const cleanedLabel = stripUncensoredTag(ep.numberLabel || '');
@@ -595,7 +611,7 @@ export function formatEpisodeCardTitle(
   }
   const withoutPrefix = cleaned
     .replace(
-      /^(?:(?:T\d+\s*[·-]\s*)?(?:epis[oó]dio|episode|ep\.?)\s*\d+)\s*[—–:-]\s*/i,
+      /^(?:(?:T\d+\s*[·-]\s*)?(?:epis[oó]dio|episode|especial|special|ova|esp\.?|ep\.?)\s*\d+)\s*[—–:-]\s*/i,
       ''
     )
     .trim();
@@ -625,7 +641,12 @@ export function formatEpisodePlayCtaLabel(
     Number.isFinite(ep.episodeNumber) &&
     ep.episodeNumber > 0
   ) {
-    const sNum = ep.seasonNumber && ep.seasonNumber > 1 ? ep.seasonNumber : 1;
+    const sNum = normalizeSeasonNum(ep.seasonNumber);
+    if (sNum === 0) {
+      return /\bova\b/i.test(ep.title || '')
+        ? `Assistir OVA ${ep.episodeNumber}`
+        : `Assistir Especial ${ep.episodeNumber}`;
+    }
     return sNum > 1
       ? `Assistir T${sNum} · EP ${ep.episodeNumber}`
       : `Assistir Episódio ${ep.episodeNumber}`;
@@ -735,10 +756,16 @@ export function resolveLocalizedEpisodeDisplayTitle(params: {
     };
   }
 
+  const hasNumberInFallback =
+    /(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(fallbackTitle) ||
+    Boolean(badge && fallbackTitle.toLowerCase().startsWith(badge.toLowerCase()));
+  const fallbackPlayerTitle =
+    badge && !hasNumberInFallback ? `${badge} — ${fallbackTitle}` : fallbackTitle;
+
   return {
     badge,
     headingTitle: fallbackTitle,
-    playerTitle: fallbackTitle,
+    playerTitle: fallbackPlayerTitle,
     localizedName: '',
     usedCatalogTitle: false,
   };
@@ -874,7 +901,7 @@ export function mergeServerAndCatalogEpisodes(params: {
   } = params;
 
   const explicitSeason = extractExplicitSeasonNumber(serverTitle);
-  const serverSeasons = new Set(serverEpisodes.map((e) => e.seasonNumber || 1));
+  const serverSeasons = new Set(serverEpisodes.map((e) => normalizeSeasonNum(e.seasonNumber)));
   const serverIsSingleFlatSeason = serverSeasons.size <= 1;
 
   // Determine whether catalog episodes should be scoped to one specific season (e.g. "Anime 2nd Season" page)
@@ -882,7 +909,7 @@ export function mergeServerAndCatalogEpisodes(params: {
     const parsedTs = ep.airingAt ?? parseEpisodeDateToTimestampSec(ep.date);
     return {
       ...ep,
-      seasonNumber: ep.seasonNumber || 1,
+      seasonNumber: normalizeSeasonNum(ep.seasonNumber),
       episodeNumber: ep.episodeNumber ?? parseEpisodeNumberFromLabel(ep.numberLabel || ep.title),
       airingAt: parsedTs,
       hasExactAiringTime: Boolean(ep.hasExactAiringTime),
@@ -895,18 +922,18 @@ export function mergeServerAndCatalogEpisodes(params: {
       ? Array.from(serverSeasons)[0]
       : null;
   const targetSingleSeason =
-    singleServerSeason && singleServerSeason > 1
+    singleServerSeason !== null && (singleServerSeason === 0 || singleServerSeason > 1)
       ? singleServerSeason
       : explicitSeason && explicitSeason > 1
         ? explicitSeason
         : null;
 
-  if (targetSingleSeason && serverIsSingleFlatSeason) {
+  if (targetSingleSeason !== null && serverIsSingleFlatSeason) {
     let matchingSeasonCatalog = scopedCatalog.filter(
       (ep) => ep.seasonNumber === targetSingleSeason
     );
     // Support TheXEM scene-split seasons (e.g. server Season 2 = TVDB Season 1 second cour)
-    if (matchingSeasonCatalog.length === 0) {
+    if (matchingSeasonCatalog.length === 0 && targetSingleSeason > 0) {
       matchingSeasonCatalog = scopedCatalog.filter(
         (ep) => ep.sceneSeasonNumber === targetSingleSeason
       );
@@ -927,13 +954,15 @@ export function mergeServerAndCatalogEpisodes(params: {
     }
     if (singleServerSeason && singleServerSeason > 1) return singleServerSeason;
     if (explicitSeason && explicitSeason > 1) return explicitSeason;
-    // If catalog has multiple seasons, prefer the highest/latest season that contains or precedes liveChartHint.episodeNumber
-    const distinctSeasons = Array.from(new Set(scopedCatalog.map((e) => e.seasonNumber || 1))).sort(
-      (a, b) => a - b
-    );
+    // If catalog has multiple regular seasons, prefer the highest/latest season (excluding Season 0 Specials)
+    const distinctSeasons = Array.from(
+      new Set(scopedCatalog.map((e) => normalizeSeasonNum(e.seasonNumber)).filter((s) => s > 0))
+    ).sort((a, b) => a - b);
     if (distinctSeasons.length > 1) {
       const latestSeason = distinctSeasons[distinctSeasons.length - 1];
-      const latestSeasonEps = scopedCatalog.filter((e) => (e.seasonNumber || 1) === latestSeason);
+      const latestSeasonEps = scopedCatalog.filter(
+        (e) => normalizeSeasonNum(e.seasonNumber) === latestSeason
+      );
       const maxEp = latestSeasonEps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
       if (liveChartHint.episodeNumber <= Math.max(maxEp + 2, liveChartHint.totalEpisodes || 0)) {
         return latestSeason;
@@ -943,7 +972,7 @@ export function mergeServerAndCatalogEpisodes(params: {
   })();
 
   const targetSeasonCatalogEps = scopedCatalog.filter(
-    (e) => (e.seasonNumber || 1) === targetLiveChartSeason
+    (e) => normalizeSeasonNum(e.seasonNumber) === targetLiveChartSeason
   );
   const seasonFinaleEp = findSeasonFinaleEpisode(targetSeasonCatalogEps);
   const canApplyLiveChartHint = Boolean(
@@ -1063,7 +1092,7 @@ export function mergeServerAndCatalogEpisodes(params: {
       }))
       .sort(
         (a, b) =>
-          (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
+          seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
           (a.episodeNumber || 0) - (b.episodeNumber || 0)
       );
   }
@@ -1083,23 +1112,24 @@ export function mergeServerAndCatalogEpisodes(params: {
   const serverByFlatEp = new Map<number, AnimeEpisodeLink>();
   const normalizedServerEps = serverEpisodes.map((ep) => {
     const epNum = ep.episodeNumber ?? parseEpisodeNumberFromLabel(ep.numberLabel || ep.title);
+    const rawSeason = normalizeSeasonNum(ep.seasonNumber);
     const sNum =
-      singleServerSeason && singleServerSeason > 1
+      singleServerSeason !== null && (singleServerSeason === 0 || singleServerSeason > 1)
         ? singleServerSeason
-        : explicitSeason && explicitSeason > 1 && serverIsSingleFlatSeason
+        : explicitSeason && explicitSeason > 1 && serverIsSingleFlatSeason && rawSeason !== 0
           ? mappedServerSeason
-          : ep.seasonNumber || 1;
+          : rawSeason;
     const item: AnimeEpisodeLink = {
       ...ep,
       ...(isEpisodeUncensored(ep) ? { uncensored: true } : {}),
       episodeNumber: epNum,
       seasonNumber: sNum,
-      seasonLabel: ep.seasonLabel || `Temporada ${sNum}`,
+      seasonLabel: ep.seasonLabel || (sNum === 0 ? 'Especiais' : `Temporada ${sNum}`),
       availableOnServer: true,
     };
     if (epNum !== null) {
       serverBySeasonEp.set(`${sNum}:${epNum}`, item);
-      if (!serverByFlatEp.has(epNum)) {
+      if (sNum > 0 && !serverByFlatEp.has(epNum)) {
         serverByFlatEp.set(epNum, item);
       }
     }
@@ -1109,22 +1139,29 @@ export function mergeServerAndCatalogEpisodes(params: {
   // Sort catalog episodes to compute cumulative absolute episode numbers for flat-numbered anime servers
   const sortedCatalog = [...scopedCatalog].sort(
     (a, b) =>
-      (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
+      seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
       (a.episodeNumber || 0) - (b.episodeNumber || 0)
   );
 
-  const serverMaxNum = normalizedServerEps.reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
+  const serverMaxNum = normalizedServerEps.reduce(
+    (m, e) => (normalizeSeasonNum(e.seasonNumber) > 0 ? Math.max(m, e.episodeNumber || 0) : m),
+    0
+  );
   const season1CatalogMax = sortedCatalog
-    .filter((e) => (e.seasonNumber || 1) === 1)
+    .filter((e) => normalizeSeasonNum(e.seasonNumber) === 1)
     .reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
   const usesContinuousAbsoluteNumbering =
-    serverIsSingleFlatSeason && !explicitSeason && season1CatalogMax > 0 && serverMaxNum > season1CatalogMax;
+    serverIsSingleFlatSeason &&
+    singleServerSeason !== 0 &&
+    !explicitSeason &&
+    season1CatalogMax > 0 &&
+    serverMaxNum > season1CatalogMax;
 
   const consumedServerUrls = new Set<string>();
   const merged: AnimeEpisodeLink[] = [];
 
   sortedCatalog.forEach((catEp, absIdx) => {
-    const sNum = catEp.seasonNumber || 1;
+    const sNum = normalizeSeasonNum(catEp.seasonNumber);
     const eNum = catEp.episodeNumber;
     const absNum =
       catEp.absoluteNumber && catEp.absoluteNumber > 0 ? catEp.absoluteNumber : absIdx + 1;
@@ -1140,6 +1177,7 @@ export function mergeServerAndCatalogEpisodes(params: {
     // 2. TheXEM scene (season, episode) mapping (handles split-cour & scene-renumbered anime)
     if (
       !matchedServer &&
+      sNum > 0 &&
       catEp.sceneSeasonNumber &&
       catEp.sceneSeasonNumber > 0 &&
       catEp.sceneEpisodeNumber &&
@@ -1153,7 +1191,7 @@ export function mergeServerAndCatalogEpisodes(params: {
       }
     }
     // 3. Continuous absolute episode numbering (via TVDB absoluteNumber, XEM sceneAbsolute, or sequential index)
-    if (!matchedServer && usesContinuousAbsoluteNumbering) {
+    if (!matchedServer && sNum > 0 && usesContinuousAbsoluteNumbering) {
       const absCandidates = [catEp.sceneAbsoluteEpisodeNumber, catEp.absoluteNumber, absNum].filter(
         (n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0
       );
@@ -1176,7 +1214,15 @@ export function mergeServerAndCatalogEpisodes(params: {
       const uncensored = isEpisodeUncensored(matchedServer) || isEpisodeUncensored(catEp);
       const canonicalNumberLabel =
         catEp.numberLabel ||
-        (sNum > 1 ? `T${sNum} · EP ${eNum ?? ''}`.trim() : eNum !== null ? `EP ${eNum}` : matchedServer.numberLabel);
+        (sNum === 0
+          ? eNum !== null
+            ? `ESP ${eNum}`
+            : matchedServer.numberLabel
+          : sNum > 1
+            ? `T${sNum} · EP ${eNum ?? ''}`.trim()
+            : eNum !== null
+              ? `EP ${eNum}`
+              : matchedServer.numberLabel);
       merged.push({
         ...catEp,
         url: matchedServer.url,
@@ -1185,7 +1231,10 @@ export function mergeServerAndCatalogEpisodes(params: {
         ...(preferCatalogTitle && catEp.titleLocalized ? { titleLocalized: true } : {}),
         ...(uncensored ? { uncensored: true } : {}),
         seasonNumber: sNum,
-        seasonLabel: catEp.seasonLabel || matchedServer.seasonLabel || `Temporada ${sNum}`,
+        seasonLabel:
+          catEp.seasonLabel ||
+          matchedServer.seasonLabel ||
+          (sNum === 0 ? 'Especiais' : `Temporada ${sNum}`),
         numberLabel: canonicalNumberLabel,
         episodeNumber: eNum ?? matchedServer.episodeNumber,
         date: catEp.date || matchedServer.date,
@@ -1221,7 +1270,7 @@ export function mergeServerAndCatalogEpisodes(params: {
       }))
       .sort(
         (a, b) =>
-          (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
+          seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
           (a.episodeNumber || 0) - (b.episodeNumber || 0)
       );
   }
@@ -1239,7 +1288,7 @@ export function mergeServerAndCatalogEpisodes(params: {
 
   merged.sort(
     (a, b) =>
-      (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
+      seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
       (a.episodeNumber || 0) - (b.episodeNumber || 0)
   );
 

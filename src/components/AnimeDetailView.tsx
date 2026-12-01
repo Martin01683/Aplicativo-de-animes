@@ -90,6 +90,7 @@ export type AnimeDetailLoadingStage = 'idle' | 'seed' | 'quick' | 'ready';
 
 interface AnimeDetailViewProps {
   anime: AnimeDetails;
+  initialSeasonNumber?: number;
   isFavorite: boolean;
   isMuted?: boolean;
   watchedUrls: Set<string>;
@@ -122,6 +123,7 @@ interface AnimeDetailViewProps {
 
 export function AnimeDetailView({
   anime,
+  initialSeasonNumber,
   isFavorite,
   isMuted = false,
   watchedUrls,
@@ -443,7 +445,8 @@ export function AnimeDetailView({
     if (!legTrack) return keys;
     for (const ep of legTrack.episodes) {
       if (isEpisodeAvailableOnServer(ep) && ep.episodeNumber !== null) {
-        keys.add(`${ep.seasonNumber || 1}:${ep.episodeNumber}`);
+        const sNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
+        keys.add(`${sNum}:${ep.episodeNumber}`);
       }
     }
     return keys;
@@ -501,12 +504,44 @@ export function AnimeDetailView({
 
   const baseSeasonGroups = useMemo(() => groupEpisodesBySeason(activeEpisodes), [activeEpisodes]);
 
+  const preferredInitialSeason = useMemo<number | null>(() => {
+    if (
+      typeof initialSeasonNumber === 'number' &&
+      Number.isFinite(initialSeasonNumber) &&
+      initialSeasonNumber >= 0
+    ) {
+      return Math.floor(initialSeasonNumber);
+    }
+    if (
+      typeof anime.requestedSeasonNumber === 'number' &&
+      Number.isFinite(anime.requestedSeasonNumber) &&
+      anime.requestedSeasonNumber >= 0
+    ) {
+      return Math.floor(anime.requestedSeasonNumber);
+    }
+    return null;
+  }, [anime.requestedSeasonNumber, initialSeasonNumber]);
+
   const activeSeasonTab: number | 'all' = useMemo(() => {
-    if (selectedSeasonState.animeUrl !== anime.url) return 'all';
-    if (selectedSeasonState.season === 'all') return 'all';
-    const exists = baseSeasonGroups.some((g) => g.seasonNumber === selectedSeasonState.season);
-    return exists ? selectedSeasonState.season : 'all';
-  }, [anime.url, baseSeasonGroups, selectedSeasonState.animeUrl, selectedSeasonState.season]);
+    if (selectedSeasonState.animeUrl === anime.url) {
+      if (selectedSeasonState.season === 'all') return 'all';
+      const exists = baseSeasonGroups.some((g) => g.seasonNumber === selectedSeasonState.season);
+      return exists ? selectedSeasonState.season : 'all';
+    }
+    if (
+      preferredInitialSeason !== null &&
+      baseSeasonGroups.some((g) => g.seasonNumber === preferredInitialSeason)
+    ) {
+      return preferredInitialSeason;
+    }
+    return 'all';
+  }, [
+    anime.url,
+    baseSeasonGroups,
+    preferredInitialSeason,
+    selectedSeasonState.animeUrl,
+    selectedSeasonState.season,
+  ]);
 
   // Eagerly hydrate official TheTVDB PT-BR episode titles via /api/episode-titles as soon as
   // the anime profile opens (in 28-episode batches) so titles never swap visibly when expanding seasons.
@@ -1617,7 +1652,7 @@ export function AnimeDetailView({
                   }
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                     isSelected
-                      ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c]'
+                      ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c] ring-1 ring-[#f97316]/35'
                       : groupAllWatched
                         ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/55'
                         : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
@@ -1777,9 +1812,15 @@ export function AnimeDetailView({
                       ? hydratedTitlesById[ep.tvdbEpisodeId]
                       : '';
                   const epTitle = hydratedTitle || formatEpisodeCardTitle(ep, isMovie);
+                  const epDownloadTitle =
+                    epBadge &&
+                    !epTitle.toLowerCase().startsWith(epBadge.toLowerCase()) &&
+                    !/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(epTitle)
+                      ? `${epBadge} — ${epTitle}`
+                      : epTitle;
                   return {
                     episodeUrl: ep.url,
-                    title: epTitle,
+                    title: epDownloadTitle,
                     seriesTitle: anime.title,
                     seriesUrl: anime.url,
                     episodeLabel: epBadge,
@@ -1817,7 +1858,11 @@ export function AnimeDetailView({
                   key={group.seasonNumber}
                   data-season-card={group.seasonNumber}
                   data-season-expanded={seasonExpanded ? 'true' : 'false'}
-                  className="overflow-hidden rounded-xl border border-white/10 bg-[#151921]"
+                  className={`overflow-hidden rounded-xl border bg-[#151921] ${
+                    activeSeasonTab === group.seasonNumber
+                      ? 'border-[#f97316]/45'
+                      : 'border-white/10'
+                  }`}
                 >
                   <div
                     data-season-header={group.seasonNumber}
@@ -1991,7 +2036,9 @@ export function AnimeDetailView({
                     {seasonPlayableEpisodes.length > 0 && (
                       <div
                         data-season-mobile-actions={group.seasonNumber}
-                        className="flex flex-wrap items-center justify-end gap-2 bg-[#0d0f12]/30 px-4 py-2 sm:hidden"
+                        className={`grid gap-2 bg-[#0d0f12]/30 px-3 py-2.5 sm:hidden ${
+                          canDownloadSeason ? 'grid-cols-2' : 'grid-cols-1'
+                        }`}
                       >
                         {canDownloadSeason && (
                           <button
@@ -2007,7 +2054,7 @@ export function AnimeDetailView({
                                   ? `Toque para cancelar os downloads em andamento/na fila de ${group.label}`
                                   : `Baixar todos os episódios disponíveis de ${group.label} para assistir offline`
                             }
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors disabled:cursor-default ${seasonDownloadClass}`}
+                            className={`inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-medium leading-tight tabular-nums transition-colors disabled:cursor-default ${seasonDownloadClass}`}
                           >
                             {seasonAllSavedOffline ? (
                               <HardDrive className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
@@ -2037,13 +2084,13 @@ export function AnimeDetailView({
                             )
                           }
                           aria-pressed={seasonAllWatched}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          className={`inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-medium leading-tight transition-colors ${
                             seasonAllWatched
                               ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
                               : 'border-white/12 bg-[#151921] text-slate-200 hover:border-emerald-500/50 hover:text-white'
                           }`}
                         >
-                          <CheckCheck className="h-3.5 w-3.5" />
+                          <CheckCheck className="h-3.5 w-3.5 shrink-0" />
                           <span>
                             {seasonAllWatched
                               ? isMovie
@@ -2079,7 +2126,9 @@ export function AnimeDetailView({
                           activeAudioTab === 'DUB' &&
                           countdown.state === 'pending' &&
                           ep.episodeNumber !== null &&
-                          legPlayableKeys.has(`${ep.seasonNumber || 1}:${ep.episodeNumber}`);
+                          legPlayableKeys.has(
+                            `${typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1}:${ep.episodeNumber}`
+                          );
                         const badgeLabel = isMissingDubOnly ? 'Sem dublagem' : countdown.label;
                         const badgeTitle = isMissingDubOnly
                           ? 'Ainda sem dublagem; disponível na aba Legendado.'
@@ -2438,10 +2487,16 @@ export function AnimeDetailView({
                                       <button
                                         type="button"
                                         data-episode-download-btn="true"
-                                        onClick={() =>
+                                        onClick={() => {
+                                          const epDownloadTitle =
+                                            epBadge &&
+                                            !epDisplayTitle.toLowerCase().startsWith(epBadge.toLowerCase()) &&
+                                            !/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(epDisplayTitle)
+                                              ? `${epBadge} — ${epDisplayTitle}`
+                                              : epDisplayTitle;
                                           void onStartOfflineDownload({
                                             episodeUrl: ep.url,
-                                            title: epDisplayTitle,
+                                            title: epDownloadTitle,
                                             seriesTitle: anime.title,
                                             seriesUrl: anime.url,
                                             episodeLabel: epBadge,
@@ -2451,8 +2506,8 @@ export function AnimeDetailView({
                                             episodeNumber: ep.episodeNumber ?? undefined,
                                             prevUrl: epSeed.prevUrl,
                                             nextUrl: epSeed.nextUrl,
-                                          })
-                                        }
+                                          });
+                                        }}
                                         aria-label={
                                           isError
                                             ? `Tentar baixar ${epBadge} novamente`

@@ -904,5 +904,28 @@ describe('serverTvCast Node Wi-Fi discovery & protocol codecs', () => {
     assert.match(svc, /TimeSeekRange\.dlna\.org/);
     assert.match(svc, /parseDlnaTimeSeekRangeStartMs/);
     assert.match(svc, /formatDlnaTimeSeekRangeHeader/);
+
+    // Regression guards for TV Cast & Android UX fixes
+    assert.match(svc, /stopForReload\(\)/);
+    assert.match(svc, /hlsTimeSeekConfirmedForDevice/);
+    assert.match(svc, /ACTION_SET_VIDEO_SCALE/);
+    assert.match(svc, /shiftSrtTimestamps/);
+    assert.match(svc, /PAUSED_RECORDING/);
+
+    const modalTsx = readRepoFile('src/components/TvCastModal.tsx');
+    assert.match(modalTsx, /data-cast-continue-background="true"/);
+    assert.match(modalTsx, /data-cast-video-scale-selector="true"/);
+
+    assert.match(appTsx, /castBarHiddenInBackground/);
+    assert.match(appTsx, /inferRequestedSeasonNumberFromTitle/);
+
+    const vlcJava = readRepoFile('android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java');
+    assert.match(vlcJava, /updateActiveOptions\(/);
+    assert.match(vlcJava, /formatEpisodeTitleWithNumber\(/);
+    assert.match(vlcJava, /"cast_scale"/);
+
+    const workspaceTsx = readRepoFile('src/components/EpisodeWorkspace.tsx');
+    assert.match(workspaceTsx, /data-episode-action-bar="true"/);
+    assert.doesNotMatch(workspaceTsx, /setSeriesExternalIds\(\(prev\)\s*=>\s*\(\{\s*\.\.\.data\.externalIds,\s*\.\.\.prev\s*\}\)\)/);
   });
 });

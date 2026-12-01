@@ -192,7 +192,11 @@ describe('offline video download engine helpers', () => {
     const workspace = readRepoFile('src/components/EpisodeWorkspace.tsx');
     assert.match(workspace, /o\.nume === OFFLINE_LOCAL_SERVER_NUME/);
     assert.match(workspace, /data-episode-download-btn="true"/);
-    assert.match(workspace, /data-playing-offline-badge="true"/);
+    assert.doesNotMatch(
+      workspace,
+      /data-playing-offline-badge="true"/,
+      'Redundant green "Reproduzindo vídeo salvo no celular" badge must remain removed'
+    );
 
     const animeDetail = readRepoFile('src/components/AnimeDetailView.tsx');
     assert.match(animeDetail, /data-episode-download-btn="true"/);
@@ -587,9 +591,40 @@ describe('offline video download engine helpers', () => {
       false
     );
 
-    // Verify EpisodeWorkspace wires the auto-select transition
+    // Verify EpisodeWorkspace wires the auto-select transition without duplicating App.tsx's completion toast
     const workspace = readRepoFile('src/components/EpisodeWorkspace.tsx');
     assert.match(workspace, /shouldAutoSelectCompletedOfflineOption\(/);
-    assert.match(workspace, /Download concluído — versão baixada selecionada automaticamente/);
+    assert.doesNotMatch(
+      workspace,
+      /Download concluído — versão baixada selecionada automaticamente/,
+      'App.tsx already displays the download completion toast; EpisodeWorkspace must not emit a duplicate toast'
+    );
+  });
+
+  it('preserves episode number on offline playback titles even when saved without prefix', () => {
+    const record: OfflineDownloadRecord = {
+      id: 'dl_ep22',
+      episodeUrl: 'https://topanimes.net/episodio/juukishi-episodio-22/',
+      canonicalUrl: 'topanimes.net/episodio/juukishi-episodio-22',
+      title: 'Caçador Kelt e Sacerdotisa Maebel',
+      seriesTitle: 'Tsuihou sareta Tensei Juukishi',
+      seriesUrl: 'https://topanimes.net/animes/juukishi/',
+      episodeNumber: 22,
+      seasonNumber: 1,
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 200_000_000,
+      totalBytes: 200_000_000,
+      sizeBytes: 200_000_000,
+      format: 'mp4',
+      qualityLabel: '1080p',
+      storageKind: 'native',
+      playbackUrl: 'http://127.0.0.1:45555/offline/dl_ep22/video.mp4',
+      subtitles: [],
+      savedAt: Date.now(),
+    };
+    const details = buildOfflineEpisodeDetails(record);
+    assert.equal(details.episodeLabel, 'EP 22');
+    assert.equal(details.title, 'EP 22 — Caçador Kelt e Sacerdotisa Maebel');
   });
 });

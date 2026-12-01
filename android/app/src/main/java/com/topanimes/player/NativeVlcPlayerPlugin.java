@@ -118,6 +118,16 @@ public class NativeVlcPlayerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void updateOptions(PluginCall call) {
+        String episodeUrl = call.getString("episodeUrl", "");
+        JSArray options = call.getArray("options");
+        if (options != null && options.length() > 0) {
+            VlcPlayerActivity.updateActiveOptions(episodeUrl, options.toString());
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void consumePendingSession(PluginCall call) {
         String pendingRaw = VlcPlayerActivity.consumePendingSessionJson(getContext());
         JSObject ret = new JSObject();

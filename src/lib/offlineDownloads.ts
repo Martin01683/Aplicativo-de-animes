@@ -345,33 +345,127 @@ export function buildOfflineResolvedEmbed(record: OfflineDownloadRecord): Resolv
   };
 }
 
+function inferOfflineEpisodeNumber(
+  episodeNumber?: number,
+  episodeLabel?: string,
+  episodeUrl?: string
+): number | undefined {
+  if (typeof episodeNumber === 'number' && Number.isFinite(episodeNumber) && episodeNumber > 0) {
+    return Math.floor(episodeNumber);
+  }
+  if (episodeLabel) {
+    const labelMatch = episodeLabel.match(/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*0*(\d{1,4})/i);
+    if (labelMatch) {
+      const n = Number.parseInt(labelMatch[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  if (episodeUrl) {
+    const urlMatch = episodeUrl.match(
+      /(?:[-_/]|^)(?:episodio|episode|ep|ova|especial|special)[-_/]*0*(\d{1,4})(?:[-_/?#.]|$)/i
+    );
+    if (urlMatch) {
+      const n = Number.parseInt(urlMatch[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return undefined;
+}
+
+export function formatOfflineEpisodeLabel(params: {
+  isMovie?: boolean;
+  episodeLabel?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeUrl?: string;
+}): string | undefined {
+  if (params.isMovie) return params.episodeLabel?.trim() || 'Filme';
+  const rawLabel = (params.episodeLabel || '').trim();
+  if (rawLabel) return rawLabel;
+  const epNum = inferOfflineEpisodeNumber(params.episodeNumber, rawLabel, params.episodeUrl);
+  if (!epNum) return undefined;
+  if (params.seasonNumber === 0) return `ESP ${epNum}`;
+  if (typeof params.seasonNumber === 'number' && params.seasonNumber > 1) {
+    return `T${params.seasonNumber} · EP ${epNum}`;
+  }
+  return `EP ${epNum}`;
+}
+
+export function formatOfflineEpisodeTitleWithNumber(params: {
+  title?: string;
+  isMovie?: boolean;
+  episodeLabel?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  episodeUrl?: string;
+}): string {
+  const baseTitle = (params.title || '').trim();
+  if (params.isMovie) return baseTitle || 'Filme salvo';
+  const badge = formatOfflineEpisodeLabel(params);
+  if (!badge) return baseTitle || 'Episódio salvo';
+  if (!baseTitle) return badge;
+  const alreadyHasNumber =
+    baseTitle.toLowerCase().startsWith(badge.toLowerCase()) ||
+    /(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(baseTitle);
+  return alreadyHasNumber ? baseTitle : `${badge} — ${baseTitle}`;
+}
+
 export function buildOfflineEpisodeDetails(
   record: OfflineDownloadRecord,
   seriesEpisodes?: AnimeEpisodeLink[]
 ): EpisodeDetails {
   let prevUrl = record.prevUrl || undefined;
   let nextUrl = record.nextUrl || undefined;
+  let matchedSeriesEp: AnimeEpisodeLink | undefined;
 
-  if ((!prevUrl || !nextUrl) && Array.isArray(seriesEpisodes) && seriesEpisodes.length > 0) {
+  if (Array.isArray(seriesEpisodes) && seriesEpisodes.length > 0) {
     const targetKey = record.canonicalUrl || canonicalOfflineEpisodeUrl(record.episodeUrl);
     const idx = seriesEpisodes.findIndex(
       (ep) => canonicalOfflineEpisodeUrl(ep.url) === targetKey
     );
     if (idx >= 0) {
+      matchedSeriesEp = seriesEpisodes[idx];
       if (!prevUrl && idx > 0) prevUrl = seriesEpisodes[idx - 1]?.url;
       if (!nextUrl && idx + 1 < seriesEpisodes.length) nextUrl = seriesEpisodes[idx + 1]?.url;
     }
   }
 
+  const effectiveSeasonNumber =
+    typeof record.seasonNumber === 'number'
+      ? record.seasonNumber
+      : typeof matchedSeriesEp?.seasonNumber === 'number'
+        ? matchedSeriesEp.seasonNumber
+        : undefined;
+  const effectiveEpisodeNumber = inferOfflineEpisodeNumber(
+    record.episodeNumber ?? matchedSeriesEp?.episodeNumber ?? undefined,
+    record.episodeLabel || matchedSeriesEp?.numberLabel,
+    record.episodeUrl
+  );
+  const effectiveEpisodeLabel = formatOfflineEpisodeLabel({
+    isMovie: record.isMovie,
+    episodeLabel: record.episodeLabel || matchedSeriesEp?.numberLabel,
+    seasonNumber: effectiveSeasonNumber,
+    episodeNumber: effectiveEpisodeNumber,
+    episodeUrl: record.episodeUrl,
+  });
+  const effectiveTitle = formatOfflineEpisodeTitleWithNumber({
+    title: record.title,
+    isMovie: record.isMovie,
+    episodeLabel: effectiveEpisodeLabel,
+    seasonNumber: effectiveSeasonNumber,
+    episodeNumber: effectiveEpisodeNumber,
+    episodeUrl: record.episodeUrl,
+  });
+
   return {
-    title: record.title || 'Episódio salvo',
+    title: effectiveTitle,
     seriesTitle: record.seriesTitle || record.title || 'Anime',
     seriesUrl: record.seriesUrl,
     url: record.episodeUrl,
-    episodeLabel: record.episodeLabel,
+    episodeLabel: effectiveEpisodeLabel,
     mediaType: record.isMovie ? 'movie' : 'anime',
-    seasonNumber: record.seasonNumber,
-    episodeNumber: record.episodeNumber,
+    seasonNumber: effectiveSeasonNumber,
+    episodeNumber: effectiveEpisodeNumber,
     poster: record.poster || '',
     backdrop: record.poster || '',
     synopsis: '',
@@ -1145,12 +1239,15 @@ async function resolveStreamForDownload(
     (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
   );
   let resolvedDetails: EpisodeDetails | null = null;
+  let fetchedFullCrossSources = false;
 
   if (!options.length) {
     resolvedDetails = await fetchEpisodeDetailsFast(input.episodeUrl, {
       sources: input.sources,
       audioPreference: input.audioPreference,
+      deferCrossSources: false,
     });
+    fetchedFullCrossSources = true;
     options = (resolvedDetails.options || []).filter(
       (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
     );
@@ -1160,85 +1257,126 @@ async function resolveStreamForDownload(
     throw new Error('Nenhum servidor disponível para baixar este episódio.');
   }
 
-  const prioritized = [...options].sort((a, b) => {
-    const score = (o: PlayerOption) => {
-      if (o.directStreamUrl) return 4;
-      if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) return 3;
-      if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) return 2;
-      return 1;
-    };
-    return score(b) - score(a);
-  });
+  const rankOptions = (list: PlayerOption[]) =>
+    [...list].sort((a, b) => {
+      const score = (o: PlayerOption) => {
+        if (o.directStreamUrl) return 4;
+        if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) return 3;
+        if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) return 2;
+        return 1;
+      };
+      return score(b) - score(a);
+    });
 
-  let fallbackHlsCandidate: {
+  type FallbackHlsCandidate = {
     stream: StreamQuality;
     referer: string;
     subtitles: SubtitleTrack[];
     serverLabel: string;
-  } | null = null;
+  };
+  let fallbackHlsCandidate: FallbackHlsCandidate | null = null;
 
-  for (const opt of prioritized.slice(0, 6)) {
-    const cached = !opt.directStreamUrl ? getCachedEmbed(opt.embedUrl) : undefined;
-    let embed =
-      cached && cached.status === 'resolved' && cached.streams.length > 0
-        ? cached
-        : await resolveEmbedCachedGlobal(opt);
+  const triedOptionKeys = new Set<string>();
+  const tryCandidateBatch = async (batch: PlayerOption[]) => {
+    for (const opt of rankOptions(batch).slice(0, 8)) {
+      const optKey = `${opt.nume}::${opt.embedUrl || opt.directStreamUrl || ''}`;
+      if (triedOptionKeys.has(optKey)) continue;
+      triedOptionKeys.add(optKey);
 
-    if (
-      (embed.status !== 'resolved' || !embed.streams.length) &&
-      opt.embedUrl &&
-      /^https?:\/\//i.test(opt.embedUrl)
-    ) {
-      const ytFallback = await resolveEmbedFallbackWithYtDlp(
-        opt.embedUrl,
-        opt.directReferer || 'https://topanimes.net/'
+      const cached = !opt.directStreamUrl ? getCachedEmbed(opt.embedUrl) : undefined;
+      let embed =
+        cached && cached.status === 'resolved' && cached.streams.length > 0
+          ? cached
+          : await resolveEmbedCachedGlobal(opt);
+
+      if (
+        (embed.status !== 'resolved' || !embed.streams.length) &&
+        opt.embedUrl &&
+        /^https?:\/\//i.test(opt.embedUrl)
+      ) {
+        const ytFallback = await resolveEmbedFallbackWithYtDlp(
+          opt.embedUrl,
+          opt.directReferer || 'https://topanimes.net/'
+        );
+        if (ytFallback && ytFallback.streams.length > 0) {
+          embed = ytFallback;
+        }
+      }
+
+      if (embed.status !== 'resolved' || !embed.streams.length) continue;
+      const picked = pickBestOfflineStream(embed.streams, preferMp4);
+      if (!picked) continue;
+
+      const isHls = picked.format === 'hls' || /\.m3u8(?:$|\?)/i.test(picked.url);
+      if (preferMp4 && isHls) {
+        if (!fallbackHlsCandidate) {
+          fallbackHlsCandidate = {
+            stream: picked,
+            referer: embed.referer || 'https://topanimes.net/',
+            subtitles: embed.subtitles || [],
+            serverLabel: opt.label || embed.provider,
+          };
+        }
+        continue;
+      }
+
+      return {
+        stream: picked,
+        referer: embed.referer || 'https://topanimes.net/',
+        subtitles: embed.subtitles || [],
+        serverLabel: opt.label || embed.provider,
+        prevUrl: resolvedDetails?.prevUrl,
+        nextUrl: resolvedDetails?.nextUrl,
+        title: resolvedDetails?.title,
+        seriesTitle: resolvedDetails?.seriesTitle,
+        seriesUrl: resolvedDetails?.seriesUrl,
+        poster: resolvedDetails?.backdrop || resolvedDetails?.poster,
+        seasonNumber: resolvedDetails?.seasonNumber,
+        episodeNumber: resolvedDetails?.episodeNumber,
+      };
+    }
+    return null;
+  };
+
+  const firstHit = await tryCandidateBatch(options);
+  if (firstHit) return firstHit;
+
+  // If the caller only had partial provider options (e.g. deferred cross-provider servers were
+  // still loading when "Baixar" was tapped), fetch the complete cross-source server list before
+  // failing or settling for HLS.
+  if (!fetchedFullCrossSources) {
+    try {
+      const fullDetails = await fetchEpisodeDetailsFast(input.episodeUrl, {
+        sources: input.sources,
+        audioPreference: input.audioPreference,
+        deferCrossSources: false,
+        bypassCache: true,
+      });
+      resolvedDetails = fullDetails;
+      const fullOptions = (fullDetails.options || []).filter(
+        (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
       );
-      if (ytFallback && ytFallback.streams.length > 0) {
-        embed = ytFallback;
+      if (fullOptions.length > 0) {
+        const crossHit = await tryCandidateBatch(fullOptions);
+        if (crossHit) return crossHit;
       }
+    } catch {
+      // Fall through to HLS candidate or error below
     }
-
-    if (embed.status !== 'resolved' || !embed.streams.length) continue;
-    const picked = pickBestOfflineStream(embed.streams, preferMp4);
-    if (!picked) continue;
-
-    const isHls = picked.format === 'hls' || /\.m3u8(?:$|\?)/i.test(picked.url);
-    if (preferMp4 && isHls) {
-      if (!fallbackHlsCandidate) {
-        fallbackHlsCandidate = {
-          stream: picked,
-          referer: embed.referer || 'https://topanimes.net/',
-          subtitles: embed.subtitles || [],
-          serverLabel: opt.label || embed.provider,
-        };
-      }
-      continue;
-    }
-
-    return {
-      stream: picked,
-      referer: embed.referer || 'https://topanimes.net/',
-      subtitles: embed.subtitles || [],
-      serverLabel: opt.label || embed.provider,
-      prevUrl: resolvedDetails?.prevUrl,
-      nextUrl: resolvedDetails?.nextUrl,
-      title: resolvedDetails?.title,
-      seriesTitle: resolvedDetails?.seriesTitle,
-      seriesUrl: resolvedDetails?.seriesUrl,
-      poster: resolvedDetails?.backdrop || resolvedDetails?.poster,
-      seasonNumber: resolvedDetails?.seasonNumber,
-      episodeNumber: resolvedDetails?.episodeNumber,
-    };
   }
 
-  if (fallbackHlsCandidate) {
+  const resolvedFallbackHls = fallbackHlsCandidate as FallbackHlsCandidate | null;
+  if (resolvedFallbackHls) {
     if (preferMp4) {
       throw new Error(
         'Este episódio só tem servidor HLS (.m3u8). O download de HLS funciona no aplicativo Android.'
       );
     }
     return {
-      ...fallbackHlsCandidate,
+      stream: resolvedFallbackHls.stream,
+      referer: resolvedFallbackHls.referer,
+      subtitles: resolvedFallbackHls.subtitles,
+      serverLabel: resolvedFallbackHls.serverLabel,
       prevUrl: resolvedDetails?.prevUrl,
       nextUrl: resolvedDetails?.nextUrl,
       title: resolvedDetails?.title,
@@ -1427,17 +1565,40 @@ async function executeQueuedOfflineDownload(
       return;
     }
 
+    const resolvedSeasonNumber =
+      input.seasonNumber ?? resolved.seasonNumber ?? currentAfterResolve.seasonNumber;
+    const resolvedEpisodeNumber = inferOfflineEpisodeNumber(
+      input.episodeNumber ?? resolved.episodeNumber ?? currentAfterResolve.episodeNumber,
+      input.episodeLabel || currentAfterResolve.episodeLabel,
+      currentAfterResolve.episodeUrl
+    );
+    const resolvedEpisodeLabel = formatOfflineEpisodeLabel({
+      isMovie: currentAfterResolve.isMovie,
+      episodeLabel: input.episodeLabel || currentAfterResolve.episodeLabel,
+      seasonNumber: resolvedSeasonNumber,
+      episodeNumber: resolvedEpisodeNumber,
+      episodeUrl: currentAfterResolve.episodeUrl,
+    });
+    const resolvedTitle = formatOfflineEpisodeTitleWithNumber({
+      title: input.title || resolved.title || currentAfterResolve.title,
+      isMovie: currentAfterResolve.isMovie,
+      episodeLabel: resolvedEpisodeLabel,
+      seasonNumber: resolvedSeasonNumber,
+      episodeNumber: resolvedEpisodeNumber,
+      episodeUrl: currentAfterResolve.episodeUrl,
+    });
+
     const updated: OfflineDownloadRecord = {
       ...currentAfterResolve,
-      title: input.title || resolved.title || currentAfterResolve.title,
+      title: resolvedTitle,
       seriesTitle: input.seriesTitle || resolved.seriesTitle || currentAfterResolve.seriesTitle,
       seriesUrl: input.seriesUrl || resolved.seriesUrl || currentAfterResolve.seriesUrl,
+      episodeLabel: resolvedEpisodeLabel,
       poster: input.poster || resolved.poster || currentAfterResolve.poster,
       prevUrl: input.prevUrl || resolved.prevUrl || currentAfterResolve.prevUrl,
       nextUrl: input.nextUrl || resolved.nextUrl || currentAfterResolve.nextUrl,
-      seasonNumber: input.seasonNumber ?? resolved.seasonNumber ?? currentAfterResolve.seasonNumber,
-      episodeNumber:
-        input.episodeNumber ?? resolved.episodeNumber ?? currentAfterResolve.episodeNumber,
+      seasonNumber: resolvedSeasonNumber,
+      episodeNumber: resolvedEpisodeNumber,
       status: 'downloading',
       queuePosition: undefined,
       format: resolved.stream.format,
@@ -1561,18 +1722,39 @@ export async function startEpisodeOfflineDownload(
     offlineDownloadQueue.getActiveCount() >= offlineDownloadQueue.getMaxConcurrency() ||
     offlineDownloadQueue.getPendingIds().length > 0;
 
+  const initialEpisodeNumber = inferOfflineEpisodeNumber(
+    input.episodeNumber,
+    input.episodeLabel,
+    input.episodeUrl
+  );
+  const initialEpisodeLabel = formatOfflineEpisodeLabel({
+    isMovie: input.isMovie,
+    episodeLabel: input.episodeLabel,
+    seasonNumber: input.seasonNumber,
+    episodeNumber: initialEpisodeNumber,
+    episodeUrl: input.episodeUrl,
+  });
+  const initialTitle = formatOfflineEpisodeTitleWithNumber({
+    title: input.title,
+    isMovie: input.isMovie,
+    episodeLabel: initialEpisodeLabel,
+    seasonNumber: input.seasonNumber,
+    episodeNumber: initialEpisodeNumber,
+    episodeUrl: input.episodeUrl,
+  });
+
   const initial: OfflineDownloadRecord = {
     id,
     episodeUrl: input.episodeUrl,
     canonicalUrl,
-    title: input.title || 'Episódio',
+    title: initialTitle,
     seriesTitle: input.seriesTitle || '',
     seriesUrl: input.seriesUrl,
-    episodeLabel: input.episodeLabel,
+    episodeLabel: initialEpisodeLabel,
     poster: input.poster,
     isMovie: input.isMovie,
     seasonNumber: input.seasonNumber,
-    episodeNumber: input.episodeNumber,
+    episodeNumber: initialEpisodeNumber,
     prevUrl: input.prevUrl,
     nextUrl: input.nextUrl,
     status: 'queued',

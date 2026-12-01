@@ -32,6 +32,7 @@ export interface ParsedSeasonTitleInfo {
   isFinalSeason: boolean;
   audioType: AudioType;
   isMovieOrSpecial: boolean;
+  isOvaOrSpecial?: boolean;
   hasColonSubtitle: boolean;
   prefixBeforeSubtitle: string;
   normalizedPrefixBeforeSubtitle: string;
@@ -113,6 +114,12 @@ const ROMAN_SEASON_MAP: Record<string, number> = {
 
 const MOVIE_OR_SPECIAL_TITLE_RE =
   /\b(?:filme|movie|gekijouban|the movie|ova|oad|ona|special|especial|especiais|recap|summary|resumo|live[\s-]?action|mini[\s-]?anime|picture drama|chibi|omake)\b/i;
+
+const OVA_OR_SPECIAL_TITLE_RE =
+  /\b(?:ova|oad|special|specials|especial|especiais)\b/i;
+
+const PURE_MOVIE_OR_RECAP_RE =
+  /\b(?:filme|movie|gekijouban|the movie|recap|summary|resumo|live[\s-]?action|mini[\s-]?anime|picture drama|chibi|omake)\b/i;
 
 const NON_SEASON_COLON_SUBTITLE_RE = /^(?:the\s+animation|the\s+series|animation)\b/i;
 
@@ -243,8 +250,13 @@ export function extractSeasonAndPartInfo(
 ): ParsedSeasonTitleInfo {
   const original = cleanWhitespace(rawTitle);
   const audioType = inferAudioTypeFromTitleOrUrl(original, rawUrl, explicitAudio);
-  const isMovieOrSpecial =
-    Boolean(rawUrl && /\/filmes?\//i.test(rawUrl)) || MOVIE_OR_SPECIAL_TITLE_RE.test(original);
+  const isMovieUrl = Boolean(rawUrl && /\/filmes?\//i.test(rawUrl));
+  const isMovieOrSpecial = isMovieUrl || MOVIE_OR_SPECIAL_TITLE_RE.test(original);
+  const isOvaOrSpecial =
+    !isMovieUrl &&
+    (OVA_OR_SPECIAL_TITLE_RE.test(original) ||
+      Boolean(rawUrl && /(?:^|[-_/])(?:ova|oad|special|specials|especial|especiais)(?:[-_/?#]|$)/i.test(rawUrl))) &&
+    !PURE_MOVIE_OR_RECAP_RE.test(original);
 
   const yearMatch = original.match(/\(((?:19|20)\d{2})\)/);
   const extractedYear = yearMatch?.[1] || null;
@@ -405,6 +417,7 @@ export function extractSeasonAndPartInfo(
     isFinalSeason,
     audioType,
     isMovieOrSpecial,
+    isOvaOrSpecial,
     hasColonSubtitle,
     prefixBeforeSubtitle,
     normalizedPrefixBeforeSubtitle,
@@ -412,6 +425,22 @@ export function extractSeasonAndPartInfo(
     normalizedSubtitle,
     extractedYear,
   };
+}
+
+/**
+ * Infers the specific season (or 0 for OVAs/Specials) directly targeted by a clicked card's
+ * title/URL so AnimeDetailView can jump straight to that season/OVA/special filter tab.
+ * Returns undefined for generic base series titles (which open on "Todas").
+ */
+export function inferRequestedSeasonNumberFromTitle(
+  rawTitle?: string,
+  rawUrl?: string
+): number | undefined {
+  if (!rawTitle && !rawUrl) return undefined;
+  const info = extractSeasonAndPartInfo(rawTitle || '', rawUrl);
+  if (info.isOvaOrSpecial) return 0;
+  if (info.seasonNumber !== null && info.seasonNumber >= 1) return info.seasonNumber;
+  return undefined;
 }
 
 /**
@@ -524,7 +553,10 @@ function buildTvdbSeasonMetas(catalogEpisodes: readonly AnimeEpisodeLink[]): Tvd
   >();
 
   for (const ep of catalogEpisodes) {
-    const s = ep.seasonNumber || 1;
+    const s =
+      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber)
+        ? Math.floor(ep.seasonNumber)
+        : 1;
     if (s <= 0) continue;
     let bucket = bySeason.get(s);
     if (!bucket) {
@@ -592,7 +624,8 @@ function buildTvdbSeasonMetas(catalogEpisodes: readonly AnimeEpisodeLink[]): Tvd
 function computeCandidateGroupKey(
   info: ParsedSeasonTitleInfo,
   isExactSeriesBase: boolean,
-  fallbackSeason: number
+  fallbackSeason: number,
+  subtitleIsSeriesBase = false
 ): string {
   const partSuffix = `p${info.partNumber || 1}`;
   if (isExactSeriesBase && info.seasonNumber === null && !info.isFinalSeason) {
@@ -601,7 +634,7 @@ function computeCandidateGroupKey(
     }
     return `s1:${partSuffix}`;
   }
-  if (info.normalizedSubtitle) {
+  if (info.normalizedSubtitle && !(subtitleIsSeriesBase && info.seasonNumber !== null)) {
     return `sub:${info.normalizedSubtitle}:${partSuffix}`;
   }
   if (info.isFinalSeason) {
@@ -705,6 +738,9 @@ export function matchSiblingSeasonCandidates(params: {
     primaryInfo.isFinalSeason ||
     catalogEpisodes.length === 0;
 
+  const hasCatalogSpecials = catalogEpisodes.some((ep) => ep.seasonNumber === 0);
+  const allowSpecialSiblings = hasCatalogSpecials || Boolean(primaryInfo.isOvaOrSpecial);
+
   const groupedCandidates = new Map<string, MatchedSiblingSeason[]>();
 
   for (const cand of searchCandidates) {
@@ -714,7 +750,55 @@ export function matchSiblingSeasonCandidates(params: {
     if (!candCanon || candCanon === primaryCanon) continue;
 
     const info = extractSeasonAndPartInfo(cand.title, cand.url, cand.audioType);
-    if (info.isMovieOrSpecial) continue;
+    if (info.isMovieOrSpecial) {
+      if (!(allowSpecialSiblings && info.isOvaOrSpecial)) {
+        continue;
+      }
+      const candAudio: 'DUB' | 'LEG' = info.audioType === 'DUB' ? 'DUB' : 'LEG';
+      if (requiredAudioType && candAudio !== requiredAudioType) continue;
+      const strippedSpecialBase = normalizeTitleForMatch(
+        info.baseTitle
+          .replace(/\b(?:ova|oad|special|specials|especial|especiais)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+      const strippedPrefix = normalizeTitleForMatch(
+        info.prefixBeforeSubtitle
+          .replace(/\b(?:ova|oad|special|specials|especial|especiais)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+      let spScore = 0;
+      for (const ref of refNormalizedBases) {
+        if (strippedSpecialBase) spScore = Math.max(spScore, scoreStrictBaseMatch(ref, strippedSpecialBase));
+        if (strippedPrefix && (ref.length >= 8 || ref.split(' ').length >= 2) && strippedPrefix === ref) {
+          spScore = Math.max(spScore, 0.88);
+        }
+      }
+      if (spScore < 0.8) continue;
+      const spGroupKey = `special:${strippedSpecialBase || info.normalizedBase}`;
+      const candIsHs = isHinataSoulUrl(cand.url);
+      const spTotalScore = spScore + (candAudio === effectivePrimaryAudio ? 0.35 : -0.1) + (candIsHs === primaryIsHs ? 0.15 : 0);
+      const spEntry: MatchedSiblingSeason = {
+        url: cand.url,
+        title: cand.title,
+        seasonNumber: 0,
+        partNumber: info.partNumber,
+        audioType: info.audioType,
+        isHinataSoul: candIsHs,
+        score: spTotalScore,
+        groupKey: spGroupKey,
+        subtitle: info.subtitle || undefined,
+        normalizedSubtitle: info.normalizedSubtitle || undefined,
+        explicitSeasonNumber: 0,
+        isFinalSeason: false,
+        year: cand.year || info.extractedYear || undefined,
+      };
+      const spList = groupedCandidates.get(spGroupKey) || [];
+      spList.push(spEntry);
+      groupedCandidates.set(spGroupKey, spList);
+      continue;
+    }
 
     const candAudio: 'DUB' | 'LEG' = info.audioType === 'DUB' ? 'DUB' : 'LEG';
     if (requiredAudioType && candAudio !== requiredAudioType) continue;
@@ -838,7 +922,20 @@ export function matchSiblingSeasonCandidates(params: {
         : info;
 
     const candIsExactBase = !isArcMatch && isExactBaseMatchToRefs(effectiveInfo, externalRefNormalizedBases);
-    const groupKey = computeCandidateGroupKey(effectiveInfo, candIsExactBase, primarySeasonNumber);
+    const candSubtitleIsSeriesBase = Boolean(
+      effectiveInfo.normalizedSubtitle &&
+        ((primaryInfo.normalizedSubtitle &&
+          effectiveInfo.normalizedSubtitle === primaryInfo.normalizedSubtitle) ||
+          externalRefNormalizedBases.some((ref) =>
+            ref.endsWith(` ${effectiveInfo.normalizedSubtitle}`)
+          ))
+    );
+    const groupKey = computeCandidateGroupKey(
+      effectiveInfo,
+      candIsExactBase,
+      primarySeasonNumber,
+      candSubtitleIsSeriesBase
+    );
     const isContinuationPart = Boolean(resolvedPart && resolvedPart > 1);
 
     // Skip candidates that represent the exact same arc/season as the opened page
@@ -876,12 +973,15 @@ export function matchSiblingSeasonCandidates(params: {
       }
     }
 
-    // Also skip subtitled arcs when the opened page has the exact same normalizedSubtitle
+    // Also skip subtitled arcs when the opened page has the exact same normalizedSubtitle AND
+    // the same explicit seasonNumber (prevents skipping e.g. "Mushoku Tensei II: Isekai Ittara
+    // Honki Dasu" when opened from "Mushoku Tensei: Isekai Ittara Honki Dasu"!)
     if (
       primaryHasPlayableEpisodes &&
       effectiveInfo.normalizedSubtitle &&
       primaryInfo.normalizedSubtitle &&
       effectiveInfo.normalizedSubtitle === primaryInfo.normalizedSubtitle &&
+      effectiveInfo.seasonNumber === primaryInfo.seasonNumber &&
       (resolvedPart || 1) === (primaryInfo.partNumber || 1)
     ) {
       if (
@@ -973,9 +1073,10 @@ function buildEpisodeSeasonLabel(
   fallbackLabel?: string
 ): string {
   if (epNum !== null && epNum > 0) {
+    if (seasonNumber === 0) return `ESP ${epNum}`;
     return seasonNumber > 1 ? `T${seasonNumber} · EP ${epNum}` : `EP ${epNum}`;
   }
-  return fallbackLabel || (seasonNumber > 1 ? `T${seasonNumber}` : 'EP');
+  return fallbackLabel || (seasonNumber === 0 ? 'ESP' : seasonNumber > 1 ? `T${seasonNumber}` : 'EP');
 }
 
 function normalizeEpisodesForSeason(
@@ -994,7 +1095,13 @@ function normalizeEpisodesForSeason(
     rebaseStartFromOne = false,
     audioType,
   } = options;
-  const distinctSeasons = new Set(episodes.map((e) => e.seasonNumber || 1));
+  const distinctSeasons = new Set(
+    episodes.map((e) =>
+      typeof e.seasonNumber === 'number' && Number.isFinite(e.seasonNumber) && e.seasonNumber >= 0
+        ? Math.floor(e.seasonNumber)
+        : 1
+    )
+  );
   const keepOriginalSeasons = preserveMultiSeason && distinctSeasons.size > 1;
 
   let rebaseShift = 0;
@@ -1012,12 +1119,16 @@ function normalizeEpisodesForSeason(
 
   return episodes.map((ep) => {
     const rawEpNum = ep.episodeNumber ?? parseEpisodeNumberFromLabel(ep.numberLabel || ep.title);
-    const sNum = keepOriginalSeasons ? ep.seasonNumber || 1 : targetSeason;
+    const sNum = keepOriginalSeasons
+      ? typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+        ? Math.floor(ep.seasonNumber)
+        : 1
+      : targetSeason;
     const adjustedEpNum =
       rawEpNum !== null && !keepOriginalSeasons ? rawEpNum - rebaseShift + partOffset : rawEpNum;
     const needsRenumberedLabel =
       !keepOriginalSeasons &&
-      (sNum > 1 || partOffset > 0 || rebaseShift > 0) &&
+      (sNum === 0 || sNum > 1 || partOffset > 0 || rebaseShift > 0) &&
       (!ep.numberLabel ||
         /^\s*\d+\s*[-·]\s*\d+\s*$/.test(ep.numberLabel) ||
         /^\s*T\d+\s*[-·]\s*EP\.?\s*\d+\s*$/i.test(ep.numberLabel) ||
@@ -1027,7 +1138,7 @@ function normalizeEpisodesForSeason(
     return {
       ...ep,
       seasonNumber: sNum,
-      seasonLabel: `Temporada ${sNum}`,
+      seasonLabel: sNum === 0 ? 'Especiais' : `Temporada ${sNum}`,
       episodeNumber: adjustedEpNum,
       numberLabel: needsRenumberedLabel
         ? buildEpisodeSeasonLabel(sNum, adjustedEpNum, ep.numberLabel)
@@ -1612,7 +1723,8 @@ async function assembleTrackEpisodesFromSiblings(params: {
       primaryCtx &&
       primaryCtx.isSingleFlatSeason &&
       !primaryCtx.usesContinuousAbsolute &&
-      primaryCtx.playableEps.length > 0
+      primaryCtx.playableEps.length > 0 &&
+      !primaryCtx.info.isOvaOrSpecial
     ) {
       alignablePages.push({
         id: '__primary__',
@@ -1631,12 +1743,18 @@ async function assembleTrackEpisodesFromSiblings(params: {
         isExactSeriesBase: primaryCtx.isExactBase,
         isMultiSeasonPage: false,
       });
+    } else if (primaryCtx && primaryCtx.info.isOvaOrSpecial) {
+      resolvedPrimarySeasonNumber = 0;
     }
 
     const catalogS1Max = tvdbMetaBySeason.get(1)?.maxEpisodeNumber ?? 0;
 
     mainSiblings.forEach((sib, idx) => {
       if (sib.isMultiSeasonPage) return;
+      if (sib.info.isOvaOrSpecial || sib.cand.seasonNumber === 0 && sib.cand.explicitSeasonNumber === 0) {
+        assignedSeasonById.set(`sib:${idx}`, 0);
+        return;
+      }
       // Handle single continuous-absolute page on an alternate audio track (e.g. One Piece 1..1120)
       if (
         !primaryCtx &&
@@ -1789,7 +1907,10 @@ async function assembleTrackEpisodesFromSiblings(params: {
   }
 
   for (const ep of normalizedPrimaryEps) {
-    const s = ep.seasonNumber || 1;
+    const s =
+      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+        ? Math.floor(ep.seasonNumber)
+        : 1;
     const n = ep.episodeNumber;
     if (n !== null) {
       seenSeasonEp.add(`${s}:${n}`);
@@ -1803,7 +1924,10 @@ async function assembleTrackEpisodesFromSiblings(params: {
     for (const ep of eps) {
       const uKey = canonicalServerUrl(ep.url);
       if (uKey && seenUrls.has(uKey)) continue;
-      const s = ep.seasonNumber || 1;
+      const s =
+        typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+          ? Math.floor(ep.seasonNumber)
+          : 1;
       const n = ep.episodeNumber;
       if (n !== null && seenSeasonEp.has(`${s}:${n}`)) continue;
 
@@ -1841,12 +1965,12 @@ async function assembleTrackEpisodesFromSiblings(params: {
     }
 
     const targetSeason = assignedSeasonById.get(id);
-    if (!targetSeason || targetSeason < 1) return;
+    if (targetSeason === undefined || targetSeason < 0) return;
 
-    if (sib.info.normalizedSubtitle) {
+    if (sib.info.normalizedSubtitle && targetSeason > 0 && sib.info.seasonNumber === null) {
       assignedSeasonBySubtitle.set(sib.info.normalizedSubtitle, targetSeason);
     }
-    if (sib.info.seasonNumber !== null) {
+    if (sib.info.seasonNumber !== null && targetSeason > 0) {
       assignedSeasonByExplicitNum.set(sib.info.seasonNumber, targetSeason);
     }
 
@@ -1885,10 +2009,10 @@ async function assembleTrackEpisodesFromSiblings(params: {
 
   for (const sib of continuationSiblings) {
     let targetSeason = resolvedPrimarySeasonNumber;
-    if (sib.info.normalizedSubtitle && assignedSeasonBySubtitle.has(sib.info.normalizedSubtitle)) {
-      targetSeason = assignedSeasonBySubtitle.get(sib.info.normalizedSubtitle)!;
-    } else if (sib.info.seasonNumber !== null) {
+    if (sib.info.seasonNumber !== null) {
       targetSeason = assignedSeasonByExplicitNum.get(sib.info.seasonNumber) ?? sib.info.seasonNumber;
+    } else if (sib.info.normalizedSubtitle && assignedSeasonBySubtitle.has(sib.info.normalizedSubtitle)) {
+      targetSeason = assignedSeasonBySubtitle.get(sib.info.normalizedSubtitle)!;
     } else if (sib.info.isFinalSeason && maxTvdbSeason > 1) {
       targetSeason = maxTvdbSeason;
     } else if (sib.cand.seasonNumber > 0) {
@@ -1927,11 +2051,11 @@ async function assembleTrackEpisodesFromSiblings(params: {
     }
   }
 
-  mergedEpisodes.sort(
-    (a, b) =>
-      (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
-      (a.episodeNumber || 0) - (b.episodeNumber || 0)
-  );
+  mergedEpisodes.sort((a, b) => {
+    const sa = a.seasonNumber === 0 ? 9999 : a.seasonNumber || 1;
+    const sb = b.seasonNumber === 0 ? 9999 : b.seasonNumber || 1;
+    return sa - sb || (a.episodeNumber || 0) - (b.episodeNumber || 0);
+  });
 
   return {
     serverEpisodes: mergedEpisodes,
@@ -2004,8 +2128,8 @@ export async function unifyServerSeasonsWithCatalog(
     catalogS1Max > 0 &&
     rawPrimaryMaxEp > catalogS1Max;
 
-  let primarySeasonNumber = 1;
-  if (primaryIsSingleFlatSeason && !usesContinuousAbsolute) {
+  let primarySeasonNumber = primaryInfo.isOvaOrSpecial ? 0 : 1;
+  if (!primaryInfo.isOvaOrSpecial && primaryIsSingleFlatSeason && !usesContinuousAbsolute) {
     if (tvdbMetas.length > 0 && playablePrimaryEps.length > 0) {
       const soloPrimaryPage: AlignableServerPage = {
         id: '__primary__',

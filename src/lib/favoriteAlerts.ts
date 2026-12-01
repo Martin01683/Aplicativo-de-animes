@@ -5,6 +5,7 @@ import {
 } from './catalog/idCodec.ts';
 import type {
   CatalogMediaItem,
+  ExternalMediaIds,
   FavoriteAlertEntry,
   FavoriteBaselineMap,
   FavoriteEpisodeBaseline,
@@ -68,6 +69,44 @@ export function extractMediaSlug(rawUrl: string): string {
     .replace(/-episodio-\d+(?:-\d+)?$/i, '')
     .replace(/-ep-\d+(?:-\d+)?$/i, '')
     .trim();
+}
+
+/**
+ * Strips audio/quality/provider suffixes (`-dublado`, `-legendado`, `-dub`, `-leg`, `-pt-br`,
+ * `-dual-audio`, `-online`, `-hd`) from a media slug so DUB, LEG, and cross-provider URLs of the
+ * same anime resolve to the same canonical favorite key.
+ */
+export function extractCanonicalFavoriteSlug(rawUrl: string): string {
+  const slug = extractMediaSlug(rawUrl);
+  if (!slug || slug.includes('/')) return slug;
+  const stripped = slug
+    .replace(
+      /(?:-(?:dublado|legendado|dub|leg|dual-audio|pt-br|ptbr|online|full-hd|hd|completo|todos-os-episodios))+$/gi,
+      ''
+    )
+    .replace(/-+$/, '')
+    .trim();
+  return stripped || slug;
+}
+
+export function normalizeFavoriteTitleKey(rawTitle?: string): string {
+  if (!rawTitle) return '';
+  return cleanEpisodeSeriesTitle(rawTitle)
+    .replace(/\s*\((?:dublado|legendado|dub|leg|pt[\s-]?br|dual[\s-]?audio|hd|full\s*hd|tv)\)\s*/gi, ' ')
+    .replace(/\s*[-–—|·:]\s*(?:dublado|legendado|dub|leg|dual[\s-]?audio|online|hd)\s*$/gi, '')
+    .replace(/\s+\b(?:dublado|legendado|dub|leg|online|full\s*hd|hd)\b\s*$/gi, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export interface FavoriteMatchHints {
+  title?: string;
+  originalTitle?: string;
+  alternativeTitles?: string[];
+  externalIds?: ExternalMediaIds;
 }
 
 export function extractEpisodeNumber(textOrUrl: string): number | null {
@@ -154,19 +193,50 @@ export function toSeriesFavoriteItem(item: CatalogMediaItem): CatalogMediaItem {
 
 export function findMatchingFavorite(
   url: string,
-  favorites: CatalogMediaItem[]
+  favorites: CatalogMediaItem[],
+  hints?: FavoriteMatchHints
 ): CatalogMediaItem | undefined {
   const norm = normalizeTopAnimesUrl(url);
   const slug = extractMediaSlug(url);
+  const canonicalSlug = extractCanonicalFavoriteSlug(url);
+  const targetTvdbId =
+    hints?.externalIds?.tvdbId && hints.externalIds.tvdbId > 0 ? hints.externalIds.tvdbId : undefined;
+  const targetTitleKeys = new Set<string>();
+  const addTargetTitle = (t?: string) => {
+    const k = normalizeFavoriteTitleKey(t);
+    if (k.length >= 4) targetTitleKeys.add(k);
+  };
+  addTargetTitle(hints?.title);
+  addTargetTitle(hints?.originalTitle);
+  if (hints?.alternativeTitles?.length) {
+    for (const alt of hints.alternativeTitles) addTargetTitle(alt);
+  }
+
   return favorites.find((fav) => {
-    if (normalizeTopAnimesUrl(fav.url) === norm) return true;
+    if (norm && normalizeTopAnimesUrl(fav.url) === norm) return true;
     const favSlug = extractMediaSlug(fav.url);
-    return Boolean(slug && favSlug && favSlug === slug);
+    if (slug && favSlug && favSlug === slug) return true;
+    const favCanonicalSlug = extractCanonicalFavoriteSlug(fav.url);
+    if (canonicalSlug && favCanonicalSlug && favCanonicalSlug === canonicalSlug) return true;
+    if (targetTvdbId && fav.externalIds?.tvdbId && fav.externalIds.tvdbId === targetTvdbId) {
+      return true;
+    }
+    if (targetTitleKeys.size > 0) {
+      const favTitleKey = normalizeFavoriteTitleKey(fav.title);
+      if (favTitleKey.length >= 4 && targetTitleKeys.has(favTitleKey)) {
+        return true;
+      }
+    }
+    return false;
   });
 }
 
-export function isItemFavorited(url: string, favorites: CatalogMediaItem[]): boolean {
-  return Boolean(findMatchingFavorite(url, favorites));
+export function isItemFavorited(
+  url: string,
+  favorites: CatalogMediaItem[],
+  hints?: FavoriteMatchHints
+): boolean {
+  return Boolean(findMatchingFavorite(url, favorites, hints));
 }
 
 function findMatchingReleasesForFavorite(
@@ -174,15 +244,25 @@ function findMatchingReleasesForFavorite(
   releases: CatalogMediaItem[]
 ): FavoriteLatestInfo[] {
   const favSlug = extractMediaSlug(favorite.url);
+  const favCanonicalSlug = extractCanonicalFavoriteSlug(favorite.url);
   const favTitleNorm = cleanEpisodeSeriesTitle(favorite.title).toLowerCase();
+  const favTitleKey = normalizeFavoriteTitleKey(favorite.title);
 
   const matches: FavoriteLatestInfo[] = [];
   const seenUrls = new Set<string>();
   for (const rel of releases) {
     const relSlug = extractMediaSlug(rel.url);
+    const relCanonicalSlug = extractCanonicalFavoriteSlug(rel.url);
     const relTitleNorm = cleanEpisodeSeriesTitle(rel.title).toLowerCase();
-    const matchesSlug = Boolean(favSlug && relSlug && favSlug === relSlug);
-    const matchesTitle = Boolean(favTitleNorm && relTitleNorm && favTitleNorm === relTitleNorm);
+    const relTitleKey = normalizeFavoriteTitleKey(rel.title);
+    const matchesSlug = Boolean(
+      (favSlug && relSlug && favSlug === relSlug) ||
+        (favCanonicalSlug && relCanonicalSlug && favCanonicalSlug === relCanonicalSlug)
+    );
+    const matchesTitle = Boolean(
+      (favTitleNorm && relTitleNorm && favTitleNorm === relTitleNorm) ||
+        (favTitleKey.length >= 4 && relTitleKey.length >= 4 && favTitleKey === relTitleKey)
+    );
     if (!matchesSlug && !matchesTitle) continue;
 
     const normUrl = normalizeTopAnimesUrl(rel.url);
@@ -349,10 +429,13 @@ function isFavoriteEntryMuted(favorite: CatalogMediaItem, mutedFavoriteUrls?: st
   if (!mutedFavoriteUrls || mutedFavoriteUrls.length === 0) return false;
   const favNorm = normalizeTopAnimesUrl(favorite.url);
   const favSlug = extractMediaSlug(favorite.url);
+  const favCanonical = extractCanonicalFavoriteSlug(favorite.url);
   return mutedFavoriteUrls.some((entry) => {
     if (normalizeTopAnimesUrl(entry) === favNorm) return true;
     const slug = extractMediaSlug(entry);
-    return Boolean(favSlug && slug && slug === favSlug);
+    if (favSlug && slug && slug === favSlug) return true;
+    const canon = extractCanonicalFavoriteSlug(entry);
+    return Boolean(favCanonical && canon && canon === favCanonical);
   });
 }
 

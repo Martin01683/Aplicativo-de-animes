@@ -1,4 +1,9 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import {
+  DEFAULT_VIDEO_SCALE,
+  sanitizeVideoScaleMode,
+  type VideoScaleMode,
+} from './playbackProgress';
 import type { StreamQuality, SubtitleTrack } from './types';
 
 export type TvCastProtocolKind = 'chromecast' | 'dlna' | 'lan';
@@ -63,6 +68,7 @@ export interface TvCastMediaPayload {
   autoPlayNextEpisode?: boolean;
   startPositionMs?: number;
   durationMs?: number;
+  videoScale?: VideoScaleMode;
 }
 
 export interface TvCastStateSnapshot {
@@ -94,6 +100,7 @@ export interface TvCastStateSnapshot {
   subtitleLabel?: string;
   mediaTracks?: TvCastMediaTrack[];
   activeTrackIds?: number[];
+  videoScale?: VideoScaleMode;
   errorMessage: string;
 }
 
@@ -137,6 +144,7 @@ interface TvCastNativePlugin {
   seekBy(options: { deltaMs: number }): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setTracks(options: TvCastSetTracksOptions): Promise<void>;
+  setVideoScale(options: { videoScale: VideoScaleMode }): Promise<{ videoScale?: string }>;
   nextEpisode(): Promise<void>;
   prevEpisode(): Promise<void>;
   stopCast(): Promise<void>;
@@ -183,6 +191,7 @@ export const IDLE_TV_CAST_STATE: TvCastStateSnapshot = {
   subtitleLabel: '',
   mediaTracks: [],
   activeTrackIds: [],
+  videoScale: DEFAULT_VIDEO_SCALE,
   errorMessage: '',
 };
 
@@ -592,6 +601,7 @@ export function buildCastMediaPayload(params: {
   autoPlayNextEpisode?: boolean;
   startPositionMs?: number;
   durationMs?: number;
+  videoScale?: VideoScaleMode;
 }): TvCastMediaPayload {
   const subs = params.subtitles || [];
   const explicitlyDisabled = params.subtitleDisabled === true || params.activeSubtitleUrl === '';
@@ -634,6 +644,7 @@ export function buildCastMediaPayload(params: {
     autoPlayNextEpisode: Boolean(params.autoPlayNextEpisode),
     startPositionMs: Math.max(0, Math.round(params.startPositionMs || 0)),
     durationMs: Math.max(0, Math.round(params.durationMs || 0)),
+    ...(params.videoScale ? { videoScale: sanitizeVideoScaleMode(params.videoScale) } : {}),
   };
 }
 
@@ -682,6 +693,7 @@ export function sanitizeCastStateSnapshot(raw: Partial<TvCastStateSnapshot> | nu
     subtitleLabel: raw.subtitleLabel || '',
     mediaTracks,
     activeTrackIds,
+    videoScale: sanitizeVideoScaleMode(raw.videoScale),
     errorMessage: raw.errorMessage || '',
   };
 }
@@ -1037,7 +1049,7 @@ export async function getNativeTvCastState(): Promise<TvCastStateSnapshot> {
 }
 
 async function sendWebCastControl(body: {
-  action: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks';
+  action: 'play' | 'pause' | 'toggle' | 'seek' | 'seekBy' | 'volume' | 'setTracks' | 'setVideoScale';
   positionMs?: number;
   deltaMs?: number;
   volume?: number;
@@ -1045,6 +1057,7 @@ async function sendWebCastControl(body: {
   subtitleDisabled?: boolean;
   subtitleUrl?: string;
   subtitleLabel?: string;
+  videoScale?: VideoScaleMode;
 }): Promise<void> {
   const res = await fetchTvCastJson<{
     ok?: boolean;
@@ -1126,6 +1139,19 @@ export async function tvCastSetTracks(options: TvCastSetTracksOptions): Promise<
     return;
   }
   await TvCastNative.setTracks(options);
+}
+
+export async function tvCastSetVideoScale(videoScale: VideoScaleMode): Promise<void> {
+  const normalized = sanitizeVideoScaleMode(videoScale);
+  if (!isNativeAndroidCastSupported()) {
+    await sendWebCastControl({ action: 'setVideoScale', videoScale: normalized });
+    return;
+  }
+  try {
+    await TvCastNative.setVideoScale({ videoScale: normalized });
+  } catch {
+    // ignore if running against an older native shell
+  }
 }
 
 export async function tvCastNextEpisode(): Promise<void> {

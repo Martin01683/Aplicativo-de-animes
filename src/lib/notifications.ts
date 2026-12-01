@@ -1,4 +1,8 @@
-import { extractMediaSlug, normalizeTopAnimesUrl } from './favoriteAlerts.ts';
+import {
+  extractCanonicalFavoriteSlug,
+  extractMediaSlug,
+  normalizeTopAnimesUrl,
+} from './favoriteAlerts.ts';
 import type { EpisodeCheckIntervalMinutes } from './settings.ts';
 import type { FavoriteAlertEntry } from './types.ts';
 
@@ -125,11 +129,14 @@ export function pruneAlertsForRemovedFavorite(
 ): FavoriteAlertEntry[] {
   const norm = normalizeTopAnimesUrl(removedAnimeUrl);
   const slug = extractMediaSlug(removedAnimeUrl);
+  const canonical = extractCanonicalFavoriteSlug(removedAnimeUrl);
   return alerts.filter((alert) => {
     const alertNorm = normalizeTopAnimesUrl(alert.animeUrl);
     if (norm && alertNorm === norm) return false;
     const alertSlug = extractMediaSlug(alert.animeUrl);
     if (slug && alertSlug && alertSlug === slug) return false;
+    const alertCanonical = extractCanonicalFavoriteSlug(alert.animeUrl);
+    if (canonical && alertCanonical && alertCanonical === canonical) return false;
     return true;
   });
 }
@@ -138,10 +145,13 @@ export function isFavoriteMuted(animeUrl: string, mutedUrls: string[]): boolean 
   if (!animeUrl || mutedUrls.length === 0) return false;
   const norm = normalizeTopAnimesUrl(animeUrl);
   const slug = extractMediaSlug(animeUrl);
+  const canonical = extractCanonicalFavoriteSlug(animeUrl);
   return mutedUrls.some((entry) => {
     if (normalizeTopAnimesUrl(entry) === norm) return true;
     const entrySlug = extractMediaSlug(entry);
-    return Boolean(slug && entrySlug && entrySlug === slug);
+    if (slug && entrySlug && entrySlug === slug) return true;
+    const entryCanonical = extractCanonicalFavoriteSlug(entry);
+    return Boolean(canonical && entryCanonical && entryCanonical === canonical);
   });
 }
 
@@ -151,12 +161,15 @@ export function toggleFavoriteMutedUrl(
 ): { muted: boolean; nextMutedUrls: string[] } {
   const norm = normalizeTopAnimesUrl(animeUrl) || animeUrl;
   const slug = extractMediaSlug(animeUrl);
+  const canonical = extractCanonicalFavoriteSlug(animeUrl);
   const alreadyMuted = isFavoriteMuted(animeUrl, mutedUrls);
   if (alreadyMuted) {
     const nextMutedUrls = mutedUrls.filter((entry) => {
       if (normalizeTopAnimesUrl(entry) === norm) return false;
       const entrySlug = extractMediaSlug(entry);
       if (slug && entrySlug && entrySlug === slug) return false;
+      const entryCanonical = extractCanonicalFavoriteSlug(entry);
+      if (canonical && entryCanonical && entryCanonical === canonical) return false;
       return true;
     });
     return { muted: false, nextMutedUrls };
