@@ -9,8 +9,10 @@ import {
   formatEpisodeCountdown,
   formatEpisodePlayCtaLabel,
   formatEpisodeReleaseDate,
+  formatSeasonProgressBadge,
   formatUpcomingEpisodeNotice,
   isEpisodeAvailableOnServer,
+  isEpisodeMarkableAsWatched,
   isEpisodeUncensored,
   isUncensoredEpisodeTitle,
   mergeServerAndCatalogEpisodes,
@@ -981,6 +983,96 @@ test('resolveLocalizedEpisodeDisplayTitle aligns EpisodeWorkspace headings & pla
   assert.equal(specialEp.badge, 'ESP 1');
   assert.equal(specialEp.playerTitle, 'ESP 1 — Eris the Goblin Slayer');
 });
+
+test('isEpisodeMarkableAsWatched allows playable and aired-unavailable episodes, but blocks unreleased/future/tba episodes', () => {
+  const nowMs = Date.UTC(2026, 11, 1, 13, 0, 0);
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // Playable on server -> always markable
+  assert.equal(isEpisodeMarkableAsWatched({ availableOnServer: true }, nowMs), true);
+  assert.equal(isEpisodeMarkableAsWatched({ availableOnServer: undefined }, nowMs), true);
+
+  // Unavailable on server, already aired (pending or just aired now) -> markable
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false, airingAt: nowSec - 7200 }, nowMs),
+    true
+  );
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false, airingAt: nowSec - 600 }, nowMs),
+    true
+  );
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false, date: '2026-10-12' }, nowMs),
+    true
+  );
+
+  // Unavailable on server, NOT aired yet (future or TBA) -> NOT markable
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false, airingAt: nowSec + 5 * 86400 }, nowMs),
+    false
+  );
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false, date: '2026-12-07' }, nowMs),
+    false
+  );
+  assert.equal(
+    isEpisodeMarkableAsWatched({ availableOnServer: false }, nowMs),
+    false
+  );
+  assert.equal(isEpisodeMarkableAsWatched(null, nowMs), false);
+});
+
+test('formatSeasonProgressBadge shows total season episode count in parentheses when upcoming episodes exist', () => {
+  assert.equal(formatSeasonProgressBadge(0, 9, 12), '0/9 (12)');
+  assert.equal(formatSeasonProgressBadge(9, 9, 12), '9/9 (12)');
+  assert.equal(formatSeasonProgressBadge(4, 12, 12), '4/12');
+  assert.equal(formatSeasonProgressBadge(0, 12, 12), '0/12');
+  assert.equal(formatSeasonProgressBadge(0, 0, 12), '0/12');
+  assert.equal(formatSeasonProgressBadge(3, 9, 9), '3/9');
+});
+
+test('mergeServerAndCatalogEpisodes preserves catalogUrl so watched marks on unavailable episodes carry over once published', () => {
+  const merged = mergeServerAndCatalogEpisodes({
+    serverTitle: 'Witch Hat Atelier',
+    serverUrl: 'https://topanimes.net/animes/witch-hat/',
+    serverEpisodes: [
+      {
+        numberLabel: '1 - 1',
+        episodeNumber: 1,
+        seasonNumber: 1,
+        title: 'Episódio 1',
+        url: 'https://topanimes.net/episodio/witch-hat-ep-1/',
+      },
+    ],
+    catalogEpisodes: [
+      {
+        numberLabel: 'EP 1',
+        episodeNumber: 1,
+        seasonNumber: 1,
+        seasonLabel: 'Temporada 1',
+        title: 'Episódio 1 — A Bruxa',
+        url: 'anisync://episode/anime/thetvdb/999001/1/1',
+      },
+      {
+        numberLabel: 'EP 2',
+        episodeNumber: 2,
+        seasonNumber: 1,
+        seasonLabel: 'Temporada 1',
+        title: 'Episódio 2 — A Segunda Bruxa',
+        url: 'anisync://episode/anime/thetvdb/999001/1/2',
+      },
+    ],
+    serverMatched: true,
+    tvdbId: 999001,
+  });
+
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].url, 'https://topanimes.net/episodio/witch-hat-ep-1/');
+  assert.equal(merged[0].catalogUrl, 'anisync://episode/anime/thetvdb/999001/1/1');
+  assert.equal(merged[1].url, 'anisync://episode/anime/thetvdb/999001/1/2');
+  assert.equal(merged[1].availableOnServer, false);
+});
+
 
 
 

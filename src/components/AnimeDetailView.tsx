@@ -51,7 +51,9 @@ import {
   formatEpisodeFinaleBadge,
   formatEpisodePlayCtaLabel,
   formatEpisodeReleaseDate,
+  formatSeasonProgressBadge,
   isEpisodeAvailableOnServer,
+  isEpisodeMarkableAsWatched,
   isEpisodeUncensored,
   pickImageWithFallback,
 } from '../lib/episodeAvailability';
@@ -469,6 +471,29 @@ export function AnimeDetailView({
   );
   const unavailableCount = activeEpisodes.length - playableEpisodes.length;
 
+  const isMarkableEpisode = useCallback(
+    (ep: AnimeEpisodeLink): boolean => {
+      if (isEpisodeMarkableAsWatched(ep, nowMs)) return true;
+      if (
+        hasBothAudioTracks &&
+        activeAudioTab === 'DUB' &&
+        ep.episodeNumber !== null &&
+        legPlayableKeys.has(
+          `${typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1}:${ep.episodeNumber}`
+        )
+      ) {
+        return true;
+      }
+      return false;
+    },
+    [activeAudioTab, hasBothAudioTracks, legPlayableKeys, nowMs]
+  );
+
+  const markableEpisodes = useMemo(
+    () => activeEpisodes.filter(isMarkableEpisode),
+    [activeEpisodes, isMarkableEpisode]
+  );
+
   const primaryLatestEpisode = useMemo(
     () =>
       pickLatestAnimeEpisode(
@@ -646,7 +671,8 @@ export function AnimeDetailView({
   }, [activeSeasonTab, baseSeasonGroups, episodeFilter, hydratedTitlesById, sortDesc]);
 
   const isWatchedEpisode = (ep: AnimeEpisodeLink) =>
-    isEpisodeMarkedWatched(ep.url, progressMap, watchedUrls);
+    isEpisodeMarkedWatched(ep.url, progressMap, watchedUrls) ||
+    Boolean(ep.catalogUrl && isEpisodeMarkedWatched(ep.catalogUrl, progressMap, watchedUrls));
 
   const hasActiveEpisodeSearch = episodeFilter.trim().length > 0;
   const isSeasonExpanded = (seasonNumber: number): boolean => {
@@ -866,9 +892,9 @@ export function AnimeDetailView({
     });
   };
 
-  const totalWatchedCount = playableEpisodes.filter(isWatchedEpisode).length;
+  const totalWatchedCount = markableEpisodes.filter(isWatchedEpisode).length;
   const allEpisodesWatched =
-    playableEpisodes.length > 0 && totalWatchedCount === playableEpisodes.length;
+    markableEpisodes.length > 0 && totalWatchedCount === markableEpisodes.length;
 
   const subtitleParts: string[] = [];
   if (
@@ -1427,8 +1453,12 @@ export function AnimeDetailView({
             </h2>
             {!isMovie && activeEpisodes.length > 0 && (
               <span className="font-mono text-xs tabular-nums text-slate-400">
-                {playableEpisodes.length > 0
-                  ? `${totalWatchedCount}/${playableEpisodes.length} vistos`
+                {markableEpisodes.length > 0
+                  ? `${formatSeasonProgressBadge(
+                      totalWatchedCount,
+                      markableEpisodes.length,
+                      activeEpisodes.length
+                    )} vistos`
                   : `${activeEpisodes.length} episódio${activeEpisodes.length === 1 ? '' : 's'}`}
                 {unavailableCount > 0 && (
                   <span className="text-[#fb923c]">
@@ -1507,12 +1537,12 @@ export function AnimeDetailView({
                 </button>
               )}
 
-            {playableEpisodes.length > 0 && baseSeasonGroups.length > 1 && (
+            {markableEpisodes.length > 0 && baseSeasonGroups.length > 1 && (
               <button
                 type="button"
                 onClick={() =>
                   onToggleEpisodesWatched(
-                    playableEpisodes,
+                    markableEpisodes,
                     !allEpisodesWatched,
                     allEpisodesWatched
                       ? 'Todas as temporadas desmarcadas'
@@ -1633,10 +1663,10 @@ export function AnimeDetailView({
 
             {baseSeasonGroups.map((group) => {
               const isSelected = activeSeasonTab === group.seasonNumber;
-              const groupPlayable = group.episodes.filter(isEpisodeAvailableOnServer);
-              const groupWatched = groupPlayable.filter(isWatchedEpisode).length;
+              const groupMarkable = group.episodes.filter(isMarkableEpisode);
+              const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
               const groupAllWatched =
-                groupPlayable.length > 0 && groupWatched === groupPlayable.length;
+                groupMarkable.length > 0 && groupWatched === groupMarkable.length;
 
               return (
                 <button
@@ -1740,17 +1770,24 @@ export function AnimeDetailView({
               const fullGroup =
                 baseSeasonGroups.find((g) => g.seasonNumber === group.seasonNumber) || group;
               const seasonPlayableEpisodes = fullGroup.episodes.filter(isEpisodeAvailableOnServer);
+              const seasonMarkableEpisodes = fullGroup.episodes.filter(isMarkableEpisode);
               const seasonUnavailableCount =
                 fullGroup.episodes.length - seasonPlayableEpisodes.length;
-              const seasonWatchedCount = seasonPlayableEpisodes.filter(isWatchedEpisode).length;
+              const seasonWatchedCount = seasonMarkableEpisodes.filter(isWatchedEpisode).length;
               const seasonAllWatched =
-                seasonPlayableEpisodes.length > 0 &&
-                seasonWatchedCount === seasonPlayableEpisodes.length;
+                seasonMarkableEpisodes.length > 0 &&
+                seasonWatchedCount === seasonMarkableEpisodes.length;
               const totalSeasonEpisodes = fullGroup.episodes.length;
-              const seasonBadgeLabel =
-                seasonPlayableEpisodes.length > 0
-                  ? `${seasonWatchedCount}/${seasonPlayableEpisodes.length}`
-                  : `0/${totalSeasonEpisodes}`;
+              const seasonBadgeLabel = formatSeasonProgressBadge(
+                seasonWatchedCount,
+                seasonMarkableEpisodes.length,
+                totalSeasonEpisodes
+              );
+              const seasonBadgeTitle =
+                totalSeasonEpisodes > seasonMarkableEpisodes.length &&
+                seasonMarkableEpisodes.length > 0
+                  ? `${seasonWatchedCount} de ${seasonMarkableEpisodes.length} episódios lançados vistos (${totalSeasonEpisodes} no total na temporada)`
+                  : `${seasonWatchedCount} de ${totalSeasonEpisodes} episódios vistos`;
               const seasonBadgeClass = seasonAllWatched
                 ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
                 : 'border-[#f97316]/35 bg-[#f97316]/15 text-[#fb923c]';
@@ -1894,6 +1931,7 @@ export function AnimeDetailView({
                           )}
                         <span
                           data-season-badge={group.seasonNumber}
+                          title={seasonBadgeTitle}
                           className={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${seasonBadgeClass}`}
                         >
                           {seasonBadgeLabel}
@@ -1924,6 +1962,7 @@ export function AnimeDetailView({
                           )}
                         <span
                           data-season-badge={group.seasonNumber}
+                          title={seasonBadgeTitle}
                           className={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${seasonBadgeClass}`}
                         >
                           {seasonBadgeLabel}
@@ -1970,13 +2009,13 @@ export function AnimeDetailView({
                         </button>
                       )}
 
-                      {seasonPlayableEpisodes.length > 0 && (
+                      {seasonMarkableEpisodes.length > 0 && (
                         <button
                           type="button"
                           data-season-mark-desktop={group.seasonNumber}
                           onClick={() =>
                             onToggleEpisodesWatched(
-                              seasonPlayableEpisodes,
+                              seasonMarkableEpisodes,
                               !seasonAllWatched,
                               seasonAllWatched
                                 ? `${group.label} desmarcada`
@@ -2033,11 +2072,13 @@ export function AnimeDetailView({
                       data-season-episodes={group.seasonNumber}
                       className="divide-y divide-white/8"
                     >
-                    {seasonPlayableEpisodes.length > 0 && (
+                    {(canDownloadSeason || seasonMarkableEpisodes.length > 0) && (
                       <div
                         data-season-mobile-actions={group.seasonNumber}
                         className={`grid gap-2 bg-[#0d0f12]/30 px-3 py-2.5 sm:hidden ${
-                          canDownloadSeason ? 'grid-cols-2' : 'grid-cols-1'
+                          canDownloadSeason && seasonMarkableEpisodes.length > 0
+                            ? 'grid-cols-2'
+                            : 'grid-cols-1'
                         }`}
                       >
                         {canDownloadSeason && (
@@ -2071,36 +2112,38 @@ export function AnimeDetailView({
                               )}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          data-season-mark-mobile={group.seasonNumber}
-                          onClick={() =>
-                            onToggleEpisodesWatched(
-                              seasonPlayableEpisodes,
-                              !seasonAllWatched,
+                        {seasonMarkableEpisodes.length > 0 && (
+                          <button
+                            type="button"
+                            data-season-mark-mobile={group.seasonNumber}
+                            onClick={() =>
+                              onToggleEpisodesWatched(
+                                seasonMarkableEpisodes,
+                                !seasonAllWatched,
+                                seasonAllWatched
+                                  ? `${group.label} desmarcada`
+                                  : `${group.label} marcada como vista`
+                              )
+                            }
+                            aria-pressed={seasonAllWatched}
+                            className={`inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-medium leading-tight transition-colors ${
                               seasonAllWatched
-                                ? `${group.label} desmarcada`
-                                : `${group.label} marcada como vista`
-                            )
-                          }
-                          aria-pressed={seasonAllWatched}
-                          className={`inline-flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-medium leading-tight transition-colors ${
-                            seasonAllWatched
-                              ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
-                              : 'border-white/12 bg-[#151921] text-slate-200 hover:border-emerald-500/50 hover:text-white'
-                          }`}
-                        >
-                          <CheckCheck className="h-3.5 w-3.5 shrink-0" />
-                          <span>
-                            {seasonAllWatched
-                              ? isMovie
-                                ? 'Visto'
-                                : 'Temporada vista'
-                              : isMovie
-                                ? 'Marcar como visto'
-                                : 'Marcar temporada como vista'}
-                          </span>
-                        </button>
+                                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
+                                : 'border-white/12 bg-[#151921] text-slate-200 hover:border-emerald-500/50 hover:text-white'
+                            }`}
+                          >
+                            <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {seasonAllWatched
+                                ? isMovie
+                                  ? 'Visto'
+                                  : 'Temporada vista'
+                                : isMovie
+                                  ? 'Marcar como visto'
+                                  : 'Marcar temporada como vista'}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     )}
                     {group.episodes.map((ep) => {
@@ -2135,6 +2178,8 @@ export function AnimeDetailView({
                           : countdown.state === 'pending'
                             ? 'Episódio já exibido, mas ainda não publicado nos provedores.'
                             : undefined;
+                        const canMarkWatched = isMarkableEpisode(ep);
+                        const watched = canMarkWatched && isWatchedEpisode(ep);
 
                         return (
                           <div
@@ -2224,13 +2269,37 @@ export function AnimeDetailView({
                                   </div>
                                 )}
 
-                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-slate-400 sm:text-xs">
-                                  <span className="inline-flex items-center gap-1">
-                                    <Calendar className="h-3 w-3 shrink-0 text-slate-500" />
-                                    <span>{formattedDate || 'Data ainda não confirmada'}</span>
-                                  </span>
-                                  {ep.durationMinutes && (
-                                    <span className="text-slate-500">{ep.durationMinutes} min</span>
+                                <div className="mt-1.5 flex items-center justify-between gap-2">
+                                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-slate-400 sm:text-xs">
+                                    <span className="inline-flex items-center gap-1">
+                                      <Calendar className="h-3 w-3 shrink-0 text-slate-500" />
+                                      <span>{formattedDate || 'Data ainda não confirmada'}</span>
+                                    </span>
+                                    {ep.durationMinutes && (
+                                      <span className="text-slate-500">{ep.durationMinutes} min</span>
+                                    )}
+                                  </div>
+
+                                  {canMarkWatched && (
+                                    <button
+                                      type="button"
+                                      data-episode-unavailable-watch-btn="true"
+                                      onClick={() => onToggleEpisodesWatched([ep], !watched)}
+                                      aria-pressed={watched}
+                                      aria-label={
+                                        watched
+                                          ? `Desmarcar ${epBadge} como visto`
+                                          : `Marcar ${epBadge} como visto`
+                                      }
+                                      className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors sm:px-2.5 sm:py-1 sm:text-xs ${
+                                        watched
+                                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
+                                          : 'border-white/12 bg-[#0d0f12] text-slate-400 hover:border-emerald-500/50 hover:text-white'
+                                      }`}
+                                    >
+                                      <Check className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+                                      <span>Visto</span>
+                                    </button>
                                   )}
                                 </div>
                               </div>
