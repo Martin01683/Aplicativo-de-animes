@@ -556,10 +556,6 @@ export function AnimeDetailView({
   );
 
   const baseSeasonGroups = useMemo(() => groupEpisodesBySeason(activeEpisodes), [activeEpisodes]);
-  const regularSeasonGroups = useMemo(
-    () => baseSeasonGroups.filter((g) => g.seasonNumber > 0),
-    [baseSeasonGroups]
-  );
 
   const preferredInitialSeason = useMemo<number | null>(() => {
     if (
@@ -783,13 +779,7 @@ export function AnimeDetailView({
     ) {
       return seasonExpandState.overrides[seasonNumber];
     }
-    if (baseSeasonGroups.length <= 1) return true;
-    // When there is only 1 regular season plus Specials (Season 0), expand Season 1 by default
-    // and keep Specials collapsed so 1-season animes never look like multi-season series.
-    if (regularSeasonGroups.length <= 1) {
-      return seasonNumber > 0;
-    }
-    return false;
+    return baseSeasonGroups.length <= 1;
   };
 
   const settledTitleIdsSet = useMemo(
@@ -1054,20 +1044,9 @@ export function AnimeDetailView({
     });
   };
 
-  const regularActiveEpisodes = useMemo(
-    () => activeEpisodes.filter((ep) => ep.seasonNumber !== 0),
-    [activeEpisodes]
-  );
-  const progressScopeEpisodes =
-    regularActiveEpisodes.length > 0 ? regularActiveEpisodes : activeEpisodes;
-  const regularMarkableEpisodes = useMemo(
-    () => progressScopeEpisodes.filter(isMarkableEpisode),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [progressScopeEpisodes, nowMs]
-  );
-  const totalWatchedCount = regularMarkableEpisodes.filter(isWatchedEpisode).length;
+  const totalWatchedCount = markableEpisodes.filter(isWatchedEpisode).length;
   const allEpisodesWatched =
-    regularMarkableEpisodes.length > 0 && totalWatchedCount === regularMarkableEpisodes.length;
+    markableEpisodes.length > 0 && totalWatchedCount === markableEpisodes.length;
 
   const subtitleParts: string[] = [];
   if (
@@ -1112,12 +1091,10 @@ export function AnimeDetailView({
     const parsedTotal = anime.episodesTotalCount
       ? Number.parseInt(anime.episodesTotalCount, 10)
       : NaN;
-    const regularEpisodesCount = anime.episodes.filter((ep) => ep.seasonNumber !== 0).length;
+    const availableEpisodesCount = anime.episodes.filter(isEpisodeAvailableOnServer).length;
     const episodesCount =
-      regularEpisodesCount > 0
-        ? Number.isFinite(parsedTotal) && parsedTotal > regularEpisodesCount
-          ? parsedTotal
-          : regularEpisodesCount
+      availableEpisodesCount > 0
+        ? availableEpisodesCount
         : Number.isFinite(parsedTotal) && parsedTotal > 0
           ? parsedTotal
           : anime.episodes.length > 0
@@ -1645,13 +1622,13 @@ export function AnimeDetailView({
             </h2>
             {!isMovie && activeEpisodes.length > 0 && (
               <span className="font-mono text-xs tabular-nums text-slate-400">
-                {regularMarkableEpisodes.length > 0
+                {markableEpisodes.length > 0
                   ? `${formatSeasonProgressBadge(
                       totalWatchedCount,
-                      regularMarkableEpisodes.length,
-                      progressScopeEpisodes.length
+                      markableEpisodes.length,
+                      activeEpisodes.length
                     )} vistos`
-                  : `${progressScopeEpisodes.length} episódio${progressScopeEpisodes.length === 1 ? '' : 's'}`}
+                  : `${activeEpisodes.length} episódio${activeEpisodes.length === 1 ? '' : 's'}`}
                 {loadingStage !== 'quick' && unavailableCount > 0 && (
                   <span className="text-[#fb923c]">
                     {' '}
@@ -1733,12 +1710,12 @@ export function AnimeDetailView({
                 </button>
               )}
 
-            {regularMarkableEpisodes.length > 0 && regularSeasonGroups.length > 1 && (
+            {markableEpisodes.length > 0 && baseSeasonGroups.length > 1 && (
               <button
                 type="button"
                 onClick={() =>
                   onToggleEpisodesWatched(
-                    regularMarkableEpisodes.map(withDisplayTitle),
+                    markableEpisodes.map(withDisplayTitle),
                     !allEpisodesWatched,
                     allEpisodesWatched
                       ? 'Todas as temporadas desmarcadas'
@@ -1851,11 +1828,7 @@ export function AnimeDetailView({
                   : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
               }`}
             >
-              <span>
-                {regularSeasonGroups.length > 1
-                  ? `Todas (${regularSeasonGroups.length})`
-                  : 'Todas'}
-              </span>
+              <span>Todas ({baseSeasonGroups.length})</span>
               <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
                 {activeEpisodes.length} eps
               </span>

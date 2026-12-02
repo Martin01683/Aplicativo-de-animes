@@ -3011,13 +3011,6 @@ export async function enrichServerDetailsWithTheTvdb(
         ).size
       : 0;
 
-  const mergedRegularEpisodesCount =
-    resolvedKind !== 'movie' && finalMergedEpisodes.length > 0
-      ? finalMergedEpisodes.filter(
-          (ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) > 0
-        ).length
-      : 0;
-
   const resolvedScheduleNotices =
     !isMovie && livechartCalendarEnabled && mergedIds.livechartId && mergedIds.livechartId > 0
       ? await fetchLiveChartAnimeSchedulingNotices(fetchHttp, mergedIds.livechartId, {
@@ -3091,12 +3084,6 @@ export async function enrichServerDetailsWithTheTvdb(
         : tvdbInfoEnabled
           ? tvdb?.seasonsCount || serverDetails.seasonsCount
           : serverDetails.seasonsCount,
-    episodesTotalCount:
-      mergedRegularEpisodesCount > 0
-        ? String(mergedRegularEpisodesCount)
-        : tvdbInfoEnabled
-          ? tvdb?.episodesTotalCount || serverDetails.episodesTotalCount
-          : serverDetails.episodesTotalCount,
     status: !tvdbInfoEnabled
       ? serverDetails.status
       : hasHigherInfoSource

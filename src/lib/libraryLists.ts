@@ -586,11 +586,21 @@ export function buildPendingListItems(params: {
   // URLs (e.g. "konosuba-2-episodio-1", "konosuba-3-episodio-1") disambiguate seasons accurately
   // without misclassifying standalone titles whose own name ends in a number (e.g. "Negima! 2").
   const knownPlainSlugs = new Set<string>();
+  const seasonSuffixesByBaseSlug = new Map<string, Set<number>>();
   const registerKnownSlug = (rawUrl?: string) => {
     if (!rawUrl) return;
     const slug = stripAudioTagsFromSlug(extractMediaSlug(rawUrl));
     if (slug && slug.length >= 8 && !/^\d+$/.test(slug)) {
       knownPlainSlugs.add(slug);
+      const split = extractBaseSeasonSplitSlug(slug);
+      if (split) {
+        let seasons = seasonSuffixesByBaseSlug.get(split.baseSlug);
+        if (!seasons) {
+          seasons = new Set<number>();
+          seasonSuffixesByBaseSlug.set(split.baseSlug, seasons);
+        }
+        seasons.add(split.suffixSeason);
+      }
     }
   };
   for (const fav of favorites) registerKnownSlug(fav.url);
@@ -605,6 +615,11 @@ export function buildPendingListItems(params: {
     if (!entry.url) continue;
     registerKnownSlug(entry.url);
     registerKnownSlug(entry.seriesUrl);
+  }
+  for (const [baseSlug, suffixes] of seasonSuffixesByBaseSlug.entries()) {
+    if (suffixes.size >= 2) {
+      knownPlainSlugs.add(baseSlug);
+    }
   }
 
   // 2. Build per-series watched stats in a single pass over progressMap + history (O(N))
@@ -669,9 +684,6 @@ export function buildPendingListItems(params: {
     const seasonNum = hasExplicitSeason
       ? Math.floor(entry.seasonNumber!)
       : (extractedSeason ?? inferredSlugSeason ?? 1);
-
-    // Specials / OVAs (Season 0) do not count toward regular-season pending progress
-    if (seasonNum === 0) return;
 
     const token =
       epNum !== null
@@ -1303,19 +1315,15 @@ export function buildPendingListItems(params: {
     }
 
     // User watched some episodes — check if more episodes remain unwatched (multi-season aware)
-    const rawBaselineSeason =
+    const baselineSeason =
       baseline?.lastSeasonNumber ??
       extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeLabel) ??
       extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeUrl) ??
       1;
-    const isSpecialBaseline = rawBaselineSeason === 0;
-    const baselineSeason = isSpecialBaseline ? 1 : rawBaselineSeason;
-    const effectiveBaselineEpNum = isSpecialBaseline ? null : baselineEpNum;
     const isMultiSeason = baselineSeason > 1 || stats.highestCompletedSeason > 1;
     const highestInBaselineSeason = stats.highestCompletedBySeason.get(baselineSeason);
     const baselineEpAlreadyWatched = Boolean(
-      !isSpecialBaseline &&
-        baseline?.lastEpisodeUrl &&
+      baseline?.lastEpisodeUrl &&
         isEpisodeAlreadyWatched({
           url: baseline.lastEpisodeUrl,
           seriesUrl: fav.url,
@@ -1323,18 +1331,17 @@ export function buildPendingListItems(params: {
           title: baseline.lastEpisodeTitle,
           numberLabel: baseline.lastEpisodeLabel,
           seasonNumber: baselineSeason,
-          episodeNumber: effectiveBaselineEpNum,
+          episodeNumber: baselineEpNum,
         })
     );
     const hasCaughtUpToBaseline = Boolean(
-      !isSpecialBaseline &&
-        baseline &&
+      baseline &&
         (baselineEpAlreadyWatched ||
           stats.highestCompletedSeason > baselineSeason ||
           (stats.highestCompletedSeason === baselineSeason &&
-            effectiveBaselineEpNum !== null &&
+            baselineEpNum !== null &&
             highestInBaselineSeason !== undefined &&
-            highestInBaselineSeason >= effectiveBaselineEpNum))
+            highestInBaselineSeason >= baselineEpNum))
     );
     const hasRemainingBySingleSeasonMax =
       !isMultiSeason &&
@@ -1348,19 +1355,18 @@ export function buildPendingListItems(params: {
       fav.episodesCount > 0 &&
       stats.completedCount < fav.episodesCount &&
       (baselineSeason > stats.highestCompletedSeason ||
-        effectiveBaselineEpNum === null ||
+        baselineEpNum === null ||
         highestInBaselineSeason === undefined ||
-        effectiveBaselineEpNum > highestInBaselineSeason);
+        baselineEpNum > highestInBaselineSeason);
 
     const hasUnwatchedBaselineEpisode = Boolean(
-      !isSpecialBaseline &&
-        !hasCaughtUpToBaseline &&
+      !hasCaughtUpToBaseline &&
         baseline?.lastEpisodeUrl &&
         !baselineEpAlreadyWatched &&
         (baselineSeason > stats.highestCompletedSeason ||
-          effectiveBaselineEpNum === null ||
+          baselineEpNum === null ||
           highestInBaselineSeason === undefined ||
-          effectiveBaselineEpNum > highestInBaselineSeason)
+          baselineEpNum > highestInBaselineSeason)
     );
 
     if (
@@ -1376,10 +1382,10 @@ export function buildPendingListItems(params: {
       ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
       : isMultiSeason &&
           baselineSeason === stats.highestCompletedSeason &&
-          effectiveBaselineEpNum !== null &&
+          baselineEpNum !== null &&
           highestInBaselineSeason !== undefined &&
-          effectiveBaselineEpNum > highestInBaselineSeason
-        ? Math.max(1, effectiveBaselineEpNum - highestInBaselineSeason)
+          baselineEpNum > highestInBaselineSeason
+        ? Math.max(1, baselineEpNum - highestInBaselineSeason)
         : hasRemainingByMultiSeasonCount && fav.episodesCount
           ? Math.max(1, fav.episodesCount - stats.completedCount)
           : undefined;

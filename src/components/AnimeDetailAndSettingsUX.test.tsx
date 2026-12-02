@@ -33,7 +33,8 @@ function makeEpisode(overrides: Partial<AnimeEpisodeLink> & { episodeNumber: num
 }
 
 describe('AnimeDetailView seasons, badges, schedule notices, and episode synopses', () => {
-  it('treats 1 regular season + Season 0 specials as 1 regular season (no "Todas (2)"), expands Season 1 by default, and always shows (total) badge', () => {
+  it('counts all seasons including Specials, always shows (total) badge, and renders schedule notices & episode synopses', async () => {
+    const user = userEvent.setup();
     const regularEpisodes = Array.from({ length: 12 }, (_, idx) =>
       makeEpisode({
         seasonNumber: 1,
@@ -89,30 +90,25 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
       />
     );
 
-    // 1. Season tab must NOT show "Todas (2)" because there is only 1 regular season + Specials
-    expect(screen.queryByText(/Todas \(2\)/)).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /^Todas 15 eps$/ })).toBeInTheDocument();
+    // 1. All season groups (including Specials) are counted in Todas (2) and Mark All
+    expect(screen.getByRole('tab', { name: /^Todas \(2\) 15 eps$/ })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /^Temporada 1 12$/ })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /^Especiais 3$/ })).toBeInTheDocument();
+    expect(screen.getByText(/Marcar tudo como visto/i)).toBeInTheDocument();
 
-    // 2. Season 1 is expanded by default, while Season 0 Specials stays collapsed by default
-    expect(screen.getByText(/Título 1$/)).toBeInTheDocument();
-    expect(screen.queryByText('Especial 1')).not.toBeInTheDocument();
-
-    // 3. Season 1 badge ALWAYS displays total in parentheses even when all 12 episodes are available
+    // 2. Season 1 badge ALWAYS displays total in parentheses even when all 12 episodes are available
     const s1Badge = container.querySelector('[data-season-badge="1"]');
     expect(s1Badge).toHaveTextContent('2/12 (12)');
 
-    // 4. Header counter excludes Specials (12 regular, not 15) and hides "Marcar tudo como visto" for single regular season
-    expect(screen.queryByText(/Marcar tudo como visto/i)).not.toBeInTheDocument();
-
-    // 5. Schedule notice banner renders translated PT-BR notice with local HH:mm time and translation caption
+    // 3. Schedule notice banner renders translated PT-BR notice with local HH:mm time and translation caption
     const noticesBanner = container.querySelector('[data-schedule-notices="true"]');
     expect(noticesBanner).not.toBeNull();
     expect(noticesBanner).toHaveTextContent('11:30: Episódio de recapitulação no Japão');
     expect(noticesBanner).toHaveTextContent('LiveChart · Traduzido via DeepL');
 
-    // 6. Episode card renders episode synopsis cleanly
+    // 4. Selecting Season 1 reveals the episode card with its localized synopsis
+    await user.click(screen.getByRole('tab', { name: /^Temporada 1 12$/ }));
+    expect(screen.getByText(/Título 1$/)).toBeInTheDocument();
     const epSynopsis = container.querySelector('[data-episode-synopsis="true"]');
     expect(epSynopsis).not.toBeNull();
     expect(epSynopsis).toHaveTextContent(

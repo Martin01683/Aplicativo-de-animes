@@ -611,7 +611,7 @@ export function computeProgressSnapshot(params: {
 export function upsertEpisodeProgressMap(
   map: EpisodeProgressMap,
   entry: EpisodePlaybackProgress,
-  maxEntries = 1500
+  maxEntries = Number.POSITIVE_INFINITY
 ): EpisodeProgressMap {
   const key = canonicalEpisodeProgressKey(entry.url);
   if (!key) return map;
@@ -810,7 +810,7 @@ export function buildWatchedProgressMap(
   urls: string[],
   watched: boolean,
   nowIso: string = new Date().toISOString(),
-  maxEntries = 1500,
+  maxEntries = Number.POSITIVE_INFINITY,
   meta?: {
     seriesUrl?: string;
     seriesTitle?: string;
@@ -827,6 +827,12 @@ export function buildWatchedProgressMap(
       const k = canonicalEpisodeProgressKey(ep.url) || ep.url.trim();
       if (k && !epMetaByKey.has(k)) {
         epMetaByKey.set(k, ep);
+      }
+      if (ep.catalogUrl) {
+        const ck = canonicalEpisodeProgressKey(ep.catalogUrl) || ep.catalogUrl.trim();
+        if (ck && !epMetaByKey.has(ck)) {
+          epMetaByKey.set(ck, ep);
+        }
       }
     }
   }
@@ -1029,7 +1035,7 @@ function formatWatchedEpisodeHistoryTitle(
   return formatHistoryEpisodeTitle(cleanTitle || 'Episódio', cleanSeries);
 }
 
-export const MAX_WATCH_HISTORY_ENTRIES = 1000;
+export const MAX_WATCH_HISTORY_ENTRIES = Number.POSITIVE_INFINITY;
 
 export function syncWatchedEpisodesInHistory(
   currentHistory: WatchHistoryEntry[],
@@ -1143,7 +1149,7 @@ export function syncWatchedEpisodesInHistory(
 
   const remaining = currentHistory.filter((item) => !matchesAnyTarget(item));
   const combined = [...nextMarkedEntries, ...remaining];
-  if (combined.length <= maxItems) {
+  if (!Number.isFinite(maxItems) || combined.length <= maxItems) {
     return combined;
   }
 
