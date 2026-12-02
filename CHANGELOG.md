@@ -2,7 +2,13 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.45] — 2026-12-02
+## [v1.0.46] — 2026-12-02
+
+### Novidades
+- Ordenação com direção crescente e decrescente em todas as abas de Listas (`b5d4e95`)
+- Filtro em todas as abas de Listas, Mais Favoritados no Catálogo e clareza no Calendário (`6d987bf`)
+
+## [v1.0.45] — 2026-12-01
 
 ### Novidades
 - Dynamic capability engine, field-level rules, and redesigned priorities UI (`e9c6a78`)
