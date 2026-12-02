@@ -6,10 +6,13 @@ import { fileURLToPath } from 'node:url';
 import {
   buildWatchedProgressMap,
   canonicalEpisodeProgressKey,
+  collectHistorySeriesNeedingMetadata,
   computeProgressSnapshot,
   countAnimeEpisodesInHistory,
   countAnimeTrackedEpisodes,
   DEFAULT_VIDEO_SCALE,
+  enrichHistoryWithAnimeDetails,
+  enrichProgressMapWithAnimeDetails,
   findEpisodeProgressInMap,
   formatHistoryWatchedDate,
   formatHistoryWatchedDateTime,
@@ -26,6 +29,7 @@ import {
   isSameUnifiedEpisode,
   MAX_WATCH_HISTORY_ENTRIES,
   normalizeAudioAgnosticSeriesUrlKey,
+  reconcileWatchedProgressIntoHistory,
   removeAnimeProgressFromMap,
   removeHistoryAnimeFromList,
   removeHistoryEpisodeFromList,
@@ -39,6 +43,7 @@ import {
   videoScaleToIndex,
   type EpisodeProgressMap,
 } from './playbackProgress';
+import { DEFAULT_APP_SETTINGS } from './settings';
 import type { WatchHistoryEntry } from './types';
 
 test('canonicalEpisodeProgressKey normalizes scheme, www, and trailing slash', () => {
@@ -1347,5 +1352,350 @@ test('stripTrailingEpisodeNumberFromSeriesName cleans leaked episode numbers wit
     'UQ Holder! Mahou Sensei Negima! 2'
   );
 });
+
+test('reconcileWatchedProgressIntoHistory recovers legacy batch-marked seasons, evicted favorites, and slug URLs without duplicates', () => {
+  const konosubaSeries = 'anisync://anime/thetvdb/303867';
+  const frierenSeries = 'anisync://anime/thetvdb/424536';
+
+  // Existing history has ONLY ep 10 of KonoSuba (old >3 batch mark collapsed ep 1..9!)
+  const currentHistory: WatchHistoryEntry[] = [
+    {
+      url: 'anisync://episode/anime/thetvdb/303867/s1/e10',
+      title: 'KonoSuba — Episódio 10',
+      seriesTitle: 'KonoSuba',
+      seriesUrl: konosubaSeries,
+      seasonNumber: 1,
+      episodeNumber: 10,
+      poster: 'https://cdn.example/konosuba.jpg',
+      kind: 'episode',
+      watchedAt: '2026-10-15T18:30:00.000Z',
+      positionSec: 0,
+      completed: true,
+    },
+  ];
+
+  // progressMap still has ALL 10 KonoSuba eps + Frieren (evicted from old 30-item cap) + legacy TopAnimes ep + 1 incomplete ep
+  const progressMap: EpisodeProgressMap = {};
+  for (let ep = 1; ep <= 10; ep++) {
+    const u = `anisync://episode/anime/thetvdb/303867/s1/e${ep}`;
+    progressMap[canonicalEpisodeProgressKey(u)] = {
+      url: u,
+      positionSec: 0,
+      durationSec: 1420,
+      completed: true,
+      updatedAt: '2026-10-15T18:30:00.000Z',
+      seriesUrl: konosubaSeries,
+      seriesTitle: 'KonoSuba',
+      seasonNumber: 1,
+      episodeNumber: ep,
+      kind: 'episode',
+    };
+  }
+  // Frieren S1E1 & S1E2 without seriesTitle, matched via favorite externalIds.tvdbId
+  for (const ep of [1, 2]) {
+    const u = `anisync://episode/anime/thetvdb/424536/s1/e${ep}`;
+    progressMap[canonicalEpisodeProgressKey(u)] = {
+      url: u,
+      positionSec: 0,
+      durationSec: 1440,
+      completed: true,
+      updatedAt: `2026-09-1${ep}T12:00:00.000Z`,
+      seriesUrl: frierenSeries,
+      seasonNumber: 1,
+      episodeNumber: ep,
+    };
+  }
+  // Duplicate legacy TopAnimes key for KonoSuba S1E10 should NOT duplicate existing history entry
+  progressMap['topanimes.net/episodio/konosuba-episodio-10'] = {
+    url: 'https://topanimes.net/episodio/konosuba-episodio-10/',
+    positionSec: 0,
+    durationSec: 1420,
+    completed: true,
+    updatedAt: '2026-10-15T18:30:00.000Z',
+    seriesTitle: 'KonoSuba',
+    seasonNumber: 1,
+    episodeNumber: 10,
+  };
+  // Old TopAnimes URL without seriesTitle or favorite -> slug humanized + seriesUrl derived
+  progressMap['topanimes.net/episodio/bocchi-the-rock-episodio-4'] = {
+    url: 'https://topanimes.net/episodio/bocchi-the-rock-episodio-4/',
+    positionSec: 0,
+    durationSec: 1400,
+    completed: true,
+    updatedAt: '2026-08-05T20:00:00.000Z',
+  };
+  // Incomplete progress entry must NOT be backfilled as watched
+  progressMap['topanimes.net/episodio/unfinished-show-episodio-1'] = {
+    url: 'https://topanimes.net/episodio/unfinished-show-episodio-1/',
+    positionSec: 420,
+    durationSec: 1440,
+    completed: false,
+    updatedAt: '2026-11-01T10:00:00.000Z',
+  };
+
+  const res = reconcileWatchedProgressIntoHistory(currentHistory, progressMap, {
+    favorites: [
+      {
+        url: 'https://topanimes.net/animes/sousou-no-frieren/',
+        title: 'Frieren: Beyond Journey’s End',
+        poster: 'https://cdn.example/frieren.jpg',
+        kind: 'anime',
+        externalIds: { tvdbId: 424536 },
+      },
+    ],
+  });
+
+  // 9 missing KonoSuba eps + 2 Frieren eps + 1 Bocchi ep = 12 added, total 13
+  assert.equal(res.addedCount, 12);
+  assert.equal(res.history.length, 13);
+
+  // KonoSuba ep 10..1 appear in descending episode order and ALL inherited KonoSuba poster & date
+  const konoEntries = res.history.filter((h) => h.seriesTitle === 'KonoSuba');
+  assert.equal(konoEntries.length, 10);
+  assert.deepEqual(
+    konoEntries.map((h) => h.episodeNumber),
+    [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+  );
+  assert.ok(konoEntries.every((h) => h.poster === 'https://cdn.example/konosuba.jpg'));
+  assert.ok(konoEntries.every((h) => formatHistoryWatchedDate(h.watchedAt) === '15/10/2026'));
+
+  // Frieren entries inherited real title & poster via externalIds.tvdbId
+  const frierenEntries = res.history.filter((h) => h.seriesUrl === frierenSeries);
+  assert.equal(frierenEntries.length, 2);
+  assert.equal(frierenEntries[0].seriesTitle, 'Frieren: Beyond Journey’s End');
+  assert.equal(frierenEntries[0].poster, 'https://cdn.example/frieren.jpg');
+  assert.equal(frierenEntries[0].episodeNumber, 2);
+  assert.equal(frierenEntries[1].episodeNumber, 1);
+
+  // Legacy TopAnimes slug entry got clean humanized title and derived seriesUrl
+  const bocchi = res.history.find((h) => h.url.includes('bocchi-the-rock'));
+  assert.ok(bocchi);
+  assert.equal(bocchi.seriesTitle, 'Bocchi the Rock');
+  assert.equal(bocchi.seriesUrl, 'https://topanimes.net/animes/bocchi-the-rock/');
+  assert.equal(bocchi.title, 'Bocchi the Rock — Episódio 4');
+  assert.equal(bocchi.poster, '');
+
+  // Second run is completely idempotent
+  const second = reconcileWatchedProgressIntoHistory(res.history, progressMap);
+  assert.equal(second.addedCount, 0);
+  assert.equal(second.updatedCount, 0);
+  assert.equal(second.history, res.history);
+});
+
+test('collectHistorySeriesNeedingMetadata deduplicates by series and enrichHistoryWithAnimeDetails upgrades titles and posters', () => {
+  const history: WatchHistoryEntry[] = [
+    {
+      url: 'anisync://episode/anime/thetvdb/424536/s1/e2',
+      title: 'Episódio 2',
+      seriesUrl: 'anisync://anime/thetvdb/424536',
+      seasonNumber: 1,
+      episodeNumber: 2,
+      poster: '',
+      kind: 'episode',
+      watchedAt: '2026-10-02T10:00:00.000Z',
+      completed: true,
+    },
+    {
+      url: 'anisync://episode/anime/thetvdb/424536/s1/e1',
+      title: 'Episódio 1',
+      seriesUrl: 'anisync://anime/thetvdb/424536',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      poster: '',
+      kind: 'episode',
+      watchedAt: '2026-10-01T10:00:00.000Z',
+      completed: true,
+    },
+    {
+      url: 'anisync://episode/anime/thetvdb/999999/s1/e1',
+      title: 'Complete Show — Episódio 1',
+      seriesTitle: 'Complete Show',
+      seriesUrl: 'anisync://anime/thetvdb/999999',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      poster: 'https://cdn.example/already-has-poster.jpg',
+      kind: 'episode',
+      watchedAt: '2026-10-03T10:00:00.000Z',
+      completed: true,
+    },
+  ];
+
+  const targets = collectHistorySeriesNeedingMetadata(history);
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].seriesUrl, 'anisync://anime/thetvdb/424536');
+
+  const details = {
+    url: 'anisync://anime/thetvdb/424536',
+    title: 'Sousou no Frieren',
+    poster: 'https://cdn.example/frieren-poster.jpg',
+    backdrop: 'https://cdn.example/frieren-backdrop.jpg',
+    kind: 'anime' as const,
+    externalIds: { tvdbId: 424536 },
+    episodes: [
+      {
+        numberLabel: 'EP 1',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        title: 'O Fim da Jornada',
+        url: 'anisync://episode/anime/thetvdb/424536/s1/e1',
+        thumb: 'https://cdn.example/frieren-e1.jpg',
+      },
+      {
+        numberLabel: 'EP 2',
+        seasonNumber: 1,
+        episodeNumber: 2,
+        title: 'Não Precisava Ser Magia',
+        url: 'anisync://episode/anime/thetvdb/424536/s1/e2',
+      },
+    ],
+  };
+
+  const enriched = enrichHistoryWithAnimeDetails(history, details);
+  assert.equal(enriched.updatedCount, 2);
+  assert.equal(enriched.history[0].seriesTitle, 'Sousou no Frieren');
+  assert.equal(enriched.history[0].poster, 'https://cdn.example/frieren-backdrop.jpg');
+  assert.equal(enriched.history[0].title, 'Sousou no Frieren — Episódio 2 — Não Precisava Ser Magia');
+  assert.equal(enriched.history[1].poster, 'https://cdn.example/frieren-e1.jpg');
+  assert.equal(enriched.history[1].title, 'Sousou no Frieren — Episódio 1 — O Fim da Jornada');
+  // Unrelated anime untouched
+  assert.equal(enriched.history[2], history[2]);
+  assert.equal(collectHistorySeriesNeedingMetadata(enriched.history).length, 0);
+
+  const progressEnriched = enrichProgressMapWithAnimeDetails(
+    {
+      'anisync://episode/anime/thetvdb/424536/s1/e1': {
+        url: 'anisync://episode/anime/thetvdb/424536/s1/e1',
+        positionSec: 0,
+        durationSec: 1400,
+        completed: true,
+        updatedAt: '2026-10-01T10:00:00.000Z',
+      },
+    },
+    details
+  );
+  assert.equal(progressEnriched.updatedCount, 1);
+  assert.equal(
+    progressEnriched.progressMap['anisync://episode/anime/thetvdb/424536/s1/e1'].seriesTitle,
+    'Sousou no Frieren'
+  );
+});
+
+test('hydrateUnlimitedWatchData and persistUserBackupData automatically backfill legacy watched progress and respect removals', async () => {
+  const backing = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return backing.size;
+    },
+    clear() {
+      backing.clear();
+    },
+    getItem(key: string) {
+      return backing.has(key) ? backing.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(backing.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      backing.delete(key);
+    },
+    setItem(key: string, value: string) {
+      backing.set(key, String(value));
+    },
+  };
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockLocalStorage,
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const {
+      hydrateUnlimitedWatchData,
+      loadHistory,
+      persistUserBackupData,
+      removeHistoryAnime,
+      saveEpisodeProgressMap,
+      saveFavorites,
+    } = await import('./storage.ts');
+
+    const seriesUrl = 'anisync://anime/thetvdb/303867';
+    saveFavorites([
+      {
+        id: seriesUrl,
+        url: seriesUrl,
+        title: 'KonoSuba',
+        poster: 'https://cdn.example/kono.jpg',
+        kind: 'anime',
+        audioType: 'LEG',
+      },
+    ]);
+    saveEpisodeProgressMap(
+      buildWatchedProgressMap(
+        {},
+        [
+          'anisync://episode/anime/thetvdb/303867/s1/e1',
+          'anisync://episode/anime/thetvdb/303867/s1/e2',
+          'anisync://episode/anime/thetvdb/303867/s1/e3',
+        ],
+        true,
+        '2026-10-20T12:00:00.000Z',
+        Number.POSITIVE_INFINITY,
+        { seriesUrl, seriesTitle: 'KonoSuba' }
+      )
+    );
+
+    const hydrated = await hydrateUnlimitedWatchData();
+    assert.equal(hydrated.addedCount, 3);
+    assert.equal(hydrated.history.length, 3);
+    assert.equal(loadHistory().length, 3);
+    assert.ok(hydrated.history.every((h) => h.poster === 'https://cdn.example/kono.jpg'));
+
+    // Removing the anime clears BOTH history and progressMap so a future hydration will NOT restore it
+    removeHistoryAnime(hydrated.history[0]);
+    assert.equal(loadHistory().length, 0);
+    const afterRemoval = await hydrateUnlimitedWatchData();
+    assert.equal(afterRemoval.addedCount, 0);
+    assert.equal(afterRemoval.history.length, 0);
+
+    // Restoring an old backup with completed progressMap entries missing from history reconciles them too
+    const restored = persistUserBackupData({
+      favorites: [
+        {
+          id: seriesUrl,
+          url: seriesUrl,
+          title: 'KonoSuba',
+          poster: 'https://cdn.example/kono.jpg',
+          kind: 'anime',
+          audioType: 'LEG',
+        },
+      ],
+      history: [],
+      progressMap: buildWatchedProgressMap(
+        {},
+        [
+          'anisync://episode/anime/thetvdb/303867/s1/e1',
+          'anisync://episode/anime/thetvdb/303867/s1/e2',
+        ],
+        true,
+        '2026-10-20T12:00:00.000Z',
+        Number.POSITIVE_INFINITY,
+        { seriesUrl, seriesTitle: 'KonoSuba' }
+      ),
+      mutedFavoriteUrls: [],
+      settings: { ...DEFAULT_APP_SETTINGS },
+    });
+    assert.equal(restored.history.length, 2);
+    assert.equal(restored.history[0].seriesTitle, 'KonoSuba');
+    assert.equal(restored.history[0].poster, 'https://cdn.example/kono.jpg');
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  }
+});
+
 
 

@@ -4,20 +4,25 @@ import {
   canonicalEpisodeProgressKey,
   computeProgressSnapshot,
   createProgressLookupIndex,
+  enrichHistoryWithAnimeDetails,
+  enrichProgressMapWithAnimeDetails,
   findEpisodeProgressInMap,
   formatHistoryEpisodeTitle,
   getResumePositionSec,
   getUnifiedEpisodeKeys,
   isSameUnifiedEpisode,
+  reconcileWatchedProgressIntoHistory,
   removeAnimeProgressFromMap,
   removeHistoryAnimeFromList,
   removeHistoryEpisodeFromList,
   sanitizeEpisodeProgressMap,
   syncWatchedEpisodesInHistory,
   upsertEpisodeProgressMap,
+  type EnrichableAnimeDetails,
   type EpisodeIdentityInput,
   type EpisodePlaybackProgress,
   type EpisodeProgressMap,
+  type ReconcileWatchedHistoryContext,
   type WatchedEpisodeHistoryItem,
 } from './playbackProgress';
 import {
@@ -609,20 +614,51 @@ function mergeProgressMapsUnlimited(
 
 /**
  * Hydrates unlimited watch history and episode progress from IndexedDB on startup,
- * automatically migrating any existing localStorage entries into IndexedDB without data loss.
+ * automatically migrating any existing localStorage entries into IndexedDB and
+ * backfilling legacy completed episodes from `progressMap` into Watch History
+ * without data loss or duplicates.
  */
-export async function hydrateUnlimitedWatchData(): Promise<{
+export async function hydrateUnlimitedWatchData(
+  context?: Pick<ReconcileWatchedHistoryContext, 'offlineDownloads'>
+): Promise<{
   history: WatchHistoryEntry[];
   progressMap: EpisodeProgressMap;
   hydratedFromIdb: boolean;
+  addedCount: number;
+  updatedCount: number;
 }> {
   syncStorageContext();
+  const buildReconcileContext = (): ReconcileWatchedHistoryContext => ({
+    favorites: loadFavorites(),
+    alerts: loadFavoriteAlerts(),
+    baselines: loadFavoriteBaselines(),
+    offlineDownloads: context?.offlineDownloads,
+  });
+
   const db = await openUserDataDb();
   if (!db) {
+    const localProgress = loadEpisodeProgressMap();
+    let addedCount = 0;
+    let updatedCount = 0;
+    if (!historyClearedBeforeHydration) {
+      const localHistory = loadHistory();
+      const reconciled = reconcileWatchedProgressIntoHistory(
+        localHistory,
+        localProgress,
+        buildReconcileContext()
+      );
+      addedCount = reconciled.addedCount;
+      updatedCount = reconciled.updatedCount;
+      if (addedCount > 0 || updatedCount > 0) {
+        persistHistoryList(reconciled.history);
+      }
+    }
     return {
       history: loadHistory(),
-      progressMap: loadEpisodeProgressMap(),
+      progressMap: localProgress,
       hydratedFromIdb: false,
+      addedCount,
+      updatedCount,
     };
   }
 
@@ -639,26 +675,40 @@ export async function hydrateUnlimitedWatchData(): Promise<{
     : [];
 
   // Progress hydration + migration
+  let effectiveProgress: EpisodeProgressMap;
   if (!progressClearedBeforeHydration) {
     const localProgress = progressMemoryCache ?? readRawProgressFromLocalStorage();
     const mergedProgress = mergeProgressMapsUnlimited(localProgress, idbProgress);
     progressMemoryCache = mergedProgress;
     progressHydratedFromIdb = true;
+    effectiveProgress = mergedProgress;
     const mergedKeysCount = Object.keys(mergedProgress).length;
     if (mergedKeysCount > Object.keys(idbProgress).length) {
       void idbWriteRecord(IDB_PROGRESS_RECORD_KEY, mergedProgress);
     }
   } else {
     progressHydratedFromIdb = true;
+    effectiveProgress = loadEpisodeProgressMap();
   }
 
-  // History hydration + migration
+  // History hydration + migration + legacy watched progress backfill
+  let addedCount = 0;
+  let updatedCount = 0;
   if (!historyClearedBeforeHydration) {
     const localHistory = historyMemoryCache ?? readRawHistoryFromLocalStorage();
     const mergedHistory = mergeHistoryListsUnlimited(localHistory, idbHistory);
-    historyMemoryCache = mergedHistory;
+    const reconciled = reconcileWatchedProgressIntoHistory(
+      mergedHistory,
+      effectiveProgress,
+      buildReconcileContext()
+    );
+    addedCount = reconciled.addedCount;
+    updatedCount = reconciled.updatedCount;
+    historyMemoryCache = reconciled.history;
     historyHydratedFromIdb = true;
-    if (mergedHistory.length > idbHistory.length) {
+    if (addedCount > 0 || updatedCount > 0) {
+      persistHistoryList(reconciled.history);
+    } else if (mergedHistory.length > idbHistory.length) {
       void idbWriteRecord(IDB_HISTORY_RECORD_KEY, mergedHistory);
     }
   } else {
@@ -669,6 +719,32 @@ export async function hydrateUnlimitedWatchData(): Promise<{
     history: loadHistory(),
     progressMap: loadEpisodeProgressMap(),
     hydratedFromIdb: true,
+    addedCount,
+    updatedCount,
+  };
+}
+
+export function enrichHistoryWithAnimeDetailsInStorage(details: EnrichableAnimeDetails): {
+  history: WatchHistoryEntry[];
+  progressMap: EpisodeProgressMap;
+  updatedCount: number;
+} {
+  const currentHistory = loadHistory();
+  const currentProgress = loadEpisodeProgressMap();
+  const histResult = enrichHistoryWithAnimeDetails(currentHistory, details);
+  const progressResult = enrichProgressMapWithAnimeDetails(currentProgress, details);
+
+  if (histResult.updatedCount > 0) {
+    persistHistoryList(histResult.history);
+  }
+  if (progressResult.updatedCount > 0) {
+    saveEpisodeProgressMap(progressResult.progressMap);
+  }
+
+  return {
+    history: histResult.updatedCount > 0 ? loadHistory() : currentHistory,
+    progressMap: progressResult.progressMap,
+    updatedCount: histResult.updatedCount + progressResult.updatedCount,
   };
 }
 
@@ -1102,7 +1178,12 @@ export function collectUserBackupData(): AnisyncBackupData {
 export function persistUserBackupData(data: AnisyncBackupData): AnisyncBackupData {
   saveFavorites(data.favorites);
   saveEpisodeProgressMap(data.progressMap);
-  persistHistoryList(data.history);
+  const reconciled = reconcileWatchedProgressIntoHistory(data.history, data.progressMap, {
+    favorites: data.favorites,
+    alerts: loadFavoriteAlerts(),
+    baselines: loadFavoriteBaselines(),
+  });
+  persistHistoryList(reconciled.history);
   saveMutedFavoriteUrls(data.mutedFavoriteUrls);
   saveAppSettings(data.settings);
   return collectUserBackupData();
