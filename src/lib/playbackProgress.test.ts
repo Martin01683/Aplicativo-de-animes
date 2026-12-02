@@ -280,6 +280,10 @@ test('App.tsx requires confirmation before bulk history clearing (clear all or a
     2,
     'both CatalogView and SettingsModal clear-history actions must ask confirmation'
   );
+  assert.match(appTsx, /setClearAllHistoryCountdown\(CLEAR_ALL_HISTORY_LOCK_SECONDS\)/);
+  assert.match(appTsx, /if \(pendingHistoryRemoval\.kind === 'all' && clearAllHistoryCountdown > 0\) return;/);
+  assert.match(appTsx, /disabled=\{isClearAllHistoryLockActive\}/);
+  assert.match(appTsx, /formatClearAllHistoryConfirmLabel\(clearAllHistoryCountdown\)/);
 });
 
 test('formatHistoryEpisodeTitle prefixes bare episode titles with seriesTitle without duplicating existing prefixes', async () => {

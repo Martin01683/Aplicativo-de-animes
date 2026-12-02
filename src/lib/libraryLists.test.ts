@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'vitest';
 import {
   buildPendingListItems,
+  CLEAR_ALL_HISTORY_LOCK_SECONDS,
   filterFavoriteItems,
   filterHistoryItems,
   filterOfflineDownloadsResult,
   filterPendingItems,
+  formatClearAllHistoryConfirmLabel,
   formatContinueWatchingSubtitle,
   groupOfflineDownloadsByAnime,
   inferDownloadSeasonNumber,
@@ -1023,5 +1025,14 @@ describe('libraryLists pure logic', () => {
       progressMap: progressWithSpecial,
     });
     assert.equal(pendingWithSpecialCounted.items.length, 0);
+  });
+
+  it('formatClearAllHistoryConfirmLabel formats 10-second countdown lock cleanly from (10) down to unlocked', () => {
+    assert.equal(CLEAR_ALL_HISTORY_LOCK_SECONDS, 10);
+    assert.equal(formatClearAllHistoryConfirmLabel(10), 'Limpar histórico (10)');
+    assert.equal(formatClearAllHistoryConfirmLabel(9), 'Limpar histórico (9)');
+    assert.equal(formatClearAllHistoryConfirmLabel(1), 'Limpar histórico (1)');
+    assert.equal(formatClearAllHistoryConfirmLabel(0), 'Limpar histórico');
+    assert.equal(formatClearAllHistoryConfirmLabel(-3), 'Limpar histórico');
   });
 });

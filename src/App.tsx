@@ -146,7 +146,12 @@ import {
   type OfflineDownloadInput,
   type OfflineDownloadRecord,
 } from './lib/offlineDownloads';
-import type { LibraryTabId, SettingsFocusTarget } from './lib/libraryLists';
+import {
+  CLEAR_ALL_HISTORY_LOCK_SECONDS,
+  formatClearAllHistoryConfirmLabel,
+  type LibraryTabId,
+  type SettingsFocusTarget,
+} from './lib/libraryLists';
 import {
   canonicalEpisodeProgressKey,
   countAnimeTrackedEpisodes,
@@ -553,6 +558,7 @@ export default function App() {
       }
     | null
   >(null);
+  const [clearAllHistoryCountdown, setClearAllHistoryCountdown] = useState(0);
   const [episodeWorkspaceSessionId, setEpisodeWorkspaceSessionId] = useState(0);
   const inFlightFavoriteSyncRef = useRef<Set<string>>(new Set());
   const favoriteSyncRunIdRef = useRef(0);
@@ -3748,6 +3754,7 @@ export default function App() {
 
   const navigateBackStep = useCallback((): boolean => {
     if (pendingHistoryRemoval) {
+      setClearAllHistoryCountdown(0);
       setPendingHistoryRemoval(null);
       return true;
     }
@@ -5026,11 +5033,23 @@ export default function App() {
     };
   }, []);
 
+  const isClearAllHistoryLockActive =
+    pendingHistoryRemoval?.kind === 'all' && clearAllHistoryCountdown > 0;
+
+  useEffect(() => {
+    if (!isClearAllHistoryLockActive) return;
+    const timer = window.setInterval(() => {
+      setClearAllHistoryCountdown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isClearAllHistoryLockActive]);
+
   useEffect(() => {
     if (!pendingHistoryRemoval) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        setClearAllHistoryCountdown(0);
         setPendingHistoryRemoval(null);
       }
     };
@@ -5041,6 +5060,7 @@ export default function App() {
   const requestClearAllHistory = useCallback(() => {
     const progressCount = Object.keys(progressMap).length;
     if (history.length === 0 && progressCount === 0) return;
+    setClearAllHistoryCountdown(CLEAR_ALL_HISTORY_LOCK_SECONDS);
     setPendingHistoryRemoval({ kind: 'all', count: history.length, progressCount });
   }, [history.length, progressMap]);
 
@@ -5048,6 +5068,7 @@ export default function App() {
     (entry: WatchHistoryEntry) => {
       const { historyCount, totalCount } = countAnimeTrackedEpisodes(history, progressMap, entry);
       const animeName = getHistoryEntrySeriesName(entry);
+      setClearAllHistoryCountdown(0);
       setPendingHistoryRemoval({
         kind: 'anime',
         entry,
@@ -5061,6 +5082,7 @@ export default function App() {
 
   const confirmPendingHistoryRemoval = useCallback(() => {
     if (!pendingHistoryRemoval) return;
+    if (pendingHistoryRemoval.kind === 'all' && clearAllHistoryCountdown > 0) return;
     if (pendingHistoryRemoval.kind === 'all') {
       clearHistory();
       clearAllEpisodeProgress();
@@ -5077,8 +5099,9 @@ export default function App() {
           : `Episódio de ${pendingHistoryRemoval.animeName} removido do histórico e desmarcado.`
       );
     }
+    setClearAllHistoryCountdown(0);
     setPendingHistoryRemoval(null);
-  }, [pendingHistoryRemoval, showToast]);
+  }, [clearAllHistoryCountdown, pendingHistoryRemoval, showToast]);
 
   const handleOpenRandom = useCallback(async () => {
     if (loadingRandom) return;
@@ -5860,7 +5883,10 @@ export default function App() {
           aria-labelledby="confirm-history-removal-title"
           aria-describedby="confirm-history-removal-desc"
           className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setPendingHistoryRemoval(null)}
+          onClick={() => {
+            setClearAllHistoryCountdown(0);
+            setPendingHistoryRemoval(null);
+          }}
         >
           <div
             className="w-full max-w-md rounded-2xl border border-white/12 bg-[#151921] p-5 shadow-2xl"
@@ -5905,18 +5931,23 @@ export default function App() {
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPendingHistoryRemoval(null)}
+                onClick={() => {
+                  setClearAllHistoryCountdown(0);
+                  setPendingHistoryRemoval(null);
+                }}
                 className="min-h-[40px] rounded-lg border border-white/12 bg-[#0d0f12] px-4 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-white/25 hover:text-white"
               >
                 Cancelar
               </button>
               <button
                 type="button"
+                disabled={isClearAllHistoryLockActive}
+                data-clear-history-confirm="true"
                 onClick={confirmPendingHistoryRemoval}
-                className="min-h-[40px] rounded-lg bg-rose-500 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-rose-400"
+                className="min-h-[40px] rounded-lg bg-rose-500 px-4 py-2 text-xs font-semibold tabular-nums text-white transition-colors hover:bg-rose-400 disabled:cursor-not-allowed disabled:bg-rose-500/35 disabled:text-rose-100/70"
               >
                 {pendingHistoryRemoval.kind === 'all'
-                  ? 'Limpar histórico'
+                  ? formatClearAllHistoryConfirmLabel(clearAllHistoryCountdown)
                   : 'Remover todos'}
               </button>
             </div>
