@@ -176,6 +176,60 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(screen.getByText(/Não Precisava Ser Magia/)).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Dandadan' })).not.toBeInTheDocument();
   });
+  it('renders sort criterion + ascending/descending toggle on all 4 Listas tabs and reorders items live', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<LibraryHarness />);
+
+    // 1. Pendentes has both criterion & direction toggles
+    expect(container.querySelector('[data-library-sort-toggle="pending"]')).not.toBeNull();
+    expect(container.querySelector('[data-library-sort-direction="pending"]')).toHaveTextContent(
+      'Decrescente'
+    );
+
+    // 2. Favoritos: default order [Sousou no Frieren, Bleach Dublado]; toggle to Ordem A–Z -> [Bleach Dublado, Sousou no Frieren], then Z–A -> reversed
+    await user.click(screen.getByRole('tab', { name: /Favoritos/i }));
+    const favSortBtn = container.querySelector('[data-library-sort-toggle="favorites"]') as HTMLButtonElement;
+    const favDirBtn = container.querySelector('[data-library-sort-direction="favorites"]') as HTMLButtonElement;
+    expect(favSortBtn).toHaveTextContent('Atividade recente');
+    expect(favDirBtn).toHaveTextContent('Decrescente');
+
+    await user.click(favSortBtn);
+    expect(favSortBtn).toHaveTextContent('Ordem A–Z');
+    expect(favDirBtn).toHaveTextContent('Crescente');
+    const favTextsAsc = Array.from(container.querySelectorAll('section[aria-label="Favoritos"] .grid > div')).map(
+      (el) => el.textContent
+    );
+    expect(favTextsAsc).toEqual(['Bleach Dublado', 'Sousou no Frieren']);
+
+    await user.click(favDirBtn);
+    expect(favSortBtn).toHaveTextContent('Ordem Z–A');
+    expect(favDirBtn).toHaveTextContent('Decrescente');
+    const favTextsDesc = Array.from(container.querySelectorAll('section[aria-label="Favoritos"] .grid > div')).map(
+      (el) => el.textContent
+    );
+    expect(favTextsDesc).toEqual(['Sousou no Frieren', 'Bleach Dublado']);
+
+    // 3. Histórico: toggle direction on Atividade recente (Decrescente -> Crescente reverses order)
+    await user.click(screen.getByRole('tab', { name: /Histórico/i }));
+    const histDirBtn = container.querySelector('[data-library-sort-direction="history"]') as HTMLButtonElement;
+    await user.click(histDirBtn);
+    expect(histDirBtn).toHaveTextContent('Crescente');
+    const histTextsAsc = Array.from(container.querySelectorAll('section[aria-label="Histórico"] .grid > div')).map(
+      (el) => el.textContent
+    );
+    expect(histTextsAsc[0]).toContain('One Piece');
+    expect(histTextsAsc[1]).toContain('Sousou no Frieren');
+
+    // 4. Downloads: default newest first [Dandadan (2000), Sousou no Frieren (1000)]; toggle direction -> [Sousou no Frieren, Dandadan]
+    await user.click(screen.getByRole('tab', { name: /Downloads/i }));
+    const dlDirBtn = container.querySelector('[data-library-sort-direction="downloads"]') as HTMLButtonElement;
+    await user.click(dlDirBtn);
+    expect(dlDirBtn).toHaveTextContent('Crescente');
+    const dlHeadings = Array.from(
+      container.querySelectorAll('[data-download-anime-group] h2')
+    ).map((el) => el.textContent);
+    expect(dlHeadings).toEqual(['Sousou no Frieren', 'Dandadan']);
+  });
 });
 
 describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => {

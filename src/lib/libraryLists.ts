@@ -149,6 +149,76 @@ export function normalizeSearchFold(value: string): string {
     .trim();
 }
 
+export type LibrarySortId = PendingSortId;
+export type LibrarySortDirection = 'desc' | 'asc';
+
+export function defaultDirectionForSort(sort: LibrarySortId): LibrarySortDirection {
+  return sort === 'alpha' ? 'asc' : 'desc';
+}
+
+export function sortFavoriteItems(
+  items: CatalogMediaItem[],
+  sort: LibrarySortId,
+  direction: LibrarySortDirection = defaultDirectionForSort(sort)
+): CatalogMediaItem[] {
+  if (sort === 'alpha') {
+    const dir = direction === 'desc' ? -1 : 1;
+    return [...items].sort((a, b) => {
+      const ta = cleanDisplayTitle(a.title);
+      const tb = cleanDisplayTitle(b.title);
+      return ta.localeCompare(tb, 'pt-BR', { sensitivity: 'base' }) * dir;
+    });
+  }
+  return direction === 'asc' ? [...items].reverse() : items;
+}
+
+export function sortHistoryItems(
+  entries: WatchHistoryEntry[],
+  sort: LibrarySortId,
+  direction: LibrarySortDirection = defaultDirectionForSort(sort)
+): WatchHistoryEntry[] {
+  if (sort === 'alpha') {
+    const dir = direction === 'desc' ? -1 : 1;
+    return [...entries].sort((a, b) => {
+      const ta = cleanDisplayTitle(a.seriesTitle || a.title);
+      const tb = cleanDisplayTitle(b.seriesTitle || b.title);
+      const titleCmp = ta.localeCompare(tb, 'pt-BR', { sensitivity: 'base' }) * dir;
+      if (titleCmp !== 0) return titleCmp;
+      return parseTimestampMs(b.watchedAt) - parseTimestampMs(a.watchedAt);
+    });
+  }
+  const dir = direction === 'asc' ? 1 : -1;
+  return [...entries].sort((a, b) => {
+    const diff = (parseTimestampMs(a.watchedAt) - parseTimestampMs(b.watchedAt)) * dir;
+    if (diff !== 0) return diff;
+    return cleanDisplayTitle(a.seriesTitle || a.title).localeCompare(
+      cleanDisplayTitle(b.seriesTitle || b.title),
+      'pt-BR',
+      { sensitivity: 'base' }
+    );
+  });
+}
+
+export function sortOfflineDownloadGroups(
+  groups: OfflineDownloadAnimeGroup[],
+  sort: LibrarySortId,
+  direction: LibrarySortDirection = defaultDirectionForSort(sort)
+): OfflineDownloadAnimeGroup[] {
+  if (sort === 'alpha') {
+    const dir = direction === 'desc' ? -1 : 1;
+    return [...groups].sort(
+      (a, b) => a.seriesTitle.localeCompare(b.seriesTitle, 'pt-BR', { sensitivity: 'base' }) * dir
+    );
+  }
+  if (direction === 'asc') {
+    return [...groups].sort((a, b) => {
+      if (a.latestSavedAt !== b.latestSavedAt) return a.latestSavedAt - b.latestSavedAt;
+      return a.seriesTitle.localeCompare(b.seriesTitle, 'pt-BR', { sensitivity: 'base' });
+    });
+  }
+  return groups;
+}
+
 export function filterFavoriteItems(
   favorites: CatalogMediaItem[],
   query: string
@@ -378,6 +448,7 @@ export function buildPendingListItems(params: {
   watchedEpisodeKeys?: Set<string>;
   filter?: PendingFilterId;
   sort?: PendingSortId;
+  sortDirection?: LibrarySortDirection;
 }): {
   items: PendingListItem[];
   counts: {
@@ -398,7 +469,9 @@ export function buildPendingListItems(params: {
     watchedEpisodeKeys,
     filter = 'all',
     sort = 'recent',
+    sortDirection,
   } = params;
+  const effectiveDirection = sortDirection ?? defaultDirectionForSort(sort);
 
   // 1. Build unified watched-episode lookup set (O(N))
   const effectiveWatchedKeys = new Set<string>(watchedEpisodeKeys || []);
@@ -1185,11 +1258,16 @@ export function buildPendingListItems(params: {
 
   const sorted = [...filtered].sort((a, b) => {
     if (sort === 'alpha') {
-      const titleCmp = a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' });
+      const dir = effectiveDirection === 'desc' ? -1 : 1;
+      const titleCmp = a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' }) * dir;
       if (titleCmp !== 0) return titleCmp;
       return b.timestamp - a.timestamp;
     }
-    if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+    if (b.timestamp !== a.timestamp) {
+      return effectiveDirection === 'asc'
+        ? a.timestamp - b.timestamp
+        : b.timestamp - a.timestamp;
+    }
     // Prioritize active new episodes and continue watching over unwatched backlog when timestamps tie
     const priority = (t: PendingListItem['sourceType']) =>
       t === 'continue_watching' ? 0 : t === 'new_episode' ? 1 : 2;

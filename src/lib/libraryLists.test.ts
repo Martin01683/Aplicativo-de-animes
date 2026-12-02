@@ -10,6 +10,9 @@ import {
   inferDownloadSeasonNumber,
   resolveSettingsCategory,
   resolveSettingsMobileBackAction,
+  sortFavoriteItems,
+  sortHistoryItems,
+  sortOfflineDownloadGroups,
 } from './libraryLists';
 import type { OfflineDownloadRecord } from './offlineDownloads';
 import type { EpisodeProgressMap } from './playbackProgress';
@@ -731,5 +734,90 @@ describe('libraryLists pure logic', () => {
     const filteredByQueue = filterOfflineDownloadsResult(dlGrouped, 'solo');
     assert.equal(filteredByQueue.activeQueue.length, 1);
     assert.equal(filteredByQueue.completedGroups.length, 0);
+
+    // Sorting helpers support both recent/alpha and desc/asc directions across all 4 lists
+    const favs: CatalogMediaItem[] = [
+      { id: '1', title: 'Zankyou no Terror', url: 'https://x/z', kind: 'anime', poster: '', audioType: null },
+      { id: '2', title: 'Akira', url: 'https://x/a', kind: 'anime', poster: '', audioType: null },
+      { id: '3', title: 'Bleach Dublado', url: 'https://x/b', kind: 'anime', poster: '', audioType: 'DUB' },
+    ];
+    assert.deepEqual(
+      sortFavoriteItems(favs, 'recent', 'desc').map((f) => f.id),
+      ['1', '2', '3']
+    );
+    assert.deepEqual(
+      sortFavoriteItems(favs, 'recent', 'asc').map((f) => f.id),
+      ['3', '2', '1']
+    );
+    assert.deepEqual(
+      sortFavoriteItems(favs, 'alpha', 'asc').map((f) => f.id),
+      ['2', '3', '1']
+    );
+    assert.deepEqual(
+      sortFavoriteItems(favs, 'alpha', 'desc').map((f) => f.id),
+      ['1', '3', '2']
+    );
+
+    assert.deepEqual(
+      sortHistoryItems(historyEntries, 'recent', 'desc').map((e) => e.title),
+      ['Episódio 1', 'Suzume no Tojimari']
+    );
+    assert.deepEqual(
+      sortHistoryItems(historyEntries, 'recent', 'asc').map((e) => e.title),
+      ['Suzume no Tojimari', 'Episódio 1']
+    );
+    assert.deepEqual(
+      sortHistoryItems(historyEntries, 'alpha', 'desc').map((e) => e.title),
+      ['Suzume no Tojimari', 'Episódio 1']
+    );
+
+    assert.deepEqual(
+      sortOfflineDownloadGroups(dlGrouped.completedGroups, 'recent', 'desc').map((g) => g.seriesTitle),
+      ['Demon Slayer', 'Sousou no Frieren']
+    );
+    assert.deepEqual(
+      sortOfflineDownloadGroups(dlGrouped.completedGroups, 'recent', 'asc').map((g) => g.seriesTitle),
+      ['Sousou no Frieren', 'Demon Slayer']
+    );
+    assert.deepEqual(
+      sortOfflineDownloadGroups(dlGrouped.completedGroups, 'alpha', 'desc').map((g) => g.seriesTitle),
+      ['Sousou no Frieren', 'Demon Slayer']
+    );
+
+    const pendingAsc = buildPendingListItems({
+      alerts: [],
+      history: [
+        {
+          url: 'https://topanimes.net/episodio/alpha-ep-1/',
+          seriesUrl: 'https://topanimes.net/animes/alpha/',
+          seriesTitle: 'Alpha Show',
+          title: 'EP 1',
+          poster: '',
+          kind: 'episode',
+          watchedAt: '2026-11-28T10:00:00Z',
+          positionSec: 120,
+          durationSec: 1440,
+          completed: false,
+        },
+        {
+          url: 'https://topanimes.net/episodio/zeta-ep-1/',
+          seriesUrl: 'https://topanimes.net/animes/zeta/',
+          seriesTitle: 'Zeta Show',
+          title: 'EP 1',
+          poster: '',
+          kind: 'episode',
+          watchedAt: '2026-11-30T10:00:00Z',
+          positionSec: 120,
+          durationSec: 1440,
+          completed: false,
+        },
+      ],
+      sort: 'recent',
+      sortDirection: 'asc',
+    });
+    assert.deepEqual(
+      pendingAsc.items.map((i) => i.title),
+      ['Alpha Show', 'Zeta Show']
+    );
   });
 });
