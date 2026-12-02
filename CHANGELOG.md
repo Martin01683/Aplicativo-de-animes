@@ -2,6 +2,29 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.45] — 2026-12-02
+
+### Novidades
+- Dynamic capability engine, field-level rules, and redesigned priorities UI (`e9c6a78`)
+- Exibe total de episódios da temporada no contador e permite marcar vistos indisponíveis já lançados (`c5a982f`)
+- Controles por recurso, arquitetura dinâmica e remoção de Catálogo (Descobrir) (`9e576d7`)
+- Reorganiza Listas e Configurações, corrige disponibilidade do catálogo e exibe motores aria2c/yt-dlp (`0964143`)
+- Honor metadata priorities on episode page and tighten priority chip sizing (`fb9d435`)
+- Dynamic metadata priorities, live synopsis source translation, and compact Settings UI (`01031d2`)
+- Catálogo AniList com tags, porcentagem mínima, exclusão em 3 estados e testes de serviços (`73421a7`)
+
+### Correções
+- Revisa e aprimora commits da dev (progresso O(1), multi-temporada, AniList, caches e testes Vitest) (`491ddec`)
+- Corrige transmissão TV, player Android, TheTVDB/especiais, favoritos, provedores e layout mobile (`7f1e2d5`)
+- Desacopla Pendentes dos avisos, limpa tags de áudio dos títulos e aplica prioridades de metadados (`718219d`)
+- Substitui chamada restante de isItemFavorited pelo lookup em O(1) (`b33da12`)
+- Corrige rolagem e navegação em Configurações, travamento do Histórico, truncamento em Listas e persiste tags do catálogo (`aa98144`)
+- Isolate cross-anime episode navigation, live-sync Android VLC servers, and prevent Listas tab truncation (`ba55ab2`)
+
+### Melhorias e Manutenção
+- Fix desktop popover clipping, lock column width, and 360px mobile polish (`a9ad863`)
+- Configura Vitest + Testing Library e migra suítes principais (`072ca7c`)
+
 ## [v1.0.44] — 2026-11-27
 
 ### Novidades
