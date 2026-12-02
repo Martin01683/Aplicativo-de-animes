@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.49] — 2026-12-02
+
+### Novidades
+- Sincroniza automaticamente episódios antigos já assistidos ao histórico (`bafbb64`)
+
 ## [v1.0.48] — 2026-12-02
 
 ### Novidades
