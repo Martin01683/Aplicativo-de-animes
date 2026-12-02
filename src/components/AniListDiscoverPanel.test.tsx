@@ -126,8 +126,14 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
       />
     );
 
-    // Initial page renders Frieren
+    // Initial page renders Frieren and shows clear "Mais Favoritados" ranking label (not ambiguous "Favoritos")
     expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+    const mostFavoritedBtn = screen.getByRole('button', { name: 'Mais Favoritados' });
+    expect(mostFavoritedBtn).toHaveAttribute(
+      'title',
+      'Animes mais favoritados pela comunidade no AniList'
+    );
+    expect(screen.queryByRole('button', { name: 'Favoritos' })).not.toBeInTheDocument();
 
     // Load more fails -> shows error & manual retry button, then succeeds on retry
     await user.click(screen.getByRole('button', { name: /Carregar mais do AniList/i }));

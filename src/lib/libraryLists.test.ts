@@ -3,6 +3,9 @@ import { describe, it } from 'vitest';
 import {
   buildPendingListItems,
   filterFavoriteItems,
+  filterHistoryItems,
+  filterOfflineDownloadsResult,
+  filterPendingItems,
   groupOfflineDownloadsByAnime,
   inferDownloadSeasonNumber,
   resolveSettingsCategory,
@@ -624,5 +627,109 @@ describe('libraryLists pure logic', () => {
     ]);
     assert.equal(grouped.completedGroups.length, 1);
     assert.equal(grouped.completedGroups[0].seasons.some((s) => s.seasonNumber === 0 && s.seasonLabel === 'Especiais'), true);
+  });
+
+  it('filters pending items, history entries, and grouped offline downloads accent-insensitively', () => {
+    const pendingModel = buildPendingListItems({
+      alerts: [],
+      history: [
+        {
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-episodio-3/',
+          seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+          seriesTitle: 'Sousou no Frieren',
+          title: 'Episódio 3',
+          poster: '',
+          kind: 'episode',
+          watchedAt: '2026-11-30T10:00:00Z',
+          positionSec: 400,
+          durationSec: 1440,
+          completed: false,
+        },
+      ],
+      favorites: [
+        {
+          id: 'fav-1',
+          title: 'Kimetsu no Yaiba Dublado',
+          url: 'https://topanimes.net/animes/kimetsu-no-yaiba-dublado/',
+          kind: 'anime',
+          poster: '',
+          audioType: 'DUB',
+        },
+      ],
+    });
+    assert.equal(filterPendingItems(pendingModel.items, 'frieren').length, 1);
+    assert.equal(filterPendingItems(pendingModel.items, 'dublado').length, 1);
+    assert.equal(filterPendingItems(pendingModel.items, 'inexistente').length, 0);
+
+    const historyEntries: WatchHistoryEntry[] = [
+      {
+        url: 'https://topanimes.net/episodio/frieren-ep-1/',
+        seriesUrl: 'https://topanimes.net/animes/frieren/',
+        seriesTitle: 'Sousou no Frieren',
+        title: 'Episódio 1',
+        poster: '',
+        kind: 'episode',
+        watchedAt: '2026-11-30T10:00:00Z',
+        preferredServer: 'MixDrop',
+      },
+      {
+        url: 'https://topanimes.net/filmes/suzume/',
+        title: 'Suzume no Tojimari',
+        poster: '',
+        kind: 'movie',
+        watchedAt: '2026-11-29T10:00:00Z',
+      },
+    ];
+    assert.equal(filterHistoryItems(historyEntries, 'mixdrop').length, 1);
+    assert.equal(filterHistoryItems(historyEntries, 'filme').length, 1);
+    assert.equal(filterHistoryItems(historyEntries, 'suzume').length, 1);
+
+    const dlGrouped = groupOfflineDownloadsByAnime([
+      makeDownload({
+        id: 'd1',
+        title: 'O Fim da Jornada',
+        seriesTitle: 'Sousou no Frieren',
+        seriesUrl: 'https://topanimes.net/animes/frieren/',
+        episodeLabel: 'EP 1',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 100_000,
+        savedAt: 2000,
+      }),
+      makeDownload({
+        id: 'd2',
+        title: 'Espadachim',
+        seriesTitle: 'Demon Slayer',
+        seriesUrl: 'https://topanimes.net/animes/demon-slayer/',
+        episodeLabel: 'EP 4',
+        seasonNumber: 1,
+        episodeNumber: 4,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 200_000,
+        savedAt: 3000,
+      }),
+      makeDownload({
+        id: 'd3',
+        title: 'Episódio 5',
+        seriesTitle: 'Solo Leveling',
+        episodeLabel: 'EP 5',
+        status: 'queued',
+        progress: 0,
+        sizeBytes: 0,
+        savedAt: 4000,
+      }),
+    ]);
+    const filteredByEp = filterOfflineDownloadsResult(dlGrouped, 'jornada');
+    assert.equal(filteredByEp.completedGroups.length, 1);
+    assert.equal(filteredByEp.completedGroups[0].seriesTitle, 'Sousou no Frieren');
+    assert.equal(filteredByEp.completedCount, 1);
+    assert.equal(filteredByEp.activeQueue.length, 0);
+
+    const filteredByQueue = filterOfflineDownloadsResult(dlGrouped, 'solo');
+    assert.equal(filteredByQueue.activeQueue.length, 1);
+    assert.equal(filteredByQueue.completedGroups.length, 0);
   });
 });

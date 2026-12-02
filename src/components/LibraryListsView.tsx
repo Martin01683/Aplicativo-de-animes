@@ -24,6 +24,9 @@ import { inferMediaKindFromTarget } from '../lib/catalog/idCodec';
 import {
   buildPendingListItems,
   filterFavoriteItems,
+  filterHistoryItems,
+  filterOfflineDownloadsResult,
+  filterPendingItems,
   groupOfflineDownloadsByAnime,
   type LibraryTabId,
   type PendingFilterId,
@@ -130,9 +133,23 @@ export function LibraryListsView({
 }: LibraryListsViewProps) {
   const [pendingFilter, setPendingFilter] = useState<PendingFilterId>('all');
   const [pendingSort, setPendingSort] = useState<PendingSortId>('recent');
-  const [favoriteSearch, setFavoriteSearch] = useState('');
+  const [tabQueries, setTabQueries] = useState<Record<LibraryTabId, string>>({
+    pending: '',
+    favorites: '',
+    history: '',
+    downloads: '',
+  });
   const [expandedAnimeKeys, setExpandedAnimeKeys] = useState<Record<string, boolean>>({});
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+  const pendingSearch = tabQueries.pending;
+  const favoriteSearch = tabQueries.favorites;
+  const historySearch = tabQueries.history;
+  const downloadsSearch = tabQueries.downloads;
+
+  const setTabQuery = (tab: LibraryTabId, value: string) => {
+    setTabQueries((prev) => ({ ...prev, [tab]: value }));
+  };
 
   useEffect(() => {
     if (!confirmKey) return;
@@ -166,14 +183,60 @@ export function LibraryListsView({
     ]
   );
 
+  const filteredPendingItems = useMemo(
+    () => filterPendingItems(pendingModel.items, pendingSearch),
+    [pendingModel.items, pendingSearch]
+  );
+
   const filteredFavorites = useMemo(
     () => filterFavoriteItems(favorites, favoriteSearch),
     [favorites, favoriteSearch]
   );
 
+  const filteredHistory = useMemo(
+    () => filterHistoryItems(history, historySearch),
+    [history, historySearch]
+  );
+
   const downloadsModel = useMemo(
     () => groupOfflineDownloadsByAnime(offlineDownloads),
     [offlineDownloads]
+  );
+
+  const filteredDownloadsModel = useMemo(
+    () => filterOfflineDownloadsResult(downloadsModel, downloadsSearch),
+    [downloadsModel, downloadsSearch]
+  );
+
+  const renderTabFilterInput = (opts: {
+    tab: LibraryTabId;
+    value: string;
+    placeholder: string;
+    ariaLabel: string;
+    clearAriaLabel: string;
+  }) => (
+    <div className="relative w-full sm:max-w-xs">
+      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+      <input
+        type="search"
+        data-library-filter={opts.tab}
+        value={opts.value}
+        onChange={(e) => setTabQuery(opts.tab, e.target.value)}
+        placeholder={opts.placeholder}
+        aria-label={opts.ariaLabel}
+        className="min-h-[42px] w-full rounded-lg border border-white/12 bg-[#151921] py-2 pl-9 pr-9 text-sm text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
+      />
+      {opts.value && (
+        <button
+          type="button"
+          onClick={() => setTabQuery(opts.tab, '')}
+          aria-label={opts.clearAriaLabel}
+          className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-slate-400 hover:text-white"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
   );
 
   const tabs: Array<{ id: LibraryTabId; label: string; count: number; highlightCount?: boolean }> = [
@@ -264,59 +327,14 @@ export function LibraryListsView({
       {/* TAB 1: PENDENTES (Novos Episódios + Em Andamento + Favoritos Não Assistidos) */}
       {activeTab === 'pending' && (
         <section aria-label="Pendentes" className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div
-              role="group"
-              aria-label="Filtrar pendentes"
-              className="grid w-full grid-cols-2 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:flex sm:w-auto sm:flex-wrap sm:items-center"
-            >
-              {(
-                [
-                  { id: 'all', label: 'Todos', mobileLabel: 'Todos', count: pendingModel.counts.all },
-                  {
-                    id: 'new_episode',
-                    label: 'Novos episódios',
-                    mobileLabel: 'Novos',
-                    count: pendingModel.counts.newEpisodes,
-                  },
-                  {
-                    id: 'continue_watching',
-                    label: 'Em andamento',
-                    mobileLabel: 'Em andamento',
-                    count: pendingModel.counts.continueWatching,
-                  },
-                  {
-                    id: 'unwatched_favorite',
-                    label: 'Não assistidos',
-                    mobileLabel: 'Não assistidos',
-                    count: pendingModel.counts.unwatchedFavorites,
-                  },
-                ] as Array<{ id: PendingFilterId; label: string; mobileLabel: string; count: number }>
-              ).map((opt) => {
-                const selected = pendingFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-pending-filter={opt.id}
-                    aria-pressed={selected}
-                    onClick={() => setPendingFilter(opt.id)}
-                    className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors sm:shrink-0 sm:px-3 ${
-                      selected
-                        ? 'bg-[#f97316] text-[#0d0f12]'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <span className="sm:hidden">{opt.mobileLabel}</span>
-                    <span className="hidden sm:inline">{opt.label}</span>
-                    <span className={`shrink-0 ${selected ? 'text-[#0d0f12]/80' : 'text-slate-500'}`}>
-                      {opt.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            {renderTabFilterInput({
+              tab: 'pending',
+              value: pendingSearch,
+              placeholder: 'Filtrar nos pendentes...',
+              ariaLabel: 'Filtrar nos pendentes',
+              clearAriaLabel: 'Limpar busca nos pendentes',
+            })}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -367,6 +385,58 @@ export function LibraryListsView({
             </div>
           </div>
 
+          <div
+            role="group"
+            aria-label="Filtrar pendentes"
+            className="grid w-full grid-cols-2 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:inline-flex sm:w-auto sm:flex-wrap sm:items-center"
+          >
+            {(
+              [
+                { id: 'all', label: 'Todos', mobileLabel: 'Todos', count: pendingModel.counts.all },
+                {
+                  id: 'new_episode',
+                  label: 'Novos episódios',
+                  mobileLabel: 'Novos',
+                  count: pendingModel.counts.newEpisodes,
+                },
+                {
+                  id: 'continue_watching',
+                  label: 'Em andamento',
+                  mobileLabel: 'Em andamento',
+                  count: pendingModel.counts.continueWatching,
+                },
+                {
+                  id: 'unwatched_favorite',
+                  label: 'Não assistidos',
+                  mobileLabel: 'Não assistidos',
+                  count: pendingModel.counts.unwatchedFavorites,
+                },
+              ] as Array<{ id: PendingFilterId; label: string; mobileLabel: string; count: number }>
+            ).map((opt) => {
+              const selected = pendingFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-pending-filter={opt.id}
+                  aria-pressed={selected}
+                  onClick={() => setPendingFilter(opt.id)}
+                  className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors sm:shrink-0 sm:px-3 ${
+                    selected
+                      ? 'bg-[#f97316] text-[#0d0f12]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <span className="sm:hidden">{opt.mobileLabel}</span>
+                  <span className="hidden sm:inline">{opt.label}</span>
+                  <span className={`shrink-0 ${selected ? 'text-[#0d0f12]/80' : 'text-slate-500'}`}>
+                    {opt.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
           {notificationPermission === 'denied' && (
             <p className="flex items-center gap-2 text-xs text-slate-400">
               <BellOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
@@ -398,9 +468,23 @@ export function LibraryListsView({
                 <span>Explorar catálogo</span>
               </button>
             </div>
+          ) : filteredPendingItems.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <p className="text-sm text-slate-400">
+                Nenhum item pendente encontrado para &ldquo;{pendingSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTabQuery('pending', '')}
+                className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Limpar filtro</span>
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              {pendingModel.items.map((item) => {
+              {filteredPendingItems.map((item) => {
                 if (item.sourceType === 'new_episode') {
                   const alert = item.alert;
                   const episodeLabel = item.episodeLabel || item.subtitle || 'Novo episódio';
@@ -764,34 +848,20 @@ export function LibraryListsView({
       {/* TAB 2: FAVORITOS */}
       {activeTab === 'favorites' && (
         <section aria-label="Favoritos" className="space-y-4">
-          {favorites.length > 0 && (
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative w-full sm:max-w-xs">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="search"
-                  value={favoriteSearch}
-                  onChange={(e) => setFavoriteSearch(e.target.value)}
-                  placeholder="Filtrar nos favoritos..."
-                  aria-label="Filtrar nos favoritos"
-                  className="min-h-[42px] w-full rounded-lg border border-white/12 bg-[#151921] py-2 pl-9 pr-9 text-sm text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
-                />
-                {favoriteSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setFavoriteSearch('')}
-                    aria-label="Limpar busca nos favoritos"
-                    className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-slate-400 hover:text-white"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            {renderTabFilterInput({
+              tab: 'favorites',
+              value: favoriteSearch,
+              placeholder: 'Filtrar nos favoritos...',
+              ariaLabel: 'Filtrar nos favoritos',
+              clearAriaLabel: 'Limpar busca nos favoritos',
+            })}
+            {favorites.length > 0 && (
               <p className="text-xs text-slate-400">
                 Toque no sininho em cada card para silenciar ou ativar avisos daquele anime.
               </p>
-            </div>
-          )}
+            )}
+          </div>
 
           {favorites.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
@@ -811,8 +881,18 @@ export function LibraryListsView({
               </button>
             </div>
           ) : filteredFavorites.length === 0 ? (
-            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center text-sm text-slate-400">
-              Nenhum favorito encontrado para &ldquo;{favoriteSearch}&rdquo;.
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <p className="text-sm text-slate-400">
+                Nenhum favorito encontrado para &ldquo;{favoriteSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTabQuery('favorites', '')}
+                className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Limpar filtro</span>
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
@@ -825,21 +905,30 @@ export function LibraryListsView({
       {/* TAB 3: HISTÓRICO */}
       {activeTab === 'history' && (
         <section aria-label="Histórico" className="space-y-4">
-          {history.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-slate-400">
-                Episódios e filmes assistidos recentemente, ordenados do mais novo para o mais antigo.
-              </p>
-              <button
-                type="button"
-                onClick={onClearHistory}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Limpar histórico</span>
-              </button>
-            </div>
-          )}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            {renderTabFilterInput({
+              tab: 'history',
+              value: historySearch,
+              placeholder: 'Filtrar no histórico...',
+              ariaLabel: 'Filtrar no histórico',
+              clearAriaLabel: 'Limpar busca no histórico',
+            })}
+            {history.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-xs text-slate-400">
+                  Episódios e filmes assistidos recentemente, do mais novo para o mais antigo.
+                </p>
+                <button
+                  type="button"
+                  onClick={onClearHistory}
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Limpar histórico</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {history.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
@@ -858,9 +947,23 @@ export function LibraryListsView({
                 Explorar início
               </button>
             </div>
+          ) : filteredHistory.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <p className="text-sm text-slate-400">
+                Nenhum item no histórico encontrado para &ldquo;{historySearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTabQuery('history', '')}
+                className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Limpar filtro</span>
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {history.map((entry, idx) => renderHistoryCard(entry, idx))}
+              {filteredHistory.map((entry, idx) => renderHistoryCard(entry, idx))}
             </div>
           )}
         </section>
@@ -868,7 +971,17 @@ export function LibraryListsView({
 
       {/* TAB 4: DOWNLOADS (Agrupados por Anime -> Temporada -> Episódios) */}
       {activeTab === 'downloads' && (
-        <section aria-label="Downloads offline" className="space-y-5" data-downloads-tab="true">
+        <section aria-label="Downloads offline" className="space-y-4" data-downloads-tab="true">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            {renderTabFilterInput({
+              tab: 'downloads',
+              value: downloadsSearch,
+              placeholder: 'Filtrar nos downloads...',
+              ariaLabel: 'Filtrar nos downloads',
+              clearAriaLabel: 'Limpar busca nos downloads',
+            })}
+          </div>
+
           {/* Storage summary & top controls */}
           <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
@@ -942,7 +1055,7 @@ export function LibraryListsView({
           </div>
 
           {/* Active queue / Downloading now */}
-          {downloadsModel.activeQueue.length > 0 && (
+          {filteredDownloadsModel.activeQueue.length > 0 && (
             <div className="space-y-3 rounded-xl border border-white/10 bg-[#151921] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
                 <div className="flex items-center gap-2">
@@ -951,7 +1064,7 @@ export function LibraryListsView({
                     Em andamento e na fila
                   </h2>
                   <span className="font-mono text-xs tabular-nums text-slate-400">
-                    · {downloadsModel.activeQueue.length}
+                    · {filteredDownloadsModel.activeQueue.length}
                   </span>
                 </div>
                 {downloadsModel.queuedCount > 0 && (
@@ -967,7 +1080,7 @@ export function LibraryListsView({
               </div>
 
               <div className="space-y-2">
-                {downloadsModel.activeQueue.map((item) => {
+                {filteredDownloadsModel.activeQueue.map((item) => {
                   const isBusy =
                     item.status === 'downloading' || item.status === 'resolving';
                   const isQueued = item.status === 'queued';
@@ -1043,22 +1156,37 @@ export function LibraryListsView({
           )}
 
           {/* Grouped completed downloads by Anime -> Season -> Episodes */}
-          {downloadsModel.completedGroups.length === 0 ? (
-            downloadsModel.activeQueue.length === 0 && (
-              <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
-                <Download className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
-                <p className="text-sm font-medium text-slate-200">
-                  Nenhum episódio baixado ainda.
-                </p>
-                <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                  Abra qualquer anime ou episódio e toque em <strong className="text-slate-200">Baixar</strong> para assistir offline sem gastar internet.
-                </p>
-              </div>
-            )
-          ) : (
+          {downloadsModel.completedGroups.length === 0 && downloadsModel.activeQueue.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <Download className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
+              <p className="text-sm font-medium text-slate-200">
+                Nenhum episódio baixado ainda.
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                Abra qualquer anime ou episódio e toque em <strong className="text-slate-200">Baixar</strong> para assistir offline sem gastar internet.
+              </p>
+            </div>
+          ) : filteredDownloadsModel.completedGroups.length === 0 &&
+            filteredDownloadsModel.activeQueue.length === 0 &&
+            downloadsSearch.trim() ? (
+            <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
+              <p className="text-sm text-slate-400">
+                Nenhum download encontrado para &ldquo;{downloadsSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTabQuery('downloads', '')}
+                className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#f97316]/60 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Limpar filtro</span>
+              </button>
+            </div>
+          ) : filteredDownloadsModel.completedGroups.length > 0 ? (
             <div className="space-y-3">
-              {downloadsModel.completedGroups.map((group) => {
-                const isExpanded = Boolean(expandedAnimeKeys[group.seriesKey]);
+              {filteredDownloadsModel.completedGroups.map((group) => {
+                const isExpanded =
+                  Boolean(downloadsSearch.trim()) || Boolean(expandedAnimeKeys[group.seriesKey]);
                 const animeConfirmId = `anime:${group.seriesKey}`;
                 const seasonSummary = group.hasMultipleSeasons
                   ? `${group.seasons.length} temporadas`
@@ -1279,7 +1407,7 @@ export function LibraryListsView({
                 );
               })}
             </div>
-          )}
+          ) : null}
         </section>
       )}
     </div>
