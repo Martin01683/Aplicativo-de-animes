@@ -1,0 +1,331 @@
+import { useState } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { LibraryListsView } from './LibraryListsView';
+import { LiveChartCalendar } from './LiveChartCalendar';
+import type { LibraryTabId } from '../lib/libraryLists';
+import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
+import type {
+  CalendarDaySection,
+  CatalogMediaItem,
+  LiveChartScheduleMode,
+  WatchHistoryEntry,
+} from '../lib/types';
+
+afterEach(() => {
+  cleanup();
+});
+
+function LibraryHarness() {
+  const [activeTab, setActiveTab] = useState<LibraryTabId>('pending');
+  const favorites: CatalogMediaItem[] = [
+    {
+      id: 'fav-frieren',
+      title: 'Sousou no Frieren',
+      url: 'https://topanimes.net/animes/sousou-no-frieren/',
+      kind: 'anime',
+      poster: '',
+      audioType: 'LEG',
+    },
+    {
+      id: 'fav-bleach',
+      title: 'Bleach Dublado',
+      url: 'https://topanimes.net/animes/bleach-dublado/',
+      kind: 'anime',
+      poster: '',
+      audioType: 'DUB',
+    },
+  ];
+  const history: WatchHistoryEntry[] = [
+    {
+      url: 'https://topanimes.net/episodio/frieren-ep-1/',
+      seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+      seriesTitle: 'Sousou no Frieren',
+      title: 'Episódio 1',
+      poster: '',
+      kind: 'episode',
+      watchedAt: '2026-11-30T10:00:00Z',
+      positionSec: 300,
+      durationSec: 1440,
+      completed: false,
+    },
+    {
+      url: 'https://topanimes.net/episodio/one-piece-ep-1000/',
+      seriesUrl: 'https://topanimes.net/animes/one-piece/',
+      seriesTitle: 'One Piece',
+      title: 'Episódio 1000',
+      poster: '',
+      kind: 'episode',
+      watchedAt: '2026-11-29T10:00:00Z',
+      positionSec: 1440,
+      durationSec: 1440,
+      completed: true,
+    },
+  ];
+  const offlineDownloads: OfflineDownloadRecord[] = [
+    {
+      id: 'dl-1',
+      episodeUrl: 'https://topanimes.net/episodio/frieren-ep-2/',
+      canonicalUrl: 'https://topanimes.net/episodio/frieren-ep-2/',
+      title: 'Não Precisava Ser Magia',
+      seriesTitle: 'Sousou no Frieren',
+      seriesUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+      episodeLabel: 'EP 2',
+      seasonNumber: 1,
+      episodeNumber: 2,
+      status: 'completed',
+      progress: 100,
+      sizeBytes: 120_000_000,
+      downloadedBytes: 120_000_000,
+      totalBytes: 120_000_000,
+      format: 'mp4',
+      storageKind: 'web-idb',
+      subtitles: [],
+      savedAt: 1000,
+    },
+    {
+      id: 'dl-2',
+      episodeUrl: 'https://topanimes.net/episodio/dandadan-ep-1/',
+      canonicalUrl: 'https://topanimes.net/episodio/dandadan-ep-1/',
+      title: 'Episódio 1',
+      seriesTitle: 'Dandadan',
+      seriesUrl: 'https://topanimes.net/animes/dandadan/',
+      episodeLabel: 'EP 1',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      status: 'completed',
+      progress: 100,
+      sizeBytes: 90_000_000,
+      downloadedBytes: 90_000_000,
+      totalBytes: 90_000_000,
+      format: 'mp4',
+      storageKind: 'web-idb',
+      subtitles: [],
+      savedAt: 2000,
+    },
+  ];
+
+  return (
+    <LibraryListsView
+      activeTab={activeTab}
+      onChangeTab={setActiveTab}
+      favorites={favorites}
+      history={history}
+      alerts={[]}
+      offlineDownloads={offlineDownloads}
+      checkingAlerts={false}
+      lastEpisodeCheckAt={null}
+      notificationPermission="granted"
+      onCheckFavoriteUpdates={vi.fn()}
+      onOpenAlert={vi.fn()}
+      onRequestPushNotifications={vi.fn()}
+      onOpenNotificationSettings={vi.fn()}
+      onOpenDownloadSettings={vi.fn()}
+      onOpenItem={vi.fn()}
+      onClearHistory={vi.fn()}
+      onRemoveHistoryEntry={vi.fn()}
+      onOpenOfflineEpisode={vi.fn()}
+      onCancelOfflineDownload={vi.fn()}
+      onDeleteOfflineDownload={vi.fn()}
+      onDeleteOfflineDownloadsBatch={vi.fn()}
+      onClearOfflineQueue={vi.fn()}
+      onDeleteAllOfflineDownloads={vi.fn()}
+      onSelectSection={vi.fn()}
+      renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+      renderHistoryCard={(entry) => (
+        <div key={entry.url}>
+          {entry.seriesTitle} — {entry.title}
+        </div>
+      )}
+    />
+  );
+}
+
+describe('LibraryListsView filter bars across all 4 tabs', () => {
+  it('renders and applies independent local filter bars on Pendentes, Favoritos, Histórico, and Downloads', async () => {
+    const user = userEvent.setup();
+    render(<LibraryHarness />);
+
+    // 1. Pendentes tab
+    const pendingInput = screen.getByPlaceholderText('Filtrar nos pendentes...');
+    await user.type(pendingInput, 'bleach');
+    expect(screen.getByRole('heading', { name: 'Bleach' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Sousou no Frieren' })).not.toBeInTheDocument();
+
+    // 2. Favoritos tab (independent query state)
+    await user.click(screen.getByRole('tab', { name: /Favoritos/i }));
+    const favInput = screen.getByPlaceholderText('Filtrar nos favoritos...');
+    expect(favInput).toHaveValue('');
+    await user.type(favInput, 'frieren');
+    expect(screen.getByText('Sousou no Frieren')).toBeInTheDocument();
+    expect(screen.queryByText('Bleach Dublado')).not.toBeInTheDocument();
+
+    // 3. Histórico tab
+    await user.click(screen.getByRole('tab', { name: /Histórico/i }));
+    const historyInput = screen.getByPlaceholderText('Filtrar no histórico...');
+    await user.type(historyInput, 'one piece');
+    expect(screen.getByText(/One Piece — Episódio 1000/)).toBeInTheDocument();
+    expect(screen.queryByText(/Sousou no Frieren — Episódio 1/)).not.toBeInTheDocument();
+
+    // 4. Downloads tab (auto-expands matching anime group to reveal matched episode)
+    await user.click(screen.getByRole('tab', { name: /Downloads/i }));
+    const dlInput = screen.getByPlaceholderText('Filtrar nos downloads...');
+    await user.type(dlInput, 'magia');
+    expect(screen.getByRole('heading', { name: 'Sousou no Frieren' })).toBeInTheDocument();
+    expect(screen.getByText(/Não Precisava Ser Magia/)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Dandadan' })).not.toBeInTheDocument();
+  });
+});
+
+describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => {
+  const sampleDays: CalendarDaySection[] = [
+    {
+      id: 'hoje',
+      label: 'Hoje',
+      dateIso: '2026-12-01',
+      dateLabel: '1 dez',
+      isToday: true,
+      items: [
+        {
+          id: 'lc-1',
+          title: 'Frieren',
+          url: 'anisync://anime/livechart/1',
+          kind: 'anime',
+          poster: '',
+          audioType: 'DUB',
+          episodeLabel: 'EP 10',
+          airingAt: Math.floor(Date.now() / 1000) + 3600,
+          catalogSource: 'livechart',
+          scheduleMeta: {
+            livechartId: 1,
+            releaseLabel: 'Dub, Sub - Crunchyroll',
+            hasDub: true,
+            hasSub: true,
+            isJapaneseBroadcast: false,
+            serviceName: 'Crunchyroll',
+          },
+        },
+        {
+          id: 'lc-2',
+          title: 'Anime JP Only',
+          url: 'anisync://anime/livechart/2',
+          kind: 'anime',
+          poster: '',
+          audioType: null,
+          episodeLabel: 'EP 4',
+          airingAt: Math.floor(Date.now() / 1000) + 7200,
+          catalogSource: 'livechart',
+          scheduleMeta: {
+            livechartId: 2,
+            releaseLabel: 'TV (JP)',
+            hasDub: false,
+            hasSub: false,
+            isJapaneseBroadcast: true,
+            serviceName: 'TV (JP)',
+          },
+        },
+      ],
+    },
+  ];
+
+  it('clearly distinguishes Horário exibido (schedule mode) from Filtrar lista (local audio filter with live counts)', async () => {
+    const user = userEvent.setup();
+    function CalendarHarness() {
+      const [mode, setMode] = useState<LiveChartScheduleMode>('streams');
+      return (
+        <LiveChartCalendar
+          days={sampleDays}
+          selectedDayId="hoje"
+          scheduleMode={mode}
+          loading={false}
+          favorites={[]}
+          onSelectDay={vi.fn()}
+          onChangeScheduleMode={setMode}
+          onRefresh={vi.fn()}
+          onOpenItem={vi.fn()}
+          onToggleFavorite={vi.fn()}
+        />
+      );
+    }
+
+    render(<CalendarHarness />);
+
+    // Top group clearly labeled "Horário exibido:" with dynamic hint
+    expect(screen.getByText('Horário exibido:')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Mostra o horário nos streamings oficiais/i)
+    ).toBeInTheDocument();
+
+    // Switching schedule mode updates dynamic hint text clearly
+    await user.click(screen.getByRole('button', { name: 'Japão (TV)' }));
+    expect(
+      screen.getByText(/exibição original na TV japonesa/i)
+    ).toBeInTheDocument();
+
+    // Bottom filter group clearly labeled "Filtrar lista:" with live counts
+    expect(screen.getByText('Filtrar lista:')).toBeInTheDocument();
+    const dubFilterBtn = screen.getByRole('button', { name: /Com Dub\s*\(1\)/i });
+    const jpFilterBtn = screen.getByRole('button', { name: /Só TV \(JP\)\s*\(1\)/i });
+
+    await user.click(dubFilterBtn);
+    expect(screen.getByRole('heading', { name: 'Frieren' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Anime JP Only' })).not.toBeInTheDocument();
+
+    await user.click(jpFilterBtn);
+    expect(screen.getByRole('heading', { name: 'Anime JP Only' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Frieren' })).not.toBeInTheDocument();
+  });
+
+  it('adapts header badge and hides LiveChart-only schedule switcher when calendar comes from AniList', () => {
+    const anilistDays: CalendarDaySection[] = [
+      {
+        id: '2026-12-01',
+        label: 'Hoje · Terça',
+        dateIso: '2026-12-01',
+        dateLabel: '1 dez',
+        isToday: true,
+        items: [
+          {
+            id: 'anilist-1',
+            title: 'Sousou no Frieren',
+            url: 'anisync://anime/anilist/154587',
+            kind: 'anime',
+            poster: '',
+            audioType: 'LEG',
+            episodeLabel: 'EP 12',
+            airingAt: Math.floor(Date.now() / 1000) + 3600,
+            catalogSource: 'anilist',
+            scheduleMeta: {
+              livechartId: 0,
+              releaseLabel: 'EP 12 · Transmissão (JP)',
+              hasDub: false,
+              hasSub: true,
+              isJapaneseBroadcast: true,
+              serviceName: 'AniList',
+            },
+          },
+        ],
+      },
+    ];
+
+    const { container } = render(
+      <LiveChartCalendar
+        days={anilistDays}
+        selectedDayId="2026-12-01"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('[data-calendar-source-badge="true"]')?.textContent).toBe('AniList');
+    expect(screen.getByText('Horário original na TV japonesa')).toBeInTheDocument();
+    expect(screen.queryByText('Horário exibido:')).not.toBeInTheDocument();
+  });
+});

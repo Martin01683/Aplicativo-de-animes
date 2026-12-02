@@ -159,8 +159,131 @@ export function filterFavoriteItems(
     const title = normalizeSearchFold(item.title);
     const providerTitle = normalizeSearchFold(item.providerTitle || '');
     const year = normalizeSearchFold(item.year || '');
-    return title.includes(needle) || providerTitle.includes(needle) || year.includes(needle);
+    const audio =
+      item.audioType === 'DUB' ? 'dublado' : item.audioType === 'LEG' ? 'legendado' : '';
+    return (
+      title.includes(needle) ||
+      providerTitle.includes(needle) ||
+      year.includes(needle) ||
+      audio.includes(needle)
+    );
   });
+}
+
+export function filterPendingItems(
+  items: PendingListItem[],
+  query: string
+): PendingListItem[] {
+  const needle = normalizeSearchFold(query);
+  if (!needle) return items;
+  return items.filter((item) => {
+    const title = normalizeSearchFold(item.title);
+    const subtitle = normalizeSearchFold(item.subtitle || '');
+    const epLabel = normalizeSearchFold(item.episodeLabel || '');
+    const epTitle = normalizeSearchFold(item.episodeTitle || '');
+    const providerTitle = normalizeSearchFold(item.favoriteItem?.providerTitle || '');
+    const audio =
+      item.audioType === 'DUB' ? 'dublado' : item.audioType === 'LEG' ? 'legendado' : '';
+    return (
+      title.includes(needle) ||
+      subtitle.includes(needle) ||
+      epLabel.includes(needle) ||
+      epTitle.includes(needle) ||
+      providerTitle.includes(needle) ||
+      audio.includes(needle)
+    );
+  });
+}
+
+export function filterHistoryItems(
+  entries: WatchHistoryEntry[],
+  query: string
+): WatchHistoryEntry[] {
+  const needle = normalizeSearchFold(query);
+  if (!needle) return entries;
+  return entries.filter((entry) => {
+    const title = normalizeSearchFold(entry.title || '');
+    const seriesTitle = normalizeSearchFold(entry.seriesTitle || '');
+    const server = normalizeSearchFold(entry.preferredServer || '');
+    const kind = entry.kind === 'movie' ? 'filme' : 'anime';
+    return (
+      title.includes(needle) ||
+      seriesTitle.includes(needle) ||
+      server.includes(needle) ||
+      kind.includes(needle)
+    );
+  });
+}
+
+export function filterOfflineDownloadsResult(
+  model: GroupedOfflineDownloadsResult,
+  query: string
+): GroupedOfflineDownloadsResult {
+  const needle = normalizeSearchFold(query);
+  if (!needle) return model;
+
+  const matchesRecord = (rec: OfflineDownloadRecord): boolean => {
+    const hay = normalizeSearchFold(
+      `${rec.seriesTitle || ''} ${rec.title || ''} ${rec.episodeLabel || ''} ${rec.qualityLabel || ''}`
+    );
+    return hay.includes(needle);
+  };
+
+  const activeQueue = model.activeQueue.filter(matchesRecord);
+  const completedGroups: OfflineDownloadAnimeGroup[] = [];
+  let completedCount = 0;
+  let totalCompletedBytes = 0;
+
+  for (const group of model.completedGroups) {
+    const groupTitleMatches = normalizeSearchFold(group.seriesTitle).includes(needle);
+    if (groupTitleMatches) {
+      completedGroups.push(group);
+      completedCount += group.totalCount;
+      totalCompletedBytes += group.totalBytes;
+      continue;
+    }
+
+    const matchedSeasons: OfflineDownloadSeasonGroup[] = [];
+    for (const season of group.seasons) {
+      const seasonLabelMatches = normalizeSearchFold(season.seasonLabel).includes(needle);
+      const matchedEpisodes = seasonLabelMatches
+        ? season.episodes
+        : season.episodes.filter(matchesRecord);
+      if (matchedEpisodes.length === 0) continue;
+      const seasonBytes = matchedEpisodes.reduce(
+        (acc, ep) => acc + (Number.isFinite(ep.sizeBytes) && ep.sizeBytes > 0 ? ep.sizeBytes : 0),
+        0
+      );
+      matchedSeasons.push({
+        ...season,
+        episodes: matchedEpisodes,
+        episodeIds: matchedEpisodes.map((ep) => ep.id),
+        totalBytes: seasonBytes,
+      });
+    }
+
+    if (matchedSeasons.length === 0) continue;
+    const allIds = matchedSeasons.flatMap((s) => s.episodeIds);
+    const groupBytes = matchedSeasons.reduce((acc, s) => acc + s.totalBytes, 0);
+    completedGroups.push({
+      ...group,
+      seasons: matchedSeasons,
+      hasMultipleSeasons: matchedSeasons.length > 1,
+      allIds,
+      totalCount: allIds.length,
+      totalBytes: groupBytes,
+    });
+    completedCount += allIds.length;
+    totalCompletedBytes += groupBytes;
+  }
+
+  return {
+    activeQueue,
+    completedGroups,
+    completedCount,
+    queuedCount: activeQueue.filter((d) => d.status === 'queued').length,
+    totalCompletedBytes,
+  };
 }
 
 function parseTimestampMs(iso?: string | null): number {

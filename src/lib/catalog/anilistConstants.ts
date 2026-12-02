@@ -12,14 +12,35 @@ export const DEFAULT_ANILIST_MIN_TAG_RANK = 18;
 export interface FilterChoice<T extends string = string> {
   value: T;
   label: string;
+  description?: string;
 }
 
 export const ANILIST_SORT_OPTIONS: readonly FilterChoice<AniListSortOption>[] = [
-  { value: 'TRENDING_DESC', label: 'Em Alta' },
-  { value: 'POPULARITY_DESC', label: 'Mais Populares' },
-  { value: 'SCORE_DESC', label: 'Melhor Avaliados' },
-  { value: 'START_DATE_DESC', label: 'Lançamentos' },
-  { value: 'FAVOURITES_DESC', label: 'Favoritos' },
+  {
+    value: 'TRENDING_DESC',
+    label: 'Em Alta',
+    description: 'Animes em alta no momento na comunidade AniList',
+  },
+  {
+    value: 'POPULARITY_DESC',
+    label: 'Mais Populares',
+    description: 'Animes com mais usuários acompanhando no AniList',
+  },
+  {
+    value: 'SCORE_DESC',
+    label: 'Melhor Avaliados',
+    description: 'Animes com as maiores notas médias da comunidade',
+  },
+  {
+    value: 'START_DATE_DESC',
+    label: 'Lançamentos',
+    description: 'Animes lançados mais recentemente',
+  },
+  {
+    value: 'FAVOURITES_DESC',
+    label: 'Mais Favoritados',
+    description: 'Animes mais favoritados pela comunidade no AniList',
+  },
 ];
 
 export const ANILIST_GENRES: readonly FilterChoice[] = [

@@ -143,10 +143,33 @@ function formatCountdown(
   return { label: `Em ${Math.max(1, mins)}m`, state: 'future' };
 }
 
-const MODE_OPTIONS: Array<{ id: LiveChartScheduleMode; label: string; title: string }> = [
-  { id: 'streams', label: 'Streaming', title: 'Horários de streaming com Sub/Dub (Crunchyroll, Netflix, Prime Video, Disney+)' },
-  { id: 'dub', label: 'Dublados', title: 'Priorizar horários de lançamentos dublados' },
-  { id: 'jp', label: 'Japão (TV)', title: 'Horário de exibição original no Japão' },
+const MODE_OPTIONS: Array<{
+  id: LiveChartScheduleMode;
+  label: string;
+  title: string;
+  description: string;
+}> = [
+  {
+    id: 'streams',
+    label: 'Streaming',
+    title: 'Usar horário dos streamings oficiais (Crunchyroll, Netflix, Prime Video, Disney+)',
+    description:
+      'Mostra o horário nos streamings oficiais (e TV do Japão quando não há streaming).',
+  },
+  {
+    id: 'dub',
+    label: 'Dublados',
+    title: 'Priorizar o dia e horário da estreia dublada quando disponível',
+    description:
+      'Altera o dia e o horário dos cards para a estreia dublada quando disponível.',
+  },
+  {
+    id: 'jp',
+    label: 'Japão (TV)',
+    title: 'Usar o horário de exibição original na TV japonesa',
+    description:
+      'Altera o dia e o horário dos cards para a exibição original na TV japonesa (antes do streaming).',
+  },
 ];
 
 function toCalendarSeed(item: CatalogMediaItem): MediaNavigationSeed {
@@ -237,6 +260,14 @@ export function LiveChartCalendar({
     }
   }, []);
 
+  const isAniListCalendar = useMemo(
+    () => days.some((day) => day.items.some((item) => item.catalogSource === 'anilist')),
+    [days]
+  );
+
+  const activeModeMeta =
+    MODE_OPTIONS.find((m) => m.id === scheduleMode) ?? MODE_OPTIONS[0];
+
   // Reset service filter if selected service disappears after changing mode
   const allServices = useMemo(() => {
     const counts = new Map<string, number>();
@@ -252,11 +283,57 @@ export function LiveChartCalendar({
       .map(([name, count]) => ({ name, count }));
   }, [days]);
 
+  const audioTrackCountsAllDays = useMemo(() => {
+    let all = 0;
+    let dub = 0;
+    let sub = 0;
+    let jp = 0;
+    for (const day of days) {
+      for (const item of day.items) {
+        const meta = item.scheduleMeta;
+        all += 1;
+        if (meta?.hasDub || item.audioType === 'DUB') dub += 1;
+        if (meta?.hasSub || item.audioType === 'LEG') sub += 1;
+        if (meta?.isJapaneseBroadcast) jp += 1;
+      }
+    }
+    return { ALL: all, DUB: dub, SUB: sub, JP: jp };
+  }, [days]);
+
+  const selectedDaysBase = useMemo(() => {
+    const targetDays =
+      selectedDayId === 'all' ? days : days.filter((d) => d.id === selectedDayId);
+    return targetDays.length > 0 ? targetDays : days.slice(0, 1);
+  }, [days, selectedDayId]);
+
+  const audioTrackCountsSelectedDays = useMemo(() => {
+    let all = 0;
+    let dub = 0;
+    let sub = 0;
+    let jp = 0;
+    for (const day of selectedDaysBase) {
+      for (const item of day.items) {
+        const meta = item.scheduleMeta;
+        all += 1;
+        if (meta?.hasDub || item.audioType === 'DUB') dub += 1;
+        if (meta?.hasSub || item.audioType === 'LEG') sub += 1;
+        if (meta?.isJapaneseBroadcast) jp += 1;
+      }
+    }
+    return { ALL: all, DUB: dub, SUB: sub, JP: jp };
+  }, [selectedDaysBase]);
+
   useEffect(() => {
     if (serviceFilter !== 'ALL' && !allServices.some((s) => s.name === serviceFilter)) {
       setServiceFilter('ALL');
     }
   }, [allServices, serviceFilter]);
+
+  useEffect(() => {
+    if (audioFilter !== 'ALL' && audioTrackCountsAllDays[audioFilter] === 0) {
+      setAudioFilter('ALL');
+    }
+  }, [audioFilter, audioTrackCountsAllDays]);
 
   const totalWeekCount = useMemo(
     () => days.reduce((acc, d) => acc + d.items.length, 0),
@@ -264,15 +341,9 @@ export function LiveChartCalendar({
   );
 
   const visibleDays = useMemo(() => {
-    const targetDays =
-      selectedDayId === 'all'
-        ? days
-        : days.filter((d) => d.id === selectedDayId);
-    const chosen = targetDays.length > 0 ? targetDays : days.slice(0, 1);
-
     const q = searchFilter.trim().toLowerCase();
 
-    return chosen.map((day) => {
+    return selectedDaysBase.map((day) => {
       const items = day.items.filter((item) => {
         const meta = item.scheduleMeta;
         if (audioFilter === 'DUB' && !meta?.hasDub && item.audioType !== 'DUB') return false;
@@ -287,7 +358,7 @@ export function LiveChartCalendar({
       });
       return { ...day, items };
     });
-  }, [audioFilter, days, searchFilter, selectedDayId, serviceFilter]);
+  }, [audioFilter, searchFilter, selectedDaysBase, serviceFilter]);
 
   const totalFilteredCount = useMemo(
     () => visibleDays.reduce((acc, d) => acc + d.items.length, 0),
@@ -635,16 +706,19 @@ export function LiveChartCalendar({
       {/* Header + Mode / Layout controls */}
       <div className="rounded-xl border border-white/10 bg-[#151921] p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <Calendar className="h-5 w-5 text-[#f97316]" />
               <h1 className="text-xl font-bold text-white">Calendário de Animes</h1>
-              <span className="rounded-md border border-[#f97316]/30 bg-[#f97316]/12 px-2 py-0.5 text-[11px] font-semibold text-[#fb923c]">
-                LiveChart.me
+              <span
+                data-calendar-source-badge="true"
+                className="rounded-md border border-[#f97316]/30 bg-[#f97316]/12 px-2 py-0.5 text-[11px] font-semibold text-[#fb923c]"
+              >
+                {isAniListCalendar ? 'AniList' : 'LiveChart.me'}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Horários no seu fuso local, áudio/legenda (Dub · Sub) e plataformas oficiais. Toque em um anime para ver detalhes no TheTVDB e assistir.
+              Horários no seu fuso local, áudio/legenda e plataformas oficiais. Toque em um anime para ver detalhes e assistir.
             </p>
             <p
               role="note"
@@ -660,82 +734,113 @@ export function LiveChartCalendar({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Schedule preference mode */}
-            <div
-              role="group"
-              aria-label="Modo de exibição do calendário"
-              className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
-            >
-              {MODE_OPTIONS.map((m) => (
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Schedule preference mode (changes WHICH broadcast/release clock times LiveChart returns) */}
+              {!isAniListCalendar ? (
+                <div
+                  data-calendar-schedule-mode-group="true"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+                    <Clock aria-hidden="true" className="h-3 w-3 text-[#f97316]" />
+                    <span>Horário exibido:</span>
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Horário exibido na grade do calendário"
+                    className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
+                  >
+                    {MODE_OPTIONS.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        title={m.title}
+                        aria-pressed={scheduleMode === m.id}
+                        onClick={() => onChangeScheduleMode(m.id)}
+                        onMouseEnter={() => onPrefetchScheduleMode?.(m.id)}
+                        onFocus={() => onPrefetchScheduleMode?.(m.id)}
+                        onTouchStart={() => onPrefetchScheduleMode?.(m.id)}
+                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          scheduleMode === m.id
+                            ? 'bg-[#f97316] text-[#0d0f12] font-semibold'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <span
+                  data-calendar-anilist-schedule-note="true"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1.5 text-[11px] font-medium text-slate-300"
+                >
+                  <Clock aria-hidden="true" className="h-3 w-3 text-[#f97316]" />
+                  <span>Horário original na TV japonesa</span>
+                </span>
+              )}
+
+              {/* Grid vs Timeline switcher */}
+              <div
+                role="group"
+                aria-label="Layout do calendário"
+                className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
+              >
                 <button
-                  key={m.id}
                   type="button"
-                  title={m.title}
-                  onClick={() => onChangeScheduleMode(m.id)}
-                  onMouseEnter={() => onPrefetchScheduleMode?.(m.id)}
-                  onFocus={() => onPrefetchScheduleMode?.(m.id)}
-                  onTouchStart={() => onPrefetchScheduleMode?.(m.id)}
-                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                    scheduleMode === m.id
-                      ? 'bg-[#f97316] text-[#0d0f12] font-semibold'
+                  onClick={() => setLayout('grid')}
+                  aria-pressed={layout === 'grid'}
+                  title="Grade compacta"
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    layout === 'grid'
+                      ? 'bg-white/12 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  {m.label}
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Grade</span>
                 </button>
-              ))}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setLayout('timeline')}
+                  aria-pressed={layout === 'timeline'}
+                  title="Linha do tempo por horário"
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    layout === 'timeline'
+                      ? 'bg-white/12 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Horários</span>
+                </button>
+              </div>
 
-            {/* Grid vs Timeline switcher */}
-            <div
-              role="group"
-              aria-label="Layout do calendário"
-              className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
-            >
               <button
                 type="button"
-                onClick={() => setLayout('grid')}
-                aria-pressed={layout === 'grid'}
-                title="Grade compacta"
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  layout === 'grid'
-                    ? 'bg-white/12 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                disabled={loading}
+                onClick={onRefresh}
+                aria-label="Atualizar calendário"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
               >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Grade</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setLayout('timeline')}
-                aria-pressed={layout === 'timeline'}
-                title="Linha do tempo por horário"
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  layout === 'timeline'
-                    ? 'bg-white/12 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Horários</span>
+                {loading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
               </button>
             </div>
 
-            <button
-              type="button"
-              disabled={loading}
-              onClick={onRefresh}
-              aria-label="Atualizar calendário"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
-            >
-              {loading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-            </button>
+            {!isAniListCalendar && (
+              <p
+                data-calendar-schedule-mode-hint="true"
+                className="text-[11px] leading-snug text-slate-400 sm:text-right"
+              >
+                {activeModeMeta.description}
+              </p>
+            )}
           </div>
         </div>
 
@@ -820,29 +925,65 @@ export function LiveChartCalendar({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1">
+            <div
+              role="group"
+              aria-label="Filtrar resultados do calendário por tipo de lançamento"
+              data-calendar-audio-filter-group="true"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <span className="text-[11px] font-semibold text-slate-400">
+                Filtrar lista:
+              </span>
               {(
                 [
-                  { id: 'ALL', label: 'Todos' },
-                  { id: 'DUB', label: 'Dub' },
-                  { id: 'SUB', label: 'Sub' },
-                  { id: 'JP', label: 'TV / JP' },
-                ] as Array<{ id: AudioTrackFilter; label: string }>
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setAudioFilter(opt.id)}
-                  aria-pressed={audioFilter === opt.id}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    audioFilter === opt.id
-                      ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                      : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+                  {
+                    id: 'ALL',
+                    label: 'Todos',
+                    title: 'Exibir todos os lançamentos desta grade',
+                  },
+                  {
+                    id: 'DUB',
+                    label: 'Com Dub',
+                    title: 'Filtrar apenas animes com versão dublada nesta grade (não altera os horários)',
+                  },
+                  {
+                    id: 'SUB',
+                    label: 'Legendado',
+                    title: 'Filtrar apenas animes com legenda (simulcast) nesta grade',
+                  },
+                  {
+                    id: 'JP',
+                    label: 'Só TV (JP)',
+                    title: 'Filtrar apenas animes sem streaming oficial, exibidos só na TV/streaming do Japão',
+                  },
+                ] as Array<{ id: AudioTrackFilter; label: string; title: string }>
+              ).map((opt) => {
+                const count = audioTrackCountsSelectedDays[opt.id];
+                const isSelected = audioFilter === opt.id;
+                const isEmptyOption = opt.id !== 'ALL' && count === 0 && !isSelected;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    title={opt.title}
+                    disabled={isEmptyOption}
+                    onClick={() => setAudioFilter(opt.id)}
+                    aria-pressed={isSelected}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                      isSelected
+                        ? 'border-[#f97316] bg-[#f97316]/15 text-white'
+                        : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {opt.id !== 'ALL' && (
+                      <span className="font-mono text-[10.5px] tabular-nums opacity-70">
+                        ({count})
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
             {hasActiveFilters && (

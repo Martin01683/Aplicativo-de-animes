@@ -514,6 +514,7 @@ export function AniListDiscoverPanel({
                   key={opt.value}
                   type="button"
                   aria-pressed={isSelected}
+                  title={opt.description}
                   onClick={() => setSort(opt.value)}
                   className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3 ${
                     isSelected
