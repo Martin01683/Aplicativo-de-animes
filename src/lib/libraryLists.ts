@@ -1693,3 +1693,10 @@ export function groupOfflineDownloadsByAnime(
     totalCompletedBytes,
   };
 }
+
+export const CLEAR_ALL_HISTORY_LOCK_SECONDS = 10;
+
+export function formatClearAllHistoryConfirmLabel(remainingSeconds: number): string {
+  const safe = Number.isFinite(remainingSeconds) ? Math.max(0, Math.ceil(remainingSeconds)) : 0;
+  return safe > 0 ? `Limpar histórico (${safe})` : 'Limpar histórico';
+}
