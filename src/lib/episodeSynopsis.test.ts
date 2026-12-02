@@ -7,6 +7,7 @@ import {
   parseTvdbAllSeasonsHtml,
   parseTvdbEpisodePageHtml,
   parseTvdbMediaPageTranslations,
+  resolveLocalizedEpisodeMetadataByIds,
   resolveLocalizedEpisodeTitlesByIds,
 } from './catalog/providers/thetvdbProvider.ts';
 import {
@@ -654,11 +655,13 @@ test('localizeTvdbEpisodeListTitles directly fetches native TheTVDB PT-BR titles
     if (url.includes('translate.googleapis.com')) {
       const q = new URL(url).searchParams.get('q') || '';
       translatedQueries.push(q);
+      const translatedText =
+        q === 'A new pact is formed.' ? 'Um novo pacto é formado.' : 'O Pacto';
       return {
         ok: true,
         status: 200,
         finalUrl: url,
-        body: JSON.stringify([[['O Pacto', q]], null, 'en']),
+        body: JSON.stringify([[[translatedText, q]], null, 'en']),
       };
     }
     return { ok: false, status: 404, finalUrl: url, body: '' };
@@ -670,13 +673,20 @@ test('localizeTvdbEpisodeListTitles directly fetches native TheTVDB PT-BR titles
     useCache: true,
   });
 
-  // Ep 5 gets native TheTVDB PT-BR "As Exceções" directly without calling Google Translate
+  // Ep 5 gets native TheTVDB PT-BR "As Exceções" + native overview directly without calling Google Translate
   assert.equal(localized[1].title, 'Episódio 5 — As Exceções');
   assert.equal(localized[1].titleLocalized, true);
-  // Ep 2 had no PT-BR on TheTVDB -> prefers official EN "The Pact" translated to PT-BR over Japanese 【契約】
+  assert.equal(
+    localized[1].overview,
+    'Lent salva Rinka, abandonada por seu grupo, de um irregular.'
+  );
+  assert.equal(localized[1].overviewLocalized, true);
+  // Ep 2 had no PT-BR on TheTVDB -> prefers official EN "The Pact" + EN overview translated to PT-BR
   assert.equal(localized[0].title, 'Episódio 2 — O Pacto');
   assert.equal(localized[0].titleLocalized, true);
-  assert.deepEqual(translatedQueries, ['The Pact']);
+  assert.equal(localized[0].overview, 'Um novo pacto é formado.');
+  assert.equal(localized[0].overviewLocalized, true);
+  assert.deepEqual([...translatedQueries].sort(), ['A new pact is formed.', 'The Pact']);
   assert.equal(ep2005PageFetches, 1);
 
   // Opening Ep 5 in EpisodeWorkspace immediately hits the pre-warmed shared episode page cache (0 extra fetches!)
@@ -693,13 +703,24 @@ test('localizeTvdbEpisodeListTitles directly fetches native TheTVDB PT-BR titles
     'Lent salva Rinka, abandonada por seu grupo, de um irregular.'
   );
 
-  // On-demand /api/episode-titles helper resolves identically from cache too
+  // On-demand /api/episode-titles helpers resolve both titles and overviews identically from cache
   const byIds = await resolveLocalizedEpisodeTitlesByIds(mockFetch, [2002, 2005], {
     tvdbSlug: 'kashita-maryoku',
     useCache: true,
   });
   assert.equal(ep2005PageFetches, 1);
   assert.deepEqual(byIds, { 2002: 'O Pacto', 2005: 'As Exceções' });
+
+  const metaByIds = await resolveLocalizedEpisodeMetadataByIds(mockFetch, [2002, 2005], {
+    tvdbSlug: 'kashita-maryoku',
+    useCache: true,
+  });
+  assert.equal(ep2005PageFetches, 1);
+  assert.deepEqual(metaByIds.titlesById, { 2002: 'O Pacto', 2005: 'As Exceções' });
+  assert.deepEqual(metaByIds.overviewsById, {
+    2002: 'Um novo pacto é formado.',
+    2005: 'Lent salva Rinka, abandonada por seu grupo, de um irregular.',
+  });
 });
 
 test('parseMalEpisodePageHtml extracts title and synopsis while stripping source attributions and placeholders', () => {

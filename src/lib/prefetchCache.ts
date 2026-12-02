@@ -212,7 +212,10 @@ const releasesPageCache = new ClientCoalescedCache<PaginatedCatalogResponse>(REL
 const searchPageCache = new ClientCoalescedCache<PaginatedSearchResponse>(SEARCH_TTL_MS, 30);
 const searchSuggestCache = new ClientCoalescedCache<SearchSuggestResponse>(SEARCH_TTL_MS, 60);
 
-const episodeTitlesCache = new Map<number, { title: string | null; expiresAt: number }>();
+const episodeTitlesCache = new Map<
+  number,
+  { title: string | null; overview: string | null; expiresAt: number }
+>();
 const MAX_EPISODE_TITLE_CACHE = 600;
 
 const embedCache = new Map<string, CachedEmbedEntry>();
@@ -834,11 +837,13 @@ export function setCachedEpisodeSynopsis(url: string, value: EpisodeSynopsisResu
 
 export function readCachedEpisodeTitles(ids: readonly number[]): {
   byId: Record<number, string>;
+  overviewsById: Record<number, string>;
   settledIds: number[];
   missingIds: number[];
 } {
   const now = Date.now();
   const byId: Record<number, string> = {};
+  const overviewsById: Record<number, string> = {};
   const settledIds: number[] = [];
   const missingIds: number[] = [];
 
@@ -849,28 +854,34 @@ export function readCachedEpisodeTitles(ids: readonly number[]): {
       if (entry.title) {
         byId[id] = entry.title;
       }
+      if (entry.overview) {
+        overviewsById[id] = entry.overview;
+      }
     } else {
       if (entry) episodeTitlesCache.delete(id);
       missingIds.push(id);
     }
   }
 
-  return { byId, settledIds, missingIds };
+  return { byId, overviewsById, settledIds, missingIds };
 }
 
 export function writeCachedEpisodeTitles(
   byId: Record<number, string>,
-  settledIds: readonly number[]
+  settledIds: readonly number[],
+  overviewsById: Record<number, string> = {}
 ): void {
   const expiresAt = Date.now() + EPISODE_TITLE_TTL_MS;
   for (const id of settledIds) {
     if (!Number.isFinite(id) || id <= 0) continue;
-    if (!episodeTitlesCache.has(id) && episodeTitlesCache.size >= MAX_EPISODE_TITLE_CACHE) {
+    const prev = episodeTitlesCache.get(id);
+    if (!prev && episodeTitlesCache.size >= MAX_EPISODE_TITLE_CACHE) {
       const oldest = episodeTitlesCache.keys().next().value;
       if (oldest !== undefined) episodeTitlesCache.delete(oldest);
     }
-    const title = byId[id]?.trim() || null;
-    episodeTitlesCache.set(id, { title, expiresAt });
+    const title = byId[id]?.trim() || prev?.title || null;
+    const overview = overviewsById[id]?.trim() || prev?.overview || null;
+    episodeTitlesCache.set(id, { title, overview, expiresAt });
   }
 }
 

@@ -596,12 +596,12 @@ public class TvCastProtocolTest {
 
         String didlNoSeek = TvCastProtocol.buildDidlLiteMetadata(
             "Ep 1", "Anime", "", "http://192.168.1.10:5000/cast/tok/hls/r1-s1-i5/video.ts",
-            "video/mp2t", "", 1_440_000L, -1L, false
+            "video/mp2t", "", 1_440_000L, true, false
         );
         assertTrue(didlNoSeek.contains("DLNA.ORG_OP=00;"));
         String didlWithSeek = TvCastProtocol.buildDidlLiteMetadata(
             "Ep 1", "Anime", "", "http://192.168.1.10:5000/cast/tok/hls/r1-s1-i0/video.ts",
-            "video/mp2t", "", 1_440_000L, -1L, true
+            "video/mp2t", "", 1_440_000L, true, true
         );
         assertTrue(didlWithSeek.contains("DLNA.ORG_OP=10;"));
     }

@@ -1,0 +1,327 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { AnimeDetailView } from './AnimeDetailView';
+import { LibraryListsView } from './LibraryListsView';
+import { SettingsModal } from './SettingsModal';
+import { DEFAULT_APP_SETTINGS } from '../lib/settings';
+import type { AnimeDetails, AnimeEpisodeLink, WatchHistoryEntry } from '../lib/types';
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(JSON.stringify({}), { status: 200 }))
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function makeEpisode(overrides: Partial<AnimeEpisodeLink> & { episodeNumber: number }): AnimeEpisodeLink {
+  const season = overrides.seasonNumber ?? 1;
+  const ep = overrides.episodeNumber;
+  return {
+    numberLabel: season === 0 ? `ESP ${ep}` : `EP ${ep}`,
+    seasonNumber: season,
+    title: `Episódio ${ep}`,
+    url: `https://topanimes.net/episodio/nia-liston-${season}x${ep}/`,
+    availableOnServer: true,
+    ...overrides,
+  };
+}
+
+describe('AnimeDetailView seasons, badges, schedule notices, and episode synopses', () => {
+  it('treats 1 regular season + Season 0 specials as 1 regular season (no "Todas (2)"), expands Season 1 by default, and always shows (total) badge', () => {
+    const regularEpisodes = Array.from({ length: 12 }, (_, idx) =>
+      makeEpisode({
+        seasonNumber: 1,
+        episodeNumber: idx + 1,
+        title: `Episódio ${idx + 1} — Título ${idx + 1}`,
+        titleLocalized: true,
+        overview:
+          idx === 0
+            ? 'Nia acorda no corpo de uma nobre fragilizada e decide treinar artes marciais novamente.'
+            : undefined,
+        overviewLocalized: idx === 0 ? true : undefined,
+      })
+    );
+    const specialEpisodes = Array.from({ length: 3 }, (_, idx) =>
+      makeEpisode({
+        seasonNumber: 0,
+        episodeNumber: idx + 1,
+        title: `Especial ${idx + 1}`,
+        titleLocalized: true,
+      })
+    );
+
+    const niaListon: AnimeDetails = {
+      title: 'Nia Liston: The Merciless Maiden',
+      url: 'https://topanimes.net/animes/nia-liston/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: 'Uma guerreira lendária renasce em um corpo nobre.',
+      genres: ['Ação', 'Fantasia'],
+      episodes: [...regularEpisodes, ...specialEpisodes],
+      scheduleNotices: [
+        {
+          message: 'Episódio de recapitulação no Japão',
+          originalMessage: 'Recap episode in Japan',
+          timestampSec: Math.floor(new Date(2026, 11, 5, 11, 30, 0).getTime() / 1000),
+          sentiment: 'negative',
+          translationSource: 'deepl',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <AnimeDetailView
+        anime={niaListon}
+        isFavorite={false}
+        watchedUrls={new Set([regularEpisodes[0].url, regularEpisodes[1].url])}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    // 1. Season tab must NOT show "Todas (2)" because there is only 1 regular season + Specials
+    expect(screen.queryByText(/Todas \(2\)/)).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^Todas 15 eps$/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^Temporada 1 12$/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^Especiais 3$/ })).toBeInTheDocument();
+
+    // 2. Season 1 is expanded by default, while Season 0 Specials stays collapsed by default
+    expect(screen.getByText(/Título 1$/)).toBeInTheDocument();
+    expect(screen.queryByText('Especial 1')).not.toBeInTheDocument();
+
+    // 3. Season 1 badge ALWAYS displays total in parentheses even when all 12 episodes are available
+    const s1Badge = container.querySelector('[data-season-badge="1"]');
+    expect(s1Badge).toHaveTextContent('2/12 (12)');
+
+    // 4. Header counter excludes Specials (12 regular, not 15) and hides "Marcar tudo como visto" for single regular season
+    expect(screen.queryByText(/Marcar tudo como visto/i)).not.toBeInTheDocument();
+
+    // 5. Schedule notice banner renders translated PT-BR notice with local HH:mm time and translation caption
+    const noticesBanner = container.querySelector('[data-schedule-notices="true"]');
+    expect(noticesBanner).not.toBeNull();
+    expect(noticesBanner).toHaveTextContent('11:30: Episódio de recapitulação no Japão');
+    expect(noticesBanner).toHaveTextContent('LiveChart · Traduzido via DeepL');
+
+    // 6. Episode card renders episode synopsis cleanly
+    const epSynopsis = container.querySelector('[data-episode-synopsis="true"]');
+    expect(epSynopsis).not.toBeNull();
+    expect(epSynopsis).toHaveTextContent(
+      'Nia acorda no corpo de uma nobre fragilizada e decide treinar artes marciais novamente.'
+    );
+  });
+
+  it('allows expanding and collapsing long episode synopses on episode cards', async () => {
+    const user = userEvent.setup();
+    const longOverview =
+      'Após chegar à antiga capital cercada por névoa, o grupo investiga desaparecimentos misteriosos ligados a uma relíquia selada há séculos, enfrentando um guardião que testa a determinação de cada integrante.';
+    const anime: AnimeDetails = {
+      title: 'Teste Sinopse',
+      url: 'https://topanimes.net/animes/teste-sinopse/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: 'Sinopse do anime.',
+      genres: ['Aventura'],
+      episodes: [
+        makeEpisode({
+          seasonNumber: 1,
+          episodeNumber: 1,
+          title: 'Episódio 1 — A Relíquia',
+          titleLocalized: true,
+          overview: longOverview,
+          overviewLocalized: true,
+        }),
+      ],
+    };
+
+    render(
+      <AnimeDetailView
+        anime={anime}
+        isFavorite={false}
+        watchedUrls={new Set()}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    const expandBtn = screen.getByRole('button', { name: 'Ver mais' });
+    await user.click(expandBtn);
+    expect(screen.getByRole('button', { name: 'Ver menos' })).toBeInTheDocument();
+  });
+});
+
+describe('SettingsModal maintenance section and LibraryListsView history pagination / multi-line subtitles', () => {
+  it('omits the removed "Limpar avisos" button in Settings -> Backup e Sistema', () => {
+    render(
+      <SettingsModal
+        open={true}
+        focusSection="system"
+        openToCategory={true}
+        onClose={vi.fn()}
+        settings={DEFAULT_APP_SETTINGS}
+        settingsMeta={{ lastEpisodeCheckAt: null, lastAppUpdateCheckAt: null }}
+        onUpdateSettings={vi.fn()}
+        onResetSettings={vi.fn()}
+        favoritesCount={3}
+        mutedFavoritesCount={0}
+        checkingEpisodes={false}
+        notificationPermission="granted"
+        onCheckEpisodesNow={vi.fn()}
+        onRequestPushNotifications={vi.fn()}
+        onSendTestNotification={vi.fn()}
+        onUnmuteAllFavorites={vi.fn()}
+        buildInfo={{
+          version: '1.0.46',
+          commitSha: 'eeba88a',
+          builtAt: '2026-12-01T00:00:00Z',
+          repository: 'Martin01683/Aplicativo-de-animes',
+        }}
+        isNativeAndroid={false}
+        appUpdateResult={null}
+        checkingAppUpdate={false}
+        appUpdateError=""
+        downloadingAppUpdate={false}
+        apkDownloadProgress={null}
+        swUpdateAvailable={false}
+        onCheckAppUpdateNow={vi.fn()}
+        onDownloadAppUpdate={vi.fn()}
+        onCancelAppUpdate={vi.fn()}
+        onDismissApkProgress={vi.fn()}
+        onApplySwUpdate={vi.fn()}
+        historyCount={12}
+        onClearHistory={vi.fn()}
+        onExportBackup={vi.fn()}
+        onImportBackup={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Limpar histórico/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Limpar avisos/i)).not.toBeInTheDocument();
+  });
+
+  it('paginates large watch history lists with "Mostrar mais" and avoids single-line truncation on Pendentes subtitles', async () => {
+    const user = userEvent.setup();
+    const manyHistory: WatchHistoryEntry[] = Array.from({ length: 60 }, (_, idx) => ({
+      url: `https://topanimes.net/episodio/one-piece-ep-${idx + 1}/`,
+      seriesUrl: 'https://topanimes.net/animes/one-piece/',
+      seriesTitle: 'One Piece',
+      title: `Episódio ${idx + 1}`,
+      episodeNumber: idx + 1,
+      poster: '',
+      kind: 'episode',
+      watchedAt: `2026-11-${String(Math.min(28, (idx % 28) + 1)).padStart(2, '0')}T10:00:00Z`,
+      positionSec: 1440,
+      durationSec: 1440,
+      completed: true,
+    }));
+
+    const inProgressLongTitle: WatchHistoryEntry = {
+      url: 'https://topanimes.net/episodio/uq-holder-ep-1/',
+      seriesUrl: 'https://topanimes.net/animes/uq-holder/',
+      seriesTitle: 'UQ Holder! Mahou Sensei Negima! 2 01',
+      title: 'UQ Holder! Mahou Sensei Negima! 2 01 — EP 01',
+      episodeNumber: 1,
+      poster: '',
+      kind: 'episode',
+      watchedAt: '2026-12-01T10:00:00Z',
+      positionSec: 300,
+      durationSec: 1440,
+      completed: false,
+    };
+
+    const { rerender } = render(
+      <LibraryListsView
+        activeTab="pending"
+        onChangeTab={vi.fn()}
+        favorites={[]}
+        history={[inProgressLongTitle, ...manyHistory]}
+        alerts={[]}
+        offlineDownloads={[]}
+        checkingAlerts={false}
+        lastEpisodeCheckAt={null}
+        notificationPermission="granted"
+        onCheckFavoriteUpdates={vi.fn()}
+        onOpenAlert={vi.fn()}
+        onRequestPushNotifications={vi.fn()}
+        onOpenNotificationSettings={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onOpenItem={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => (
+          <div key={entry.url} data-history-card="true">
+            {entry.seriesTitle} — {entry.title}
+          </div>
+        )}
+      />
+    );
+
+    // Pendentes displays cleaned series heading and non-redundant concise episode subtitle
+    expect(
+      screen.getByRole('heading', { name: 'UQ Holder! Mahou Sensei Negima! 2' })
+    ).toBeInTheDocument();
+    expect(screen.getByText('EP 01')).toBeInTheDocument();
+
+    // Switch to Histórico tab -> renders first 48 entries + "Mostrar mais (13 restantes)" button
+    rerender(
+      <LibraryListsView
+        activeTab="history"
+        onChangeTab={vi.fn()}
+        favorites={[]}
+        history={[inProgressLongTitle, ...manyHistory]}
+        alerts={[]}
+        offlineDownloads={[]}
+        checkingAlerts={false}
+        lastEpisodeCheckAt={null}
+        notificationPermission="granted"
+        onCheckFavoriteUpdates={vi.fn()}
+        onOpenAlert={vi.fn()}
+        onRequestPushNotifications={vi.fn()}
+        onOpenNotificationSettings={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onOpenItem={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => (
+          <div key={entry.url} data-history-card="true">
+            {entry.seriesTitle} — {entry.title}
+          </div>
+        )}
+      />
+    );
+
+    expect(document.querySelectorAll('[data-history-card="true"]').length).toBe(48);
+    const loadMoreBtn = screen.getByRole('button', { name: /Mostrar mais \(13 restantes\)/i });
+    await user.click(loadMoreBtn);
+    expect(document.querySelectorAll('[data-history-card="true"]').length).toBe(61);
+  });
+});

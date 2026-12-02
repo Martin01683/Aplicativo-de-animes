@@ -27,6 +27,7 @@ import type {
 } from '../../types.ts';
 import {
   synopsisSourceForEngine,
+  translateEpisodeOverviewsBatchWithFallback,
   translateSynopsisToPtBr,
   translateTitlesBatchWithFallback,
 } from '../../translation.ts';
@@ -47,7 +48,10 @@ import {
   shouldSourceOverrideDomain,
   type MetadataPriorityRule,
 } from '../metadataPriorities.ts';
-import { findLiveChartScheduleHint } from './livechartProvider.ts';
+import {
+  fetchLiveChartAnimeSchedulingNotices,
+  findLiveChartScheduleHint,
+} from './livechartProvider.ts';
 import {
   applyXemMappingsToEpisodes,
   fetchXemSceneAliasesForTvdbId,
@@ -1440,15 +1444,20 @@ async function fetchPublicTvdbEpisodePage(
   }
 }
 
+export interface LocalizedEpisodeMetadataBatch {
+  titlesById: Record<number, string>;
+  overviewsById: Record<number, string>;
+}
+
 /**
- * Resolves official localized PT-BR episode titles for a list of TheTVDB episode IDs
- * following strict priority:
- * 1. Native TheTVDB PT-BR title (`data-language="pt"`)
- * 2. Official TheTVDB English title translated to PT-BR via Google Translate
- * 3. Original (e.g. Japanese) title translated to PT-BR via Google Translate
+ * Resolves official localized PT-BR episode titles and synopses/overviews for a list of TheTVDB
+ * episode IDs following strict priority:
+ * 1. Native TheTVDB PT-BR title / overview (`data-language="pt"`)
+ * 2. Official TheTVDB English title / overview translated to PT-BR (DeepL > Google Translate)
+ * 3. Original (e.g. Japanese) title translated to PT-BR
  * Also warms the shared episode page cache so opening any episode in EpisodeWorkspace is instant.
  */
-export async function resolveLocalizedEpisodeTitlesByIds(
+export async function resolveLocalizedEpisodeMetadataByIds(
   fetchHttp: HttpFetcher,
   tvdbEpisodeIds: number[],
   options: {
@@ -1459,7 +1468,7 @@ export async function resolveLocalizedEpisodeTitlesByIds(
     concurrency?: number;
     timeoutMs?: number;
   } = {}
-): Promise<Record<number, string>> {
+): Promise<LocalizedEpisodeMetadataBatch> {
   const maxIds = options.maxIds ?? 28;
   const concurrency = options.concurrency ?? 6;
   const timeoutMs = options.timeoutMs ?? 4500;
@@ -1468,7 +1477,7 @@ export async function resolveLocalizedEpisodeTitlesByIds(
   const uniqueIds = Array.from(
     new Set(tvdbEpisodeIds.filter((id) => Number.isFinite(id) && id > 0))
   ).slice(0, maxIds);
-  if (uniqueIds.length === 0) return {};
+  if (uniqueIds.length === 0) return { titlesById: {}, overviewsById: {} };
 
   const pageResults = new Map<number, TvdbEpisodeTranslations>();
   for (let i = 0; i < uniqueIds.length; i += concurrency) {
@@ -1488,41 +1497,84 @@ export async function resolveLocalizedEpisodeTitlesByIds(
     );
   }
 
-  const resolved: Record<number, string> = {};
-  const toTranslateById = new Map<number, string>();
-  const toTranslateList: string[] = [];
+  const titlesById: Record<number, string> = {};
+  const overviewsById: Record<number, string> = {};
+  const toTranslateTitleById = new Map<number, string>();
+  const toTranslateTitleList: string[] = [];
+  const toTranslateOverviewById = new Map<number, string>();
+  const toTranslateOverviewList: string[] = [];
 
   for (const [epId, trans] of pageResults.entries()) {
     if (trans.ptBrTitle) {
-      resolved[epId] = trans.ptBrTitle;
-      continue;
+      titlesById[epId] = trans.ptBrTitle;
+    } else {
+      const candidate = trans.engTitle || trans.originalTitle || '';
+      if (candidate) {
+        toTranslateTitleById.set(epId, candidate);
+        toTranslateTitleList.push(candidate);
+      }
     }
-    const candidate = trans.engTitle || trans.originalTitle || '';
-    if (candidate) {
-      toTranslateById.set(epId, candidate);
-      toTranslateList.push(candidate);
+
+    if (trans.ptBrOverview) {
+      overviewsById[epId] = trans.ptBrOverview;
+    } else if (trans.engOverview) {
+      toTranslateOverviewById.set(epId, trans.engOverview);
+      toTranslateOverviewList.push(trans.engOverview);
     }
   }
 
-  if (toTranslateList.length > 0) {
-    const translatedMap = await translateTitlesBatchWithFallback(fetchHttp, toTranslateList, {
-      useCache,
-    });
-    for (const [epId, rawCandidate] of toTranslateById.entries()) {
-      resolved[epId] = translatedMap.get(rawCandidate) || rawCandidate;
-    }
+  const [translatedTitlesMap, translatedOverviewsMap] = await Promise.all([
+    toTranslateTitleList.length > 0
+      ? translateTitlesBatchWithFallback(fetchHttp, toTranslateTitleList, { useCache })
+      : Promise.resolve(new Map<string, string>()),
+    toTranslateOverviewList.length > 0
+      ? translateEpisodeOverviewsBatchWithFallback(fetchHttp, toTranslateOverviewList, {
+          useCache,
+          timeoutMs: Math.max(timeoutMs, 5500),
+        })
+      : Promise.resolve(new Map<string, string>()),
+  ]);
+
+  for (const [epId, rawCandidate] of toTranslateTitleById.entries()) {
+    titlesById[epId] = translatedTitlesMap.get(rawCandidate) || rawCandidate;
+  }
+  for (const [epId, rawEngOverview] of toTranslateOverviewById.entries()) {
+    overviewsById[epId] = translatedOverviewsMap.get(rawEngOverview) || rawEngOverview;
   }
 
-  return resolved;
+  return { titlesById, overviewsById };
 }
 
 /**
- * Localizes episode titles parsed from TheTVDB episode guides to PT-BR:
+ * Resolves official localized PT-BR episode titles for a list of TheTVDB episode IDs.
+ */
+export async function resolveLocalizedEpisodeTitlesByIds(
+  fetchHttp: HttpFetcher,
+  tvdbEpisodeIds: number[],
+  options: {
+    tvdbSlug?: string;
+    tvdbSeriesId?: number;
+    useCache?: boolean;
+    maxIds?: number;
+    concurrency?: number;
+    timeoutMs?: number;
+  } = {}
+): Promise<Record<number, string>> {
+  const { titlesById } = await resolveLocalizedEpisodeMetadataByIds(
+    fetchHttp,
+    tvdbEpisodeIds,
+    options
+  );
+  return titlesById;
+}
+
+/**
+ * Localizes episode titles and synopses parsed from TheTVDB episode guides to PT-BR:
  * - For seasonal/standard series (<= 28 episodes with `tvdbEpisodeId`), fetches each episode's
- *   official TheTVDB page directly in parallel to get native PT-BR titles (e.g. "As Exceções")
+ *   official TheTVDB page directly in parallel to get native PT-BR titles & overviews
  *   and warm the shared episode synopsis/title cache so list and player match 100%.
- * - Falls back to batched Google Translate (EN > original) for episodes without native PT-BR
- *   or for large multi-season series (> 28 episodes, whose expanded seasons hydrate on demand).
+ * - Falls back to batched DeepL / Google Translate (EN > original) for episodes without native
+ *   PT-BR or for large multi-season series (> 28 episodes, whose episodes hydrate on demand).
  */
 export async function localizeTvdbEpisodeListTitles(
   fetchHttp: HttpFetcher,
@@ -1593,22 +1645,34 @@ export async function localizeTvdbEpisodeListTitles(
     }
   }
 
-  // 2. Collect non-native-PT-BR subtitles for batched machine translation (DeepL > Google)
+  // 2. Collect non-native-PT-BR subtitles & overviews for batched machine translation (DeepL > Google)
   const subtitlesToTranslate: string[] = [];
   const candidateSubtitleByIndex = new Map<number, string>();
+  const overviewsToTranslate: string[] = [];
+  const candidateOverviewByIndex = new Map<number, string>();
 
   episodes.forEach((ep, idx) => {
     const pageTrans = ep.tvdbEpisodeId ? pageByEpisodeId.get(ep.tvdbEpisodeId) : undefined;
+    const isDeferredToClientHydration = Boolean(
+      options.skipTranslateForHydratableIds &&
+        !pageTrans &&
+        ep.tvdbEpisodeId &&
+        ep.tvdbEpisodeId > 0
+    );
+
+    if (!pageTrans?.ptBrOverview && !isDeferredToClientHydration && !options.onlyCjk) {
+      const engOv = (pageTrans?.engOverview || ep.overview || '').trim();
+      if (engOv) {
+        candidateOverviewByIndex.set(idx, engOv);
+        overviewsToTranslate.push(engOv);
+      }
+    }
+
     if (pageTrans?.ptBrTitle) {
       return; // Official native TheTVDB PT-BR title — no machine translation needed
     }
-    if (
-      options.skipTranslateForHydratableIds &&
-      !pageTrans &&
-      ep.tvdbEpisodeId &&
-      ep.tvdbEpisodeId > 0
-    ) {
-      return; // AnimeDetailView will hydrate official PT-BR titles asynchronously via /api/episode-titles
+    if (isDeferredToClientHydration) {
+      return; // AnimeDetailView will hydrate official PT-BR titles & overviews asynchronously via /api/episode-titles
     }
 
     const m = ep.title.match(EPISODE_PREFIX_SUBTITLE_RE);
@@ -1621,12 +1685,18 @@ export async function localizeTvdbEpisodeListTitles(
     subtitlesToTranslate.push(bestNonPtSub);
   });
 
-  const translatedMap =
+  const [translatedMap, translatedOverviewsMap] = await Promise.all([
     subtitlesToTranslate.length > 0
-      ? await translateTitlesBatchWithFallback(fetchHttp, subtitlesToTranslate, {
+      ? translateTitlesBatchWithFallback(fetchHttp, subtitlesToTranslate, {
           useCache,
         })
-      : new Map<string, string>();
+      : Promise.resolve(new Map<string, string>()),
+    overviewsToTranslate.length > 0
+      ? translateEpisodeOverviewsBatchWithFallback(fetchHttp, overviewsToTranslate, {
+          useCache,
+        })
+      : Promise.resolve(new Map<string, string>()),
+  ]);
 
   return episodes.map((ep, idx) => {
     const pageTrans = ep.tvdbEpisodeId ? pageByEpisodeId.get(ep.tvdbEpisodeId) : undefined;
@@ -1641,8 +1711,19 @@ export async function localizeTvdbEpisodeListTitles(
       if (!ep.thumb && pageTrans.episodeImage) {
         extraFields.thumb = pageTrans.episodeImage;
       }
-      if (!ep.overview && (pageTrans.ptBrOverview || pageTrans.engOverview)) {
-        extraFields.overview = pageTrans.ptBrOverview || pageTrans.engOverview;
+    }
+
+    if (pageTrans?.ptBrOverview) {
+      extraFields.overview = pageTrans.ptBrOverview;
+      extraFields.overviewLocalized = true;
+    } else {
+      const rawOv = candidateOverviewByIndex.get(idx);
+      const translatedOv = rawOv ? translatedOverviewsMap.get(rawOv) : undefined;
+      if (translatedOv) {
+        extraFields.overview = translatedOv;
+        extraFields.overviewLocalized = true;
+      } else if (!ep.overview && pageTrans?.engOverview) {
+        extraFields.overview = pageTrans.engOverview;
       }
     }
 
@@ -2930,6 +3011,20 @@ export async function enrichServerDetailsWithTheTvdb(
         ).size
       : 0;
 
+  const mergedRegularEpisodesCount =
+    resolvedKind !== 'movie' && finalMergedEpisodes.length > 0
+      ? finalMergedEpisodes.filter(
+          (ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) > 0
+        ).length
+      : 0;
+
+  const resolvedScheduleNotices =
+    !isMovie && livechartCalendarEnabled && mergedIds.livechartId && mergedIds.livechartId > 0
+      ? await fetchLiveChartAnimeSchedulingNotices(fetchHttp, mergedIds.livechartId, {
+          timeoutMs: 2500,
+        }).catch(() => [])
+      : [];
+
   const useTvdbSynopsis =
     tvdbInfoEnabled && Boolean(tvdbSynopsis) && (!hasHigherInfoSource || !serverDetails.synopsis);
   const currentGenresSource =
@@ -2996,6 +3091,12 @@ export async function enrichServerDetailsWithTheTvdb(
         : tvdbInfoEnabled
           ? tvdb?.seasonsCount || serverDetails.seasonsCount
           : serverDetails.seasonsCount,
+    episodesTotalCount:
+      mergedRegularEpisodesCount > 0
+        ? String(mergedRegularEpisodesCount)
+        : tvdbInfoEnabled
+          ? tvdb?.episodesTotalCount || serverDetails.episodesTotalCount
+          : serverDetails.episodesTotalCount,
     status: !tvdbInfoEnabled
       ? serverDetails.status
       : hasHigherInfoSource
@@ -3035,6 +3136,7 @@ export async function enrichServerDetailsWithTheTvdb(
     episodes: finalMergedEpisodes,
     ...(audioTracks ? { audioTracks } : {}),
     ...(typeof requestedSeasonNumber === 'number' ? { requestedSeasonNumber } : {}),
+    ...(resolvedScheduleNotices.length > 0 ? { scheduleNotices: resolvedScheduleNotices } : {}),
   };
 }
 

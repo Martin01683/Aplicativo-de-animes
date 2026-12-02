@@ -9,6 +9,7 @@ import {
   getResumePositionSec,
   getUnifiedEpisodeKeys,
   isSameUnifiedEpisode,
+  MAX_WATCH_HISTORY_ENTRIES,
   removeAnimeProgressFromMap,
   removeHistoryAnimeFromList,
   removeHistoryEpisodeFromList,
@@ -155,7 +156,7 @@ export function pushHistoryEntry(entry: WatchHistoryEntry): WatchHistoryEntry[] 
   };
 
   const existing = previousAll.filter((item) => !isSameUnifiedEpisode(item, mergedEntry));
-  const next = [mergedEntry, ...existing].slice(0, 30);
+  const next = [mergedEntry, ...existing].slice(0, MAX_WATCH_HISTORY_ENTRIES);
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
   } catch {
@@ -414,7 +415,7 @@ export function saveEpisodeProgress(params: {
       (entry, idx) => idx !== existingIdx && !isSameUnifiedEpisode(entry, updatedItem)
     );
     if (params.meta?.promoteInHistory) {
-      updatedHistory = [updatedItem, ...rest].slice(0, 30);
+      updatedHistory = [updatedItem, ...rest].slice(0, MAX_WATCH_HISTORY_ENTRIES);
     } else {
       updatedHistory = currentHistory
         .map((entry, idx) => (idx === existingIdx ? updatedItem : entry))
@@ -444,7 +445,7 @@ export function saveEpisodeProgress(params: {
       durationSec: snapshot.durationSec,
       completed: snapshot.completed,
     };
-    updatedHistory = [newItem, ...currentHistory].slice(0, 30);
+    updatedHistory = [newItem, ...currentHistory].slice(0, MAX_WATCH_HISTORY_ENTRIES);
     try {
       localStorage.setItem(HISTORY_KEY, JSON.stringify(updatedHistory));
     } catch {
@@ -502,7 +503,7 @@ export function setEpisodesWatched(
     historyItems,
     watched,
     nowIso,
-    30
+    MAX_WATCH_HISTORY_ENTRIES
   );
   persistHistoryList(updatedHistory);
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDownNarrowWide,
   ArrowLeft,
   ArrowUpWideNarrow,
@@ -43,6 +44,7 @@ import {
   resolveAnimeHeroAudioBadges,
   resolveVisibleGenres,
 } from '../lib/animeInfoMeta';
+import { formatScheduleNoticeDisplay } from '../lib/catalog/providers/livechartProvider';
 import {
   formatEpisodeCardBadge,
   formatEpisodeCardTitle,
@@ -85,6 +87,7 @@ import type {
   AnimeSynopsisResult,
   CatalogMediaItem,
   FavoriteLatestInfo,
+  ScheduleNotice,
 } from '../lib/types';
 import { MediaPoster } from './MediaPoster';
 import { MediaTagsSection } from './MediaTagsSection';
@@ -186,8 +189,16 @@ export function AnimeDetailView({
   const [hydratedTitlesState, setHydratedTitlesState] = useState<{
     animeUrl: string;
     byId: Record<number, string>;
+    overviewsById: Record<number, string>;
     settledIds: number[];
-  }>({ animeUrl: '', byId: {}, settledIds: [] });
+  }>({ animeUrl: '', byId: {}, overviewsById: {}, settledIds: [] });
+  const [expandedEpisodeOverviews, setExpandedEpisodeOverviews] = useState<
+    Record<string, boolean>
+  >({});
+  const [hydratedScheduleNoticesState, setHydratedScheduleNoticesState] = useState<{
+    animeUrl: string;
+    notices: ScheduleNotice[];
+  }>({ animeUrl: '', notices: [] });
   const settledEpisodeTitleIdsRef = useRef<{ animeUrl: string; ids: Set<number> }>({
     animeUrl: '',
     ids: new Set(),
@@ -236,6 +247,7 @@ export function AnimeDetailView({
   useEffect(() => {
     setEpisodeFilter('');
     setSortDesc(false);
+    setExpandedEpisodeOverviews({});
   }, [anime.url]);
 
   const animeSynopsisCacheKey = metadataPriorityKey
@@ -544,6 +556,10 @@ export function AnimeDetailView({
   );
 
   const baseSeasonGroups = useMemo(() => groupEpisodesBySeason(activeEpisodes), [activeEpisodes]);
+  const regularSeasonGroups = useMemo(
+    () => baseSeasonGroups.filter((g) => g.seasonNumber > 0),
+    [baseSeasonGroups]
+  );
 
   const preferredInitialSeason = useMemo<number | null>(() => {
     if (
@@ -584,9 +600,35 @@ export function AnimeDetailView({
     selectedSeasonState.season,
   ]);
 
-  // Eagerly hydrate official TheTVDB PT-BR episode titles via /api/episode-titles as soon as
+  // Eagerly hydrate official TheTVDB PT-BR episode titles & synopses via /api/episode-titles as soon as
   // the anime profile opens (in 28-episode batches) so titles never swap visibly when expanding seasons.
   const allUnlocalizedEpisodeIds = useMemo(() => {
+    if (isMovie) return [] as number[];
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    const sources = [
+      anime.episodes,
+      dubTrack?.episodes || [],
+      legTrack?.episodes || [],
+    ];
+    for (const list of sources) {
+      for (const ep of list) {
+        if (
+          (ep.titleLocalized && ep.overviewLocalized) ||
+          !ep.tvdbEpisodeId ||
+          ep.tvdbEpisodeId <= 0 ||
+          seen.has(ep.tvdbEpisodeId)
+        ) {
+          continue;
+        }
+        seen.add(ep.tvdbEpisodeId);
+        ids.push(ep.tvdbEpisodeId);
+      }
+    }
+    return ids;
+  }, [anime.episodes, dubTrack?.episodes, isMovie, legTrack?.episodes]);
+
+  const allUnlocalizedTitleOnlyIds = useMemo(() => {
     if (isMovie) return [] as number[];
     const ids: number[] = [];
     const seen = new Set<number>();
@@ -636,6 +678,19 @@ export function AnimeDetailView({
     ]
   );
 
+  const hydratedOverviewsById = useMemo(
+    () => ({
+      ...cachedEpisodeTitlesSnapshot.overviewsById,
+      ...(hydratedTitlesState.animeUrl === anime.url ? hydratedTitlesState.overviewsById : {}),
+    }),
+    [
+      anime.url,
+      cachedEpisodeTitlesSnapshot.overviewsById,
+      hydratedTitlesState.animeUrl,
+      hydratedTitlesState.overviewsById,
+    ]
+  );
+
   const visibleSeasonGroups = useMemo(() => {
     const query = episodeFilter.trim().toLowerCase();
     const isPureDigits = /^\d+$/.test(query);
@@ -653,6 +708,9 @@ export function AnimeDetailView({
           : group.episodes.filter((ep) => {
               const hydratedTitle = ep.tvdbEpisodeId
                 ? hydratedTitlesById[ep.tvdbEpisodeId] || ''
+                : '';
+              const hydratedOverview = ep.tvdbEpisodeId
+                ? hydratedOverviewsById[ep.tvdbEpisodeId] || ''
                 : '';
               if (numericTarget !== null) {
                 if (ep.episodeNumber === numericTarget) return true;
@@ -673,6 +731,8 @@ export function AnimeDetailView({
               return (
                 ep.title.toLowerCase().includes(query) ||
                 hydratedTitle.toLowerCase().includes(query) ||
+                (ep.overview && ep.overview.toLowerCase().includes(query)) ||
+                hydratedOverview.toLowerCase().includes(query) ||
                 ep.numberLabel.toLowerCase().includes(query) ||
                 (ep.date && ep.date.toLowerCase().includes(query)) ||
                 (isEpisodeUncensored(ep) && 'sem censura uncensored'.includes(query))
@@ -684,7 +744,14 @@ export function AnimeDetailView({
       .filter((g) => g.episodes.length > 0);
 
     return sortDesc ? [...groups].reverse() : groups;
-  }, [activeSeasonTab, baseSeasonGroups, episodeFilter, hydratedTitlesById, sortDesc]);
+  }, [
+    activeSeasonTab,
+    baseSeasonGroups,
+    episodeFilter,
+    hydratedOverviewsById,
+    hydratedTitlesById,
+    sortDesc,
+  ]);
 
   const isWatchedEpisode = (ep: AnimeEpisodeLink) => {
     const meta = {
@@ -716,7 +783,13 @@ export function AnimeDetailView({
     ) {
       return seasonExpandState.overrides[seasonNumber];
     }
-    return baseSeasonGroups.length <= 1;
+    if (baseSeasonGroups.length <= 1) return true;
+    // When there is only 1 regular season plus Specials (Season 0), expand Season 1 by default
+    // and keep Specials collapsed so 1-season animes never look like multi-season series.
+    if (regularSeasonGroups.length <= 1) {
+      return seasonNumber > 0;
+    }
+    return false;
   };
 
   const settledTitleIdsSet = useMemo(
@@ -746,10 +819,10 @@ export function AnimeDetailView({
   const isHydratingEpisodeTitles = useMemo(
     () =>
       !isMovie &&
-      allUnlocalizedEpisodeIds.some(
+      allUnlocalizedTitleOnlyIds.some(
         (id) => !hydratedTitlesById[id] && !settledTitleIdsSet.has(id)
       ),
-    [allUnlocalizedEpisodeIds, hydratedTitlesById, isMovie, settledTitleIdsSet]
+    [allUnlocalizedTitleOnlyIds, hydratedTitlesById, isMovie, settledTitleIdsSet]
   );
 
   const alreadyLocalizedSynopsis =
@@ -820,12 +893,14 @@ export function AnimeDetailView({
       if (tvdbId) params.set('tvdbId', String(tvdbId));
 
       const nextEntries: Record<number, string> = {};
+      const nextOverviews: Record<number, string> = {};
       let okToCache = false;
       try {
         const res = await apiFetch(`/api/episode-titles?${params.toString()}`);
-        const data: { titlesById?: Record<string, string> } | null = res.ok
-          ? await res.json()
-          : null;
+        const data: {
+          titlesById?: Record<string, string>;
+          overviewsById?: Record<string, string>;
+        } | null = res.ok ? await res.json() : null;
         if (res.ok) {
           okToCache = true;
         }
@@ -837,12 +912,20 @@ export function AnimeDetailView({
             }
           }
         }
+        if (data?.overviewsById) {
+          for (const [k, v] of Object.entries(data.overviewsById)) {
+            const numId = Number.parseInt(k, 10);
+            if (Number.isFinite(numId) && numId > 0 && typeof v === 'string' && v.trim()) {
+              nextOverviews[numId] = v.trim();
+            }
+          }
+        }
       } catch {
         // Non-fatal: settle IDs so cards fall back cleanly to guide titles
       }
 
       if (okToCache) {
-        writeCachedEpisodeTitles(nextEntries, batchIds);
+        writeCachedEpisodeTitles(nextEntries, batchIds, nextOverviews);
       }
       if (cancelled) return;
       if (settledEpisodeTitleIdsRef.current.animeUrl === anime.url) {
@@ -852,11 +935,13 @@ export function AnimeDetailView({
       }
       setHydratedTitlesState((prev) => {
         const prevById = prev.animeUrl === anime.url ? prev.byId : {};
+        const prevOverviews = prev.animeUrl === anime.url ? prev.overviewsById : {};
         const prevSettled = prev.animeUrl === anime.url ? prev.settledIds : [];
         const mergedSettled = Array.from(new Set([...prevSettled, ...batchIds]));
         return {
           animeUrl: anime.url,
           byId: { ...prevById, ...nextEntries },
+          overviewsById: { ...prevOverviews, ...nextOverviews },
           settledIds: mergedSettled,
         };
       });
@@ -884,6 +969,51 @@ export function AnimeDetailView({
     anime.url,
     isMovie,
   ]);
+
+  // Hydrate LiveChart scheduling notices on demand if the anime has a livechartId but notices
+  // were not already bundled into the details payload (e.g. cached/quick stage responses).
+  useEffect(() => {
+    const lcId = anime.externalIds?.livechartId;
+    if (
+      isMovie ||
+      !lcId ||
+      lcId <= 0 ||
+      (anime.scheduleNotices && anime.scheduleNotices.length > 0) ||
+      loadingStage === 'seed'
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await apiFetch(`/api/schedule-notices?livechartId=${encodeURIComponent(String(lcId))}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { notices?: ScheduleNotice[] };
+        if (cancelled) return;
+        if (Array.isArray(data?.notices) && data.notices.length > 0) {
+          setHydratedScheduleNoticesState({
+            animeUrl: anime.url,
+            notices: data.notices,
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [anime.externalIds?.livechartId, anime.scheduleNotices, anime.url, isMovie, loadingStage]);
+
+  const effectiveScheduleNotices = useMemo(() => {
+    if (anime.scheduleNotices && anime.scheduleNotices.length > 0) {
+      return anime.scheduleNotices;
+    }
+    if (hydratedScheduleNoticesState.animeUrl === anime.url) {
+      return hydratedScheduleNoticesState.notices;
+    }
+    return [] as ScheduleNotice[];
+  }, [anime.scheduleNotices, anime.url, hydratedScheduleNoticesState]);
 
   // Quietly prefetch the primary CTA episode in background shortly after the detail page renders
   useEffect(() => {
@@ -924,9 +1054,20 @@ export function AnimeDetailView({
     });
   };
 
-  const totalWatchedCount = markableEpisodes.filter(isWatchedEpisode).length;
+  const regularActiveEpisodes = useMemo(
+    () => activeEpisodes.filter((ep) => ep.seasonNumber !== 0),
+    [activeEpisodes]
+  );
+  const progressScopeEpisodes =
+    regularActiveEpisodes.length > 0 ? regularActiveEpisodes : activeEpisodes;
+  const regularMarkableEpisodes = useMemo(
+    () => progressScopeEpisodes.filter(isMarkableEpisode),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [progressScopeEpisodes, nowMs]
+  );
+  const totalWatchedCount = regularMarkableEpisodes.filter(isWatchedEpisode).length;
   const allEpisodesWatched =
-    markableEpisodes.length > 0 && totalWatchedCount === markableEpisodes.length;
+    regularMarkableEpisodes.length > 0 && totalWatchedCount === regularMarkableEpisodes.length;
 
   const subtitleParts: string[] = [];
   if (
@@ -971,12 +1112,17 @@ export function AnimeDetailView({
     const parsedTotal = anime.episodesTotalCount
       ? Number.parseInt(anime.episodesTotalCount, 10)
       : NaN;
+    const regularEpisodesCount = anime.episodes.filter((ep) => ep.seasonNumber !== 0).length;
     const episodesCount =
-      Number.isFinite(parsedTotal) && parsedTotal > 0
-        ? parsedTotal
-        : anime.episodes.length > 0
-          ? anime.episodes.length
-          : undefined;
+      regularEpisodesCount > 0
+        ? Number.isFinite(parsedTotal) && parsedTotal > regularEpisodesCount
+          ? parsedTotal
+          : regularEpisodesCount
+        : Number.isFinite(parsedTotal) && parsedTotal > 0
+          ? parsedTotal
+          : anime.episodes.length > 0
+            ? anime.episodes.length
+            : undefined;
     const isExternalCatalog = Boolean(anime.catalogSource && anime.catalogSource !== 'server');
     const providerPoster = anime.fallbackPoster || (!isExternalCatalog ? effectivePoster : undefined);
     onToggleFavorite(
@@ -1499,13 +1645,13 @@ export function AnimeDetailView({
             </h2>
             {!isMovie && activeEpisodes.length > 0 && (
               <span className="font-mono text-xs tabular-nums text-slate-400">
-                {markableEpisodes.length > 0
+                {regularMarkableEpisodes.length > 0
                   ? `${formatSeasonProgressBadge(
                       totalWatchedCount,
-                      markableEpisodes.length,
-                      activeEpisodes.length
+                      regularMarkableEpisodes.length,
+                      progressScopeEpisodes.length
                     )} vistos`
-                  : `${activeEpisodes.length} episódio${activeEpisodes.length === 1 ? '' : 's'}`}
+                  : `${progressScopeEpisodes.length} episódio${progressScopeEpisodes.length === 1 ? '' : 's'}`}
                 {loadingStage !== 'quick' && unavailableCount > 0 && (
                   <span className="text-[#fb923c]">
                     {' '}
@@ -1543,7 +1689,7 @@ export function AnimeDetailView({
                       type="button"
                       onClick={() => setEpisodeFilter('')}
                       aria-label="Limpar busca de episódio"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-white"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1587,12 +1733,12 @@ export function AnimeDetailView({
                 </button>
               )}
 
-            {markableEpisodes.length > 0 && baseSeasonGroups.length > 1 && (
+            {regularMarkableEpisodes.length > 0 && regularSeasonGroups.length > 1 && (
               <button
                 type="button"
                 onClick={() =>
                   onToggleEpisodesWatched(
-                    markableEpisodes.map(withDisplayTitle),
+                    regularMarkableEpisodes.map(withDisplayTitle),
                     !allEpisodesWatched,
                     allEpisodesWatched
                       ? 'Todas as temporadas desmarcadas'
@@ -1705,7 +1851,11 @@ export function AnimeDetailView({
                   : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
               }`}
             >
-              <span>Todas ({baseSeasonGroups.length})</span>
+              <span>
+                {regularSeasonGroups.length > 1
+                  ? `Todas (${regularSeasonGroups.length})`
+                  : 'Todas'}
+              </span>
               <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
                 {activeEpisodes.length} eps
               </span>
@@ -1744,6 +1894,49 @@ export function AnimeDetailView({
                     {group.episodes.length}
                   </span>
                 </button>
+              );
+            })}
+          </div>
+        )}
+
+        {!isMovie && effectiveScheduleNotices.length > 0 && (
+          <div
+            role="status"
+            data-schedule-notices="true"
+            className="mb-4 space-y-2 rounded-xl border border-rose-500/30 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs leading-relaxed text-slate-200"
+          >
+            {effectiveScheduleNotices.map((notice, idx) => {
+              const formatted = formatScheduleNoticeDisplay(notice, nowMs);
+              const isNegative = notice.sentiment !== 'positive';
+              const translationCredit =
+                notice.translationSource === 'deepl'
+                  ? 'LiveChart · Traduzido via DeepL'
+                  : notice.translationSource === 'google'
+                    ? 'LiveChart · Traduzido via Google Tradutor'
+                    : 'LiveChart';
+              return (
+                <div
+                  key={`${notice.timestampSec || 0}-${notice.originalMessage || notice.message}-${idx}`}
+                  data-schedule-notice-item="true"
+                  className="flex items-start gap-2.5"
+                >
+                  <AlertCircle
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                      isNegative ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-medium text-white">{formatted.text}</span>
+                      {formatted.dateLabel && (
+                        <span className="rounded border border-white/12 bg-[#0d0f12]/70 px-1.5 py-[1px] font-mono text-[10px] font-medium tabular-nums text-slate-300">
+                          {formatted.dateLabel}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[10.5px] text-slate-400">{translationCredit}</p>
+                  </div>
+                </div>
               );
             })}
           </div>
@@ -1833,11 +2026,7 @@ export function AnimeDetailView({
                 seasonMarkableEpisodes.length,
                 totalSeasonEpisodes
               );
-              const seasonBadgeTitle =
-                totalSeasonEpisodes > seasonMarkableEpisodes.length &&
-                seasonMarkableEpisodes.length > 0
-                  ? `${seasonWatchedCount} de ${seasonMarkableEpisodes.length} episódios lançados vistos (${totalSeasonEpisodes} no total na temporada)`
-                  : `${seasonWatchedCount} de ${totalSeasonEpisodes} episódios vistos`;
+              const seasonBadgeTitle = `${seasonWatchedCount} de ${seasonMarkableEpisodes.length} episódios disponíveis vistos (${totalSeasonEpisodes} no total na temporada)`;
               const seasonBadgeClass = seasonAllWatched
                 ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
                 : 'border-[#f97316]/35 bg-[#f97316]/15 text-[#fb923c]';
@@ -2183,6 +2372,13 @@ export function AnimeDetailView({
                       const hydratedTitle = ep.tvdbEpisodeId
                         ? hydratedTitlesById[ep.tvdbEpisodeId]
                         : undefined;
+                      const hydratedOverview = ep.tvdbEpisodeId
+                        ? hydratedOverviewsById[ep.tvdbEpisodeId]
+                        : undefined;
+                      const epDisplayOverview = (hydratedOverview || ep.overview || '').trim();
+                      const epOverviewKey = `${ep.url}::${ep.seasonNumber ?? 1}::${ep.episodeNumber ?? ep.numberLabel}`;
+                      const isOverviewExpanded = Boolean(expandedEpisodeOverviews[epOverviewKey]);
+                      const hasLongOverview = epDisplayOverview.length > 135;
                       const epTitleLoading = isEpisodeTitleLoading(ep);
                       const epDisplayTitle = hydratedTitle || formatEpisodeCardTitle(ep, isMovie);
                       const uncensored = isEpisodeUncensored(ep);
@@ -2307,6 +2503,33 @@ export function AnimeDetailView({
                                   </div>
                                 )}
 
+                                {epDisplayOverview && (
+                                  <div className="mt-1">
+                                    <p
+                                      data-episode-synopsis="true"
+                                      className={`text-xs leading-relaxed text-slate-400 ${
+                                        isOverviewExpanded ? '' : 'line-clamp-2'
+                                      }`}
+                                    >
+                                      {epDisplayOverview}
+                                    </p>
+                                    {hasLongOverview && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedEpisodeOverviews((prev) => ({
+                                            ...prev,
+                                            [epOverviewKey]: !prev[epOverviewKey],
+                                          }))
+                                        }
+                                        className="mt-0.5 text-[11px] font-medium text-[#fb923c] hover:underline"
+                                      >
+                                        {isOverviewExpanded ? 'Ver menos' : 'Ver mais'}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+
                                 <div className="mt-1.5 flex items-center justify-between gap-2">
                                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-slate-400 sm:text-xs">
                                     <span className="inline-flex items-center gap-1">
@@ -2322,7 +2545,9 @@ export function AnimeDetailView({
                                     <button
                                       type="button"
                                       data-episode-unavailable-watch-btn="true"
-                                      onClick={() => onToggleEpisodesWatched([ep], !watched)}
+                                      onClick={() =>
+                                        onToggleEpisodesWatched([withDisplayTitle(ep)], !watched)
+                                      }
                                       aria-pressed={watched}
                                       aria-label={
                                         watched
@@ -2468,6 +2693,34 @@ export function AnimeDetailView({
                                   </div>
                                 )}
                               </button>
+
+                              {epDisplayOverview && (
+                                <div className="mt-1">
+                                  <p
+                                    data-episode-synopsis="true"
+                                    className={`text-xs leading-relaxed text-slate-400 ${
+                                      isOverviewExpanded ? '' : 'line-clamp-2'
+                                    }`}
+                                  >
+                                    {epDisplayOverview}
+                                  </p>
+                                  {hasLongOverview && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setExpandedEpisodeOverviews((prev) => ({
+                                          ...prev,
+                                          [epOverviewKey]: !prev[epOverviewKey],
+                                        }));
+                                      }}
+                                      className="mt-0.5 text-[11px] font-medium text-[#fb923c] hover:underline"
+                                    >
+                                      {isOverviewExpanded ? 'Ver menos' : 'Ver mais'}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
 
                               <div className="mt-1.5 flex items-center justify-between gap-2">
                                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-slate-500 sm:text-xs">

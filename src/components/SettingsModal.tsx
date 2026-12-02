@@ -111,9 +111,7 @@ interface SettingsModalProps {
   onApplySwUpdate: () => void;
   // Local data actions
   historyCount: number;
-  alertsCount: number;
   onClearHistory: () => void;
-  onClearAlerts: () => void;
   onExportBackup: (destination?: 'downloads' | 'share') => Promise<void> | void;
   onImportBackup: (payload: AnisyncBackupPayload, mode: BackupImportMode) => void;
   // Offline video downloads settings & quick jump
@@ -201,9 +199,7 @@ export function SettingsModal({
   onDismissApkProgress,
   onApplySwUpdate,
   historyCount,
-  alertsCount,
   onClearHistory,
-  onClearAlerts,
   onExportBackup,
   onImportBackup,
   offlineDownloads = [],
@@ -1781,7 +1777,7 @@ export function SettingsModal({
           <div>
             <h4 className="text-sm font-semibold text-white">Manutenção local</h4>
             <p className="mt-0.5 text-xs text-slate-400">
-              Ações de limpeza do histórico, avisos e restauração das preferências padrão.
+              Ações de limpeza do histórico e restauração das preferências padrão.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1793,15 +1789,6 @@ export function SettingsModal({
             >
               <Trash2 className="h-3.5 w-3.5" />
               <span>Limpar histórico ({historyCount})</span>
-            </button>
-            <button
-              type="button"
-              disabled={alertsCount === 0}
-              onClick={onClearAlerts}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-200 disabled:opacity-40 md:bg-[#151921]"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Limpar avisos ({alertsCount})</span>
             </button>
             <button
               type="button"

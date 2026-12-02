@@ -10,9 +10,11 @@ import type {
   CalendarDaySection,
   CatalogMediaItem,
   LiveChartScheduleMode,
+  ScheduleNotice,
   ScheduleReleaseInfo,
   WeeklyCalendarResponse,
 } from '../../types.ts';
+import { translateScheduleNoticeToPtBr } from '../../translation.ts';
 import { isSafeExternalHttpUrl } from '../../urlSafety.ts';
 import { buildLiveChartScheduleUri, scoreTitleSimilarity } from '../idCodec.ts';
 
@@ -670,5 +672,215 @@ export async function findLiveChartScheduleHint(
     ...(bestSeason ? { seasonNumber: bestSeason } : {}),
     serviceName: bestItem.scheduleMeta?.serviceName,
     poster: bestItem.poster || undefined,
+  };
+}
+
+export interface RawLiveChartSchedulingNote {
+  originalMessage: string;
+  timestampSec?: number;
+  sentiment: 'negative' | 'neutral' | 'positive';
+  sourceUrl?: string;
+}
+
+/**
+ * Extracts LiveChart.me scheduling notices (e.g. "Recap episode in Japan", delays, special
+ * broadcast times) from `/anime/<id>` or `/anime/<id>/schedules` HTML pages.
+ */
+export function parseLiveChartSchedulingNotesHtml(
+  html: string,
+  baseUrl: string = LIVECHART_ORIGIN
+): RawLiveChartSchedulingNote[] {
+  if (!html || !html.includes('scheduling-note-gist')) return [];
+  const $ = cheerio.load(html);
+  const results: RawLiveChartSchedulingNote[] = [];
+  const seen = new Set<string>();
+
+  $('.lc-grid-template-scheduling-note-gist').each((_, el) => {
+    const $el = $(el);
+    const message = cleanText($el.find('.lc-scheduling-note-gist__message').first().text());
+    if (!message) return;
+
+    const datetimeAttr = cleanText($el.find('time[datetime]').first().attr('datetime'));
+    let timestampSec: number | undefined;
+    if (datetimeAttr) {
+      const parsedMs = Date.parse(datetimeAttr);
+      if (Number.isFinite(parsedMs) && parsedMs > 0) {
+        timestampSec = Math.floor(parsedMs / 1000);
+      }
+    }
+
+    const iconClass = (
+      $el.find('.lc-scheduling-note-gist__icon').first().attr('class') || ''
+    ).toLowerCase();
+    const useHref = ($el.find('use').first().attr('href') || '').toLowerCase();
+    let sentiment: 'negative' | 'neutral' | 'positive' = 'neutral';
+    if (
+      iconClass.includes('color-error') ||
+      iconClass.includes('negative') ||
+      useHref.includes('sentiment_negative')
+    ) {
+      sentiment = 'negative';
+    } else if (
+      iconClass.includes('color-success') ||
+      iconClass.includes('positive') ||
+      useHref.includes('sentiment_positive')
+    ) {
+      sentiment = 'positive';
+    }
+
+    const hrefAttr = cleanText($el.attr('href'));
+    let sourceUrl: string | undefined;
+    if (hrefAttr) {
+      try {
+        const resolved = new URL(hrefAttr, baseUrl).toString();
+        if (isSafeExternalHttpUrl(resolved)) {
+          sourceUrl = resolved;
+        }
+      } catch {
+        // ignore invalid href
+      }
+    }
+
+    const dedupeKey = `${timestampSec || 0}::${message.toLowerCase()}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+
+    results.push({
+      originalMessage: message,
+      ...(timestampSec ? { timestampSec } : {}),
+      sentiment,
+      ...(sourceUrl ? { sourceUrl } : {}),
+    });
+  });
+
+  return results;
+}
+
+const LIVECHART_NOTICES_TTL_MS = 15 * 60 * 1000;
+const MAX_LIVECHART_NOTICES_CACHE = 120;
+const liveChartNoticesCache = new Map<number, { notices: ScheduleNotice[]; expiresAt: number }>();
+const inFlightLiveChartNotices = new Map<number, Promise<ScheduleNotice[]>>();
+
+export function clearLiveChartNoticesCache(): void {
+  liveChartNoticesCache.clear();
+  inFlightLiveChartNotices.clear();
+}
+
+/**
+ * Fetches active scheduling notices for a LiveChart.me anime ID and translates each English
+ * notice to PT-BR using the app's existing DeepL -> Google Translate pipeline.
+ */
+export async function fetchLiveChartAnimeSchedulingNotices(
+  fetchHttp: HttpFetcher,
+  livechartId: number,
+  options: { useCache?: boolean; timeoutMs?: number } = {}
+): Promise<ScheduleNotice[]> {
+  if (!Number.isFinite(livechartId) || livechartId <= 0) return [];
+  const id = Math.floor(livechartId);
+  const useCache = options.useCache !== false;
+  const timeoutMs = options.timeoutMs ?? 4500;
+
+  if (useCache) {
+    const hit = liveChartNoticesCache.get(id);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.notices;
+    }
+    if (hit) liveChartNoticesCache.delete(id);
+    const pending = inFlightLiveChartNotices.get(id);
+    if (pending) return pending;
+  }
+
+  const run = (async (): Promise<ScheduleNotice[]> => {
+    try {
+      const animePageUrl = `${LIVECHART_ORIGIN}/anime/${id}`;
+      const res = await fetchHttp(animePageUrl, {
+        referer: `${LIVECHART_ORIGIN}/`,
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        timeoutMs,
+      });
+      if (!res.ok || !res.body) return [];
+
+      const rawNotes = parseLiveChartSchedulingNotesHtml(res.body, animePageUrl);
+      if (rawNotes.length === 0) return [];
+
+      const translated = await Promise.all(
+        rawNotes.slice(0, 4).map(async (note): Promise<ScheduleNotice> => {
+          const trans = await translateScheduleNoticeToPtBr(fetchHttp, note.originalMessage, {
+            useCache,
+            timeoutMs: Math.min(timeoutMs, 3500),
+          }).catch(() => null);
+          return {
+            message: trans?.text || note.originalMessage,
+            originalMessage: note.originalMessage,
+            ...(note.timestampSec ? { timestampSec: note.timestampSec } : {}),
+            sentiment: note.sentiment,
+            translationSource: trans?.engine || 'original',
+            ...(note.sourceUrl ? { sourceUrl: note.sourceUrl } : {}),
+          };
+        })
+      );
+
+      if (useCache) {
+        if (liveChartNoticesCache.size >= MAX_LIVECHART_NOTICES_CACHE) {
+          const oldest = liveChartNoticesCache.keys().next().value;
+          if (oldest !== undefined) liveChartNoticesCache.delete(oldest);
+        }
+        liveChartNoticesCache.set(id, {
+          notices: translated,
+          expiresAt: Date.now() + LIVECHART_NOTICES_TTL_MS,
+        });
+      }
+
+      return translated;
+    } catch {
+      return [];
+    }
+  })();
+
+  if (useCache) {
+    inFlightLiveChartNotices.set(id, run);
+  }
+  try {
+    return await run;
+  } finally {
+    if (inFlightLiveChartNotices.get(id) === run) {
+      inFlightLiveChartNotices.delete(id);
+    }
+  }
+}
+
+/**
+ * Formats a schedule notice line for display (e.g. "11:30: Episódio de recapitulação no Japão",
+ * plus the date label when the timestamp falls on another day).
+ */
+export function formatScheduleNoticeDisplay(
+  notice: ScheduleNotice,
+  nowMs: number = Date.now()
+): { timePrefix?: string; dateLabel?: string; text: string } {
+  const message = cleanText(notice.message || notice.originalMessage);
+  if (!notice.timestampSec || !Number.isFinite(notice.timestampSec) || notice.timestampSec <= 0) {
+    return { text: message };
+  }
+  const dt = new Date(notice.timestampSec * 1000);
+  if (Number.isNaN(dt.getTime())) {
+    return { text: message };
+  }
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  const timePrefix = `${hh}:${mm}`;
+
+  const now = new Date(nowMs);
+  const isSameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const monthLabel = MONTH_ABBR_PT[dt.getMonth()] || String(dt.getMonth() + 1).padStart(2, '0');
+  const dateLabel = isSameDay ? undefined : `${dd} ${monthLabel}`;
+
+  return {
+    timePrefix,
+    ...(dateLabel ? { dateLabel } : {}),
+    text: `${timePrefix}: ${message}`,
   };
 }

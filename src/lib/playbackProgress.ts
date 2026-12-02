@@ -1029,12 +1029,14 @@ function formatWatchedEpisodeHistoryTitle(
   return formatHistoryEpisodeTitle(cleanTitle || 'Episódio', cleanSeries);
 }
 
+export const MAX_WATCH_HISTORY_ENTRIES = 1000;
+
 export function syncWatchedEpisodesInHistory(
   currentHistory: WatchHistoryEntry[],
   episodes: WatchedEpisodeHistoryItem[],
   watched: boolean,
   nowIso: string = new Date().toISOString(),
-  maxItems = 30
+  maxItems = MAX_WATCH_HISTORY_ENTRIES
 ): WatchHistoryEntry[] {
   // Deduplicate input targets in O(U) using identity-key Set instead of O(U^2)
   const seenInputKeys = new Set<string>();
@@ -1094,29 +1096,6 @@ export function syncWatchedEpisodesInHistory(
         })
       : deduped;
 
-  // For large batch marks (>3 episodes, e.g. marking a whole season or full anime), keep only
-  // the single highest episode per series in Watch History so other animes & "Continuar Assistindo"
-  // are never evicted by the 30-entry history cap (all episodes are already persisted in progressMap).
-  const entriesForHistory =
-    ordered.length > 3
-      ? (() => {
-          const seenSeries = new Set<string>();
-          const collapsed: typeof ordered = [];
-          for (const item of ordered) {
-            const sUrl = item.ep.seriesUrl || parentSeriesUriFromEpisode(item.ep.url) || '';
-            const seriesBucketKey = sUrl
-              ? `u:${normalizeAudioAgnosticSeriesUrlKey(sUrl)}`
-              : item.ep.seriesTitle
-                ? `t:${normalizeHistorySeriesKey(item.ep.seriesTitle)}`
-                : `k:${item.key}`;
-            if (seenSeries.has(seriesBucketKey)) continue;
-            seenSeries.add(seriesBucketKey);
-            collapsed.push(item);
-          }
-          return collapsed;
-        })()
-      : ordered;
-
   const existingByKey = new Map<string, WatchHistoryEntry>();
   for (const item of currentHistory) {
     for (const k of getEpisodeIdentityKeys(item)) {
@@ -1125,7 +1104,7 @@ export function syncWatchedEpisodesInHistory(
   }
 
   const baseMs = Date.parse(nowIso) || Date.now();
-  const nextMarkedEntries: WatchHistoryEntry[] = entriesForHistory.map(({ ep }, idx) => {
+  const nextMarkedEntries: WatchHistoryEntry[] = ordered.map(({ ep }, idx) => {
     const existing = getEpisodeIdentityKeys(ep)
       .map((k) => existingByKey.get(k))
       .find(Boolean);
@@ -1177,13 +1156,11 @@ export function syncWatchedEpisodesInHistory(
     return kept;
   }
 
-  const protectedSlots = Math.min(droppedInProgress.length, Math.max(0, maxItems - nextMarkedEntries.length));
-  if (protectedSlots <= 0) {
-    return kept;
-  }
+  const maxReservedForInProgress = Math.max(1, Math.floor(maxItems / 2));
+  const protectedSlots = Math.min(droppedInProgress.length, maxReservedForInProgress);
   const result = [...kept];
   let toReplace = protectedSlots;
-  for (let i = result.length - 1; i >= nextMarkedEntries.length && toReplace > 0; i--) {
+  for (let i = result.length - 1; i >= 0 && toReplace > 0; i--) {
     const entry = result[i];
     const isInProgress = !entry.completed && (entry.positionSec ?? 0) >= MIN_RESUME_SECONDS;
     if (!isInProgress) {
@@ -1301,17 +1278,66 @@ export function formatHistoryEpisodeTitle(title: string, seriesTitle?: string): 
   return `${cleanSeries} — ${cleanTitle}`;
 }
 
+export function stripTrailingEpisodeNumberFromSeriesName(
+  rawSeries: string,
+  episodeNumber?: number | null,
+  rawEpisodeTitle?: string
+): string {
+  const trimmed = (rawSeries || '').trim();
+  if (!trimmed) return '';
+  let epNum =
+    typeof episodeNumber === 'number' && Number.isFinite(episodeNumber) && episodeNumber > 0
+      ? Math.floor(episodeNumber)
+      : null;
+  if (epNum === null && rawEpisodeTitle) {
+    const extracted = extractEpisodeNumberFromTextOrUrl(rawEpisodeTitle);
+    if (extracted !== null && extracted > 0) {
+      epNum = Math.floor(extracted);
+    }
+  }
+  const match = trimmed.match(/^(.*\S)\s+(0*(\d{1,4}))$/);
+  if (!match?.[1] || !match[2] || !match[3]) return trimmed;
+  const trailingVal = Number.parseInt(match[3], 10);
+  const isZeroPadded = match[2].length >= 2 && match[2].startsWith('0') && trailingVal > 0;
+  if (epNum === null) {
+    // Even without explicit episodeNumber metadata, a zero-padded suffix like " 01" or " 08"
+    // is a leaked episode token rather than a sequel number.
+    if (isZeroPadded) {
+      const candidate = match[1].trim();
+      if (candidate.length >= 2) return candidate;
+    }
+    return trimmed;
+  }
+  if (trailingVal !== epNum) return trimmed;
+  const titleAlreadyHasExplicitEp = Boolean(
+    rawEpisodeTitle &&
+      /(?:[-–—]\s*(?:T\d+\s*[·\-:]\s*)?(?:epis[oó]dio|ep\.?)\s*0*\d+|\bepis[oó]dio\s*0*\d+)/i.test(
+        rawEpisodeTitle
+      )
+  );
+  // Avoid stripping legitimate sequel numbers like "Anime 2" unless zero-padded ("02") or
+  // the episode title also carries an explicit EP marker (e.g. "Negima! 2 08 — EP 08").
+  if (isZeroPadded || titleAlreadyHasExplicitEp || trailingVal >= 10) {
+    const candidate = match[1].trim();
+    if (candidate.length >= 2) return candidate;
+  }
+  return trimmed;
+}
+
 export function getHistoryEntrySeriesName(
-  entry: Pick<WatchHistoryEntry, 'title' | 'seriesTitle'>
+  entry: Pick<WatchHistoryEntry, 'title' | 'seriesTitle' | 'episodeNumber'>
 ): string {
   const explicit = (entry.seriesTitle || '').trim();
-  if (explicit) return explicit;
+  if (explicit) {
+    return stripTrailingEpisodeNumberFromSeriesName(explicit, entry.episodeNumber, entry.title);
+  }
   const cleaned = (entry.title || '')
     .replace(/\s*[-–—:]\s*(?:temporada\s*\d+\s*[-–—]?\s*)?(?:T\d+\s*[·\-:]\s*)?(?:epis[oó]dio|ep\.?)\s*\d+(?:\.\d+)?.*$/i, '')
     .replace(/\s+(?:epis[oó]dio|ep\.?)\s*\d+(?:\.\d+)?.*$/i, '')
     .replace(/\s*[-–—]\s*\d+\s*x\s*\d+.*$/i, '')
     .trim();
-  return cleaned || (entry.title || '').trim();
+  const base = cleaned || (entry.title || '').trim();
+  return stripTrailingEpisodeNumberFromSeriesName(base, entry.episodeNumber, entry.title);
 }
 
 export function isSameHistoryAnime(a: WatchHistoryEntry, b: WatchHistoryEntry): boolean {

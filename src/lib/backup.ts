@@ -1,5 +1,6 @@
 import {
   canonicalEpisodeProgressKey,
+  MAX_WATCH_HISTORY_ENTRIES,
   sanitizeEpisodeProgressMap,
   type EpisodeProgressMap,
 } from './playbackProgress.ts';
@@ -175,7 +176,7 @@ function sanitizeHistoryList(raw: unknown): WatchHistoryEntry[] {
         : {}),
       ...(typeof obj.completed === 'boolean' ? { completed: obj.completed } : {}),
     });
-    if (out.length >= 30) break;
+    if (out.length >= MAX_WATCH_HISTORY_ENTRIES) break;
   }
   return out;
 }
@@ -361,7 +362,7 @@ export function mergeAnisyncBackupData(
   }
   const mergedHistory = Array.from(historyByKey.values())
     .sort((a, b) => (Date.parse(b.watchedAt || '') || 0) - (Date.parse(a.watchedAt || '') || 0))
-    .slice(0, 30);
+    .slice(0, MAX_WATCH_HISTORY_ENTRIES);
 
   // Merge muted favorites
   const mergedMuted = sanitizeMutedList([

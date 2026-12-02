@@ -182,4 +182,25 @@ public class VlcSeekGuardTest {
             VlcPlayerActivity.resolveEffectiveBufferedPositionMs(false, 1_400_000L, 1_600_000L, durationMs)
         );
     }
+
+    @Test
+    public void skipsDirectFallbackForDisguisedHlsHostsAndKeepsStandardStreamsEligible() {
+        assertTrue(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://cdn.b-cdn.net/hls/ep1/index.m3u8"));
+        assertTrue(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://v1.tiktokcdn.com/stream/master.m3u8"));
+        assertTrue(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://s1.qooglecdn.com/video/playlist.m3u8"));
+        assertTrue(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://s1.qooglecdn.com/segment/chunk.png"));
+        assertTrue(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://edge.example.com/antivirus/master.m3u8"));
+
+        assertFalse(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://cdn.example.com/videos/ep1.mp4"));
+        assertFalse(VlcPlayerActivity.shouldSkipDirectFallbackForUrl("https://cdn.example.com/hls/ep1/index.m3u8"));
+        assertFalse(VlcPlayerActivity.shouldSkipDirectFallbackForUrl(""));
+        assertFalse(VlcPlayerActivity.shouldSkipDirectFallbackForUrl(null));
+    }
+
+    @Test
+    public void cancellingUnknownOrZeroProxySessionIsSafeNoOp() {
+        LocalProxyPlugin.cancelStreamSession(0L);
+        LocalProxyPlugin.cancelStreamSession(-1L);
+        LocalProxyPlugin.cancelStreamSession(999_999L);
+    }
 }

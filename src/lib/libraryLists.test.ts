@@ -6,6 +6,7 @@ import {
   filterHistoryItems,
   filterOfflineDownloadsResult,
   filterPendingItems,
+  formatContinueWatchingSubtitle,
   groupOfflineDownloadsByAnime,
   inferDownloadSeasonNumber,
   resolveSettingsCategory,
@@ -552,7 +553,7 @@ describe('libraryLists pure logic', () => {
 
     const dandadan = result.items.find((i) => i.sourceType === 'continue_watching');
     assert.equal(dandadan?.title, 'Dandadan');
-    assert.equal(dandadan?.subtitle, 'Dandadan — Episódio 2');
+    assert.equal(dandadan?.subtitle, 'Episódio 2');
   });
 
   it('buildPendingListItems detects Season 2 pending after Season 1 EP 24 and groupOfflineDownloadsByAnime unifies DUB/LEG and Season 0', () => {
@@ -818,6 +819,180 @@ describe('libraryLists pure logic', () => {
     assert.deepEqual(
       pendingAsc.items.map((i) => i.title),
       ['Alpha Show', 'Zeta Show']
+    );
+  });
+
+  it('formatContinueWatchingSubtitle strips redundant series title prefix to prevent truncated episode labels', () => {
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.net/episodio/uq-holder-episodio-1/',
+          title: 'UQ Holder! Mahou Sensei Negima! 2 01 — EP 01',
+          seriesTitle: 'UQ Holder! Mahou Sensei Negima! 2 01',
+          episodeNumber: 1,
+          kind: 'episode',
+        },
+        'UQ Holder! Mahou Sensei Negima! 2'
+      ),
+      'EP 01'
+    );
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.net/episodio/doumo-majo-episodio-4/',
+          title: 'Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu — EP 04',
+          seriesTitle: 'Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu',
+          episodeNumber: 4,
+          kind: 'episode',
+        },
+        'Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu'
+      ),
+      'EP 04'
+    );
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.net/episodio/dandadan-episodio-2/',
+          title: 'Dandadan Dublado — Episódio 2',
+          seriesTitle: 'Dandadan Dublado',
+          episodeNumber: 2,
+          kind: 'episode',
+        },
+        'Dandadan'
+      ),
+      'Episódio 2'
+    );
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.net/episodio/frieren-episodio-5/',
+          title: 'Episódio 5 — O Retorno',
+          seriesTitle: 'Frieren',
+          episodeNumber: 5,
+          kind: 'episode',
+        },
+        'Frieren'
+      ),
+      'Episódio 5 — O Retorno'
+    );
+  });
+
+  it('clears pending unwatched_favorite for multi-season anime (e.g. KonoSuba) once all regular seasons are watched even when specials remain unwatched', () => {
+    const konosubaFavorite: CatalogMediaItem = {
+      id: 'fav-konosuba',
+      title: 'KonoSuba: God’s Blessing on This Wonderful World!',
+      url: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/',
+      kind: 'anime',
+      poster: 'https://img/konosuba.jpg',
+      audioType: 'LEG',
+      episodesCount: 21, // stale provider metadata count previously causing "11 assistidos · 10 episódios restantes"
+    };
+
+    const baselines: FavoriteBaselineMap = {
+      'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-11/',
+        lastSeasonNumber: 3,
+        lastEpisodeNumber: 11,
+        lastEpisodeLabel: 'T3 · EP 11',
+        updatedAt: '2026-11-30T10:00:00Z',
+      },
+    };
+
+    // Simulate S1 (10 eps), S2 (10 eps), and S3 (11 eps) all watched across season-split TopAnimes slugs,
+    // plus an unwatched Season 0 special that must NEVER count toward regular totals.
+    const progressMap: EpisodeProgressMap = {};
+    for (let ep = 1; ep <= 10; ep++) {
+      const url = `https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-episodio-${ep}/`;
+      progressMap[`topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-episodio-${ep}`] = {
+        url,
+        seriesUrl: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/',
+        seriesTitle: 'Kono Subarashii Sekai ni Shukufuku wo!',
+        seasonNumber: 1,
+        episodeNumber: ep,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-20T10:00:00Z',
+      };
+    }
+    for (let ep = 1; ep <= 10; ep++) {
+      const url = `https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-2-episodio-${ep}/`;
+      progressMap[`topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-2-episodio-${ep}`] = {
+        url,
+        seriesUrl: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo-2/',
+        seriesTitle: 'Kono Subarashii Sekai ni Shukufuku wo! 2',
+        seasonNumber: 2,
+        episodeNumber: ep,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-25T10:00:00Z',
+      };
+    }
+    for (let ep = 1; ep <= 11; ep++) {
+      const url = `https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-${ep}/`;
+      progressMap[`topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-${ep}`] = {
+        url,
+        seriesUrl: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo-3/',
+        seriesTitle: 'Kono Subarashii Sekai ni Shukufuku wo! 3',
+        seasonNumber: 3,
+        episodeNumber: ep,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-30T10:00:00Z',
+      };
+    }
+
+    const pending = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [konosubaFavorite],
+      baselines,
+      progressMap,
+    });
+    assert.equal(pending.items.length, 0, 'caught-up KonoSuba must not remain in Pendentes');
+
+    // Even if only S3 (11 eps) is in progressMap with a stale episodesCount: 21, reaching baseline T3 EP 11 clears the card
+    const s3OnlyProgress: EpisodeProgressMap = {};
+    for (let ep = 1; ep <= 11; ep++) {
+      const key = `topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-${ep}`;
+      s3OnlyProgress[key] = progressMap[key];
+    }
+    const pendingCaughtUpBaseline = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [konosubaFavorite],
+      baselines,
+      progressMap: s3OnlyProgress,
+    });
+    assert.equal(
+      pendingCaughtUpBaseline.items.length,
+      0,
+      'reaching baseline T3 EP 11 must clear persistent Episódios restantes card'
+    );
+
+    // A Season 0 special baseline must NEVER trigger pending episodes on a completed regular series
+    const specialBaselineOnly: FavoriteBaselineMap = {
+      'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-ova-1/',
+        lastSeasonNumber: 0,
+        lastEpisodeNumber: 1,
+        lastEpisodeLabel: 'Especial 1',
+        updatedAt: '2026-12-01T10:00:00Z',
+      },
+    };
+    const pendingWithSpecialBaseline = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [{ ...konosubaFavorite, episodesCount: 31 }],
+      baselines: specialBaselineOnly,
+      progressMap,
+    });
+    assert.equal(
+      pendingWithSpecialBaseline.items.length,
+      0,
+      'Season 0 specials must never keep a completed favorite in Pendentes'
     );
   });
 });
