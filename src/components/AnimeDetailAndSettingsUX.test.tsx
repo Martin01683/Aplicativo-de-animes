@@ -33,7 +33,7 @@ function makeEpisode(overrides: Partial<AnimeEpisodeLink> & { episodeNumber: num
 }
 
 describe('AnimeDetailView seasons, badges, schedule notices, and episode synopses', () => {
-  it('counts all seasons including Specials, always shows (total) badge, and renders schedule notices & episode synopses', async () => {
+  it('counts all seasons including Specials, shows watched/total badge without parentheses, and renders schedule notices & episode synopses', async () => {
     const user = userEvent.setup();
     const regularEpisodes = Array.from({ length: 12 }, (_, idx) =>
       makeEpisode({
@@ -96,9 +96,11 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(screen.getByRole('tab', { name: /^Especiais 3$/ })).toBeInTheDocument();
     expect(screen.getByText(/Marcar tudo como visto/i)).toBeInTheDocument();
 
-    // 2. Season 1 badge ALWAYS displays total in parentheses even when all 12 episodes are available
+    // 2. Season 1 badge and top summary display watched/total without parentheses
     const s1Badge = container.querySelector('[data-season-badge="1"]');
-    expect(s1Badge).toHaveTextContent('2/12 (12)');
+    expect(s1Badge).toHaveTextContent('2/12');
+    expect(s1Badge?.textContent).not.toContain('(');
+    expect(screen.getByText(/2\/15 vistos/)).toBeInTheDocument();
 
     // 3. Schedule notice banner renders translated PT-BR notice with local HH:mm time and translation caption
     const noticesBanner = container.querySelector('[data-schedule-notices="true"]');
@@ -201,6 +203,59 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(screen.getByText(upcomingOverview)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /Ocultar sinopse/i }));
     expect(screen.queryByText(upcomingOverview)).toBeNull();
+  });
+
+  it('uses total season and anime episode counts without parentheses when some episodes are still unavailable', () => {
+    const futureDate = '2099-12-31';
+    const season1 = Array.from({ length: 12 }, (_, idx) =>
+      makeEpisode({
+        seasonNumber: 1,
+        episodeNumber: idx + 1,
+        availableOnServer: true,
+      })
+    );
+    const season2 = Array.from({ length: 12 }, (_, idx) =>
+      makeEpisode({
+        seasonNumber: 2,
+        episodeNumber: idx + 1,
+        availableOnServer: idx < 9,
+        date: idx < 9 ? '2026-10-01' : futureDate,
+      })
+    );
+    const anime: AnimeDetails = {
+      title: 'Exemplo Duas Temporadas',
+      url: 'https://topanimes.net/animes/exemplo-duas-temporadas/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: 'Sinopse.',
+      genres: ['Ação'],
+      episodes: [...season1, ...season2],
+    };
+
+    const { container } = render(
+      <AnimeDetailView
+        anime={anime}
+        isFavorite={false}
+        watchedUrls={new Set([season1[0].url, season1[1].url, season1[2].url])}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/3\/24 vistos/)).toBeInTheDocument();
+    expect(screen.queryByText(/3\/21/)).toBeNull();
+    expect(screen.queryByText(/\(24\)/)).toBeNull();
+
+    const s1Badge = container.querySelector('[data-season-badge="1"]');
+    const s2Badge = container.querySelector('[data-season-badge="2"]');
+    expect(s1Badge).toHaveTextContent('3/12');
+    expect(s1Badge?.textContent).not.toContain('(');
+    expect(s2Badge).toHaveTextContent('0/12');
+    expect(s2Badge?.textContent).not.toContain('(');
   });
 });
 

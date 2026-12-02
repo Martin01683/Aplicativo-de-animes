@@ -673,7 +673,7 @@ export function LibraryListsView({
                             {item.title}
                           </h2>
                           <p className="line-clamp-2 break-words text-xs font-medium leading-snug text-slate-300">
-                            Começar a assistir: {episodeLabel}
+                            {episodeLabel}
                           </p>
                           {metaLine && (
                             <p className="truncate text-xs tabular-nums text-slate-400">

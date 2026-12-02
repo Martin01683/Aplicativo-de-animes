@@ -62,7 +62,9 @@ import {
   type OfflineDownloadRecord,
 } from '../lib/offlineDownloads';
 import {
+  canonicalEpisodeProgressKey,
   isEpisodeMarkedWatched,
+  isSameUnifiedEpisode,
   type EpisodeProgressMap,
   type VideoScaleMode,
 } from '../lib/playbackProgress';
@@ -81,7 +83,11 @@ import {
 } from '../lib/prefetchCache';
 import { pickBestFailoverServer } from '../lib/serverFailover';
 import { formatServerLabel } from '../lib/serverLabel';
-import { getEpisodeProgress, getEpisodeResumeSeconds } from '../lib/storage';
+import {
+  getEpisodeProgress,
+  getEpisodeResumeSeconds,
+  subscribeEpisodeProgressCleared,
+} from '../lib/storage';
 import { formatSynopsisSourceCaption } from '../lib/translation';
 import {
   buildCastMediaPayload,
@@ -302,6 +308,47 @@ export function EpisodeWorkspace({
   const failedServersByEpisodeRef = useRef<Map<string, Set<string>>>(new Map());
   const activeEpisodeUrlRef = useRef(episode.url);
   activeEpisodeUrlRef.current = episode.url;
+
+  useEffect(() => {
+    return subscribeEpisodeProgressCleared((event) => {
+      if (event.all) {
+        setResumeAfterFailover(null);
+        return;
+      }
+      const currentUrl = activeEpisodeUrlRef.current;
+      const currentCanonical = canonicalEpisodeProgressKey(currentUrl);
+      const matched =
+        event.clearedUrls.some(
+          (u) =>
+            isSameEpisodeUrl(u, currentUrl) ||
+            (currentCanonical && canonicalEpisodeProgressKey(u) === currentCanonical)
+        ) ||
+        event.targets.some((t) =>
+          isSameUnifiedEpisode(
+            {
+              url: currentUrl,
+              seriesUrl: episode.seriesUrl,
+              seriesTitle: episode.seriesTitle,
+              seasonNumber: episode.seasonNumber,
+              episodeNumber: episode.episodeNumber,
+              title: episode.title,
+              kind: episode.isMovie ? 'movie' : 'episode',
+            },
+            t
+          )
+        );
+      if (matched) {
+        setResumeAfterFailover(null);
+      }
+    });
+  }, [
+    episode.episodeNumber,
+    episode.isMovie,
+    episode.seasonNumber,
+    episode.seriesTitle,
+    episode.seriesUrl,
+    episode.title,
+  ]);
   const playerCastHelpersRef = useRef<{
     pauseLocal: () => void;
     canPromptWebRemote: () => boolean;

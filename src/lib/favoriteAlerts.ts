@@ -484,9 +484,13 @@ export function pickLatestAnimeEpisode(
 ): FavoriteLatestInfo | null {
   const recent = pickRecentAnimeEpisodes(episodes, seriesTitle, fallbackPoster, 5, meta);
   if (recent.length === 0) return null;
+  const playableEpisodes = episodes.filter((ep) => ep.availableOnServer !== false);
+  const regularEpisodes = playableEpisodes.filter((ep) => ep.seasonNumber !== 0);
+  const totalEpisodesCount = regularEpisodes.length || playableEpisodes.length;
   const top = recent[0];
   return {
     ...top,
+    ...(totalEpisodesCount > 0 ? { totalEpisodesCount } : {}),
     recentEpisodes: recent,
   };
 }
@@ -581,6 +585,19 @@ export function buildFavoriteBaseline(
     extractSeasonNumberFromTextOrUrl(chosen.episodeLabel) ??
     extractSeasonNumberFromTextOrUrl(chosen.episodeUrl) ??
     undefined;
+  const explicitTotal =
+    typeof knownLatest?.totalEpisodesCount === 'number' && knownLatest.totalEpisodesCount > 0
+      ? knownLatest.totalEpisodesCount
+      : typeof chosen.totalEpisodesCount === 'number' && chosen.totalEpisodesCount > 0
+        ? chosen.totalEpisodesCount
+        : typeof favorite.episodesCount === 'number' &&
+            favorite.episodesCount > 0 &&
+            (favorite.anilistStatus === 'FINISHED' ||
+              (typeof seasonNum === 'number' &&
+                seasonNum > 1 &&
+                favorite.anilistStatus !== 'NOT_YET_RELEASED'))
+          ? favorite.episodesCount
+          : undefined;
   return {
     lastEpisodeUrl: normalizeTopAnimesUrl(chosen.episodeUrl),
     lastEpisodeNumber: chosen.episodeNumber,
@@ -590,6 +607,7 @@ export function buildFavoriteBaseline(
     poster: chosen.poster || favorite.poster || undefined,
     audioType: chosen.audioType ?? favorite.audioType ?? null,
     sourceServerName: chosen.sourceServerName || favorite.sourceServerName || undefined,
+    ...(typeof explicitTotal === 'number' ? { totalEpisodesCount: explicitTotal } : {}),
     updatedAt: nowIso,
   };
 }
@@ -688,13 +706,14 @@ export function advanceBaselineWithWatchedEpisodes(params: {
   if (!bestEp) return baselines;
 
   const current = baselines[baselineKey] || baselines[animeUrl];
+  if (!current) return baselines;
+
   const currentSeason =
-    current?.lastSeasonNumber ??
-    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeLabel) ??
-    extractSeasonNumberFromTextOrUrl(current?.lastEpisodeUrl) ??
+    current.lastSeasonNumber ??
+    extractSeasonNumberFromTextOrUrl(current.lastEpisodeLabel) ??
+    extractSeasonNumberFromTextOrUrl(current.lastEpisodeUrl) ??
     1;
   if (
-    current &&
     current.lastEpisodeNumber !== null &&
     bestEp.episodeNumber !== null &&
     compareSeasonEpisodeCoords(
@@ -997,6 +1016,13 @@ export function detectNewFavoriteEpisodes(params: {
     const baselineKey = favNormUrl || fav.url;
     const existingBaseline = nextBaselines[baselineKey] || nextBaselines[fav.url];
 
+    const latestTotalCount =
+      typeof latest.totalEpisodesCount === 'number' && latest.totalEpisodesCount > 0
+        ? latest.totalEpisodesCount
+        : typeof fromCheck?.totalEpisodesCount === 'number' && fromCheck.totalEpisodesCount > 0
+          ? fromCheck.totalEpisodesCount
+          : undefined;
+
     if (!existingBaseline) {
       // Seed baseline silently on first encounter so existing catalog episodes don't spam alerts
       nextBaselines[baselineKey] = {
@@ -1008,6 +1034,7 @@ export function detectNewFavoriteEpisodes(params: {
         poster: latest.poster || fav.poster || undefined,
         audioType: latest.audioType ?? fav.audioType ?? null,
         sourceServerName: latest.sourceServerName || fav.sourceServerName || undefined,
+        ...(typeof latestTotalCount === 'number' ? { totalEpisodesCount: latestTotalCount } : {}),
         updatedAt: nowIso,
       };
       continue;
@@ -1016,9 +1043,15 @@ export function detectNewFavoriteEpisodes(params: {
     const baselineUrl = normalizeTopAnimesUrl(existingBaseline.lastEpisodeUrl);
     if (latestEpUrl === baselineUrl) {
       // Backfill optional metadata on legacy baselines without creating alerts
+      const nextBackfillTotal =
+        typeof latestTotalCount === 'number'
+          ? Math.max(existingBaseline.totalEpisodesCount ?? 0, latestTotalCount)
+          : existingBaseline.totalEpisodesCount;
       if (
         (!existingBaseline.lastEpisodeLabel && latest.episodeLabel) ||
-        existingBaseline.lastSeasonNumber === undefined
+        existingBaseline.lastSeasonNumber === undefined ||
+        (typeof nextBackfillTotal === 'number' &&
+          nextBackfillTotal !== existingBaseline.totalEpisodesCount)
       ) {
         nextBaselines[baselineKey] = {
           ...existingBaseline,
@@ -1032,6 +1065,9 @@ export function detectNewFavoriteEpisodes(params: {
             latest.sourceServerName ||
             fav.sourceServerName ||
             undefined,
+          ...(typeof nextBackfillTotal === 'number' && nextBackfillTotal > 0
+            ? { totalEpisodesCount: nextBackfillTotal }
+            : {}),
         };
       }
       continue;
@@ -1052,6 +1088,19 @@ export function detectNewFavoriteEpisodes(params: {
 
     if (isLatestOlderOrEqual) continue;
 
+    const incrementedTotal =
+      typeof latestTotalCount === 'number'
+        ? Math.max(existingBaseline.totalEpisodesCount ?? 0, latestTotalCount)
+        : typeof existingBaseline.totalEpisodesCount === 'number' &&
+            existingBaseline.totalEpisodesCount > 0 &&
+            latest.episodeNumber !== null &&
+            existingBaseline.lastEpisodeNumber !== null &&
+            latest.seasonNumber === baselineSeason &&
+            latest.episodeNumber > existingBaseline.lastEpisodeNumber
+          ? existingBaseline.totalEpisodesCount +
+            (latest.episodeNumber - existingBaseline.lastEpisodeNumber)
+          : existingBaseline.totalEpisodesCount;
+
     // Advance baseline to the newest detected episode and mark detection timestamp
     nextBaselines[baselineKey] = {
       ...existingBaseline,
@@ -1067,6 +1116,9 @@ export function detectNewFavoriteEpisodes(params: {
         fav.sourceServerName ||
         existingBaseline.sourceServerName ||
         undefined,
+      ...(typeof incrementedTotal === 'number' && incrementedTotal > 0
+        ? { totalEpisodesCount: incrementedTotal }
+        : {}),
       lastDetectedNewEpisodeAt: nowIso,
       updatedAt: nowIso,
     };

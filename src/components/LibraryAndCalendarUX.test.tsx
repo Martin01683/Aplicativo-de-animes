@@ -9,6 +9,7 @@ import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
 import type {
   CalendarDaySection,
   CatalogMediaItem,
+  FavoriteAlertEntry,
   LiveChartScheduleMode,
   WatchHistoryEntry,
 } from '../lib/types';
@@ -229,6 +230,122 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       container.querySelectorAll('[data-download-anime-group] h2')
     ).map((el) => el.textContent);
     expect(dlHeadings).toEqual(['Sousou no Frieren', 'Dandadan']);
+  });
+
+  it('renders non-contiguous watched favorite under Não assistidos and omits Começar a assistir prefix on new_episode cards', () => {
+    const overgearedFav: CatalogMediaItem = {
+      id: 'fav-overgeared',
+      title: 'Overgeared',
+      url: 'https://topanimes.net/animes/overgeared-dublado/',
+      kind: 'anime',
+      poster: '',
+      audioType: 'DUB',
+      episodesCount: 10,
+      anilistStatus: 'RELEASING',
+    };
+    const baselines = {
+      'https://topanimes.net/animes/overgeared-dublado/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/overgeared-dublado-episodio-10/',
+        lastSeasonNumber: 1,
+        lastEpisodeNumber: 10,
+        lastEpisodeLabel: 'Episódio 10',
+        totalEpisodesCount: 10,
+        updatedAt: '2026-12-02T12:55:00Z',
+      },
+    };
+    const releases: CatalogMediaItem[] = [
+      {
+        id: 'rel-overgeared-10',
+        title: 'Overgeared Dublado',
+        episodeLabel: 'Episódio 10',
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-10/',
+        kind: 'episode',
+        poster: '',
+        audioType: 'DUB',
+      },
+    ];
+    const progressMap = {
+      'topanimes.net/episodio/overgeared-dublado-episodio-2': {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-2/',
+        seriesUrl: overgearedFav.url,
+        seriesTitle: overgearedFav.title,
+        seasonNumber: 1,
+        episodeNumber: 2,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-12-02T12:56:00Z',
+      },
+      'topanimes.net/episodio/overgeared-dublado-episodio-3': {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-3/',
+        seriesUrl: overgearedFav.url,
+        seriesTitle: overgearedFav.title,
+        seasonNumber: 1,
+        episodeNumber: 3,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-12-02T12:56:10Z',
+      },
+    };
+    const genuineAlert: FavoriteAlertEntry = {
+      id: 'alert-frieren-12',
+      animeTitle: 'Sousou no Frieren',
+      animeUrl: 'https://topanimes.net/animes/sousou-no-frieren/',
+      episodeTitle: 'Sousou no Frieren — Episódio 12',
+      episodeUrl: 'https://topanimes.net/episodio/sousou-no-frieren-episodio-12/',
+      episodeLabel: 'Episódio 12',
+      poster: '',
+      detectedAt: '2026-12-02T12:55:00Z',
+      read: false,
+      audioType: 'LEG',
+    };
+
+    const { container } = render(
+      <LibraryListsView
+        activeTab="pending"
+        onChangeTab={vi.fn()}
+        alerts={[genuineAlert]}
+        favorites={[overgearedFav]}
+        baselines={baselines}
+        releases={releases}
+        history={[]}
+        progressMap={progressMap}
+        offlineDownloads={[]}
+        lastEpisodeCheckAt={null}
+        notificationPermission="denied"
+        checkingAlerts={false}
+        onOpenItem={vi.fn()}
+        onOpenAlert={vi.fn()}
+        onCheckFavoriteUpdates={vi.fn()}
+        onRequestPushNotifications={vi.fn()}
+        onOpenNotificationSettings={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => <div key={entry.url}>{entry.title}</div>}
+      />
+    );
+
+    const unwatchedCard = container.querySelector('[data-pending-item="unwatched_favorite"]');
+    expect(unwatchedCard).not.toBeNull();
+    expect(unwatchedCard?.textContent).toContain('Overgeared');
+    expect(unwatchedCard?.textContent).toContain('Favorito · Episódios restantes');
+    expect(unwatchedCard?.textContent).toContain('2 assistidos · 8 episódios restantes');
+
+    const newEpCard = container.querySelector('[data-pending-item="new_episode"]');
+    expect(newEpCard).not.toBeNull();
+    expect(newEpCard?.textContent).toContain('Sousou no Frieren');
+    expect(newEpCard?.textContent).toContain('Episódio 12');
+    expect(newEpCard?.textContent).not.toContain('Começar a assistir:');
   });
 });
 

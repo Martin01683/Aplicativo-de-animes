@@ -1,4 +1,5 @@
 import type { AnisyncBackupData } from './backup';
+import { clearNativeVlcEpisodeProgress } from './nativeVlcPlayer';
 import {
   buildWatchedProgressMap,
   canonicalEpisodeProgressKey,
@@ -39,6 +40,31 @@ import type {
   WatchHistoryEntry,
 } from './types';
 
+export type EpisodeProgressClearEvent =
+  | { all: true }
+  | { all: false; targets: EpisodeIdentityInput[]; clearedUrls: string[] };
+
+const progressClearListeners = new Set<(event: EpisodeProgressClearEvent) => void>();
+
+export function subscribeEpisodeProgressCleared(
+  listener: (event: EpisodeProgressClearEvent) => void
+): () => void {
+  progressClearListeners.add(listener);
+  return () => {
+    progressClearListeners.delete(listener);
+  };
+}
+
+function notifyEpisodeProgressCleared(event: EpisodeProgressClearEvent): void {
+  for (const listener of progressClearListeners) {
+    try {
+      listener(event);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 const FAVORITES_KEY = 'anisync:favorites:v1';
 const LEGACY_FAVORITES_KEY = 'topvlc:favorites:v1';
 const HISTORY_KEY = 'anisync:history:v1';
@@ -73,11 +99,50 @@ let historyMemoryCache: WatchHistoryEntry[] | null = null;
 let historyOverflowedLocalStorage = false;
 let historyHydratedFromIdb = false;
 let historyClearedBeforeHydration = false;
+const deletedHistoryKeysBeforeHydration = new Set<string>();
 
 let progressMemoryCache: EpisodeProgressMap | null = null;
 let progressOverflowedLocalStorage = false;
 let progressHydratedFromIdb = false;
 let progressClearedBeforeHydration = false;
+const deletedProgressKeysBeforeHydration = new Set<string>();
+
+function collectIdentityKeysForTombstone(item: EpisodeIdentityInput): string[] {
+  const keys = new Set<string>();
+  const urlKey = canonicalEpisodeProgressKey(item.url);
+  if (urlKey) keys.add(urlKey);
+  if (item.catalogUrl) {
+    const catKey = canonicalEpisodeProgressKey(item.catalogUrl);
+    if (catKey) keys.add(catKey);
+  }
+  for (const uk of getUnifiedEpisodeKeys(item)) {
+    keys.add(uk);
+  }
+  return Array.from(keys);
+}
+
+function recordTombstones(targetSet: Set<string>, items: EpisodeIdentityInput[]): void {
+  for (const item of items) {
+    for (const k of collectIdentityKeysForTombstone(item)) {
+      targetSet.add(k);
+    }
+  }
+}
+
+function clearTombstones(targetSet: Set<string>, item: EpisodeIdentityInput): void {
+  if (targetSet.size === 0) return;
+  for (const k of collectIdentityKeysForTombstone(item)) {
+    targetSet.delete(k);
+  }
+}
+
+function matchesTombstones(targetSet: Set<string>, item: EpisodeIdentityInput): boolean {
+  if (targetSet.size === 0) return false;
+  for (const k of collectIdentityKeysForTombstone(item)) {
+    if (targetSet.has(k)) return true;
+  }
+  return false;
+}
 
 function syncStorageContext(): void {
   const currentLs = typeof localStorage !== 'undefined' ? localStorage : null;
@@ -91,10 +156,12 @@ function syncStorageContext(): void {
     historyOverflowedLocalStorage = false;
     historyHydratedFromIdb = false;
     historyClearedBeforeHydration = false;
+    deletedHistoryKeysBeforeHydration.clear();
     progressMemoryCache = null;
     progressOverflowedLocalStorage = false;
     progressHydratedFromIdb = false;
     progressClearedBeforeHydration = false;
+    deletedProgressKeysBeforeHydration.clear();
   }
 }
 
@@ -134,6 +201,10 @@ function openUserDataDb(): Promise<IDBDatabase | null> {
 }
 
 async function idbReadRecord<T>(key: string): Promise<T | null> {
+  const pendingWrite = idbWriteChains.get(key);
+  if (pendingWrite) {
+    await pendingWrite.catch(() => undefined);
+  }
   const db = await openUserDataDb();
   if (!db) return null;
   return new Promise<T | null>((resolve) => {
@@ -335,6 +406,7 @@ export function pushHistoryEntry(entry: WatchHistoryEntry): WatchHistoryEntry[] 
 
   const existing = previousAll.filter((item) => !isSameUnifiedEpisode(item, mergedEntry));
   const next = [mergedEntry, ...existing];
+  clearTombstones(deletedHistoryKeysBeforeHydration, mergedEntry);
   persistHistoryList(next);
   return next;
 }
@@ -344,6 +416,7 @@ export function clearHistory(): void {
   historyMemoryCache = [];
   historyOverflowedLocalStorage = false;
   historyClearedBeforeHydration = true;
+  deletedHistoryKeysBeforeHydration.clear();
   try {
     localStorage.removeItem(HISTORY_KEY);
     localStorage.removeItem(LEGACY_HISTORY_KEY);
@@ -395,10 +468,35 @@ function clearEpisodesProgressTargets(targets: EpisodeIdentityInput[]): EpisodeP
   let changed = false;
   const next = { ...currentMap };
   const index = createProgressLookupIndex(next);
+  const clearedUrlSet = new Set<string>();
+  const removedItems: EpisodeIdentityInput[] = [...targets];
+
+  const addClearedUrl = (raw?: string) => {
+    const clean = (raw || '').trim();
+    if (clean) clearedUrlSet.add(clean);
+  };
+
   for (const target of targets) {
+    addClearedUrl(target.url);
+    addClearedUrl(target.catalogUrl);
+
     const key = canonicalEpisodeProgressKey(target.url);
+    const targetCatalogKey = target.catalogUrl
+      ? canonicalEpisodeProgressKey(target.catalogUrl)
+      : '';
+
     if (key && next[key]) {
+      addClearedUrl(next[key].url);
+      addClearedUrl(next[key].catalogUrl);
+      removedItems.push(next[key]);
       delete next[key];
+      changed = true;
+    }
+    if (targetCatalogKey && next[targetCatalogKey]) {
+      addClearedUrl(next[targetCatalogKey].url);
+      addClearedUrl(next[targetCatalogKey].catalogUrl);
+      removedItems.push(next[targetCatalogKey]);
+      delete next[targetCatalogKey];
       changed = true;
     }
     for (const uk of getUnifiedEpisodeKeys(target)) {
@@ -406,14 +504,49 @@ function clearEpisodesProgressTargets(targets: EpisodeIdentityInput[]): EpisodeP
       if (!matchedKeys) continue;
       for (const entryKey of matchedKeys) {
         if (next[entryKey]) {
+          addClearedUrl(next[entryKey].url);
+          addClearedUrl(next[entryKey].catalogUrl);
+          removedItems.push(next[entryKey]);
           delete next[entryKey];
           changed = true;
         }
       }
     }
+    // Sweep any remaining entry matching by canonical entry.url, entry.catalogUrl, or unified episode identity
+    for (const [entryKey, entry] of Object.entries(next)) {
+      if (!entry) continue;
+      const entryUrlKey = canonicalEpisodeProgressKey(entry.url);
+      const entryCatalogKey = entry.catalogUrl
+        ? canonicalEpisodeProgressKey(entry.catalogUrl)
+        : '';
+      const directMatch =
+        (key && (entryKey === key || entryUrlKey === key || entryCatalogKey === key)) ||
+        (targetCatalogKey &&
+          (entryKey === targetCatalogKey ||
+            entryUrlKey === targetCatalogKey ||
+            entryCatalogKey === targetCatalogKey)) ||
+        isSameUnifiedEpisode(entry, target);
+      if (directMatch) {
+        addClearedUrl(entry.url);
+        addClearedUrl(entry.catalogUrl);
+        removedItems.push(entry);
+        delete next[entryKey];
+        changed = true;
+      }
+    }
+  }
+
+  if (!progressHydratedFromIdb) {
+    recordTombstones(deletedProgressKeysBeforeHydration, removedItems);
   }
   if (changed) {
     saveEpisodeProgressMap(next);
+  }
+
+  const clearedUrls = Array.from(clearedUrlSet);
+  if (clearedUrls.length > 0 || targets.length > 0) {
+    void clearNativeVlcEpisodeProgress({ urls: clearedUrls });
+    notifyEpisodeProgressCleared({ all: false, targets: removedItems, clearedUrls });
   }
   return changed ? next : currentMap;
 }
@@ -437,15 +570,24 @@ export function removeHistoryEpisode(
     seasonNumber: meta?.seasonNumber ?? matchedEntry?.seasonNumber,
     episodeNumber: meta?.episodeNumber ?? matchedEntry?.episodeNumber,
     kind: meta?.kind || matchedEntry?.kind,
+    catalogUrl: meta?.catalogUrl,
   };
   const { nextHistory, removedUrls, removedEntries } = removeHistoryEpisodeFromList(
     currentHistory,
     url,
     effectiveMeta
   );
+  if (!historyHydratedFromIdb) {
+    recordTombstones(
+      deletedHistoryKeysBeforeHydration,
+      removedEntries.length > 0 ? removedEntries : [{ url, ...effectiveMeta }]
+    );
+  }
   persistHistoryList(nextHistory);
   const progressTargets: EpisodeIdentityInput[] =
-    removedEntries.length > 0 ? removedEntries : [{ url, ...effectiveMeta }];
+    removedEntries.length > 0
+      ? [...removedEntries, { url, ...effectiveMeta }]
+      : [{ url, ...effectiveMeta }];
   const progressMap = clearEpisodesProgressTargets(progressTargets);
   return {
     history: nextHistory,
@@ -465,6 +607,12 @@ export function removeHistoryAnime(entry: WatchHistoryEntry): {
     loadHistory(),
     entry
   );
+  if (!historyHydratedFromIdb) {
+    recordTombstones(
+      deletedHistoryKeysBeforeHydration,
+      removedEntries.length > 0 ? removedEntries : [entry]
+    );
+  }
   persistHistoryList(nextHistory);
 
   const currentProgressMap = loadEpisodeProgressMap();
@@ -478,17 +626,30 @@ export function removeHistoryAnime(entry: WatchHistoryEntry): {
   }
 
   const uniqueCleared: EpisodeIdentityInput[] = [];
+  const clearedUrlSet = new Set<string>();
   const addCleared = (item: EpisodeIdentityInput) => {
+    if (item.url?.trim()) clearedUrlSet.add(item.url.trim());
+    if (item.catalogUrl?.trim()) clearedUrlSet.add(item.catalogUrl.trim());
     if (!uniqueCleared.some((existing) => isSameUnifiedEpisode(existing, item))) {
       uniqueCleared.push(item);
     }
   };
+  addCleared(entry);
   for (const removedEntry of removedEntries) {
     addCleared(removedEntry);
   }
   for (const key of removedKeys) {
     const prevProgress = currentProgressMap[key];
     if (prevProgress) addCleared(prevProgress);
+  }
+
+  if (!progressHydratedFromIdb) {
+    recordTombstones(deletedProgressKeysBeforeHydration, uniqueCleared);
+  }
+  const clearedUrls = Array.from(clearedUrlSet);
+  if (clearedUrls.length > 0) {
+    void clearNativeVlcEpisodeProgress({ urls: clearedUrls });
+    notifyEpisodeProgressCleared({ all: false, targets: uniqueCleared, clearedUrls });
   }
 
   return {
@@ -667,12 +828,21 @@ export async function hydrateUnlimitedWatchData(
     idbReadRecord<WatchHistoryEntry[]>(IDB_HISTORY_RECORD_KEY),
   ]);
 
-  const idbProgress = idbProgressRaw ? sanitizeEpisodeProgressMap(idbProgressRaw) : {};
-  const idbHistory = Array.isArray(idbHistoryRaw)
+  const idbProgressRawSanitized = idbProgressRaw ? sanitizeEpisodeProgressMap(idbProgressRaw) : {};
+  const idbProgress: EpisodeProgressMap = {};
+  for (const [k, entry] of Object.entries(idbProgressRawSanitized)) {
+    if (!entry) continue;
+    if (deletedProgressKeysBeforeHydration.has(k) || matchesTombstones(deletedProgressKeysBeforeHydration, entry)) {
+      continue;
+    }
+    idbProgress[k] = entry;
+  }
+  const idbHistory = (Array.isArray(idbHistoryRaw)
     ? idbHistoryRaw.filter((item): item is WatchHistoryEntry =>
         Boolean(item && typeof item.url === 'string' && item.url.trim())
       )
-    : [];
+    : []
+  ).filter((item) => !matchesTombstones(deletedHistoryKeysBeforeHydration, item));
 
   // Progress hydration + migration
   let effectiveProgress: EpisodeProgressMap;
@@ -681,13 +851,18 @@ export async function hydrateUnlimitedWatchData(
     const mergedProgress = mergeProgressMapsUnlimited(localProgress, idbProgress);
     progressMemoryCache = mergedProgress;
     progressHydratedFromIdb = true;
+    deletedProgressKeysBeforeHydration.clear();
     effectiveProgress = mergedProgress;
     const mergedKeysCount = Object.keys(mergedProgress).length;
-    if (mergedKeysCount > Object.keys(idbProgress).length) {
+    if (
+      mergedKeysCount > Object.keys(idbProgress).length ||
+      Object.keys(idbProgress).length < Object.keys(idbProgressRawSanitized).length
+    ) {
       void idbWriteRecord(IDB_PROGRESS_RECORD_KEY, mergedProgress);
     }
   } else {
     progressHydratedFromIdb = true;
+    deletedProgressKeysBeforeHydration.clear();
     effectiveProgress = loadEpisodeProgressMap();
   }
 
@@ -706,6 +881,7 @@ export async function hydrateUnlimitedWatchData(
     updatedCount = reconciled.updatedCount;
     historyMemoryCache = reconciled.history;
     historyHydratedFromIdb = true;
+    deletedHistoryKeysBeforeHydration.clear();
     if (addedCount > 0 || updatedCount > 0) {
       persistHistoryList(reconciled.history);
     } else if (mergedHistory.length > idbHistory.length) {
@@ -713,6 +889,7 @@ export async function hydrateUnlimitedWatchData(
     }
   } else {
     historyHydratedFromIdb = true;
+    deletedHistoryKeysBeforeHydration.clear();
   }
 
   return {
@@ -767,6 +944,7 @@ export function getEpisodeResumeSeconds(
 
 export interface EpisodeHistoryMeta {
   title?: string;
+  catalogUrl?: string;
   seriesTitle?: string;
   seriesUrl?: string;
   seasonNumber?: number;
@@ -800,6 +978,7 @@ export function saveEpisodeProgress(params: {
   }
 
   const nextMap = upsertEpisodeProgressMap(currentMap, snapshot, Number.POSITIVE_INFINITY);
+  clearTombstones(deletedProgressKeysBeforeHydration, snapshot);
   saveEpisodeProgressMap(nextMap);
 
   const key = canonicalEpisodeProgressKey(params.url);
@@ -931,6 +1110,31 @@ export function setEpisodesWatched(
   );
   persistHistoryList(updatedHistory);
 
+  if (!watched) {
+    const clearedTargets: EpisodeIdentityInput[] = historyItems.map((ep) => ({
+      url: ep.url,
+      catalogUrl: ep.catalogUrl,
+      seriesUrl: ep.seriesUrl,
+      seriesTitle: ep.seriesTitle,
+      seasonNumber: ep.seasonNumber,
+      episodeNumber: ep.episodeNumber,
+      title: ep.title,
+      kind: ep.kind,
+    }));
+    if (!progressHydratedFromIdb) {
+      recordTombstones(deletedProgressKeysBeforeHydration, clearedTargets);
+    }
+    const clearedUrls = Array.from(
+      new Set(
+        clearedTargets.flatMap((t) => [t.url, t.catalogUrl].filter((u): u is string => Boolean(u?.trim())))
+      )
+    );
+    if (clearedUrls.length > 0) {
+      void clearNativeVlcEpisodeProgress({ urls: clearedUrls });
+      notifyEpisodeProgressCleared({ all: false, targets: clearedTargets, clearedUrls });
+    }
+  }
+
   return { map: nextMap, history: updatedHistory };
 }
 
@@ -939,6 +1143,7 @@ export function clearAllEpisodeProgress(): void {
   progressMemoryCache = {};
   progressOverflowedLocalStorage = false;
   progressClearedBeforeHydration = true;
+  deletedProgressKeysBeforeHydration.clear();
   try {
     localStorage.removeItem(PROGRESS_KEY);
     localStorage.removeItem(LEGACY_PROGRESS_KEY);
@@ -946,6 +1151,8 @@ export function clearAllEpisodeProgress(): void {
     // ignore
   }
   void idbDeleteRecord(IDB_PROGRESS_RECORD_KEY);
+  void clearNativeVlcEpisodeProgress({ clearAll: true });
+  notifyEpisodeProgressCleared({ all: true });
 }
 
 export function loadFavoriteAlerts(): FavoriteAlertEntry[] {

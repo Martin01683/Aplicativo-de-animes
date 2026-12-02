@@ -78,6 +78,7 @@ export interface NativeVlcPlayerPlugin {
     options: readonly PlayerOption[];
   }): Promise<{ updated: boolean }>;
   consumePendingSession(): Promise<{ session: NativeVlcPlayResult | null }>;
+  clearEpisodeProgress(options: { clearAll?: boolean; urls?: string[] }): Promise<void>;
   addListener(
     eventName: 'episodeChanged',
     listenerFunc: (event: NativeVlcEpisodeChangedEvent) => void
@@ -287,6 +288,23 @@ export async function consumeNativeVlcPendingSession(): Promise<NativeVlcPlayRes
     return res?.session || null;
   } catch {
     return null;
+  }
+}
+
+export async function clearNativeVlcEpisodeProgress(options: {
+  clearAll?: boolean;
+  urls?: string[];
+}): Promise<void> {
+  if (!isAndroidNativeVlcSupported()) return;
+  const clearAll = Boolean(options.clearAll);
+  const urls = Array.from(
+    new Set((options.urls || []).map((u) => (u || '').trim()).filter(Boolean))
+  );
+  if (!clearAll && urls.length === 0) return;
+  try {
+    await NativeVlcPlayer.clearEpisodeProgress({ clearAll, urls });
+  } catch {
+    // ignore if native plugin method is unavailable on older builds
   }
 }
 

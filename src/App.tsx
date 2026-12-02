@@ -3442,7 +3442,7 @@ export default function App() {
         saveFavoriteBaselines(nextBaselinesMeta);
       }
     }
-  }, [animeDetails, animeDetailStage, generalInfoPrioritySignature]);
+  }, [animeDetails, animeDetailStage, favorites, generalInfoPrioritySignature]);
 
   // Keep favorited anime titles/posters (used across Listas -> Pendentes, Favoritos, and Notificações)
   // synchronized with the user's configured "Metadados e Prioridades" order.
@@ -5197,11 +5197,15 @@ export default function App() {
     if (pendingHistoryRemoval.kind === 'all') {
       clearHistory();
       clearAllEpisodeProgress();
+      historyRef.current = [];
+      lastCastSyncedRef.current = { url: '', sec: -1, completed: false };
       setHistory([]);
       setProgressMap({});
       showToast('Histórico limpo e episódios desmarcados.');
     } else {
       const res = removeHistoryAnime(pendingHistoryRemoval.entry);
+      historyRef.current = res.history;
+      lastCastSyncedRef.current = { url: '', sec: -1, completed: false };
       setHistory(res.history);
       setProgressMap(res.progressMap);
       showToast(
@@ -5508,6 +5512,13 @@ export default function App() {
             onClearHistory={requestClearAllHistory}
             onRemoveHistoryEntry={(entry) => {
               const res = removeHistoryEpisode(entry.url, entry);
+              historyRef.current = res.history;
+              if (
+                lastCastSyncedRef.current.url &&
+                isSameEpisodeUrl(lastCastSyncedRef.current.url, entry.url)
+              ) {
+                lastCastSyncedRef.current = { url: '', sec: -1, completed: false };
+              }
               setHistory(res.history);
               setProgressMap(res.progressMap);
               showToast('Episódio removido do histórico.');

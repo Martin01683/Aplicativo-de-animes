@@ -308,12 +308,12 @@ export function isEpisodeMarkableAsWatched(
 }
 
 /**
- * Formats the season/anime watched progress badge, always displaying the total episode count
- * in parentheses whenever episodes exist:
- * - e.g. 0 watched of 10 released out of 12 total -> "0/10 (12)"
- * - e.g. 9 watched of 9 released out of 12 total -> "9/9 (12)"
- * - e.g. 4 watched of 12 released out of 12 total -> "4/12 (12)"
- * - e.g. 0 released out of 12 upcoming -> "0/0 (12)"
+ * Formats the season/anime watched progress badge using the full episode count
+ * (not just currently available/aired episodes), without a parenthesized total:
+ * - e.g. 0 watched of 10 released out of 12 total -> "0/12"
+ * - e.g. 3 watched of 21 released out of 24 total -> "3/24"
+ * - e.g. 4 watched of 12 released out of 12 total -> "4/12"
+ * - e.g. 0 released out of 12 upcoming -> "0/12"
  */
 export function formatSeasonProgressBadge(
   watchedCount: number,
@@ -322,14 +322,11 @@ export function formatSeasonProgressBadge(
 ): string {
   const safeWatched = Math.max(0, Math.floor(watchedCount));
   const safeMarkable = Math.max(0, Math.floor(markableCount));
-  const safeTotal = Math.max(safeMarkable, Math.floor(totalCount));
+  const safeTotal = Math.max(safeWatched, safeMarkable, Math.floor(totalCount));
   if (safeTotal <= 0) {
     return '0/0';
   }
-  if (safeMarkable <= 0) {
-    return `0/0 (${safeTotal})`;
-  }
-  return `${safeWatched}/${safeMarkable} (${safeTotal})`;
+  return `${safeWatched}/${safeTotal}`;
 }
 
 export function parseEpisodeNumberFromLabel(label?: string): number | null {

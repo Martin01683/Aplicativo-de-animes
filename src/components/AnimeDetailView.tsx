@@ -1093,7 +1093,9 @@ export function AnimeDetailView({
     const parsedTotal = anime.episodesTotalCount
       ? Number.parseInt(anime.episodesTotalCount, 10)
       : NaN;
-    const availableEpisodesCount = anime.episodes.filter(isEpisodeAvailableOnServer).length;
+    const playableEps = anime.episodes.filter(isEpisodeAvailableOnServer);
+    const availableEpisodesCount =
+      playableEps.filter((ep) => ep.seasonNumber !== 0).length || playableEps.length;
     const episodesCount =
       availableEpisodesCount > 0
         ? availableEpisodesCount
@@ -1104,6 +1106,10 @@ export function AnimeDetailView({
             : undefined;
     const isExternalCatalog = Boolean(anime.catalogSource && anime.catalogSource !== 'server');
     const providerPoster = anime.fallbackPoster || (!isExternalCatalog ? effectivePoster : undefined);
+    const knownLatestWithTotal =
+      primaryLatestEpisode && availableEpisodesCount > 0
+        ? { ...primaryLatestEpisode, totalEpisodesCount: availableEpisodesCount }
+        : primaryLatestEpisode;
     onToggleFavorite(
       {
         id: anime.url,
@@ -1124,7 +1130,7 @@ export function AnimeDetailView({
           ? { metadataPriorityKey }
           : {}),
       },
-      primaryLatestEpisode
+      knownLatestWithTotal
     );
   };
 
@@ -2001,7 +2007,9 @@ export function AnimeDetailView({
                 seasonMarkableEpisodes.length,
                 totalSeasonEpisodes
               );
-              const seasonBadgeTitle = `${seasonWatchedCount} de ${seasonMarkableEpisodes.length} episódios disponíveis vistos (${totalSeasonEpisodes} no total na temporada)`;
+              const seasonBadgeTitle = `${seasonWatchedCount} de ${totalSeasonEpisodes} ${
+                totalSeasonEpisodes === 1 ? 'episódio visto' : 'episódios vistos'
+              } na temporada`;
               const seasonBadgeClass = seasonAllWatched
                 ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-300'
                 : 'border-[#f97316]/35 bg-[#f97316]/15 text-[#fb923c]';

@@ -1035,4 +1035,191 @@ describe('libraryLists pure logic', () => {
     assert.equal(formatClearAllHistoryConfirmLabel(0), 'Limpar histórico');
     assert.equal(formatClearAllHistoryConfirmLabel(-3), 'Limpar histórico');
   });
+
+  it('keeps favorited anime with non-contiguous watched episodes in unwatched_favorite with accurate remaining count instead of promoting existing baseline release to new_episode', () => {
+    const overgearedFav: CatalogMediaItem = {
+      id: 'fav-overgeared',
+      title: 'Overgeared',
+      url: 'https://topanimes.net/animes/overgeared-dublado/',
+      kind: 'anime',
+      poster: 'https://img/overgeared.jpg',
+      audioType: 'DUB',
+      episodesCount: 10,
+      anilistStatus: 'RELEASING',
+    };
+    const baselines: FavoriteBaselineMap = {
+      'https://topanimes.net/animes/overgeared-dublado/': {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/overgeared-dublado-episodio-10/',
+        lastSeasonNumber: 1,
+        lastEpisodeNumber: 10,
+        lastEpisodeLabel: 'Episódio 10',
+        lastEpisodeTitle: 'Overgeared — Episódio 10',
+        totalEpisodesCount: 10,
+        updatedAt: '2026-12-02T12:55:00Z',
+      },
+    };
+    const releasesAtEp10: CatalogMediaItem[] = [
+      {
+        id: 'rel-overgeared-10',
+        title: 'Overgeared Dublado',
+        episodeLabel: 'Episódio 10',
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-10/',
+        kind: 'episode',
+        poster: 'https://img/overgeared.jpg',
+        audioType: 'DUB',
+      },
+    ];
+
+    // Case 1: User marked random EP 2 and EP 3 as watched -> must stay in unwatched_favorite (2 watched, 8 remaining)
+    const randomProgress23: EpisodeProgressMap = {
+      'topanimes.net/episodio/overgeared-dublado-episodio-2': {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-2/',
+        seriesUrl: overgearedFav.url,
+        seriesTitle: overgearedFav.title,
+        seasonNumber: 1,
+        episodeNumber: 2,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-12-02T12:56:00Z',
+      },
+      'topanimes.net/episodio/overgeared-dublado-episodio-3': {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-3/',
+        seriesUrl: overgearedFav.url,
+        seriesTitle: overgearedFav.title,
+        seasonNumber: 1,
+        episodeNumber: 3,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-12-02T12:56:10Z',
+      },
+    };
+
+    const pending23 = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [overgearedFav],
+      baselines,
+      releases: releasesAtEp10,
+      progressMap: randomProgress23,
+    });
+    assert.equal(pending23.counts.newEpisodes, 0);
+    assert.equal(pending23.counts.unwatchedFavorites, 1);
+    assert.equal(pending23.items[0].sourceType, 'unwatched_favorite');
+    assert.equal(pending23.items[0].subtitle, '2 assistidos · 8 episódios restantes');
+    assert.equal(pending23.items[0].unwatchedEpisodesCount, 8);
+    assert.equal(pending23.items[0].watchedEpisodesCount, 2);
+
+    // Case 2: User marked contiguous EP 1 and EP 2 -> shows "Viu até o EP 2 · 8 episódios restantes"
+    const contiguousProgress12: EpisodeProgressMap = {
+      'topanimes.net/episodio/overgeared-dublado-episodio-1': {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-1/',
+        seriesUrl: overgearedFav.url,
+        seriesTitle: overgearedFav.title,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-12-02T12:56:00Z',
+      },
+      'topanimes.net/episodio/overgeared-dublado-episodio-2':
+        randomProgress23['topanimes.net/episodio/overgeared-dublado-episodio-2'],
+    };
+
+    const pending12 = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [overgearedFav],
+      baselines,
+      releases: releasesAtEp10,
+      progressMap: contiguousProgress12,
+    });
+    assert.equal(pending12.counts.newEpisodes, 0);
+    assert.equal(pending12.counts.unwatchedFavorites, 1);
+    assert.equal(pending12.items[0].subtitle, 'Viu até o EP 2 · 8 episódios restantes');
+    assert.equal(pending12.items[0].unwatchedEpisodesCount, 8);
+
+    // Case 3: A genuinely newer release (EP 11 > baseline EP 10) DOES qualify as new_episode
+    const releasesAtEp11: CatalogMediaItem[] = [
+      {
+        id: 'rel-overgeared-11',
+        title: 'Overgeared Dublado',
+        episodeLabel: 'Episódio 11',
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-11/',
+        kind: 'episode',
+        poster: 'https://img/overgeared.jpg',
+        audioType: 'DUB',
+      },
+    ];
+    const pendingEp11 = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [overgearedFav],
+      baselines,
+      releases: releasesAtEp11,
+      progressMap: randomProgress23,
+    });
+    assert.equal(pendingEp11.counts.newEpisodes, 1);
+    assert.equal(pendingEp11.items[0].sourceType, 'new_episode');
+    assert.equal(pendingEp11.items[0].episodeNumber, 11);
+  });
+
+  it('shows full multi-season available episode count (e.g. Frieren T1=28 + T2=10 = 38) instead of only the latest season episode number (10)', () => {
+    const frierenFav: CatalogMediaItem = {
+      id: 'fav-frieren',
+      title: 'Frieren e a Jornada para o Além',
+      url: 'https://topanimes.net/animes/sousou-no-frieren/',
+      kind: 'anime',
+      poster: 'https://img/frieren.jpg',
+      audioType: 'LEG',
+      episodesCount: 38,
+    };
+
+    // Case 1: Legacy baseline without totalEpisodesCount (T2 · EP 10) must use fav.episodesCount (38), NOT 10
+    const legacyBaselines: FavoriteBaselineMap = {
+      [frierenFav.url]: {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-10/',
+        lastSeasonNumber: 2,
+        lastEpisodeNumber: 10,
+        lastEpisodeLabel: 'T2 · EP 10',
+        updatedAt: '2026-12-02T12:00:00Z',
+      },
+    };
+    const pendingLegacy = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [frierenFav],
+      baselines: legacyBaselines,
+      progressMap: {},
+    });
+    assert.equal(pendingLegacy.items.length, 1);
+    assert.equal(pendingLegacy.items[0].sourceType, 'unwatched_favorite');
+    assert.equal(pendingLegacy.items[0].subtitle, '38 episódios não assistidos');
+    assert.equal(pendingLegacy.items[0].unwatchedEpisodesCount, 38);
+
+    // Case 2: Baseline WITH totalEpisodesCount = 38 (even if fav.episodesCount is missing) also shows 38
+    const syncedBaselines: FavoriteBaselineMap = {
+      [frierenFav.url]: {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/sousou-no-frieren-2-episodio-10/',
+        lastSeasonNumber: 2,
+        lastEpisodeNumber: 10,
+        lastEpisodeLabel: 'T2 · EP 10',
+        totalEpisodesCount: 38,
+        updatedAt: '2026-12-02T12:00:00Z',
+      },
+    };
+    const pendingSynced = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [{ ...frierenFav, episodesCount: undefined }],
+      baselines: syncedBaselines,
+      progressMap: {},
+    });
+    assert.equal(pendingSynced.items.length, 1);
+    assert.equal(pendingSynced.items[0].subtitle, '38 episódios não assistidos');
+    assert.equal(pendingSynced.items[0].unwatchedEpisodesCount, 38);
+  });
 });
+

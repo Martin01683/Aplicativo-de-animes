@@ -8,6 +8,7 @@ import {
   extractEpisodeNumber,
   extractMediaSlug,
   isItemFavorited,
+  pickLatestAnimeEpisode,
   preserveAlertsInBaselines,
   syncBaselineFromAnimeDetails,
   toSeriesFavoriteItem,
@@ -577,5 +578,105 @@ test('multi-season favorite alert detection triggers for Season 2 EP 1 after Sea
   assert.equal(detected.newAlerts[0].seasonNumber, 2);
   assert.equal(detected.nextBaselines[fav.url].lastSeasonNumber, 2);
   assert.equal(detected.nextBaselines[fav.url].lastEpisodeNumber, 1);
+});
+
+test('advanceBaselineWithWatchedEpisodes does not seed a low baseline when favorite has no baseline yet', () => {
+  const animeUrl = 'https://topanimes.net/animes/overgeared-dublado/';
+  const initialBaselines: FavoriteBaselineMap = {};
+  const next = advanceBaselineWithWatchedEpisodes({
+    animeUrl,
+    episodes: [
+      {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-2/',
+        seasonNumber: 1,
+        episodeNumber: 2,
+        numberLabel: 'EP 2',
+      },
+      {
+        url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-3/',
+        seasonNumber: 1,
+        episodeNumber: 3,
+        numberLabel: 'EP 3',
+      },
+    ],
+    baselines: initialBaselines,
+  });
+  assert.equal(next, initialBaselines);
+  assert.equal(Object.keys(next).length, 0);
+});
+
+test('pickLatestAnimeEpisode and buildFavoriteBaseline preserve multi-season totalEpisodesCount (excluding unavailable and specials)', () => {
+  const frierenEpisodes = [
+    ...Array.from({ length: 28 }, (_, i) => ({
+      numberLabel: `T1 · EP ${i + 1}`,
+      seasonNumber: 1,
+      episodeNumber: i + 1,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.net/episodio/frieren-1x${i + 1}/`,
+      availableOnServer: true,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      numberLabel: `T2 · EP ${i + 1}`,
+      seasonNumber: 2,
+      episodeNumber: i + 1,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.net/episodio/frieren-2x${i + 1}/`,
+      availableOnServer: true,
+    })),
+    ...Array.from({ length: 27 }, (_, i) => ({
+      numberLabel: `T2 · EP ${i + 11}`,
+      seasonNumber: 2,
+      episodeNumber: i + 11,
+      title: `Episódio ${i + 11}`,
+      url: `anisync://episode/anime/thetvdb/424536/s2/e${i + 11}`,
+      availableOnServer: false,
+    })),
+  ];
+
+  const latest = pickLatestAnimeEpisode(
+    frierenEpisodes,
+    'Frieren e a Jornada para o Além',
+    'https://img/frieren.jpg'
+  );
+  assert.ok(latest);
+  assert.equal(latest.seasonNumber, 2);
+  assert.equal(latest.episodeNumber, 10);
+  assert.equal(latest.totalEpisodesCount, 38);
+
+  const fav: CatalogMediaItem = {
+    id: 'https://topanimes.net/animes/frieren/',
+    title: 'Frieren e a Jornada para o Além',
+    url: 'https://topanimes.net/animes/frieren/',
+    kind: 'anime',
+    poster: 'https://img/frieren.jpg',
+    audioType: 'LEG',
+    episodesCount: 38,
+  };
+  const baseline = buildFavoriteBaseline(fav, [], latest, '2026-12-02T12:00:00.000Z');
+  assert.ok(baseline);
+  assert.equal(baseline.lastSeasonNumber, 2);
+  assert.equal(baseline.lastEpisodeNumber, 10);
+  assert.equal(baseline.totalEpisodesCount, 38);
+
+  const detected = detectNewFavoriteEpisodes({
+    favorites: [fav],
+    releases: [
+      {
+        id: 'rel-frieren-s2e11',
+        title: 'Frieren e a Jornada para o Além',
+        episodeLabel: 'T2 · EP 11',
+        url: 'https://topanimes.net/episodio/frieren-2x11/',
+        kind: 'episode',
+        poster: 'https://img/frieren.jpg',
+        audioType: 'LEG',
+      },
+    ],
+    baselines: { [fav.url]: baseline },
+    existingAlerts: [],
+    nowIso: '2026-12-09T12:00:00.000Z',
+  });
+  assert.equal(detected.newAlerts.length, 1);
+  assert.equal(detected.nextBaselines[fav.url].lastEpisodeNumber, 11);
+  assert.equal(detected.nextBaselines[fav.url].totalEpisodesCount, 39);
 });
 
