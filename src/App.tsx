@@ -154,6 +154,7 @@ import {
 } from './lib/libraryLists';
 import {
   canonicalEpisodeProgressKey,
+  collectHistorySeriesNeedingMetadata,
   countAnimeTrackedEpisodes,
   getEpisodeIdentityKeys,
   getHistoryEntrySeriesName,
@@ -239,6 +240,7 @@ import {
   clearAllEpisodeProgress,
   clearHistory,
   collectUserBackupData,
+  enrichHistoryWithAnimeDetailsInStorage,
   hydrateUnlimitedWatchData,
   loadAcknowledgedReleaseKey,
   loadActiveRouteSession,
@@ -565,18 +567,8 @@ export default function App() {
   const [progressMap, setProgressMap] = useState<EpisodeProgressMap>(() =>
     loadEpisodeProgressMap()
   );
-
-  useEffect(() => {
-    let cancelled = false;
-    void hydrateUnlimitedWatchData().then(({ history: nextHistory, progressMap: nextProgress, hydratedFromIdb }) => {
-      if (cancelled || !hydratedFromIdb) return;
-      setHistory(nextHistory);
-      setProgressMap(nextProgress);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const attemptedHistoryHydrationRef = useRef<Set<string>>(new Set());
+  const historyHydrationInFlightRef = useRef(false);
   const [toasts, setToasts] = useState<AppNotificationToast[]>([]);
   const toastCounterRef = useRef(0);
 
@@ -733,6 +725,124 @@ export default function App() {
     },
     []
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    const offlineHints = getOfflineDownloadsSnapshot().map((rec) => ({
+      episodeUrl: rec.episodeUrl,
+      seriesUrl: rec.seriesUrl,
+      seriesTitle: rec.seriesTitle,
+      title: rec.title,
+      poster: rec.poster,
+      seasonNumber: rec.seasonNumber,
+      episodeNumber: rec.episodeNumber,
+      isMovie: rec.isMovie,
+    }));
+    void hydrateUnlimitedWatchData({ offlineDownloads: offlineHints }).then(
+      ({
+        history: nextHistory,
+        progressMap: nextProgress,
+        hydratedFromIdb,
+        addedCount,
+        updatedCount,
+      }) => {
+        if (cancelled || (!hydratedFromIdb && addedCount === 0 && updatedCount === 0)) return;
+        historyRef.current = nextHistory;
+        setHistory(nextHistory);
+        setProgressMap(nextProgress);
+        if (addedCount > 0) {
+          showToast(
+            addedCount === 1
+              ? '1 episódio assistido anteriormente foi sincronizado ao histórico.'
+              : `${addedCount} episódios assistidos anteriormente foram sincronizados ao histórico.`,
+            { kind: 'info', dedupeKey: 'history-legacy-backfill' }
+          );
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!animeDetails) return;
+    const res = enrichHistoryWithAnimeDetailsInStorage(animeDetails);
+    if (res.updatedCount > 0) {
+      historyRef.current = res.history;
+      setHistory(res.history);
+      setProgressMap(res.progressMap);
+    }
+  }, [animeDetails]);
+
+  const hasHistoryNeedingMetadata = useMemo(
+    () =>
+      activeSection === 'library' &&
+      libraryTab === 'history' &&
+      collectHistorySeriesNeedingMetadata(history, attemptedHistoryHydrationRef.current, 1).length >
+        0,
+    [activeSection, libraryTab, history]
+  );
+
+  useEffect(() => {
+    if (!hasHistoryNeedingMetadata || historyHydrationInFlightRef.current) return;
+    let cancelled = false;
+    historyHydrationInFlightRef.current = true;
+
+    const run = async () => {
+      try {
+        const MAX_SERIES_PER_PASS = 60;
+        const CONCURRENCY = 3;
+        const targets = collectHistorySeriesNeedingMetadata(
+          historyRef.current,
+          attemptedHistoryHydrationRef.current,
+          MAX_SERIES_PER_PASS
+        );
+        if (targets.length === 0) return;
+
+        for (const target of targets) {
+          attemptedHistoryHydrationRef.current.add(target.key);
+        }
+
+        let cursor = 0;
+        const worker = async () => {
+          while (!cancelled && cursor < targets.length) {
+            const target = targets[cursor++];
+            if (!target) break;
+            try {
+              let details = await fetchAnimeDetailsMetadata(target.seriesUrl, {
+                hints: { title: target.hintTitle, kind: target.kind },
+              });
+              if (!details && !isAnisyncUri(target.seriesUrl)) {
+                details = await fetchAnimeDetailsQuick(target.seriesUrl).catch(() => null);
+              }
+              if (!cancelled && details) {
+                const res = enrichHistoryWithAnimeDetailsInStorage(details);
+                if (res.updatedCount > 0) {
+                  historyRef.current = res.history;
+                  setHistory(res.history);
+                  setProgressMap(res.progressMap);
+                }
+              }
+            } catch {
+              // Ignore individual fetch errors; fallback title/date remains visible
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker())
+        );
+      } finally {
+        historyHydrationInFlightRef.current = false;
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasHistoryNeedingMetadata]);
 
   useEffect(() => {
     const sync = () => {
@@ -958,6 +1068,7 @@ export default function App() {
       const current = collectUserBackupData();
       const nextData = mergeAnisyncBackupData(current, payload.data, mode);
       const persisted = persistUserBackupData(nextData);
+      attemptedHistoryHydrationRef.current.clear();
       clearPrefetchCaches('all');
       setOfflineDownloadConcurrency(persisted.settings.maxConcurrentDownloads);
       favoritesRef.current = persisted.favorites;

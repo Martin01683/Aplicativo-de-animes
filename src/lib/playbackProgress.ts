@@ -1,6 +1,20 @@
-import { isAnisyncUri, parentSeriesUriFromEpisode, parseAnisyncUri } from './catalog/idCodec';
+import {
+  isAnisyncUri,
+  parentSeriesUriFromEpisode,
+  parseAniListExternalId,
+  parseAnisyncUri,
+  parseLiveChartExternalId,
+} from './catalog/idCodec';
 import { canonicalEpisodeKey, extractEpisodeNumber, extractMediaSlug } from './favoriteAlerts';
-import type { MediaKind, WatchHistoryEntry } from './types';
+import type {
+  AnimeDetails,
+  CatalogMediaItem,
+  ExternalMediaIds,
+  FavoriteAlertEntry,
+  FavoriteBaselineMap,
+  MediaKind,
+  WatchHistoryEntry,
+} from './types';
 
 export type VideoScaleMode = 'best-fit' | 'fit-screen' | 'fill' | '16:9' | 'original';
 
@@ -1622,3 +1636,1005 @@ export function removeHistoryAnimeFromList(
 
   return { nextHistory, removedUrls, removedEntries };
 }
+
+const SLUG_LOWERCASE_WORDS = new Set([
+  'no',
+  'ni',
+  'wo',
+  'wa',
+  'ga',
+  'to',
+  'de',
+  'da',
+  'do',
+  'dos',
+  'das',
+  'e',
+  'of',
+  'the',
+  'in',
+  'on',
+  'at',
+  'for',
+  'and',
+  'a',
+  'an',
+  'la',
+  'le',
+  'les',
+]);
+
+function humanizeEpisodeSlugToTitle(slug: string): string {
+  const clean = stripAudioTagsFromSlug(slug).trim();
+  if (!clean || isNumericOnlySlug(clean)) return '';
+  const words = clean.split(/-+/).filter(Boolean);
+  if (words.length === 0) return '';
+  return words
+    .map((word, idx) => {
+      if (/^\d+$/.test(word)) return word;
+      const lower = word.toLowerCase();
+      if (idx > 0 && SLUG_LOWERCASE_WORDS.has(lower)) return lower;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+}
+
+export function deriveSeriesUrlFromEpisodeUrl(rawUrl: string): string | undefined {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return undefined;
+  if (isAnisyncUri(trimmed)) {
+    const parsed = parseAnisyncUri(trimmed);
+    if (parsed.kind === 'media') return trimmed;
+    return parentSeriesUriFromEpisode(trimmed) || undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname;
+    if (/\/filmes?\//i.test(pathname)) {
+      return trimmed;
+    }
+    if (host.includes('topanimes') && /^\/episodio\//i.test(pathname)) {
+      const slug = extractAudioAgnosticEpisodeSlug(trimmed);
+      if (slug && !isNumericOnlySlug(slug)) {
+        return `${parsed.origin}/animes/${slug}/`;
+      }
+    }
+  } catch {
+    // ignore malformed URLs
+  }
+  return undefined;
+}
+
+function extractTitleHintFromAnisyncUri(rawUrl: string): string | undefined {
+  const parsed = parseAnisyncUri(rawUrl);
+  if (parsed.kind !== 'media' && parsed.kind !== 'episode') return undefined;
+  if (parsed.source === 'anilist') {
+    const { title, englishTitle } = parseAniListExternalId(parsed.externalId);
+    return (title || englishTitle || '').trim() || undefined;
+  }
+  if (parsed.source === 'livechart') {
+    const { title, englishTitle } = parseLiveChartExternalId(parsed.externalId);
+    return (title || englishTitle || '').trim() || undefined;
+  }
+  return undefined;
+}
+
+function extractExternalIdLookupKeys(
+  urls: Array<string | undefined>,
+  externalIds?: ExternalMediaIds
+): string[] {
+  const keys = new Set<string>();
+  for (const rawUrl of urls) {
+    if (!rawUrl || !isAnisyncUri(rawUrl)) continue;
+    const parsed = parseAnisyncUri(rawUrl);
+    if (parsed.kind !== 'media' && parsed.kind !== 'episode') continue;
+    if (parsed.source === 'thetvdb' && parsed.externalId) {
+      keys.add(`ext:thetvdb:${parsed.externalId.toLowerCase()}`);
+    } else if (parsed.source === 'anilist') {
+      const { aniListId } = parseAniListExternalId(parsed.externalId);
+      if (aniListId > 0) keys.add(`ext:anilist:${aniListId}`);
+    } else if (parsed.source === 'livechart') {
+      const { livechartId } = parseLiveChartExternalId(parsed.externalId);
+      if (livechartId > 0) keys.add(`ext:livechart:${livechartId}`);
+    }
+  }
+  if (externalIds) {
+    if (typeof externalIds.tvdbId === 'number' && externalIds.tvdbId > 0) {
+      keys.add(`ext:thetvdb:${Math.trunc(externalIds.tvdbId)}`);
+    }
+    if (externalIds.tvdbSlug?.trim()) {
+      keys.add(`ext:thetvdb:${externalIds.tvdbSlug.trim().toLowerCase()}`);
+    }
+    if (typeof externalIds.aniListId === 'number' && externalIds.aniListId > 0) {
+      keys.add(`ext:anilist:${Math.trunc(externalIds.aniListId)}`);
+    }
+    if (typeof externalIds.livechartId === 'number' && externalIds.livechartId > 0) {
+      keys.add(`ext:livechart:${Math.trunc(externalIds.livechartId)}`);
+    }
+    if (typeof externalIds.malId === 'number' && externalIds.malId > 0) {
+      keys.add(`ext:mal:${Math.trunc(externalIds.malId)}`);
+    }
+    if (typeof externalIds.tmdbId === 'number' && externalIds.tmdbId > 0) {
+      keys.add(`ext:tmdb:${Math.trunc(externalIds.tmdbId)}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+interface SeriesMetadataHint {
+  seriesTitle?: string;
+  seriesUrl?: string;
+  poster?: string;
+  kind?: MediaKind;
+}
+
+export interface ReconcileWatchedOfflineHint {
+  episodeUrl?: string;
+  seriesUrl?: string;
+  seriesTitle?: string;
+  title?: string;
+  poster?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  isMovie?: boolean;
+}
+
+export interface ReconcileWatchedHistoryContext {
+  favorites?: ReadonlyArray<
+    Pick<
+      CatalogMediaItem,
+      'url' | 'title' | 'poster' | 'kind' | 'externalIds' | 'providerTitle' | 'englishTitle' | 'alternativeTitles'
+    >
+  >;
+  alerts?: ReadonlyArray<Pick<FavoriteAlertEntry, 'animeUrl' | 'animeTitle' | 'poster'>>;
+  baselines?: FavoriteBaselineMap;
+  offlineDownloads?: ReadonlyArray<ReconcileWatchedOfflineHint>;
+}
+
+function mergeSeriesMetadataHint(
+  existing: SeriesMetadataHint | undefined,
+  incoming: SeriesMetadataHint
+): SeriesMetadataHint {
+  if (!existing) return { ...incoming };
+  return {
+    seriesTitle: existing.seriesTitle || incoming.seriesTitle,
+    seriesUrl:
+      existing.seriesUrl && isAnisyncUri(existing.seriesUrl)
+        ? existing.seriesUrl
+        : incoming.seriesUrl && isAnisyncUri(incoming.seriesUrl)
+          ? incoming.seriesUrl
+          : existing.seriesUrl || incoming.seriesUrl,
+    poster: existing.poster || incoming.poster,
+    kind: existing.kind || incoming.kind,
+  };
+}
+
+function isUsableSeriesTitle(raw: string | undefined): boolean {
+  const clean = (raw || '').trim();
+  if (!clean) return false;
+  const norm = normalizeHistorySeriesKey(clean);
+  if (!norm || GENERIC_SERIES_NAME_RE.test(norm)) return false;
+  return true;
+}
+
+function resolveKindForHistory(
+  rawKind: MediaKind | undefined,
+  url: string,
+  seriesHintKind?: MediaKind
+): 'episode' | 'movie' {
+  if (rawKind === 'movie') return 'movie';
+  const parsed = parseAnisyncUri(url);
+  if ((parsed.kind === 'episode' || parsed.kind === 'media') && parsed.mediaType === 'movie') {
+    return 'movie';
+  }
+  if (/\/filmes?\//i.test(url)) return 'movie';
+  if (!rawKind && seriesHintKind === 'movie') return 'movie';
+  return 'episode';
+}
+
+/**
+ * Reconciles all completed episodes stored in `progressMap` (including legacy entries saved
+ * before per-episode unlimited watch history existed) into the Watch History list without
+ * creating duplicates, enriching series titles/posters from existing history, favorites,
+ * alerts, baselines, and offline downloads.
+ */
+export function reconcileWatchedProgressIntoHistory(
+  currentHistory: WatchHistoryEntry[],
+  progressMap: EpisodeProgressMap | undefined,
+  context?: ReconcileWatchedHistoryContext
+): {
+  history: WatchHistoryEntry[];
+  addedCount: number;
+  updatedCount: number;
+} {
+  const entries = progressMap ? Object.values(progressMap) : [];
+  if (entries.length === 0 && currentHistory.length === 0) {
+    return { history: currentHistory, addedCount: 0, updatedCount: 0 };
+  }
+
+  const metaByUrlKey = new Map<string, SeriesMetadataHint>();
+  const metaBySlug = new Map<string, SeriesMetadataHint>();
+  const metaByTitleKey = new Map<string, SeriesMetadataHint>();
+  const metaByExtKey = new Map<string, SeriesMetadataHint>();
+  const offlineByEpisodeKey = new Map<string, ReconcileWatchedOfflineHint>();
+
+  const registerSeriesMeta = (
+    hint: SeriesMetadataHint,
+    extra: {
+      urls?: Array<string | undefined>;
+      titles?: Array<string | undefined>;
+      externalIds?: ExternalMediaIds;
+    } = {}
+  ) => {
+    const cleanHint: SeriesMetadataHint = {
+      seriesTitle: isUsableSeriesTitle(hint.seriesTitle) ? hint.seriesTitle!.trim() : undefined,
+      seriesUrl: hint.seriesUrl?.trim() || undefined,
+      poster: hint.poster?.trim() || undefined,
+      kind: hint.kind,
+    };
+    if (!cleanHint.seriesTitle && !cleanHint.seriesUrl && !cleanHint.poster) return;
+
+    const allUrls = [cleanHint.seriesUrl, ...(extra.urls || [])].filter(
+      (u): u is string => Boolean(u && u.trim())
+    );
+    for (const u of allUrls) {
+      const uk = normalizeAudioAgnosticSeriesUrlKey(u);
+      if (uk) metaByUrlKey.set(uk, mergeSeriesMetadataHint(metaByUrlKey.get(uk), cleanHint));
+      const slug =
+        extractAudioAgnosticEpisodeSlug(u) || stripAudioTagsFromSlug(extractMediaSlug(u));
+      if (slug && !isNumericOnlySlug(slug)) {
+        metaBySlug.set(slug, mergeSeriesMetadataHint(metaBySlug.get(slug), cleanHint));
+      }
+    }
+
+    const allTitles = [cleanHint.seriesTitle, ...(extra.titles || [])].filter(
+      (t): t is string => isUsableSeriesTitle(t)
+    );
+    for (const t of allTitles) {
+      const tk = normalizeHistorySeriesKey(t);
+      if (tk && !GENERIC_SERIES_NAME_RE.test(tk)) {
+        metaByTitleKey.set(tk, mergeSeriesMetadataHint(metaByTitleKey.get(tk), cleanHint));
+      }
+    }
+
+    for (const ek of extractExternalIdLookupKeys(allUrls, extra.externalIds)) {
+      metaByExtKey.set(ek, mergeSeriesMetadataHint(metaByExtKey.get(ek), cleanHint));
+    }
+  };
+
+  const lookupSeriesMeta = (params: {
+    urls?: Array<string | undefined>;
+    titles?: Array<string | undefined>;
+    externalIds?: ExternalMediaIds;
+  }): SeriesMetadataHint | undefined => {
+    let resolved: SeriesMetadataHint | undefined;
+    const allUrls = (params.urls || []).filter((u): u is string => Boolean(u && u.trim()));
+
+    for (const ek of extractExternalIdLookupKeys(allUrls, params.externalIds)) {
+      const hit = metaByExtKey.get(ek);
+      if (hit) resolved = mergeSeriesMetadataHint(resolved, hit);
+    }
+    for (const u of allUrls) {
+      const uk = normalizeAudioAgnosticSeriesUrlKey(u);
+      if (uk) {
+        const hit = metaByUrlKey.get(uk);
+        if (hit) resolved = mergeSeriesMetadataHint(resolved, hit);
+      }
+    }
+    for (const u of allUrls) {
+      const slug =
+        extractAudioAgnosticEpisodeSlug(u) || stripAudioTagsFromSlug(extractMediaSlug(u));
+      if (slug && !isNumericOnlySlug(slug)) {
+        const hit = metaBySlug.get(slug);
+        if (hit) resolved = mergeSeriesMetadataHint(resolved, hit);
+      }
+    }
+    for (const t of params.titles || []) {
+      if (!isUsableSeriesTitle(t)) continue;
+      const tk = normalizeHistorySeriesKey(t!);
+      if (tk) {
+        const hit = metaByTitleKey.get(tk);
+        if (hit) resolved = mergeSeriesMetadataHint(resolved, hit);
+      }
+    }
+    return resolved;
+  };
+
+  // 1. Seed series metadata from favorites (cleanest canonical titles & posters)
+  for (const fav of context?.favorites || []) {
+    if (!fav?.url) continue;
+    registerSeriesMeta(
+      {
+        seriesTitle: fav.title,
+        seriesUrl: fav.url,
+        poster: fav.poster,
+        kind: fav.kind,
+      },
+      {
+        urls: [fav.url],
+        titles: [fav.title, fav.providerTitle, fav.englishTitle, ...(fav.alternativeTitles || [])],
+        externalIds: fav.externalIds,
+      }
+    );
+  }
+
+  // 2. Seed from existing history entries (often carries poster/title for the 1 retained episode of old batches)
+  for (const item of currentHistory) {
+    const derivedSeriesUrl = item.seriesUrl || deriveSeriesUrlFromEpisodeUrl(item.url);
+    const seriesName = getHistoryEntrySeriesName(item);
+    registerSeriesMeta(
+      {
+        seriesTitle: isUsableSeriesTitle(seriesName) ? seriesName : item.seriesTitle,
+        seriesUrl: derivedSeriesUrl,
+        poster: item.poster,
+        kind: item.kind,
+      },
+      {
+        urls: [derivedSeriesUrl, item.url],
+        titles: [item.seriesTitle, seriesName],
+      }
+    );
+  }
+
+  // 3. Seed from alerts, baselines, and offline downloads
+  for (const alert of context?.alerts || []) {
+    if (!alert?.animeUrl) continue;
+    registerSeriesMeta(
+      {
+        seriesTitle: alert.animeTitle,
+        seriesUrl: alert.animeUrl,
+        poster: alert.poster,
+      },
+      { urls: [alert.animeUrl], titles: [alert.animeTitle] }
+    );
+  }
+
+  if (context?.baselines) {
+    for (const [animeUrlKey, baseline] of Object.entries(context.baselines)) {
+      if (!baseline?.poster) continue;
+      registerSeriesMeta(
+        {
+          seriesUrl: animeUrlKey,
+          poster: baseline.poster,
+        },
+        { urls: [animeUrlKey, baseline.lastEpisodeUrl] }
+      );
+    }
+  }
+
+  for (const dl of context?.offlineDownloads || []) {
+    if (dl.episodeUrl) {
+      const epKey = canonicalEpisodeProgressKey(dl.episodeUrl);
+      if (epKey && !offlineByEpisodeKey.has(epKey)) {
+        offlineByEpisodeKey.set(epKey, dl);
+      }
+    }
+    const derivedSeriesUrl = dl.seriesUrl || (dl.episodeUrl ? deriveSeriesUrlFromEpisodeUrl(dl.episodeUrl) : undefined);
+    registerSeriesMeta(
+      {
+        seriesTitle: dl.seriesTitle,
+        seriesUrl: derivedSeriesUrl,
+        poster: dl.poster,
+        kind: dl.isMovie ? 'movie' : 'episode',
+      },
+      { urls: [derivedSeriesUrl, dl.episodeUrl], titles: [dl.seriesTitle] }
+    );
+  }
+
+  // 4. Seed cross-episode metadata from progressMap itself (e.g. ep 10 has seriesTitle, ep 1..9 share seriesUrl)
+  for (const entry of entries) {
+    if (!entry?.url) continue;
+    const derivedSeriesUrl = entry.seriesUrl || deriveSeriesUrlFromEpisodeUrl(entry.url);
+    const cleanSeriesTitle = entry.seriesTitle
+      ? stripTrailingEpisodeNumberFromSeriesName(entry.seriesTitle, entry.episodeNumber)
+      : undefined;
+    registerSeriesMeta(
+      {
+        seriesTitle: cleanSeriesTitle,
+        seriesUrl: derivedSeriesUrl,
+        kind: entry.kind,
+      },
+      {
+        urls: [derivedSeriesUrl, entry.url, entry.catalogUrl],
+        titles: [cleanSeriesTitle, extractTitleHintFromAnisyncUri(entry.url)],
+      }
+    );
+  }
+
+  // 5. Enrich any existing history entries that were missing poster/seriesTitle/seriesUrl and index their episode keys
+  const existingEpisodeKeys = new Set<string>();
+  const usedTimestamps = new Set<number>();
+  let updatedCount = 0;
+
+  const enrichedExistingHistory: WatchHistoryEntry[] = currentHistory.map((item) => {
+    const derivedSeriesUrl = item.seriesUrl || deriveSeriesUrlFromEpisodeUrl(item.url);
+    const existingSeriesName = getHistoryEntrySeriesName(item);
+    const meta = lookupSeriesMeta({
+      urls: [derivedSeriesUrl, item.url],
+      titles: [item.seriesTitle, existingSeriesName],
+    });
+    const nextPoster = item.poster?.trim() || meta?.poster || '';
+    const nextSeriesTitle =
+      (isUsableSeriesTitle(item.seriesTitle) ? item.seriesTitle!.trim() : undefined) ||
+      meta?.seriesTitle ||
+      undefined;
+    const nextSeriesUrl = item.seriesUrl?.trim() || meta?.seriesUrl || derivedSeriesUrl || undefined;
+
+    let nextItem = item;
+    if (
+      nextPoster !== (item.poster || '') ||
+      nextSeriesTitle !== item.seriesTitle ||
+      nextSeriesUrl !== item.seriesUrl
+    ) {
+      updatedCount += 1;
+      nextItem = {
+        ...item,
+        poster: nextPoster,
+        ...(nextSeriesTitle ? { seriesTitle: nextSeriesTitle } : {}),
+        ...(nextSeriesUrl ? { seriesUrl: nextSeriesUrl } : {}),
+        title:
+          nextSeriesTitle && !item.seriesTitle
+            ? formatHistoryEpisodeTitle(item.title, nextSeriesTitle)
+            : item.title,
+      };
+    }
+
+    const canon = canonicalEpisodeProgressKey(nextItem.url);
+    if (canon) existingEpisodeKeys.add(canon);
+    for (const k of getEpisodeIdentityKeys(nextItem)) {
+      existingEpisodeKeys.add(k);
+    }
+    const ts = Date.parse(nextItem.watchedAt || '');
+    if (Number.isFinite(ts)) {
+      usedTimestamps.add(ts);
+    }
+    return nextItem;
+  });
+
+  // 6. Collect missing completed progressMap entries and deduplicate them cleanly
+  interface BackfillCandidate {
+    entry: EpisodePlaybackProgress;
+    url: string;
+    seriesUrl?: string;
+    seriesTitle?: string;
+    poster: string;
+    kind: 'episode' | 'movie';
+    seasonNumber?: number;
+    episodeNumber?: number;
+    title: string;
+    baseMs: number | null;
+    rawWatchedAt: string;
+    identityKeys: string[];
+    qualityScore: number;
+  }
+
+  const rawCandidates: BackfillCandidate[] = [];
+  for (const entry of entries) {
+    if (!entry || !entry.completed || typeof entry.url !== 'string') continue;
+    const url = entry.url.trim();
+    if (!url) continue;
+
+    const canonUrl = canonicalEpisodeProgressKey(url);
+    const canonCatalog = entry.catalogUrl ? canonicalEpisodeProgressKey(entry.catalogUrl) : '';
+    if ((canonUrl && existingEpisodeKeys.has(canonUrl)) || (canonCatalog && existingEpisodeKeys.has(canonCatalog))) {
+      continue;
+    }
+
+    const derivedSeriesUrl = entry.seriesUrl?.trim() || deriveSeriesUrlFromEpisodeUrl(url);
+    const uriTitleHint = extractTitleHintFromAnisyncUri(url) || (derivedSeriesUrl ? extractTitleHintFromAnisyncUri(derivedSeriesUrl) : undefined);
+    const rawSeriesTitle = entry.seriesTitle
+      ? stripTrailingEpisodeNumberFromSeriesName(entry.seriesTitle, entry.episodeNumber)
+      : undefined;
+    const meta = lookupSeriesMeta({
+      urls: [derivedSeriesUrl, url, entry.catalogUrl],
+      titles: [rawSeriesTitle, uriTitleHint],
+    });
+    const offlineHit =
+      (canonUrl ? offlineByEpisodeKey.get(canonUrl) : undefined) ||
+      (canonCatalog ? offlineByEpisodeKey.get(canonCatalog) : undefined);
+
+    const seriesUrl = derivedSeriesUrl || meta?.seriesUrl || offlineHit?.seriesUrl || undefined;
+    const slugFallbackTitle =
+      humanizeEpisodeSlugToTitle(extractAudioAgnosticEpisodeSlug(url)) ||
+      (entry.catalogUrl ? humanizeEpisodeSlugToTitle(extractAudioAgnosticEpisodeSlug(entry.catalogUrl)) : '') ||
+      (seriesUrl ? humanizeEpisodeSlugToTitle(extractMediaSlug(seriesUrl)) : '');
+
+    const seriesTitle =
+      (isUsableSeriesTitle(rawSeriesTitle) ? rawSeriesTitle!.trim() : undefined) ||
+      meta?.seriesTitle ||
+      (isUsableSeriesTitle(offlineHit?.seriesTitle) ? offlineHit!.seriesTitle!.trim() : undefined) ||
+      (isUsableSeriesTitle(uriTitleHint) ? uriTitleHint!.trim() : undefined) ||
+      (isUsableSeriesTitle(slugFallbackTitle) ? slugFallbackTitle : undefined);
+
+    const poster = (offlineHit?.poster || meta?.poster || '').trim();
+    const kind = resolveKindForHistory(
+      entry.kind,
+      url,
+      offlineHit?.isMovie ? 'movie' : meta?.kind
+    );
+
+    const primaryCoords = extractEpisodeCoordinates({
+      url,
+      seriesUrl,
+      seriesTitle,
+      seasonNumber: entry.seasonNumber ?? offlineHit?.seasonNumber,
+      episodeNumber: entry.episodeNumber ?? offlineHit?.episodeNumber,
+      kind,
+    });
+    const catalogCoords =
+      primaryCoords.episodeNumber === null && entry.catalogUrl
+        ? extractEpisodeCoordinates({
+            url: entry.catalogUrl,
+            seriesUrl,
+            seriesTitle,
+            seasonNumber: entry.seasonNumber,
+            episodeNumber: entry.episodeNumber,
+            kind,
+          })
+        : null;
+
+    const seasonNumber = primaryCoords.explicitSeason
+      ? primaryCoords.seasonNumber
+      : catalogCoords?.explicitSeason
+        ? catalogCoords.seasonNumber
+        : entry.seasonNumber;
+    const episodeNumber =
+      primaryCoords.episodeNumber !== null
+        ? primaryCoords.episodeNumber
+        : (catalogCoords?.episodeNumber ?? undefined);
+
+    const identitySet = new Set<string>();
+    if (canonUrl) identitySet.add(canonUrl);
+    if (canonCatalog) identitySet.add(canonCatalog);
+    for (const k of getEpisodeIdentityKeys({
+      url,
+      seriesUrl,
+      seriesTitle,
+      seasonNumber,
+      episodeNumber,
+      kind,
+    })) {
+      identitySet.add(k);
+    }
+    if (entry.catalogUrl) {
+      for (const k of getEpisodeIdentityKeys({
+        url: entry.catalogUrl,
+        seriesUrl,
+        seriesTitle,
+        seasonNumber,
+        episodeNumber,
+        kind,
+      })) {
+        identitySet.add(k);
+      }
+    }
+
+    const identityKeys = Array.from(identitySet);
+    if (identityKeys.some((k) => existingEpisodeKeys.has(k))) {
+      continue;
+    }
+
+    const title = offlineHit?.title?.trim()
+      ? formatHistoryEpisodeTitle(offlineHit.title.trim(), seriesTitle)
+      : formatWatchedEpisodeHistoryTitle(
+          {
+            url,
+            seriesTitle,
+            seriesUrl,
+            seasonNumber,
+            episodeNumber,
+            kind,
+          },
+          seriesTitle
+        );
+
+    const parsedTs = Date.parse(entry.updatedAt || '');
+    const baseMs = Number.isFinite(parsedTs) ? parsedTs : null;
+    const qualityScore =
+      (isAnisyncUri(url) ? 8 : 0) +
+      (poster ? 4 : 0) +
+      (isUsableSeriesTitle(rawSeriesTitle) || Boolean(meta?.seriesTitle) ? 4 : 0) +
+      (typeof episodeNumber === 'number' ? 2 : 0) +
+      (typeof seasonNumber === 'number' ? 1 : 0);
+
+    rawCandidates.push({
+      entry,
+      url,
+      seriesUrl,
+      seriesTitle,
+      poster,
+      kind,
+      seasonNumber,
+      episodeNumber,
+      title,
+      baseMs,
+      rawWatchedAt: baseMs !== null ? entry.updatedAt : '',
+      identityKeys,
+      qualityScore,
+    });
+  }
+
+  if (rawCandidates.length === 0) {
+    return {
+      history: updatedCount > 0 ? enrichedExistingHistory : currentHistory,
+      addedCount: 0,
+      updatedCount,
+    };
+  }
+
+  // Deduplicate candidates against each other (prefer higher qualityScore, then newer timestamp)
+  rawCandidates.sort((a, b) => {
+    if (a.qualityScore !== b.qualityScore) return b.qualityScore - a.qualityScore;
+    return (b.baseMs ?? -1) - (a.baseMs ?? -1);
+  });
+
+  const claimedCandidateKeys = new Set<string>();
+  const uniqueCandidates: BackfillCandidate[] = [];
+  for (const cand of rawCandidates) {
+    if (cand.identityKeys.some((k) => claimedCandidateKeys.has(k))) {
+      continue;
+    }
+    for (const k of cand.identityKeys) claimedCandidateKeys.add(k);
+    uniqueCandidates.push(cand);
+  }
+
+  // Order candidates cleanly by timestamp DESC, then season DESC, then episode DESC so batch-marked
+  // seasons sharing the same updatedAt get deterministic 1ms descending offsets (EP 12 -> EP 1)
+  uniqueCandidates.sort((a, b) => {
+    const ta = a.baseMs ?? -1;
+    const tb = b.baseMs ?? -1;
+    if (ta !== tb) return tb - ta;
+    const sa = typeof a.seasonNumber === 'number' ? a.seasonNumber : 0;
+    const sb = typeof b.seasonNumber === 'number' ? b.seasonNumber : 0;
+    if (sa !== sb) return sb - sa;
+    const ea = typeof a.episodeNumber === 'number' ? a.episodeNumber : -1;
+    const eb = typeof b.episodeNumber === 'number' ? b.episodeNumber : -1;
+    if (ea !== eb) return eb - ea;
+    return a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' });
+  });
+
+  const nextFreeTsByBase = new Map<number, number>();
+  const backfilledEntries: WatchHistoryEntry[] = uniqueCandidates.map((cand) => {
+    let watchedAt = cand.rawWatchedAt;
+    if (cand.baseMs !== null) {
+      let ts = nextFreeTsByBase.get(cand.baseMs) ?? cand.baseMs;
+      while (usedTimestamps.has(ts)) {
+        ts -= 1;
+      }
+      usedTimestamps.add(ts);
+      nextFreeTsByBase.set(cand.baseMs, ts - 1);
+      watchedAt = ts === cand.baseMs ? cand.rawWatchedAt : new Date(ts).toISOString();
+    }
+    return {
+      url: cand.url,
+      title: cand.title,
+      ...(cand.seriesTitle ? { seriesTitle: cand.seriesTitle } : {}),
+      ...(cand.seriesUrl ? { seriesUrl: cand.seriesUrl } : {}),
+      ...(typeof cand.seasonNumber === 'number' ? { seasonNumber: cand.seasonNumber } : {}),
+      ...(typeof cand.episodeNumber === 'number' ? { episodeNumber: cand.episodeNumber } : {}),
+      poster: cand.poster,
+      kind: cand.kind,
+      watchedAt,
+      positionSec: 0,
+      ...(cand.entry.durationSec > 0 ? { durationSec: cand.entry.durationSec } : {}),
+      completed: true,
+    };
+  });
+
+  const combined = [...enrichedExistingHistory, ...backfilledEntries].sort((a, b) => {
+    const ta = Date.parse(a.watchedAt || '');
+    const tb = Date.parse(b.watchedAt || '');
+    const validA = Number.isFinite(ta) ? ta : -1;
+    const validB = Number.isFinite(tb) ? tb : -1;
+    if (validA !== validB) return validB - validA;
+    const sa = typeof a.seasonNumber === 'number' ? a.seasonNumber : 0;
+    const sb = typeof b.seasonNumber === 'number' ? b.seasonNumber : 0;
+    if (sa !== sb) return sb - sa;
+    const ea = typeof a.episodeNumber === 'number' ? a.episodeNumber : -1;
+    const eb = typeof b.episodeNumber === 'number' ? b.episodeNumber : -1;
+    return eb - ea;
+  });
+
+  return {
+    history: combined,
+    addedCount: backfilledEntries.length,
+    updatedCount,
+  };
+}
+
+export interface HistorySeriesMetadataTarget {
+  key: string;
+  seriesUrl: string;
+  hintTitle?: string;
+  kind?: MediaKind;
+}
+
+export function doesHistoryEntryNeedMetadata(entry: WatchHistoryEntry): boolean {
+  const seriesUrl = entry.seriesUrl?.trim() || deriveSeriesUrlFromEpisodeUrl(entry.url);
+  if (!seriesUrl) return false;
+  if (!entry.poster || !entry.poster.trim()) return true;
+  if (!isUsableSeriesTitle(entry.seriesTitle)) return true;
+  return false;
+}
+
+export function collectHistorySeriesNeedingMetadata(
+  history: WatchHistoryEntry[],
+  excludeKeys?: ReadonlySet<string>,
+  limit = 18
+): HistorySeriesMetadataTarget[] {
+  const targets: HistorySeriesMetadataTarget[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of history) {
+    if (targets.length >= limit) break;
+    if (!doesHistoryEntryNeedMetadata(entry)) continue;
+    const seriesUrl = entry.seriesUrl?.trim() || deriveSeriesUrlFromEpisodeUrl(entry.url);
+    if (!seriesUrl) continue;
+    const key = normalizeAudioAgnosticSeriesUrlKey(seriesUrl) || canonicalEpisodeProgressKey(seriesUrl) || seriesUrl;
+    if (!key || seen.has(key) || excludeKeys?.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      key,
+      seriesUrl,
+      hintTitle: isUsableSeriesTitle(entry.seriesTitle) ? entry.seriesTitle!.trim() : undefined,
+      kind: entry.kind === 'movie' ? 'movie' : 'anime',
+    });
+  }
+
+  return targets;
+}
+
+function isGenericEpisodeOnlyTitle(title: string, seriesTitle?: string): boolean {
+  const trimmed = (title || '').trim();
+  if (!trimmed) return true;
+  let rest = trimmed;
+  if (seriesTitle) {
+    const normSeries = normalizeHistorySeriesKey(seriesTitle);
+    const normTitle = normalizeHistorySeriesKey(trimmed);
+    if (normSeries && normTitle.startsWith(normSeries)) {
+      rest = trimmed.replace(/^.*?[-–—:]\s*/, '').trim();
+    }
+  }
+  return /^(?:(?:T\d+\s*[·\-:]\s*)?(?:epis[oó]dio|ep\.?|especial)\s*\d+(?:\.\d+)?|epis[oó]dio|filme)$/i.test(
+    rest
+  );
+}
+
+export type EnrichableAnimeDetails = Pick<
+  AnimeDetails,
+  | 'url'
+  | 'title'
+  | 'alternativeTitle'
+  | 'originalTitle'
+  | 'alternativeTitles'
+  | 'poster'
+  | 'backdrop'
+  | 'kind'
+  | 'externalIds'
+  | 'episodes'
+>;
+
+export function enrichHistoryWithAnimeDetails(
+  currentHistory: WatchHistoryEntry[],
+  details: EnrichableAnimeDetails
+): {
+  history: WatchHistoryEntry[];
+  updatedCount: number;
+} {
+  if (currentHistory.length === 0 || !details?.url) {
+    return { history: currentHistory, updatedCount: 0 };
+  }
+
+  const seriesUrlKeys = new Set<string>();
+  const seriesSlugs = new Set<string>();
+  const seriesTitleKeys = new Set<string>();
+  const extKeys = new Set<string>(extractExternalIdLookupKeys([details.url], details.externalIds));
+
+  const addSeriesUrl = (u?: string) => {
+    if (!u || !u.trim()) return;
+    const uk = normalizeAudioAgnosticSeriesUrlKey(u);
+    if (uk) seriesUrlKeys.add(uk);
+    const slug = stripAudioTagsFromSlug(extractMediaSlug(u));
+    if (slug && !isNumericOnlySlug(slug)) seriesSlugs.add(slug);
+    for (const ek of extractExternalIdLookupKeys([u])) extKeys.add(ek);
+  };
+  addSeriesUrl(details.url);
+
+  for (const t of [
+    details.title,
+    details.alternativeTitle,
+    details.originalTitle,
+    ...(details.alternativeTitles || []),
+  ]) {
+    if (!isUsableSeriesTitle(t)) continue;
+    const tk = normalizeHistorySeriesKey(t!);
+    if (tk) seriesTitleKeys.add(tk);
+  }
+
+  const epByUrlKey = new Map<string, NonNullable<AnimeDetails['episodes']>[number]>();
+  const epByCoords = new Map<string, NonNullable<AnimeDetails['episodes']>[number]>();
+  for (const ep of details.episodes || []) {
+    if (!ep?.url) continue;
+    const parent = deriveSeriesUrlFromEpisodeUrl(ep.url);
+    if (parent) addSeriesUrl(parent);
+    const ek = canonicalEpisodeProgressKey(ep.url);
+    if (ek) epByUrlKey.set(ek, ep);
+    if (ep.catalogUrl) {
+      const ck = canonicalEpisodeProgressKey(ep.catalogUrl);
+      if (ck && !epByUrlKey.has(ck)) epByUrlKey.set(ck, ep);
+    }
+    const s =
+      typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+        ? Math.floor(ep.seasonNumber)
+        : 1;
+    if (typeof ep.episodeNumber === 'number' && Number.isFinite(ep.episodeNumber)) {
+      const coordKey = `${s}:${ep.episodeNumber}`;
+      if (!epByCoords.has(coordKey)) epByCoords.set(coordKey, ep);
+    }
+  }
+
+  const detailsTitle = (details.title || '').trim();
+  const fallbackPoster = (details.backdrop || details.poster || '').trim();
+  let updatedCount = 0;
+
+  const nextHistory = currentHistory.map((item) => {
+    const itemSeriesUrl = item.seriesUrl?.trim() || deriveSeriesUrlFromEpisodeUrl(item.url);
+    const itemEpKey = canonicalEpisodeProgressKey(item.url);
+    const matchedEpByUrl = itemEpKey ? epByUrlKey.get(itemEpKey) : undefined;
+
+    let belongsToSeries = Boolean(matchedEpByUrl);
+    if (!belongsToSeries && itemSeriesUrl) {
+      const uk = normalizeAudioAgnosticSeriesUrlKey(itemSeriesUrl);
+      if (uk && seriesUrlKeys.has(uk)) belongsToSeries = true;
+    }
+    if (!belongsToSeries) {
+      for (const ek of extractExternalIdLookupKeys([itemSeriesUrl, item.url])) {
+        if (extKeys.has(ek)) {
+          belongsToSeries = true;
+          break;
+        }
+      }
+    }
+    if (!belongsToSeries) {
+      const epSlug =
+        extractAudioAgnosticEpisodeSlug(item.url) ||
+        (itemSeriesUrl ? stripAudioTagsFromSlug(extractMediaSlug(itemSeriesUrl)) : '');
+      if (epSlug && !isNumericOnlySlug(epSlug) && seriesSlugs.has(epSlug)) {
+        belongsToSeries = true;
+      }
+    }
+    if (!belongsToSeries) {
+      const itemTitleKey = normalizeHistorySeriesKey(getHistoryEntrySeriesName(item));
+      if (itemTitleKey && seriesTitleKeys.has(itemTitleKey)) {
+        belongsToSeries = true;
+      }
+    }
+    if (!belongsToSeries) return item;
+
+    const coords = extractEpisodeCoordinates(item);
+    const effSeason = coords.explicitSeason ? coords.seasonNumber : (item.seasonNumber ?? 1);
+    const effEpisode = coords.episodeNumber ?? item.episodeNumber ?? null;
+    const matchedEp =
+      matchedEpByUrl ||
+      (effEpisode !== null ? epByCoords.get(`${effSeason}:${effEpisode}`) : undefined);
+
+    const currentSeriesTitle = item.seriesTitle?.trim() || '';
+    const slugTitle = humanizeEpisodeSlugToTitle(
+      extractAudioAgnosticEpisodeSlug(item.url) ||
+        (itemSeriesUrl ? extractMediaSlug(itemSeriesUrl) : '')
+    );
+    const wasSlugFallbackTitle =
+      Boolean(slugTitle) &&
+      Boolean(currentSeriesTitle) &&
+      normalizeHistorySeriesKey(currentSeriesTitle) === normalizeHistorySeriesKey(slugTitle) &&
+      normalizeHistorySeriesKey(detailsTitle) !== normalizeHistorySeriesKey(currentSeriesTitle);
+
+    const nextSeriesTitle =
+      !isUsableSeriesTitle(currentSeriesTitle) || wasSlugFallbackTitle
+        ? detailsTitle || currentSeriesTitle || undefined
+        : currentSeriesTitle;
+    const nextSeriesUrl = item.seriesUrl?.trim() || details.url;
+    const nextPoster = item.poster?.trim() || matchedEp?.thumb?.trim() || fallbackPoster || '';
+
+    const shouldUpgradeTitle =
+      Boolean(nextSeriesTitle) &&
+      (!isUsableSeriesTitle(currentSeriesTitle) ||
+        wasSlugFallbackTitle ||
+        (Boolean(matchedEp?.title?.trim()) &&
+          isGenericEpisodeOnlyTitle(item.title, currentSeriesTitle || nextSeriesTitle)));
+
+    const nextTitle = shouldUpgradeTitle
+      ? formatWatchedEpisodeHistoryTitle(
+          {
+            url: item.url,
+            title: matchedEp?.title,
+            numberLabel: matchedEp?.numberLabel,
+            seasonNumber: matchedEp?.seasonNumber ?? item.seasonNumber,
+            episodeNumber: matchedEp?.episodeNumber ?? effEpisode,
+            kind: item.kind === 'movie' ? 'movie' : 'episode',
+          },
+          nextSeriesTitle
+        )
+      : item.title;
+
+    if (
+      nextPoster === (item.poster || '') &&
+      nextSeriesTitle === item.seriesTitle &&
+      nextSeriesUrl === item.seriesUrl &&
+      nextTitle === item.title
+    ) {
+      return item;
+    }
+
+    updatedCount += 1;
+    return {
+      ...item,
+      poster: nextPoster,
+      ...(nextSeriesTitle ? { seriesTitle: nextSeriesTitle } : {}),
+      ...(nextSeriesUrl ? { seriesUrl: nextSeriesUrl } : {}),
+      title: nextTitle,
+    };
+  });
+
+  return {
+    history: updatedCount > 0 ? nextHistory : currentHistory,
+    updatedCount,
+  };
+}
+
+export function enrichProgressMapWithAnimeDetails(
+  progressMap: EpisodeProgressMap,
+  details: EnrichableAnimeDetails
+): {
+  progressMap: EpisodeProgressMap;
+  updatedCount: number;
+} {
+  const detailsTitle = (details.title || '').trim();
+  if (!details?.url || !detailsTitle) {
+    return { progressMap, updatedCount: 0 };
+  }
+
+  const seriesUrlKeys = new Set<string>();
+  const extKeys = new Set<string>(extractExternalIdLookupKeys([details.url], details.externalIds));
+  const ukDetails = normalizeAudioAgnosticSeriesUrlKey(details.url);
+  if (ukDetails) seriesUrlKeys.add(ukDetails);
+
+  let updatedCount = 0;
+  let nextMap: EpisodeProgressMap | null = null;
+
+  for (const [key, entry] of Object.entries(progressMap)) {
+    if (!entry?.url || (isUsableSeriesTitle(entry.seriesTitle) && entry.seriesUrl?.trim())) {
+      continue;
+    }
+    const derivedSeriesUrl = entry.seriesUrl?.trim() || deriveSeriesUrlFromEpisodeUrl(entry.url);
+    let matches = false;
+    if (derivedSeriesUrl) {
+      const uk = normalizeAudioAgnosticSeriesUrlKey(derivedSeriesUrl);
+      if (uk && seriesUrlKeys.has(uk)) matches = true;
+    }
+    if (!matches) {
+      for (const ek of extractExternalIdLookupKeys([derivedSeriesUrl, entry.url])) {
+        if (extKeys.has(ek)) {
+          matches = true;
+          break;
+        }
+      }
+    }
+    if (!matches) continue;
+
+    if (!nextMap) nextMap = { ...progressMap };
+    nextMap[key] = {
+      ...entry,
+      seriesTitle: isUsableSeriesTitle(entry.seriesTitle) ? entry.seriesTitle : detailsTitle,
+      seriesUrl: entry.seriesUrl?.trim() || details.url,
+    };
+    updatedCount += 1;
+  }
+
+  return {
+    progressMap: nextMap || progressMap,
+    updatedCount,
+  };
+}
+

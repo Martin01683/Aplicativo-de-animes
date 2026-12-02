@@ -172,6 +172,15 @@ export function sortFavoriteItems(
   return direction === 'asc' ? [...items].reverse() : items;
 }
 
+function compareHistorySeasonEpisode(a: WatchHistoryEntry, b: WatchHistoryEntry): number {
+  const sa = typeof a.seasonNumber === 'number' && Number.isFinite(a.seasonNumber) ? a.seasonNumber : 0;
+  const sb = typeof b.seasonNumber === 'number' && Number.isFinite(b.seasonNumber) ? b.seasonNumber : 0;
+  if (sa !== sb) return sa - sb;
+  const ea = typeof a.episodeNumber === 'number' && Number.isFinite(a.episodeNumber) ? a.episodeNumber : 0;
+  const eb = typeof b.episodeNumber === 'number' && Number.isFinite(b.episodeNumber) ? b.episodeNumber : 0;
+  return ea - eb;
+}
+
 export function sortHistoryItems(
   entries: WatchHistoryEntry[],
   sort: LibrarySortId,
@@ -184,18 +193,22 @@ export function sortHistoryItems(
       const tb = cleanDisplayTitle(b.seriesTitle || b.title);
       const titleCmp = ta.localeCompare(tb, 'pt-BR', { sensitivity: 'base' }) * dir;
       if (titleCmp !== 0) return titleCmp;
-      return parseTimestampMs(b.watchedAt) - parseTimestampMs(a.watchedAt);
+      const timeDiff = parseTimestampMs(b.watchedAt) - parseTimestampMs(a.watchedAt);
+      if (timeDiff !== 0) return timeDiff;
+      return compareHistorySeasonEpisode(b, a);
     });
   }
   const dir = direction === 'asc' ? 1 : -1;
   return [...entries].sort((a, b) => {
     const diff = (parseTimestampMs(a.watchedAt) - parseTimestampMs(b.watchedAt)) * dir;
     if (diff !== 0) return diff;
-    return cleanDisplayTitle(a.seriesTitle || a.title).localeCompare(
+    const titleCmp = cleanDisplayTitle(a.seriesTitle || a.title).localeCompare(
       cleanDisplayTitle(b.seriesTitle || b.title),
       'pt-BR',
       { sensitivity: 'base' }
     );
+    if (titleCmp !== 0) return titleCmp;
+    return compareHistorySeasonEpisode(a, b) * dir;
   });
 }
 
