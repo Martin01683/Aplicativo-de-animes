@@ -106,20 +106,34 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(noticesBanner).toHaveTextContent('11:30: Episódio de recapitulação no Japão');
     expect(noticesBanner).toHaveTextContent('LiveChart · Traduzido via DeepL');
 
-    // 4. Selecting Season 1 reveals the episode card with its localized synopsis
+    // 4. Selecting Season 1 keeps the episode synopsis hidden by default (anti-spoiler) until clicked
     await user.click(screen.getByRole('tab', { name: /^Temporada 1 12$/ }));
     expect(screen.getByText(/Título 1$/)).toBeInTheDocument();
+    expect(container.querySelector('[data-episode-synopsis="true"]')).toBeNull();
+    expect(screen.queryByText(/Nia acorda no corpo/)).toBeNull();
+
+    const revealBtn = screen.getByRole('button', { name: /Ver sinopse/i });
+    expect(revealBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(revealBtn);
+
     const epSynopsis = container.querySelector('[data-episode-synopsis="true"]');
     expect(epSynopsis).not.toBeNull();
     expect(epSynopsis).toHaveTextContent(
       'Nia acorda no corpo de uma nobre fragilizada e decide treinar artes marciais novamente.'
     );
+    expect(screen.getByRole('button', { name: /Ocultar sinopse/i })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
   });
 
-  it('allows expanding and collapsing long episode synopses on episode cards', async () => {
+  it('keeps episode synopses hidden by default behind a toggle on both playable and unavailable cards', async () => {
     const user = userEvent.setup();
-    const longOverview =
-      'Após chegar à antiga capital cercada por névoa, o grupo investiga desaparecimentos misteriosos ligados a uma relíquia selada há séculos, enfrentando um guardião que testa a determinação de cada integrante.';
+    const onOpenEpisode = vi.fn();
+    const playableOverview =
+      'Após chegar à antiga capital cercada por névoa, o grupo investiga desaparecimentos misteriosos ligados a uma relíquia selada há séculos.';
+    const upcomingOverview =
+      'O guardião desperta e revela o segredo por trás da relíquia no confronto decisivo.';
     const anime: AnimeDetails = {
       title: 'Teste Sinopse',
       url: 'https://topanimes.net/animes/teste-sinopse/',
@@ -135,27 +149,58 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
           episodeNumber: 1,
           title: 'Episódio 1 — A Relíquia',
           titleLocalized: true,
-          overview: longOverview,
+          overview: playableOverview,
           overviewLocalized: true,
+          availableOnServer: true,
+        }),
+        makeEpisode({
+          seasonNumber: 1,
+          episodeNumber: 2,
+          title: 'Episódio 2 — O Guardião',
+          titleLocalized: true,
+          overview: upcomingOverview,
+          overviewLocalized: true,
+          availableOnServer: false,
         }),
       ],
     };
 
-    render(
+    const { container } = render(
       <AnimeDetailView
         anime={anime}
         isFavorite={false}
         watchedUrls={new Set()}
         onToggleFavorite={vi.fn()}
         onToggleEpisodesWatched={vi.fn()}
-        onOpenEpisode={vi.fn()}
+        onOpenEpisode={onOpenEpisode}
         onBack={vi.fn()}
       />
     );
 
-    const expandBtn = screen.getByRole('button', { name: 'Ver mais' });
-    await user.click(expandBtn);
-    expect(screen.getByRole('button', { name: 'Ver menos' })).toBeInTheDocument();
+    // Neither synopsis is rendered initially
+    expect(container.querySelectorAll('[data-episode-synopsis="true"]')).toHaveLength(0);
+    expect(screen.queryByText(playableOverview)).toBeNull();
+    expect(screen.queryByText(upcomingOverview)).toBeNull();
+
+    const toggleButtons = screen.getAllByRole('button', { name: /Ver sinopse/i });
+    expect(toggleButtons).toHaveLength(2);
+
+    // Reveal playable card synopsis without opening the episode player
+    await user.click(toggleButtons[0]);
+    expect(onOpenEpisode).not.toHaveBeenCalled();
+    expect(screen.getByText(playableOverview)).toBeInTheDocument();
+    expect(screen.queryByText(upcomingOverview)).toBeNull();
+
+    // Collapse playable card synopsis back
+    await user.click(screen.getByRole('button', { name: /Ocultar sinopse/i }));
+    expect(screen.queryByText(playableOverview)).toBeNull();
+
+    // Reveal unavailable card synopsis and collapse again
+    const unavailableToggle = screen.getAllByRole('button', { name: /Ver sinopse/i })[1];
+    await user.click(unavailableToggle);
+    expect(screen.getByText(upcomingOverview)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Ocultar sinopse/i }));
+    expect(screen.queryByText(upcomingOverview)).toBeNull();
   });
 });
 
