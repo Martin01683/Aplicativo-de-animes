@@ -877,19 +877,19 @@ describe('libraryLists pure logic', () => {
     );
   });
 
-  it('clears pending unwatched_favorite for multi-season anime (e.g. KonoSuba) once all regular seasons are watched even when specials remain unwatched', () => {
-    const konosubaFavorite: CatalogMediaItem = {
-      id: 'fav-konosuba',
-      title: 'KonoSuba: God’s Blessing on This Wonderful World!',
-      url: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/',
+  it('clears pending unwatched_favorite for multi-season anime (e.g. KonoSuba S3 with stale episodesCount: 21) by aggregating season-split slugs while still counting Specials', () => {
+    const konosubaFavoriteS3: CatalogMediaItem = {
+      id: 'fav-konosuba-s3',
+      title: 'KONOSUBA -God\'s blessing on this wonderful world!',
+      url: 'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo-3/',
       kind: 'anime',
       poster: 'https://img/konosuba.jpg',
       audioType: 'LEG',
-      episodesCount: 21, // stale provider metadata count previously causing "11 assistidos · 10 episódios restantes"
+      episodesCount: 21, // stale provider metadata count on TopAnimes S3 page ("Episódios: 21")
     };
 
     const baselines: FavoriteBaselineMap = {
-      'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/': {
+      'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo-3/': {
         lastEpisodeUrl: 'https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-11/',
         lastSeasonNumber: 3,
         lastEpisodeNumber: 11,
@@ -898,10 +898,9 @@ describe('libraryLists pure logic', () => {
       },
     };
 
-    // Simulate S1 (10 eps), S2 (10 eps), and S3 (11 eps) all watched across season-split TopAnimes slugs,
-    // plus an unwatched Season 0 special that must NEVER count toward regular totals.
+    // Simulate S1 (11 eps), S2 (11 eps), and S3 (11 eps) all watched across season-split TopAnimes slugs
     const progressMap: EpisodeProgressMap = {};
-    for (let ep = 1; ep <= 10; ep++) {
+    for (let ep = 1; ep <= 11; ep++) {
       const url = `https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-episodio-${ep}/`;
       progressMap[`topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-episodio-${ep}`] = {
         url,
@@ -915,7 +914,7 @@ describe('libraryLists pure logic', () => {
         updatedAt: '2026-11-20T10:00:00Z',
       };
     }
-    for (let ep = 1; ep <= 10; ep++) {
+    for (let ep = 1; ep <= 11; ep++) {
       const url = `https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-2-episodio-${ep}/`;
       progressMap[`topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-2-episodio-${ep}`] = {
         url,
@@ -944,16 +943,17 @@ describe('libraryLists pure logic', () => {
       };
     }
 
-    const pending = buildPendingListItems({
+    // 1. Even with NO baseline and stale episodesCount: 21 on S3 favorite URL, aggregating S1+S2+S3 = 33 >= 21 clears Pendentes
+    const pendingNoBaseline = buildPendingListItems({
       alerts: [],
       history: [],
-      favorites: [konosubaFavorite],
-      baselines,
+      favorites: [konosubaFavoriteS3],
+      baselines: {},
       progressMap,
     });
-    assert.equal(pending.items.length, 0, 'caught-up KonoSuba must not remain in Pendentes');
+    assert.equal(pendingNoBaseline.items.length, 0, 'all 33 watched eps across S1/S2/S3 must clear S3 favorite with stale count 21');
 
-    // Even if only S3 (11 eps) is in progressMap with a stale episodesCount: 21, reaching baseline T3 EP 11 clears the card
+    // 2. Reaching baseline T3 EP 11 also clears the pending card even if only S3 is in progressMap
     const s3OnlyProgress: EpisodeProgressMap = {};
     for (let ep = 1; ep <= 11; ep++) {
       const key = `topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-3-episodio-${ep}`;
@@ -962,7 +962,7 @@ describe('libraryLists pure logic', () => {
     const pendingCaughtUpBaseline = buildPendingListItems({
       alerts: [],
       history: [],
-      favorites: [konosubaFavorite],
+      favorites: [konosubaFavoriteS3],
       baselines,
       progressMap: s3OnlyProgress,
     });
@@ -972,27 +972,56 @@ describe('libraryLists pure logic', () => {
       'reaching baseline T3 EP 11 must clear persistent Episódios restantes card'
     );
 
-    // A Season 0 special baseline must NEVER trigger pending episodes on a completed regular series
-    const specialBaselineOnly: FavoriteBaselineMap = {
-      'https://topanimes.net/animes/kono-subarashii-sekai-ni-shukufuku-wo/': {
-        lastEpisodeUrl: 'https://topanimes.net/episodio/kono-subarashii-sekai-ni-shukufuku-wo-ova-1/',
-        lastSeasonNumber: 0,
-        lastEpisodeNumber: 1,
-        lastEpisodeLabel: 'Especial 1',
-        updatedAt: '2026-12-01T10:00:00Z',
-      },
+    // 3. Watched Season 0 Specials ARE counted toward completed episodes
+    const favWithSpecial: CatalogMediaItem = {
+      id: 'fav-special-counted',
+      title: 'Anime Com Especial',
+      url: 'https://topanimes.net/animes/anime-com-especial/',
+      kind: 'anime',
+      poster: '',
+      audioType: 'LEG',
+      episodesCount: 13,
     };
-    const pendingWithSpecialBaseline = buildPendingListItems({
+    const progressWithSpecial: EpisodeProgressMap = {};
+    for (let ep = 1; ep <= 12; ep++) {
+      progressWithSpecial[`topanimes.net/episodio/anime-com-especial-episodio-${ep}`] = {
+        url: `https://topanimes.net/episodio/anime-com-especial-episodio-${ep}/`,
+        seriesUrl: favWithSpecial.url,
+        seriesTitle: favWithSpecial.title,
+        seasonNumber: 1,
+        episodeNumber: ep,
+        positionSec: 1440,
+        durationSec: 1440,
+        completed: true,
+        updatedAt: '2026-11-29T10:00:00Z',
+      };
+    }
+    progressWithSpecial['topanimes.net/episodio/anime-com-especial-ova-1'] = {
+      url: 'https://topanimes.net/episodio/anime-com-especial-ova-1/',
+      seriesUrl: favWithSpecial.url,
+      seriesTitle: favWithSpecial.title,
+      seasonNumber: 0,
+      episodeNumber: 1,
+      positionSec: 1440,
+      durationSec: 1440,
+      completed: true,
+      updatedAt: '2026-11-30T10:00:00Z',
+    };
+    const pendingWithSpecialCounted = buildPendingListItems({
       alerts: [],
       history: [],
-      favorites: [{ ...konosubaFavorite, episodesCount: 31 }],
-      baselines: specialBaselineOnly,
-      progressMap,
+      favorites: [favWithSpecial],
+      baselines: {
+        [favWithSpecial.url]: {
+          lastEpisodeUrl: 'https://topanimes.net/episodio/anime-com-especial-episodio-12/',
+          lastSeasonNumber: 1,
+          lastEpisodeNumber: 12,
+          lastEpisodeLabel: 'EP 12',
+          updatedAt: '2026-11-30T10:00:00Z',
+        },
+      },
+      progressMap: progressWithSpecial,
     });
-    assert.equal(
-      pendingWithSpecialBaseline.items.length,
-      0,
-      'Season 0 specials must never keep a completed favorite in Pendentes'
-    );
+    assert.equal(pendingWithSpecialCounted.items.length, 0);
   });
 });

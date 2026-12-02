@@ -1176,7 +1176,7 @@ test('batch marking 40 episodes records every episode individually with its date
   );
 
   // Every marked episode is stored individually with its watchedAt timestamp AND the in-progress item remains intact
-  assert.ok(MAX_WATCH_HISTORY_ENTRIES >= 1000);
+  assert.equal(MAX_WATCH_HISTORY_ENTRIES, Number.POSITIVE_INFINITY);
   assert.equal(nextHistory.length, 41);
   assert.equal(nextHistory[0].episodeNumber, 40);
   assert.equal(nextHistory[39].episodeNumber, 1);
@@ -1198,7 +1198,29 @@ test('batch marking 40 episodes records every episode individually with its date
   assert.equal(preservedInProgress.positionSec, 420);
   assert.equal(preservedInProgress.completed, false);
 
-  // Even when a tight maxItems cap is hit during a large batch, active in-progress entries are never evicted
+  // Unlimited history: marking 1,200+ episodes keeps every single episode without truncation
+  const hugeBatch = Array.from({ length: 1200 }, (_, i) => ({
+    url: `https://topanimes.net/episodio/one-piece-episodio-${i + 1}/`,
+    seasonNumber: 1,
+    episodeNumber: i + 1,
+    title: `Episódio ${i + 1}`,
+    seriesTitle: 'One Piece',
+    seriesUrl: 'https://topanimes.net/animes/one-piece/',
+  }));
+  const unlimitedHistory = syncWatchedEpisodesInHistory(
+    [inProgress],
+    hugeBatch,
+    true,
+    watchedTimestamp
+  );
+  assert.equal(unlimitedHistory.length, 1201);
+  assert.equal(unlimitedHistory[0].episodeNumber, 1200);
+  assert.equal(unlimitedHistory[1199].episodeNumber, 1);
+  assert.ok(
+    unlimitedHistory.some((entry) => entry.seriesTitle === 'Dandadan' && entry.positionSec === 420)
+  );
+
+  // Even when a tight explicit maxItems cap is passed, active in-progress entries are never evicted
   const cappedHistory = syncWatchedEpisodesInHistory(
     [inProgress],
     episodes,
@@ -1228,6 +1250,70 @@ test('batch marking 40 episodes records every episode individually with its date
     numberLabel: 'EP 1',
   };
   assert.equal(isSameUnifiedEpisode(specialEp1, regularEp1), false);
+});
+
+test('storage unlimited history retains all entries even when localStorage throws QuotaExceededError', async () => {
+  const originalLocalStorage = globalThis.localStorage;
+  const backing = new Map<string, string>();
+  const quotaLocalStorage: Storage = {
+    get length() {
+      return backing.size;
+    },
+    clear() {
+      backing.clear();
+    },
+    getItem(key: string) {
+      return backing.has(key) ? backing.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(backing.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      backing.delete(key);
+    },
+    setItem(key: string, value: string) {
+      if (value.length > 40_000) {
+        throw new Error('QuotaExceededError');
+      }
+      backing.set(key, value);
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: quotaLocalStorage,
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const { loadHistory, setEpisodesWatched, clearHistory } = await import('./storage.ts');
+    clearHistory();
+    const episodes = Array.from({ length: 350 }, (_, i) => ({
+      url: `https://topanimes.net/episodio/detective-conan-episodio-${i + 1}/`,
+      seasonNumber: 1,
+      episodeNumber: i + 1,
+      title: `Episódio ${i + 1}`,
+      seriesTitle: 'Detective Conan',
+      seriesUrl: 'https://topanimes.net/animes/detective-conan/',
+    }));
+    const res = setEpisodesWatched(
+      episodes.map((e) => e.url),
+      true,
+      {
+        seriesTitle: 'Detective Conan',
+        seriesUrl: 'https://topanimes.net/animes/detective-conan/',
+        episodes,
+      }
+    );
+    assert.equal(res.history.length, 350);
+    // Even though localStorage overflowed and stored only a preview slice, loadHistory() preserves all 350 entries
+    assert.equal(loadHistory().length, 350);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: originalLocalStorage,
+      configurable: true,
+      writable: true,
+    });
+  }
 });
 
 test('stripTrailingEpisodeNumberFromSeriesName cleans leaked episode numbers without mangling series titles', () => {

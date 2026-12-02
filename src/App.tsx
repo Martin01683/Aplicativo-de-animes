@@ -234,6 +234,7 @@ import {
   clearAllEpisodeProgress,
   clearHistory,
   collectUserBackupData,
+  hydrateUnlimitedWatchData,
   loadAcknowledgedReleaseKey,
   loadActiveRouteSession,
   loadAppSettings,
@@ -558,6 +559,18 @@ export default function App() {
   const [progressMap, setProgressMap] = useState<EpisodeProgressMap>(() =>
     loadEpisodeProgressMap()
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateUnlimitedWatchData().then(({ history: nextHistory, progressMap: nextProgress, hydratedFromIdb }) => {
+      if (cancelled || !hydratedFromIdb) return;
+      setHistory(nextHistory);
+      setProgressMap(nextProgress);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [toasts, setToasts] = useState<AppNotificationToast[]>([]);
   const toastCounterRef = useRef(0);
 
@@ -3622,6 +3635,7 @@ export default function App() {
           .filter((ep) => Boolean(ep.url))
           .map((ep) => ({
             url: ep.url,
+            ...(ep.catalogUrl ? { catalogUrl: ep.catalogUrl } : {}),
             title: ep.title,
             numberLabel: ep.numberLabel,
             seasonNumber: ep.seasonNumber,

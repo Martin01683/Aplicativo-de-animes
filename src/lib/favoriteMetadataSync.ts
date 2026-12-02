@@ -151,16 +151,19 @@ export function applyResolvedMetadataToFavorite(
   const nextRating = (details.rating || '').trim() || favorite.rating;
   const nextExternalIds = mergeExternalIds(favorite.externalIds, details.externalIds);
   const parsedTotal = parsePositiveEpisodeCount(details.episodesTotalCount);
-  const regularEpisodes = Array.isArray(details.episodes)
-    ? details.episodes.filter((ep) => ep.seasonNumber !== 0)
+  const availableEpisodes = Array.isArray(details.episodes)
+    ? details.episodes.filter((ep) => ep.availableOnServer !== false)
     : [];
-  const episodesFromList = regularEpisodes.length > 0 ? regularEpisodes.length : undefined;
+  const episodesFromList =
+    availableEpisodes.length > 0
+      ? availableEpisodes.length
+      : Array.isArray(details.episodes) && details.episodes.length > 0
+        ? details.episodes.length
+        : undefined;
   const nextEpisodesCount =
-    episodesFromList !== undefined
-      ? parsedTotal !== undefined && parsedTotal > episodesFromList
-        ? parsedTotal
-        : episodesFromList
-      : (parsedTotal ?? favorite.episodesCount);
+    availableEpisodes.length > 0
+      ? availableEpisodes.length
+      : (parsedTotal ?? episodesFromList ?? favorite.episodesCount);
 
   const unchanged =
     favorite.title === nextTitle &&
