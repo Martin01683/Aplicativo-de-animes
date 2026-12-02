@@ -2,7 +2,15 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.46] — 2026-12-02
+## [v1.0.47] — 2026-12-02
+
+### Novidades
+- Histórico e progresso ilimitados via IndexedDB e restaura contagem de Especiais (`46506ee`)
+
+### Correções
+- Temporadas/especiais, pendências, badges, avisos de programação, sinopse de episódios, histórico completo e player Android (`eaf453f`)
+
+## [v1.0.46] — 2026-12-01
 
 ### Novidades
 - Ordenação com direção crescente e decrescente em todas as abas de Listas (`b5d4e95`)
