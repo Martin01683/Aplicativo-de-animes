@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   Bell,
   BellOff,
@@ -23,14 +25,19 @@ import { formatBytes } from '../lib/appUpdater';
 import { inferMediaKindFromTarget } from '../lib/catalog/idCodec';
 import {
   buildPendingListItems,
+  defaultDirectionForSort,
   filterFavoriteItems,
   filterHistoryItems,
   filterOfflineDownloadsResult,
   filterPendingItems,
   groupOfflineDownloadsByAnime,
+  sortFavoriteItems,
+  sortHistoryItems,
+  sortOfflineDownloadGroups,
+  type LibrarySortDirection,
+  type LibrarySortId,
   type LibraryTabId,
   type PendingFilterId,
-  type PendingSortId,
 } from '../lib/libraryLists';
 import type { NotificationPermissionStatus } from '../lib/notifications';
 import {
@@ -132,7 +139,14 @@ export function LibraryListsView({
   renderHistoryCard,
 }: LibraryListsViewProps) {
   const [pendingFilter, setPendingFilter] = useState<PendingFilterId>('all');
-  const [pendingSort, setPendingSort] = useState<PendingSortId>('recent');
+  const [tabSorts, setTabSorts] = useState<
+    Record<LibraryTabId, { field: LibrarySortId; direction: LibrarySortDirection }>
+  >({
+    pending: { field: 'recent', direction: 'desc' },
+    favorites: { field: 'recent', direction: 'desc' },
+    history: { field: 'recent', direction: 'desc' },
+    downloads: { field: 'recent', direction: 'desc' },
+  });
   const [tabQueries, setTabQueries] = useState<Record<LibraryTabId, string>>({
     pending: '',
     favorites: '',
@@ -141,6 +155,34 @@ export function LibraryListsView({
   });
   const [expandedAnimeKeys, setExpandedAnimeKeys] = useState<Record<string, boolean>>({});
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+  const pendingSort = tabSorts.pending;
+  const favoritesSort = tabSorts.favorites;
+  const historySort = tabSorts.history;
+  const downloadsSort = tabSorts.downloads;
+
+  const toggleTabSortField = (tab: LibraryTabId) => {
+    setTabSorts((prev) => {
+      const nextField: LibrarySortId = prev[tab].field === 'recent' ? 'alpha' : 'recent';
+      return {
+        ...prev,
+        [tab]: {
+          field: nextField,
+          direction: defaultDirectionForSort(nextField),
+        },
+      };
+    });
+  };
+
+  const toggleTabSortDirection = (tab: LibraryTabId) => {
+    setTabSorts((prev) => ({
+      ...prev,
+      [tab]: {
+        ...prev[tab],
+        direction: prev[tab].direction === 'desc' ? 'asc' : 'desc',
+      },
+    }));
+  };
 
   const pendingSearch = tabQueries.pending;
   const favoriteSearch = tabQueries.favorites;
@@ -168,7 +210,8 @@ export function LibraryListsView({
         progressMap,
         watchedEpisodeKeys,
         filter: pendingFilter,
-        sort: pendingSort,
+        sort: pendingSort.field,
+        sortDirection: pendingSort.direction,
       }),
     [
       alerts,
@@ -179,7 +222,8 @@ export function LibraryListsView({
       progressMap,
       watchedEpisodeKeys,
       pendingFilter,
-      pendingSort,
+      pendingSort.field,
+      pendingSort.direction,
     ]
   );
 
@@ -189,13 +233,23 @@ export function LibraryListsView({
   );
 
   const filteredFavorites = useMemo(
-    () => filterFavoriteItems(favorites, favoriteSearch),
-    [favorites, favoriteSearch]
+    () =>
+      sortFavoriteItems(
+        filterFavoriteItems(favorites, favoriteSearch),
+        favoritesSort.field,
+        favoritesSort.direction
+      ),
+    [favorites, favoriteSearch, favoritesSort.field, favoritesSort.direction]
   );
 
   const filteredHistory = useMemo(
-    () => filterHistoryItems(history, historySearch),
-    [history, historySearch]
+    () =>
+      sortHistoryItems(
+        filterHistoryItems(history, historySearch),
+        historySort.field,
+        historySort.direction
+      ),
+    [history, historySearch, historySort.field, historySort.direction]
   );
 
   const downloadsModel = useMemo(
@@ -203,10 +257,76 @@ export function LibraryListsView({
     [offlineDownloads]
   );
 
-  const filteredDownloadsModel = useMemo(
-    () => filterOfflineDownloadsResult(downloadsModel, downloadsSearch),
-    [downloadsModel, downloadsSearch]
-  );
+  const filteredDownloadsModel = useMemo(() => {
+    const filtered = filterOfflineDownloadsResult(downloadsModel, downloadsSearch);
+    return {
+      ...filtered,
+      completedGroups: sortOfflineDownloadGroups(
+        filtered.completedGroups,
+        downloadsSort.field,
+        downloadsSort.direction
+      ),
+    };
+  }, [downloadsModel, downloadsSearch, downloadsSort.field, downloadsSort.direction]);
+
+  const renderTabSortButton = (tab: LibraryTabId) => {
+    const current = tabSorts[tab];
+    const isDesc = current.direction === 'desc';
+    const fieldLabel =
+      current.field === 'recent'
+        ? 'Atividade recente'
+        : isDesc
+          ? 'Ordem Z–A'
+          : 'Ordem A–Z';
+    const directionLabel = isDesc ? 'Decrescente' : 'Crescente';
+    const directionTitle =
+      current.field === 'recent'
+        ? isDesc
+          ? 'Mais recentes primeiro (clique para mudar para mais antigos primeiro)'
+          : 'Mais antigos primeiro (clique para mudar para mais recentes primeiro)'
+        : isDesc
+          ? 'Ordem alfabética decrescente Z–A (clique para A–Z)'
+          : 'Ordem alfabética crescente A–Z (clique para Z–A)';
+
+    return (
+      <div
+        role="group"
+        aria-label="Ordenação da lista"
+        className="inline-flex min-h-[38px] items-stretch overflow-hidden rounded-lg border border-white/12 bg-[#151921]"
+      >
+        <button
+          type="button"
+          data-library-sort-toggle={tab}
+          data-pending-sort-toggle={tab === 'pending' ? 'true' : undefined}
+          title={
+            current.field === 'recent'
+              ? 'Alternar para ordenação alfabética'
+              : 'Alternar para atividade recente'
+          }
+          onClick={() => toggleTabSortField(tab)}
+          className="inline-flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.04] hover:text-white"
+        >
+          <ArrowUpDown className="h-3.5 w-3.5 text-[#f97316]" />
+          <span>{fieldLabel}</span>
+        </button>
+        <button
+          type="button"
+          data-library-sort-direction={tab}
+          aria-label={`Ordem ${directionLabel.toLowerCase()}. ${directionTitle}`}
+          title={directionTitle}
+          onClick={() => toggleTabSortDirection(tab)}
+          className="inline-flex items-center gap-1 whitespace-nowrap border-l border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.04] hover:text-white"
+        >
+          {isDesc ? (
+            <ArrowDown aria-hidden="true" className="h-3.5 w-3.5 text-[#fb923c]" />
+          ) : (
+            <ArrowUp aria-hidden="true" className="h-3.5 w-3.5 text-[#fb923c]" />
+          )}
+          <span>{directionLabel}</span>
+        </button>
+      </div>
+    );
+  };
 
   const renderTabFilterInput = (opts: {
     tab: LibraryTabId;
@@ -336,17 +456,7 @@ export function LibraryListsView({
               clearAriaLabel: 'Limpar busca nos pendentes',
             })}
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                data-pending-sort-toggle="true"
-                onClick={() =>
-                  setPendingSort((prev) => (prev === 'recent' ? 'alpha' : 'recent'))
-                }
-                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
-              >
-                <ArrowUpDown className="h-3.5 w-3.5 text-[#f97316]" />
-                <span>{pendingSort === 'recent' ? 'Atividade recente' : 'Ordem A–Z'}</span>
-              </button>
+              {renderTabSortButton('pending')}
 
               <button
                 type="button"
@@ -856,12 +966,16 @@ export function LibraryListsView({
               ariaLabel: 'Filtrar nos favoritos',
               clearAriaLabel: 'Limpar busca nos favoritos',
             })}
-            {favorites.length > 0 && (
-              <p className="text-xs text-slate-400">
-                Toque no sininho em cada card para silenciar ou ativar avisos daquele anime.
-              </p>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {renderTabSortButton('favorites')}
+            </div>
           </div>
+
+          {favorites.length > 0 && (
+            <p className="text-xs text-slate-400">
+              Toque no sininho em cada card para silenciar ou ativar avisos daquele anime.
+            </p>
+          )}
 
           {favorites.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
@@ -913,11 +1027,9 @@ export function LibraryListsView({
               ariaLabel: 'Filtrar no histórico',
               clearAriaLabel: 'Limpar busca no histórico',
             })}
-            {history.length > 0 && (
-              <div className="flex flex-wrap items-center gap-3">
-                <p className="text-xs text-slate-400">
-                  Episódios e filmes assistidos recentemente, do mais novo para o mais antigo.
-                </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {renderTabSortButton('history')}
+              {history.length > 0 && (
                 <button
                   type="button"
                   onClick={onClearHistory}
@@ -926,9 +1038,21 @@ export function LibraryListsView({
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>Limpar histórico</span>
                 </button>
-              </div>
-            )}
+              )}
+            </div>
           </div>
+
+          {history.length > 0 && (
+            <p className="text-xs text-slate-400">
+              {historySort.field === 'recent'
+                ? historySort.direction === 'desc'
+                  ? 'Episódios e filmes assistidos recentemente, do mais novo para o mais antigo.'
+                  : 'Episódios e filmes assistidos ordenados do mais antigo para o mais novo.'
+                : historySort.direction === 'asc'
+                  ? 'Episódios e filmes assistidos ordenados em ordem alfabética (A–Z).'
+                  : 'Episódios e filmes assistidos ordenados em ordem alfabética decrescente (Z–A).'}
+            </p>
+          )}
 
           {history.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
@@ -980,6 +1104,9 @@ export function LibraryListsView({
               ariaLabel: 'Filtrar nos downloads',
               clearAriaLabel: 'Limpar busca nos downloads',
             })}
+            <div className="flex flex-wrap items-center gap-2">
+              {renderTabSortButton('downloads')}
+            </div>
           </div>
 
           {/* Storage summary & top controls */}
