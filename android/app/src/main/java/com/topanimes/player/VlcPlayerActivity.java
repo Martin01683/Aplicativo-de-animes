@@ -5895,6 +5895,79 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     }
 
+    public static void clearEpisodeProgressPrefs(Context ctx, boolean clearAll, List<String> urls) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            if (clearAll) {
+                prefs.edit()
+                    .remove(PREF_EPISODE_PROGRESS_JSON)
+                    .remove(PREF_PENDING_SESSION_JSON)
+                    .apply();
+                return;
+            }
+            if (urls == null || urls.isEmpty()) return;
+
+            Set<String> targetKeys = new HashSet<>();
+            for (String u : urls) {
+                String canonical = canonicalProgressKey(u);
+                if (!canonical.isEmpty()) {
+                    targetKeys.add(canonical);
+                }
+            }
+            if (targetKeys.isEmpty()) return;
+
+            SharedPreferences.Editor editor = prefs.edit();
+            boolean changed = false;
+
+            String raw = prefs.getString(PREF_EPISODE_PROGRESS_JSON, "");
+            if (raw != null && !raw.isEmpty()) {
+                JSONObject root = new JSONObject(raw);
+                List<String> keysToRemove = new ArrayList<>();
+                java.util.Iterator<String> it = root.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String kCanonical = canonicalProgressKey(k);
+                    JSONObject entry = root.optJSONObject(k);
+                    String entryUrlCanonical = entry != null ? canonicalProgressKey(entry.optString("url", "")) : "";
+                    if (targetKeys.contains(k) || targetKeys.contains(kCanonical) || targetKeys.contains(entryUrlCanonical)) {
+                        keysToRemove.add(k);
+                    }
+                }
+                if (!keysToRemove.isEmpty()) {
+                    for (String k : keysToRemove) {
+                        root.remove(k);
+                    }
+                    if (root.length() == 0) {
+                        editor.remove(PREF_EPISODE_PROGRESS_JSON);
+                    } else {
+                        editor.putString(PREF_EPISODE_PROGRESS_JSON, root.toString());
+                    }
+                    changed = true;
+                }
+            }
+
+            String pendingRaw = prefs.getString(PREF_PENDING_SESSION_JSON, "");
+            if (pendingRaw != null && !pendingRaw.isEmpty()) {
+                try {
+                    JSONObject pendingObj = new JSONObject(pendingRaw);
+                    String pendingEpKey = canonicalProgressKey(pendingObj.optString("episodeUrl", ""));
+                    if (!pendingEpKey.isEmpty() && targetKeys.contains(pendingEpKey)) {
+                        editor.remove(PREF_PENDING_SESSION_JSON);
+                        changed = true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (changed) {
+                editor.apply();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed clearing episode progress prefs", e);
+        }
+    }
+
     private long getSavedResumePositionMs(String url) {
         String canonicalKey = canonicalProgressKey(url);
         if (canonicalKey.isEmpty()) return 0L;

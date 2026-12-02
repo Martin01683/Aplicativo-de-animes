@@ -600,6 +600,7 @@ export interface FavoriteLatestInfo {
   poster?: string;
   audioType?: AudioType;
   sourceServerName?: string;
+  totalEpisodesCount?: number;
   recentEpisodes?: Array<{
     episodeUrl: string;
     episodeTitle: string;

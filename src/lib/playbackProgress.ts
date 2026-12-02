@@ -194,6 +194,7 @@ function extractAudioAgnosticEpisodeSlug(rawUrl: string): string {
 
 export interface EpisodeIdentityInput {
   url: string;
+  catalogUrl?: string;
   seriesUrl?: string;
   seriesTitle?: string;
   title?: string;

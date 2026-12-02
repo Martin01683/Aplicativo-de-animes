@@ -694,6 +694,36 @@ describe('Android TopAnimesEpisodeResolver & LocalProxyPlugin improvements', () 
     assert.match(proxyJava, /HLS_SEGMENT_CONNECT_TIMEOUT_MS\s*=\s*8000/);
     assert.match(proxyJava, /HLS_SEGMENT_READ_TIMEOUT_MS\s*=\s*12000/);
   });
+
+  it('clears Android VLC SharedPreferences and live AnimePlayer resume state when history or pending episodes are removed', () => {
+    const activityJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
+      'utf8'
+    );
+    const pluginJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/NativeVlcPlayerPlugin.java'),
+      'utf8'
+    );
+    const bridgeTs = readFileSync(resolve(ROOT, 'src/lib/nativeVlcPlayer.ts'), 'utf8');
+    const storageTs = readFileSync(resolve(ROOT, 'src/lib/storage.ts'), 'utf8');
+    const playerTsx = readFileSync(resolve(ROOT, 'src/components/AnimePlayer.tsx'), 'utf8');
+    const workspaceTsx = readFileSync(resolve(ROOT, 'src/components/EpisodeWorkspace.tsx'), 'utf8');
+
+    assert.match(
+      activityJava,
+      /public static void clearEpisodeProgressPrefs\(Context ctx,\s*boolean clearAll,\s*List<String> urls\)/
+    );
+    assert.match(activityJava, /\.remove\(PREF_EPISODE_PROGRESS_JSON\)/);
+    assert.match(activityJava, /\.remove\(PREF_PENDING_SESSION_JSON\)/);
+    assert.match(pluginJava, /public void clearEpisodeProgress\(PluginCall call\)/);
+    assert.match(pluginJava, /VlcPlayerActivity\.clearEpisodeProgressPrefs\(/);
+    assert.match(bridgeTs, /export async function clearNativeVlcEpisodeProgress\(/);
+    assert.match(storageTs, /clearNativeVlcEpisodeProgress\(\{\s*clearAll:\s*true\s*\}\)/);
+    assert.match(storageTs, /export function subscribeEpisodeProgressCleared\(/);
+    assert.match(playerTsx, /subscribeEpisodeProgressCleared\(/);
+    assert.match(playerTsx, /forceStartPosition:\s*explicitStart \|\| targetStartMs < 2000/);
+    assert.match(workspaceTsx, /subscribeEpisodeProgressCleared\(/);
+  });
 });
 
 

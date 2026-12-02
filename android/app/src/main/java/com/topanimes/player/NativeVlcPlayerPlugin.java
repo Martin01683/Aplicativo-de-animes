@@ -174,6 +174,23 @@ public class NativeVlcPlayerPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void clearEpisodeProgress(PluginCall call) {
+        boolean clearAll = Boolean.TRUE.equals(call.getBoolean("clearAll", false));
+        JSArray urlsArr = call.getArray("urls");
+        java.util.List<String> urls = new java.util.ArrayList<>();
+        if (urlsArr != null) {
+            for (int i = 0; i < urlsArr.length(); i++) {
+                String u = urlsArr.optString(i, "").trim();
+                if (!u.isEmpty()) {
+                    urls.add(u);
+                }
+            }
+        }
+        VlcPlayerActivity.clearEpisodeProgressPrefs(getContext(), clearAll, urls);
+        call.resolve();
+    }
+
     @ActivityCallback
     private void onPlayerResult(PluginCall call, ActivityResult result) {
         if (call == null) return;

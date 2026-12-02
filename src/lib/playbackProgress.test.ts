@@ -1697,5 +1697,128 @@ test('hydrateUnlimitedWatchData and persistUserBackupData automatically backfill
   }
 });
 
+test('clearing history or removing an in-progress episode resets resume seconds to 0 and notifies live player subscribers', async () => {
+  const store = new Map<string, string>();
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const mockStorage: Storage = {
+    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      store.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    clear: () => {
+      store.clear();
+    },
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    writable: true,
+    value: mockStorage,
+  });
+
+  try {
+    const {
+      clearAllEpisodeProgress,
+      clearHistory,
+      getEpisodeResumeSeconds,
+      loadEpisodeProgressMap,
+      loadHistory,
+      removeHistoryEpisode,
+      saveEpisodeProgress,
+      subscribeEpisodeProgressCleared,
+    } = await import('./storage.ts');
+
+    const events: Array<{ all: boolean; urls: string[] }> = [];
+    const unsubscribe = subscribeEpisodeProgressCleared((ev) => {
+      events.push(ev.all ? { all: true, urls: [] } : { all: false, urls: ev.clearedUrls });
+    });
+
+    try {
+      const ep1Url = 'https://www.hinatasoul.com/videos/98765';
+      const ep1CatalogUrl = 'anisync://episode/anime/thetvdb/424536/s1/e1';
+      const seriesUrl = 'anisync://anime/thetvdb/424536';
+
+      saveEpisodeProgress({
+        url: ep1Url,
+        positionSec: 400,
+        durationSec: 1440,
+        meta: {
+          title: 'Frieren — Episódio 1',
+          seriesTitle: 'Frieren',
+          seriesUrl,
+          seasonNumber: 1,
+          episodeNumber: 1,
+          catalogUrl: ep1CatalogUrl,
+        },
+      });
+      assert.equal(
+        getEpisodeResumeSeconds(ep1Url, {
+          seriesUrl,
+          seriesTitle: 'Frieren',
+          seasonNumber: 1,
+          episodeNumber: 1,
+        }),
+        400
+      );
+
+      const removed = removeHistoryEpisode(ep1CatalogUrl, {
+        seriesUrl,
+        seriesTitle: 'Frieren',
+        seasonNumber: 1,
+        episodeNumber: 1,
+      });
+      assert.equal(removed.history.length, 0);
+      assert.equal(Object.keys(removed.progressMap).length, 0);
+      assert.equal(
+        getEpisodeResumeSeconds(ep1Url, {
+          seriesUrl,
+          seriesTitle: 'Frieren',
+          seasonNumber: 1,
+          episodeNumber: 1,
+        }),
+        0
+      );
+      assert.equal(events.length, 1);
+      assert.equal(events[0].all, false);
+      assert.ok(events[0].urls.length >= 1);
+
+      saveEpisodeProgress({
+        url: ep1Url,
+        positionSec: 520,
+        durationSec: 1440,
+        meta: {
+          title: 'Frieren — Episódio 1',
+          seriesTitle: 'Frieren',
+          seriesUrl,
+          seasonNumber: 1,
+          episodeNumber: 1,
+        },
+      });
+      assert.equal(getEpisodeResumeSeconds(ep1Url), 520);
+
+      clearHistory();
+      clearAllEpisodeProgress();
+      assert.equal(loadHistory().length, 0);
+      assert.equal(Object.keys(loadEpisodeProgressMap()).length, 0);
+      assert.equal(getEpisodeResumeSeconds(ep1Url), 0);
+      assert.equal(events[events.length - 1].all, true);
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', prevDescriptor);
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  }
+});
+
 
 

@@ -1098,15 +1098,50 @@ export function buildPendingListItems(params: {
     const stats = getSeriesWatchStats(fav);
 
     // Build candidate if baseline recorded a newly detected episode (survives clearing notifications!)
-    // or if a live release matches a series the user is following (watched >= 1 ep or EP 1 just dropped).
+    // or if a live release is genuinely newer than the known baseline (or EP 1 / next episode when unseeded).
     const baselineIsDetectedDrop = Boolean(
       baseline?.lastEpisodeUrl && baseline.lastDetectedNewEpisodeAt
     );
+    const releaseSeason = matchingRelease
+      ? (extractSeasonNumberFromTextOrUrl(matchingRelease.episodeLabel) ??
+        extractSeasonNumberFromTextOrUrl(matchingRelease.episodeTitle) ??
+        extractSeasonNumberFromTextOrUrl(matchingRelease.episodeUrl) ??
+        1)
+      : 1;
+    const baselineSeasonForRelease = baseline
+      ? (baseline.lastSeasonNumber ??
+        extractSeasonNumberFromTextOrUrl(baseline.lastEpisodeLabel) ??
+        extractSeasonNumberFromTextOrUrl(baseline.lastEpisodeTitle) ??
+        extractSeasonNumberFromTextOrUrl(baseline.lastEpisodeUrl) ??
+        1)
+      : null;
+    const baselineEpNumForRelease = baseline
+      ? (baseline.lastEpisodeNumber ??
+        extractEpisodeNumber(baseline.lastEpisodeLabel || '') ??
+        extractEpisodeNumber(baseline.lastEpisodeUrl))
+      : null;
+    const releaseIsStrictlyNewerThanBaseline = Boolean(
+      matchingRelease &&
+        baseline &&
+        baselineSeasonForRelease !== null &&
+        (releaseSeason > baselineSeasonForRelease ||
+          (releaseSeason === baselineSeasonForRelease &&
+            matchingRelease.episodeNumber !== null &&
+            baselineEpNumForRelease !== null &&
+            matchingRelease.episodeNumber > baselineEpNumForRelease))
+    );
+    const userCaughtUpBeforeRelease = Boolean(
+      matchingRelease &&
+        stats.completedCount > 0 &&
+        matchingRelease.episodeNumber !== null &&
+        (stats.highestCompletedBySeason.get(releaseSeason) ?? -1) ===
+          matchingRelease.episodeNumber - 1
+    );
     const releaseQualifiesAsNewDrop = Boolean(
       matchingRelease &&
-        (stats.completedCount > 0 ||
-          matchingRelease.episodeNumber === 1 ||
-          baselineIsDetectedDrop)
+        (baseline
+          ? baselineIsDetectedDrop || releaseIsStrictlyNewerThanBaseline
+          : matchingRelease.episodeNumber === 1 || userCaughtUpBeforeRelease)
     );
 
     if (!baselineIsDetectedDrop && !releaseQualifiesAsNewDrop) {
@@ -1288,6 +1323,11 @@ export function buildPendingListItems(params: {
         : baseline?.lastEpisodeUrl
           ? extractEpisodeNumber(baseline.lastEpisodeUrl)
           : null;
+    const baselineSeason =
+      baseline?.lastSeasonNumber ??
+      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeLabel) ??
+      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeUrl) ??
+      1;
     const baselineTotal =
       typeof baseline?.totalEpisodesCount === 'number' && baseline.totalEpisodesCount > 0
         ? baseline.totalEpisodesCount
@@ -1295,7 +1335,9 @@ export function buildPendingListItems(params: {
     const favEpisodesTotal =
       typeof fav.episodesCount === 'number' &&
       fav.episodesCount > 0 &&
-      (fav.anilistStatus === 'FINISHED' || (!baseline && fav.anilistStatus !== 'NOT_YET_RELEASED'))
+      (fav.anilistStatus === 'FINISHED' ||
+        (!baseline && fav.anilistStatus !== 'NOT_YET_RELEASED') ||
+        (baselineSeason > 1 && fav.anilistStatus !== 'NOT_YET_RELEASED'))
         ? fav.episodesCount
         : 0;
     const knownAvailableEpisodes = Math.max(baselineEpNum ?? 0, baselineTotal, favEpisodesTotal);
@@ -1328,11 +1370,6 @@ export function buildPendingListItems(params: {
     }
 
     // User watched some episodes — check if more episodes remain unwatched (multi-season aware)
-    const baselineSeason =
-      baseline?.lastSeasonNumber ??
-      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeLabel) ??
-      extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeUrl) ??
-      1;
     const isMultiSeason = baselineSeason > 1 || stats.highestCompletedSeason > 1;
     const highestInBaselineSeason = stats.highestCompletedBySeason.get(baselineSeason);
     const baselineEpAlreadyWatched = Boolean(
@@ -1356,11 +1393,21 @@ export function buildPendingListItems(params: {
             highestInBaselineSeason !== undefined &&
             highestInBaselineSeason >= baselineEpNum))
     );
+    const hasNonContiguousSingleSeasonWatches =
+      !isMultiSeason &&
+      stats.completedCount > 1 &&
+      stats.highestCompletedEp !== null &&
+      stats.completedCount < stats.highestCompletedEp;
     const hasRemainingBySingleSeasonMax =
       !isMultiSeason &&
       knownAvailableEpisodes > 0 &&
       stats.highestCompletedEp !== null &&
       stats.highestCompletedEp < knownAvailableEpisodes;
+    const hasRemainingBySingleSeasonGaps =
+      hasNonContiguousSingleSeasonWatches &&
+      !hasCaughtUpToBaseline &&
+      knownAvailableEpisodes > 0 &&
+      stats.completedCount < knownAvailableEpisodes;
     const hasRemainingByMultiSeasonCount =
       isMultiSeason &&
       !hasCaughtUpToBaseline &&
@@ -1384,6 +1431,7 @@ export function buildPendingListItems(params: {
 
     if (
       !hasRemainingBySingleSeasonMax &&
+      !hasRemainingBySingleSeasonGaps &&
       !hasRemainingByMultiSeasonCount &&
       !hasUnwatchedBaselineEpisode
     ) {
@@ -1391,21 +1439,23 @@ export function buildPendingListItems(params: {
     }
 
     for (const k of favSeriesKeys) seenUnwatchedSeriesKeys.add(k);
-    const remainingCount = hasRemainingBySingleSeasonMax && stats.highestCompletedEp !== null
-      ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
-      : isMultiSeason &&
-          baselineSeason === stats.highestCompletedSeason &&
-          baselineEpNum !== null &&
-          highestInBaselineSeason !== undefined &&
-          baselineEpNum > highestInBaselineSeason
-        ? Math.max(1, baselineEpNum - highestInBaselineSeason)
-        : hasRemainingByMultiSeasonCount && fav.episodesCount
-          ? Math.max(1, fav.episodesCount - stats.completedCount)
-          : undefined;
+    const remainingCount = hasRemainingBySingleSeasonGaps
+      ? Math.max(1, knownAvailableEpisodes - stats.completedCount)
+      : hasRemainingBySingleSeasonMax && stats.highestCompletedEp !== null
+        ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
+        : isMultiSeason &&
+            baselineSeason === stats.highestCompletedSeason &&
+            baselineEpNum !== null &&
+            highestInBaselineSeason !== undefined &&
+            baselineEpNum > highestInBaselineSeason
+          ? Math.max(1, baselineEpNum - highestInBaselineSeason)
+          : hasRemainingByMultiSeasonCount && fav.episodesCount
+            ? Math.max(1, fav.episodesCount - stats.completedCount)
+            : undefined;
 
     const subtitle =
       remainingCount !== undefined && stats.highestCompletedEp !== null
-        ? isMultiSeason
+        ? isMultiSeason || hasNonContiguousSingleSeasonWatches
           ? `${stats.completedCount} assistidos · ${remainingCount} ${
               remainingCount === 1 ? 'episódio restante' : 'episódios restantes'
             }`

@@ -80,9 +80,11 @@ import {
   type NativeVlcPlayResult,
 } from '../lib/nativeVlcPlayer';
 import {
+  canonicalEpisodeProgressKey,
   DEFAULT_VIDEO_SCALE,
   getVideoScaleLabel,
   isEpisodeMarkedWatched,
+  isSameUnifiedEpisode,
   sanitizeVideoScaleMode,
   VIDEO_SCALE_OPTIONS,
   type VideoScaleMode,
@@ -92,6 +94,7 @@ import {
   getEpisodeResumeSeconds,
   pushHistoryEntry,
   saveEpisodeProgress,
+  subscribeEpisodeProgressCleared,
 } from '../lib/storage';
 import { SubtitleCanvasRenderer } from '../lib/subtitleCanvas';
 import { isGenuineEpisodeEnd, shouldAutoAdvanceEpisode } from '../lib/serverFailover';
@@ -681,6 +684,68 @@ export function AnimePlayer({
     setCurrentTime(savedResumeSec > 1 ? savedResumeSec : 0);
     setDuration(savedEntry?.durationSec || 0);
   }, [episodeUrl, persistEpisodeProgressNow, useNativeVlc]);
+
+  // Immediately wipe in-memory resume state when history or episode progress is cleared externally
+  // (e.g. Settings -> Limpar histórico, Pendentes removal, or marking episode unwatched) so that
+  // flushing on pause/unmount never resurrects the deleted resume position.
+  useEffect(() => {
+    return subscribeEpisodeProgressCleared((event) => {
+      const metaSnap = latestMetaRef.current;
+      const currentUrl = metaSnap.episodeUrl || latestPlaybackRef.current.url;
+      let shouldReset = event.all;
+      if (!event.all && currentUrl) {
+        const currentCanonical = canonicalEpisodeProgressKey(currentUrl);
+        if (
+          event.clearedUrls.some(
+            (cleared) =>
+              isSameEpisodeUrl(cleared, currentUrl) ||
+              (currentCanonical && canonicalEpisodeProgressKey(cleared) === currentCanonical)
+          )
+        ) {
+          shouldReset = true;
+        } else {
+          const currentIdentity = {
+            url: currentUrl,
+            seriesTitle: metaSnap.seriesTitle,
+            seriesUrl: metaSnap.seriesUrl,
+            seasonNumber: metaSnap.seasonNumber,
+            episodeNumber: metaSnap.episodeNumber,
+            title: metaSnap.title,
+            kind: metaSnap.isMovie ? ('movie' as const) : ('episode' as const),
+          };
+          shouldReset = event.targets.some((target) =>
+            isSameUnifiedEpisode(currentIdentity, target)
+          );
+        }
+      }
+      if (!shouldReset) return;
+
+      pendingSeekSecRef.current = 0;
+      hasPlaybackStartedRef.current = false;
+      historyRecordedEpisodeUrlRef.current = null;
+      firstTimeUpdateSecRef.current = null;
+      userSeekedInStreamRef.current = false;
+      applyingPendingSeekRef.current = false;
+      activeSeekGuardRef.current = null;
+      latestPlaybackRef.current = {
+        url: currentUrl || '',
+        currentTime: 0,
+        duration: latestPlaybackRef.current.duration,
+        hasStarted: false,
+        ended: false,
+      };
+      setNativeResumeMs(0);
+      setCurrentTime(0);
+      const v = videoRef.current;
+      if (v && v.readyState >= 1) {
+        try {
+          v.currentTime = 0;
+        } catch {
+          // ignore media seek errors if element is not ready
+        }
+      }
+    });
+  }, []);
 
   // Reset per-server retry counter on server switch
   useEffect(() => {
@@ -1284,7 +1349,22 @@ export function AnimePlayer({
       nativeVlcOpenRef.current = true;
       setNativeLaunching(true);
       const explicitStart = typeof startMs === 'number';
-      const targetStartMs = explicitStart ? startMs : nativeResumeMs;
+      let targetStartMs = explicitStart ? Math.max(0, startMs) : nativeResumeMs;
+      if (!explicitStart && episodeUrl) {
+        const metaSnap = latestMetaRef.current;
+        const freshResumeSec = getEpisodeResumeSeconds(episodeUrl, {
+          seriesTitle: metaSnap.seriesTitle,
+          seriesUrl: metaSnap.seriesUrl,
+          seasonNumber: metaSnap.seasonNumber,
+          episodeNumber: metaSnap.episodeNumber,
+          title: metaSnap.title,
+          kind: metaSnap.isMovie ? 'movie' : 'episode',
+        });
+        targetStartMs = freshResumeSec > 1 ? Math.round(freshResumeSec * 1000) : 0;
+        if (targetStartMs !== nativeResumeMs) {
+          setNativeResumeMs(targetStartMs);
+        }
+      }
       if (explicitStart && startMs === 0 && episodeUrl) {
         persistEpisodeProgressNow({
           url: episodeUrl,
@@ -1332,7 +1412,7 @@ export function AnimePlayer({
           referer: referer || 'https://topanimes.net/',
           preferDirect,
           startPositionMs: targetStartMs,
-          forceStartPosition: explicitStart,
+          forceStartPosition: explicitStart || targetStartMs < 2000,
           streamIndex: selectedStreamIdx,
           videoScale: effectiveVideoScale,
           hasPrev,
