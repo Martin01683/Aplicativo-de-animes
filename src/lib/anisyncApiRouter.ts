@@ -64,9 +64,10 @@ import {
   doesPreloadedTvdbMatchServerTitles,
   findBestTheTvdbMatch,
   preloadTheTvdbProfileFromHints,
-  resolveLocalizedEpisodeTitlesByIds,
+  resolveLocalizedEpisodeMetadataByIds,
   type PreloadedTvdbProfile,
 } from './catalog/providers/thetvdbProvider.ts';
+import { fetchLiveChartAnimeSchedulingNotices } from './catalog/providers/livechartProvider.ts';
 import {
   enrichDetailsWithMyAnimeListFallback,
   enrichDetailsWithMyAnimeListRating,
@@ -2205,18 +2206,38 @@ export async function dispatchAnisyncApiRequest(
 
     const episodeTitlesOrder = resolveEffectiveFieldOrder('episodeTitles', catalogPrefs);
     if (ids.length === 0 || !episodeTitlesOrder.includes('thetvdb')) {
-      return { status: 200, body: { titlesById: {} } };
+      return { status: 200, body: { titlesById: {}, overviewsById: {} } };
     }
 
     try {
-      const titlesById = await resolveLocalizedEpisodeTitlesByIds(fetchHttp, ids, {
-        tvdbSlug,
-        tvdbSeriesId: Number.isFinite(tvdbIdRaw) && tvdbIdRaw > 0 ? tvdbIdRaw : undefined,
-        useCache,
-      });
-      return { status: 200, body: { titlesById } };
+      const { titlesById, overviewsById } = await resolveLocalizedEpisodeMetadataByIds(
+        fetchHttp,
+        ids,
+        {
+          tvdbSlug,
+          tvdbSeriesId: Number.isFinite(tvdbIdRaw) && tvdbIdRaw > 0 ? tvdbIdRaw : undefined,
+          useCache,
+        }
+      );
+      return { status: 200, body: { titlesById, overviewsById } };
     } catch {
-      return { status: 200, body: { titlesById: {} } };
+      return { status: 200, body: { titlesById: {}, overviewsById: {} } };
+    }
+  }
+
+  if (pathname === '/api/schedule-notices') {
+    const livechartIdRaw = Number.parseInt(url.searchParams.get('livechartId') || '', 10);
+    if (!Number.isFinite(livechartIdRaw) || livechartIdRaw <= 0) {
+      return { status: 200, body: { notices: [] } };
+    }
+    try {
+      const notices = await fetchLiveChartAnimeSchedulingNotices(fetchHttp, livechartIdRaw, {
+        useCache,
+        timeoutMs: 4500,
+      });
+      return { status: 200, body: { notices } };
+    } catch {
+      return { status: 200, body: { notices: [] } };
     }
   }
 

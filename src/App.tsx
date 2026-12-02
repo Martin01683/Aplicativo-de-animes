@@ -232,7 +232,6 @@ import {
 } from './lib/tvCast';
 import {
   clearAllEpisodeProgress,
-  clearFavoriteAlerts,
   clearHistory,
   collectUserBackupData,
   loadAcknowledgedReleaseKey,
@@ -3591,6 +3590,9 @@ export default function App() {
       options?: {
         animeUrl?: string;
         animeTitle?: string;
+        animeOriginalTitle?: string;
+        animeAlternativeTitles?: string[];
+        animeExternalIds?: AnimeDetails['externalIds'];
         animePoster?: string;
         isMovie?: boolean;
         toastMessage?: string;
@@ -3674,7 +3676,12 @@ export default function App() {
         }
 
         if (options?.animeUrl) {
-          const favMatch = findMatchingFavorite(options.animeUrl, favoritesRef.current);
+          const favMatch = findMatchingFavorite(options.animeUrl, favoritesRef.current, {
+            title: options.animeTitle,
+            originalTitle: options.animeOriginalTitle,
+            alternativeTitles: options.animeAlternativeTitles,
+            externalIds: options.animeExternalIds,
+          });
           if (favMatch) {
             const nextBaselines = advanceBaselineWithWatchedEpisodes({
               animeUrl: favMatch.url,
@@ -5496,6 +5503,9 @@ export default function App() {
                     handleToggleEpisodesWatched(eps, watched, {
                       animeUrl: animeDetails.url,
                       animeTitle: stripAudioTagsFromText(animeDetails.title),
+                      animeOriginalTitle: animeDetails.originalTitle,
+                      animeAlternativeTitles: animeDetails.alternativeTitles,
+                      animeExternalIds: animeDetails.externalIds,
                       animePoster: animeDetails.backdrop || animeDetails.poster || '',
                       isMovie: animeDetails.kind === 'movie',
                       toastMessage: label,
@@ -5815,14 +5825,7 @@ export default function App() {
             onDismissApkProgress={handleDismissApkProgress}
             onApplySwUpdate={handleApplySwUpdate}
             historyCount={history.length}
-            alertsCount={alerts.length}
             onClearHistory={requestClearAllHistory}
-            onClearAlerts={() => {
-              preserveUnwatchedAlertsIntoBaselines(alertsRef.current);
-              clearFavoriteAlerts();
-              setAlerts([]);
-              showToast('Avisos limpos.');
-            }}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
             offlineDownloads={offlineDownloads}

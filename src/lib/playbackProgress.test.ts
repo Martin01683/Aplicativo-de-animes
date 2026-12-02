@@ -24,6 +24,7 @@ import {
   isEpisodeMarkedWatched,
   isSameHistoryAnime,
   isSameUnifiedEpisode,
+  MAX_WATCH_HISTORY_ENTRIES,
   normalizeAudioAgnosticSeriesUrlKey,
   removeAnimeProgressFromMap,
   removeHistoryAnimeFromList,
@@ -32,6 +33,7 @@ import {
   sanitizeVideoScaleMode,
   stripAudioTagsFromSlug,
   stripAudioTagsFromText,
+  stripTrailingEpisodeNumberFromSeriesName,
   syncWatchedEpisodesInHistory,
   upsertEpisodeProgressMap,
   videoScaleToIndex,
@@ -1142,7 +1144,7 @@ test('countAnimeTrackedEpisodes deduplicates accurately and runs fast on 30 hist
   assert.ok(elapsedMs < 250, `Expected fast execution (<250ms), got ${elapsedMs.toFixed(1)}ms`);
 });
 
-test('batch marking 40 episodes collapses history to the highest episode and preserves in-progress items', () => {
+test('batch marking 40 episodes records every episode individually with its date while preserving in-progress items', () => {
   const inProgress: WatchHistoryEntry = {
     url: 'https://topanimes.net/episodio/dandadan-episodio-3/',
     title: 'Dandadan — Episódio 3',
@@ -1165,18 +1167,50 @@ test('batch marking 40 episodes collapses history to the highest episode and pre
     seriesUrl: 'https://topanimes.net/animes/one-piece/',
   }));
 
+  const watchedTimestamp = '2026-11-29T12:00:00.000Z';
   const nextHistory = syncWatchedEpisodesInHistory(
     [inProgress],
     episodes,
     true,
-    '2026-11-29T12:00:00.000Z'
+    watchedTimestamp
   );
 
-  // In-progress item must remain intact and One Piece batch collapses to a single highest-episode entry (EP 40)
-  assert.equal(nextHistory.length, 2);
+  // Every marked episode is stored individually with its watchedAt timestamp AND the in-progress item remains intact
+  assert.ok(MAX_WATCH_HISTORY_ENTRIES >= 1000);
+  assert.equal(nextHistory.length, 41);
   assert.equal(nextHistory[0].episodeNumber, 40);
-  assert.equal(nextHistory[1].seriesTitle, 'Dandadan');
-  assert.equal(nextHistory[1].positionSec, 420);
+  assert.equal(nextHistory[39].episodeNumber, 1);
+  assert.equal(nextHistory[0].watchedAt, watchedTimestamp);
+  const expectedDateLabel = formatHistoryWatchedDate(watchedTimestamp);
+  for (let i = 0; i < 40; i++) {
+    assert.equal(nextHistory[i].seriesTitle, 'One Piece');
+    assert.equal(formatHistoryWatchedDate(nextHistory[i].watchedAt), expectedDateLabel);
+    assert.equal(nextHistory[i].completed, true);
+    if (i > 0) {
+      assert.ok(
+        Date.parse(nextHistory[i - 1].watchedAt) > Date.parse(nextHistory[i].watchedAt),
+        'batch entries should preserve descending watchedAt ordering'
+      );
+    }
+  }
+  const preservedInProgress = nextHistory.find((entry) => entry.seriesTitle === 'Dandadan');
+  assert.ok(preservedInProgress, 'in-progress item must remain intact');
+  assert.equal(preservedInProgress.positionSec, 420);
+  assert.equal(preservedInProgress.completed, false);
+
+  // Even when a tight maxItems cap is hit during a large batch, active in-progress entries are never evicted
+  const cappedHistory = syncWatchedEpisodesInHistory(
+    [inProgress],
+    episodes,
+    true,
+    watchedTimestamp,
+    10
+  );
+  assert.equal(cappedHistory.length, 10);
+  assert.ok(
+    cappedHistory.some((entry) => entry.seriesTitle === 'Dandadan' && entry.positionSec === 420),
+    'in-progress item must survive maxItems trimming'
+  );
 
   // Season 0 specials keep distinct unified keys from Season 1 regular episodes
   const specialEp1 = {
@@ -1194,6 +1228,34 @@ test('batch marking 40 episodes collapses history to the highest episode and pre
     numberLabel: 'EP 1',
   };
   assert.equal(isSameUnifiedEpisode(specialEp1, regularEp1), false);
+});
+
+test('stripTrailingEpisodeNumberFromSeriesName cleans leaked episode numbers without mangling series titles', () => {
+  assert.equal(
+    stripTrailingEpisodeNumberFromSeriesName('UQ Holder! Mahou Sensei Negima! 2 01', 1),
+    'UQ Holder! Mahou Sensei Negima! 2'
+  );
+  assert.equal(
+    stripTrailingEpisodeNumberFromSeriesName('UQ Holder! Mahou Sensei Negima! 2 01'),
+    'UQ Holder! Mahou Sensei Negima! 2'
+  );
+  // Preserves legitimate series titles ending with season/sequel numbers
+  assert.equal(
+    stripTrailingEpisodeNumberFromSeriesName('UQ Holder! Mahou Sensei Negima! 2', 1),
+    'UQ Holder! Mahou Sensei Negima! 2'
+  );
+  assert.equal(
+    stripTrailingEpisodeNumberFromSeriesName('Mob Psycho 100', 1),
+    'Mob Psycho 100'
+  );
+  assert.equal(
+    getHistoryEntrySeriesName({
+      title: 'UQ Holder! Mahou Sensei Negima! 2 01 — EP 01',
+      seriesTitle: 'UQ Holder! Mahou Sensei Negima! 2 01',
+      episodeNumber: 1,
+    }),
+    'UQ Holder! Mahou Sensei Negima! 2'
+  );
 });
 
 

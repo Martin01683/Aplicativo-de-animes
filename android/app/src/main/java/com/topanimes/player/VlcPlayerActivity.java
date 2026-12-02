@@ -267,7 +267,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService bgExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService vlcControlExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "VlcPlayerControl");
+        t.setDaemon(true);
+        return t;
+    });
     private final AtomicInteger episodeLoadGen = new AtomicInteger(0);
+    private final AtomicInteger pendingAsyncStops = new AtomicInteger(0);
+    private long pendingPrepareGen = 0L;
 
     private final List<StreamItem> streams = new ArrayList<>();
     private final List<SubtitleItem> subtitles = new ArrayList<>();
@@ -1732,6 +1739,65 @@ public class VlcPlayerActivity extends AppCompatActivity {
         prepareAndPlayCurrentStream(!autoResume);
     }
 
+    private void cancelActiveProxySession() {
+        long prevSid = activeBufferSessionId;
+        activeBufferSessionId = 0L;
+        if (prevSid > 0L) {
+            LocalProxyPlugin.cancelStreamSession(prevSid);
+        } else {
+            LocalProxyPlugin.clearBufferProgressListener(0L);
+        }
+    }
+
+    /**
+     * Stops LibVLC playback on a dedicated single-thread background executor instead of the
+     * Android Main UI thread. Calling {@code mediaPlayer.stop()} synchronously on the UI thread
+     * can deadlock with LibVLC's {@code AWindow}/vout thread or ANR while the HLS demuxer waits
+     * on upstream network I/O (especially on disguised PNG-TS hosts such as OdaCDN).
+     */
+    private void stopMediaPlayerAsync(boolean cancelProxySession, final Runnable onStoppedUi) {
+        if (cancelProxySession) {
+            cancelActiveProxySession();
+        }
+        final MediaPlayer mp = mediaPlayer;
+        if (mp == null || (!mp.hasMedia() && pendingAsyncStops.get() <= 0)) {
+            if (onStoppedUi != null) {
+                onStoppedUi.run();
+            }
+            return;
+        }
+        pendingAsyncStops.incrementAndGet();
+        isStoppingOrDetaching = true;
+        try {
+            vlcControlExecutor.execute(() -> {
+                try {
+                    if (mp.hasMedia()) {
+                        mp.stop();
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    uiHandler.post(() -> {
+                        if (pendingAsyncStops.decrementAndGet() <= 0) {
+                            pendingAsyncStops.set(0);
+                            isStoppingOrDetaching = false;
+                        }
+                        if (onStoppedUi != null) {
+                            onStoppedUi.run();
+                        }
+                    });
+                }
+            });
+        } catch (Exception ignored) {
+            if (pendingAsyncStops.decrementAndGet() <= 0) {
+                pendingAsyncStops.set(0);
+                isStoppingOrDetaching = false;
+            }
+            if (onStoppedUi != null) {
+                onStoppedUi.run();
+            }
+        }
+    }
+
     private void scheduleForegroundSurfaceRecovery() {
         if (!isActivityResumed || isFinishing() || isDestroyed() || isStoppingOrDetaching) return;
         if (loadingEpisode || playbackFailed || playbackEnded || streams.isEmpty()) return;
@@ -1747,24 +1813,24 @@ public class VlcPlayerActivity extends AppCompatActivity {
         long resumePos = captureCurrentPositionMs();
         pendingSeekMs = Math.max(pendingSeekMs, resumePos);
         activePlaybackSessionGen = -1L;
-
-        if (mediaPlayer != null) {
-            isStoppingOrDetaching = true;
-            try {
-                mediaPlayer.stop();
-                mediaPlayer.detachViews();
-            } catch (Exception ignored) {
-            } finally {
-                isStoppingOrDetaching = false;
-            }
-        }
-
+        final long recoveryGen = ++pendingPrepareGen;
         final boolean autoResume = shouldAutoResume;
-        videoLayout.post(() -> {
-            if (!isActivityStarted || isFinishing() || isDestroyed()) return;
-            surfacesWereDestroyed = false;
-            attachVideoViewsIfNeeded();
-            restorePlaybackAfterForeground(autoResume);
+
+        stopMediaPlayerAsync(true, () -> {
+            if (!isActivityStarted || isFinishing() || isDestroyed() || recoveryGen != pendingPrepareGen) return;
+            if (mediaPlayer != null) {
+                try {
+                    mediaPlayer.detachViews();
+                } catch (Exception ignored) {
+                }
+            }
+            if (videoLayout == null) return;
+            videoLayout.post(() -> {
+                if (!isActivityStarted || isFinishing() || isDestroyed() || recoveryGen != pendingPrepareGen) return;
+                surfacesWereDestroyed = false;
+                attachVideoViewsIfNeeded();
+                restorePlaybackAfterForeground(autoResume);
+            });
         });
     }
 
@@ -1817,13 +1883,16 @@ public class VlcPlayerActivity extends AppCompatActivity {
             || lower.startsWith("http://localhost:");
     }
 
-    private static boolean shouldSkipDirectFallbackForUrl(String rawUrl) {
+    static boolean shouldSkipDirectFallbackForUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isEmpty()) return false;
         String lower = rawUrl.toLowerCase(Locale.ROOT);
         if (lower.contains(".m3u8")) {
-            return lower.contains("b-cdn.net") || lower.contains("tiktokcdn.com");
+            return lower.contains("b-cdn.net")
+                || lower.contains("tiktokcdn.com")
+                || lower.contains("qooglecdn.com")
+                || lower.contains("/antivirus");
         }
-        return false;
+        return lower.contains("qooglecdn.com");
     }
 
     private void prepareAndPlayCurrentStream() {
@@ -1846,8 +1915,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
         if (streams.isEmpty()) {
             activePlaybackSessionGen = -1L;
-            activeBufferSessionId = 0L;
-            LocalProxyPlugin.clearBufferProgressListener(0L);
+            ++pendingPrepareGen;
+            cancelActiveProxySession();
             hasProxyBufferTelemetry = false;
             resetBufferProgress(0L);
             pauseAfterRestoreFrame = false;
@@ -1857,6 +1926,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             errorText.setText("Nenhum stream disponível para reprodução.");
             errorOverlay.setVisibility(View.VISIBLE);
             setControlsVisible(true);
+            stopMediaPlayerAsync(false, null);
             return;
         }
         if (!isActivityStarted) {
@@ -1867,6 +1937,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (mediaPlayer == null || libVlc == null) {
             return;
         }
+
+        // Abort any in-flight upstream reads from the previous stream session BEFORE creating the
+        // new buffer session so LibVLC's background stop completes immediately.
+        cancelActiveProxySession();
 
         String ensuredProxy = LocalProxyPlugin.ensureSharedProxyBaseUrl();
         if (ensuredProxy != null && !ensuredProxy.isEmpty()) {
@@ -1943,38 +2017,43 @@ public class VlcPlayerActivity extends AppCompatActivity {
         showLoading(null);
 
         activePlaybackSessionGen = -1L;
+        final long startGen = ++pendingPrepareGen;
+        final String finalTargetUrl = targetUrl;
+        final boolean finalIsLocalOffline = isLocalOffline;
+        final boolean finalUseProxy = useProxyForAttempt;
+        final String finalReferer = referer;
 
-        // Always stop any active/opening media before swapping IMedia so LibVLC never tears
-        // down a live demuxer concurrently on VlcObject (prevents SIGSEGV in demux_vaControl).
-        if (mediaPlayer.hasMedia()) {
-            isStoppingOrDetaching = true;
-            try {
-                mediaPlayer.stop();
-            } catch (Exception ignored) {
-            } finally {
-                isStoppingOrDetaching = false;
+        // Always stop any active/opening media off the UI thread before swapping IMedia so
+        // LibVLC never deadlocks with AWindow/MainLooper or tears down a live demuxer concurrently.
+        stopMediaPlayerAsync(false, () -> {
+            if (isFinishing() || isDestroyed() || !isActivityStarted || startGen != pendingPrepareGen) {
+                return;
             }
-        }
-
-        Media media = new Media(libVlc, Uri.parse(targetUrl));
-        media.setHWDecoderEnabled(true, false);
-        if (isLocalOffline) {
-            media.addOption(":file-caching=300");
-            media.addOption(":network-caching=300");
-        } else {
-            media.addOption(":http-user-agent=" + DEFAULT_UA);
-            if (!useProxyForAttempt && referer != null && !referer.isEmpty()) {
-                media.addOption(":http-referrer=" + referer);
+            if (mediaPlayer == null || libVlc == null) {
+                return;
             }
-            media.addOption(":http-reconnect=true");
-            media.addOption(":network-caching=1500");
-        }
+            attachVideoViewsIfNeeded();
+            Media media = new Media(libVlc, Uri.parse(finalTargetUrl));
+            media.setHWDecoderEnabled(true, false);
+            if (finalIsLocalOffline) {
+                media.addOption(":file-caching=300");
+                media.addOption(":network-caching=300");
+            } else {
+                media.addOption(":http-user-agent=" + DEFAULT_UA);
+                if (!finalUseProxy && finalReferer != null && !finalReferer.isEmpty()) {
+                    media.addOption(":http-referrer=" + finalReferer);
+                }
+                media.addOption(":http-reconnect=true");
+                media.addOption(":network-caching=1500");
+            }
 
-        mediaPlayer.setMedia(media);
-        media.release();
-        activePlaybackSessionGen = ++sessionCounter;
-        mediaPlayer.play();
-        uiHandler.postDelayed(loadWatchdogRunnable, LOAD_WATCHDOG_TIMEOUT_MS);
+            mediaPlayer.setMedia(media);
+            media.release();
+            activePlaybackSessionGen = ++sessionCounter;
+            streamPreparedWallMs = SystemClock.elapsedRealtime();
+            mediaPlayer.play();
+            uiHandler.postDelayed(loadWatchdogRunnable, LOAD_WATCHDOG_TIMEOUT_MS);
+        });
     }
 
     private void handlePlaybackError() {
@@ -2045,6 +2124,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
 
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
+        cancelActiveProxySession();
         pauseAfterRestoreFrame = false;
         pauseAfterRestoreScheduled = false;
         restoreFrameTimeReached = false;
@@ -2081,6 +2162,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
     ) {
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
         uiHandler.removeCallbacks(pauseAfterRestoreRunnable);
         uiHandler.removeCallbacks(pauseAfterRestoreFallbackRunnable);
         clearPendingInteractiveSeek();
@@ -2103,12 +2185,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         showLoading("Buscando servidor com melhor qualidade...");
         updateEpisodeNavButtons();
 
-        if (mediaPlayer != null) {
-            try {
-                mediaPlayer.stop();
-            } catch (Exception ignored) {
-            }
-        }
+        stopMediaPlayerAsync(true, null);
 
         bgExecutor.execute(() -> {
             CompletionService<ProbeOutcome> ecs = new ExecutorCompletionService<>(bgExecutor);
@@ -3256,12 +3333,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             closeSettingsMenu();
             closeEpisodesDrawer();
             errorOverlay.setVisibility(View.GONE);
-            if (mediaPlayer != null) {
-                try {
-                    mediaPlayer.stop();
-                } catch (Exception ignored) {
-                }
-            }
+            cancelActiveProxySession();
 
             selectedServerNume = "offline-local";
             referer = "";
@@ -3338,6 +3410,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
         endReachedHandledSessionGen = -1L;
         uiHandler.removeCallbacks(loadWatchdogRunnable);
         uiHandler.removeCallbacks(pauseAfterRestoreRunnable);
@@ -3384,12 +3457,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         setControlsVisible(true);
         updateEpisodeNavButtons();
 
-        if (mediaPlayer != null) {
-            try {
-                mediaPlayer.stop();
-            } catch (Exception ignored) {
-            }
-        }
+        stopMediaPlayerAsync(true, null);
 
         // Optimistically show matching episode title from series list while fetching streams
         for (TopAnimesEpisodeResolver.EpisodeLink ep : seriesEpisodes) {
@@ -4400,10 +4468,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 boolean keepPaused = !mediaPlayer.isPlaying() && hasPlaybackStartedForStream && !playbackEnded;
                 long resumePos = captureCurrentPositionMs();
                 pendingSeekMs = Math.max(pendingSeekMs, resumePos);
-                try {
-                    mediaPlayer.stop();
-                } catch (Exception ignored) {
-                }
                 prepareAndPlayCurrentStream(keepPaused);
             }
         }
@@ -4607,6 +4671,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         final int gen = episodeLoadGen.incrementAndGet();
         final long resumePos = Math.max(0L, captureCurrentPositionMs());
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
         uiHandler.removeCallbacks(loadWatchdogRunnable);
         uiHandler.removeCallbacks(pauseAfterRestoreRunnable);
         uiHandler.removeCallbacks(pauseAfterRestoreFallbackRunnable);
@@ -4630,12 +4695,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         loadingEpisode = true;
         errorOverlay.setVisibility(View.GONE);
         showLoading("Trocando para " + opt.label + "...");
-        if (mediaPlayer != null) {
-            try {
-                mediaPlayer.stop();
-            } catch (Exception ignored) {
-            }
-        }
+        stopMediaPlayerAsync(true, null);
         bgExecutor.execute(() -> {
             if ("offline-local".equals(opt.nume)) {
                 OfflineDownloadsPlugin.OfflinePlaybackInfo offline =
@@ -5238,17 +5298,17 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
 
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
         hasActiveVout = false;
 
         if (mediaPlayer != null) {
-            isStoppingOrDetaching = true;
             try {
-                mediaPlayer.stop();
                 mediaPlayer.detachViews();
             } catch (Exception ignored) {
-            } finally {
-                isStoppingOrDetaching = false;
             }
+            stopMediaPlayerAsync(true, null);
+        } else {
+            cancelActiveProxySession();
         }
         super.onStop();
     }
@@ -5259,39 +5319,52 @@ public class VlcPlayerActivity extends AppCompatActivity {
             activeInstance = new WeakReference<>(null);
         }
         activePlaybackSessionGen = -1L;
+        ++pendingPrepareGen;
         TvCastService.removeStateListener(castStateListener);
         if (castDiscovery != null) {
             castDiscovery.shutdown();
             castDiscovery = null;
         }
-        LocalProxyPlugin.clearBufferProgressListener(activeBufferSessionId);
-        activeBufferSessionId = 0L;
+        cancelActiveProxySession();
         isActivityStarted = false;
         isActivityResumed = false;
         unregisterBecomingNoisyReceiver();
         releaseMediaSession();
         uiHandler.removeCallbacksAndMessages(null);
         bgExecutor.shutdownNow();
-        if (mediaPlayer != null) {
-            isStoppingOrDetaching = true;
+        final MediaPlayer mpToRelease = mediaPlayer;
+        final LibVLC vlcToRelease = libVlc;
+        mediaPlayer = null;
+        libVlc = null;
+        if (mpToRelease != null) {
             try {
-                mediaPlayer.setEventListener(null);
-                mediaPlayer.getVLCVout().removeCallback(voutCallback);
-                mediaPlayer.stop();
-                mediaPlayer.detachViews();
-                mediaPlayer.release();
+                mpToRelease.setEventListener(null);
+                mpToRelease.getVLCVout().removeCallback(voutCallback);
+                mpToRelease.detachViews();
             } catch (Exception ignored) {
-            } finally {
-                isStoppingOrDetaching = false;
             }
-            mediaPlayer = null;
         }
-        if (libVlc != null) {
-            try {
-                libVlc.release();
-            } catch (Exception ignored) {
-            }
-            libVlc = null;
+        try {
+            vlcControlExecutor.execute(() -> {
+                if (mpToRelease != null) {
+                    try {
+                        mpToRelease.stop();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        mpToRelease.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (vlcToRelease != null) {
+                    try {
+                        vlcToRelease.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            vlcControlExecutor.shutdown();
+        } catch (Exception ignored) {
         }
         if (audioManager != null && audioFocusRequest != null) {
             try {

@@ -375,6 +375,83 @@ export function cleanDisplayTitle(rawTitle?: string | null): string {
   return stripAudioTagsFromText(trimmed) || trimmed;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Formats a concise, non-redundant episode subtitle for "Em andamento" / continue-watching cards
+ * so long series names are never repeated and episode numbers/titles are never truncated away.
+ */
+export function formatContinueWatchingSubtitle(
+  entry: Pick<WatchHistoryEntry, 'title' | 'seriesTitle' | 'url' | 'seasonNumber' | 'episodeNumber' | 'kind'>,
+  displaySeriesTitle?: string
+): string {
+  const cleanTitle = cleanDisplayTitle(entry.title);
+  const candidates = [
+    displaySeriesTitle,
+    cleanDisplayTitle(entry.seriesTitle),
+    cleanDisplayTitle(getHistoryEntrySeriesName(entry)),
+  ]
+    .map((s) => (s || '').trim())
+    .filter((s) => s.length >= 2);
+
+  let remainder = cleanTitle;
+  for (const prefix of candidates) {
+    // Strip leading series name + optional trailing duplicate episode digits + separator (—, -, :)
+    const exactPrefixRe = new RegExp(
+      `^${escapeRegExp(prefix)}(?:\\s+0*\\d{1,4})?\\s*(?:[—–\\-:|·]+\\s*|$)`,
+      'i'
+    );
+    const stripped = remainder.replace(exactPrefixRe, '').trim();
+    if (stripped !== remainder) {
+      remainder = stripped;
+      break;
+    }
+    const normRemainder = normalizeSearchFold(remainder);
+    const normPrefix = normalizeSearchFold(prefix);
+    if (normPrefix && normRemainder.startsWith(normPrefix)) {
+      // Fall back to stripping up to the first em-dash/dash separator when diacritics/punctuation differ
+      const sepMatch = remainder.match(/^[^—–]+?[—–]\s*(.+)$/);
+      if (sepMatch?.[1]) {
+        remainder = sepMatch[1].trim();
+        break;
+      }
+      if (normRemainder === normPrefix) {
+        remainder = '';
+        break;
+      }
+    }
+  }
+
+  if (remainder && remainder.toLowerCase() !== (displaySeriesTitle || '').trim().toLowerCase()) {
+    return remainder;
+  }
+
+  if (entry.kind === 'movie' || /\/filmes\//i.test(entry.url || '')) {
+    return 'Filme';
+  }
+
+  const epNum =
+    typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber) && entry.episodeNumber > 0
+      ? entry.episodeNumber
+      : (extractEpisodeNumber(entry.title || '') ?? extractEpisodeNumber(entry.url || ''));
+  const seasonNum =
+    typeof entry.seasonNumber === 'number' && Number.isFinite(entry.seasonNumber) && entry.seasonNumber >= 0
+      ? Math.floor(entry.seasonNumber)
+      : (extractSeasonNumberFromTextOrUrl(entry.title) ??
+        extractSeasonNumberFromTextOrUrl(entry.url) ??
+        null);
+
+  if (epNum !== null) {
+    if (seasonNum === 0) return `Especial ${epNum}`;
+    if (seasonNum !== null && seasonNum > 1) return `T${seasonNum} · EP ${epNum}`;
+    return `EP ${epNum}`;
+  }
+
+  return cleanTitle || 'Episódio';
+}
+
 export function inferAudioTypeFromText(rawTitle?: string | null): CatalogMediaItem['audioType'] {
   const text = (rawTitle || '').trim();
   if (!text) return null;
@@ -393,6 +470,16 @@ export function inferAudioTypeFromText(rawTitle?: string | null): CatalogMediaIt
     return 'LEG';
   }
   return null;
+}
+
+const SEASON_SPLIT_SLUG_RE = /^([a-z0-9][a-z0-9-]{7,})-([2-9]|1\d)$/;
+
+function extractBaseSeasonSplitSlug(slug: string): { baseSlug: string; suffixSeason: number } | null {
+  const m = slug.match(SEASON_SPLIT_SLUG_RE);
+  if (!m?.[1] || !m[2]) return null;
+  const n = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(n) || n < 2 || n > 19) return null;
+  return { baseSlug: m[1], suffixSeason: n };
 }
 
 function collectSeriesLookupKeys(input: {
@@ -495,6 +582,31 @@ export function buildPendingListItems(params: {
     }
   };
 
+  // Pre-collect base slugs present across completed records and favorites so season-split provider
+  // URLs (e.g. "konosuba-2-episodio-1", "konosuba-3-episodio-1") disambiguate seasons accurately
+  // without misclassifying standalone titles whose own name ends in a number (e.g. "Negima! 2").
+  const knownPlainSlugs = new Set<string>();
+  const registerKnownSlug = (rawUrl?: string) => {
+    if (!rawUrl) return;
+    const slug = stripAudioTagsFromSlug(extractMediaSlug(rawUrl));
+    if (slug && slug.length >= 8 && !/^\d+$/.test(slug)) {
+      knownPlainSlugs.add(slug);
+    }
+  };
+  for (const fav of favorites) registerKnownSlug(fav.url);
+  if (progressMap) {
+    for (const entry of Object.values(progressMap)) {
+      if (!entry?.completed || !entry.url) continue;
+      registerKnownSlug(entry.url);
+      registerKnownSlug(entry.seriesUrl);
+    }
+  }
+  for (const entry of history) {
+    if (!entry.url) continue;
+    registerKnownSlug(entry.url);
+    registerKnownSlug(entry.seriesUrl);
+  }
+
   // 2. Build per-series watched stats in a single pass over progressMap + history (O(N))
   const seriesStatsByKey = new Map<string, SeriesWatchStats>();
   const recordCompletedForSeries = (entry: {
@@ -510,7 +622,11 @@ export function buildPendingListItems(params: {
     const inferredSeriesName =
       entry.seriesTitle ||
       (entry.title
-        ? getHistoryEntrySeriesName({ title: entry.title, seriesTitle: entry.seriesTitle })
+        ? getHistoryEntrySeriesName({
+            title: entry.title,
+            seriesTitle: entry.seriesTitle,
+            episodeNumber: entry.episodeNumber ?? undefined,
+          })
         : '');
     const sKeys = collectSeriesLookupKeys({
       seriesUrl: entry.seriesUrl,
@@ -518,20 +634,45 @@ export function buildPendingListItems(params: {
       seriesTitle: inferredSeriesName,
       title: !inferredSeriesName ? entry.title : undefined,
     });
+    // Also attach episode URL slug (and its season-split base slug when sibling season exists)
+    // so multi-season episodes saved under per-season provider URLs still aggregate onto the favorite.
+    const epSlug = stripAudioTagsFromSlug(extractMediaSlug(entry.url));
+    const epSplit = epSlug ? extractBaseSeasonSplitSlug(epSlug) : null;
+    if (epSlug && epSlug.length >= 2 && !/^\d+$/.test(epSlug)) {
+      const slugKey = `slug:${epSlug}`;
+      if (!sKeys.includes(slugKey)) sKeys.push(slugKey);
+      if (epSplit && knownPlainSlugs.has(epSplit.baseSlug)) {
+        const baseKey = `slug:${epSplit.baseSlug}`;
+        if (!sKeys.includes(baseKey)) sKeys.push(baseKey);
+      }
+    }
     if (sKeys.length === 0) return;
 
     const epNum =
       typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber)
         ? entry.episodeNumber
         : (extractEpisodeNumber(entry.url) ?? extractEpisodeNumber(entry.title || ''));
-    const seasonNum =
+    const hasExplicitSeason =
       typeof entry.seasonNumber === 'number' &&
       Number.isFinite(entry.seasonNumber) &&
-      entry.seasonNumber >= 0
-        ? Math.floor(entry.seasonNumber)
-        : (extractSeasonNumberFromTextOrUrl(entry.url) ??
-          extractSeasonNumberFromTextOrUrl(entry.title) ??
-          1);
+      entry.seasonNumber >= 0;
+    const extractedSeason =
+      extractSeasonNumberFromTextOrUrl(entry.url) ??
+      extractSeasonNumberFromTextOrUrl(entry.title);
+    const inferredSlugSeason =
+      !hasExplicitSeason &&
+      extractedSeason === null &&
+      epSplit &&
+      knownPlainSlugs.has(epSplit.baseSlug)
+        ? epSplit.suffixSeason
+        : null;
+    const seasonNum = hasExplicitSeason
+      ? Math.floor(entry.seasonNumber!)
+      : (extractedSeason ?? inferredSlugSeason ?? 1);
+
+    // Specials / OVAs (Season 0) do not count toward regular-season pending progress
+    if (seasonNum === 0) return;
+
     const token =
       epNum !== null
         ? `ep:${seasonNum}:${epNum}`
@@ -624,6 +765,12 @@ export function buildPendingListItems(params: {
       title: fav.title,
       extraTitles: [fav.providerTitle],
     });
+    const favSlug = stripAudioTagsFromSlug(extractMediaSlug(fav.url));
+    const favSplit = favSlug ? extractBaseSeasonSplitSlug(favSlug) : null;
+    if (favSplit && knownPlainSlugs.has(favSplit.baseSlug)) {
+      const baseKey = `slug:${favSplit.baseSlug}`;
+      if (!sKeys.includes(baseKey)) sKeys.push(baseKey);
+    }
     const mergedTokens = new Set<string>();
     const highestCompletedBySeason = new Map<number, number>();
     let highestCompletedSeason = 0;
@@ -762,7 +909,7 @@ export function buildPendingListItems(params: {
     const cleanSeriesTitle = matchedFav
       ? cleanDisplayTitle(matchedFav.title)
       : fallbackSeriesTitle;
-    const cleanEntrySubtitle = cleanDisplayTitle(entry.title);
+    const cleanEntrySubtitle = formatContinueWatchingSubtitle(entry, cleanSeriesTitle);
     const pct = dur > 0 ? Math.min(99, Math.max(4, (pos / dur) * 100)) : 15;
 
     const epCanon = canonicalEpisodeKey(entry.url);
@@ -1156,13 +1303,39 @@ export function buildPendingListItems(params: {
     }
 
     // User watched some episodes — check if more episodes remain unwatched (multi-season aware)
-    const baselineSeason =
+    const rawBaselineSeason =
       baseline?.lastSeasonNumber ??
       extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeLabel) ??
       extractSeasonNumberFromTextOrUrl(baseline?.lastEpisodeUrl) ??
       1;
+    const isSpecialBaseline = rawBaselineSeason === 0;
+    const baselineSeason = isSpecialBaseline ? 1 : rawBaselineSeason;
+    const effectiveBaselineEpNum = isSpecialBaseline ? null : baselineEpNum;
     const isMultiSeason = baselineSeason > 1 || stats.highestCompletedSeason > 1;
     const highestInBaselineSeason = stats.highestCompletedBySeason.get(baselineSeason);
+    const baselineEpAlreadyWatched = Boolean(
+      !isSpecialBaseline &&
+        baseline?.lastEpisodeUrl &&
+        isEpisodeAlreadyWatched({
+          url: baseline.lastEpisodeUrl,
+          seriesUrl: fav.url,
+          seriesTitle: fav.title,
+          title: baseline.lastEpisodeTitle,
+          numberLabel: baseline.lastEpisodeLabel,
+          seasonNumber: baselineSeason,
+          episodeNumber: effectiveBaselineEpNum,
+        })
+    );
+    const hasCaughtUpToBaseline = Boolean(
+      !isSpecialBaseline &&
+        baseline &&
+        (baselineEpAlreadyWatched ||
+          stats.highestCompletedSeason > baselineSeason ||
+          (stats.highestCompletedSeason === baselineSeason &&
+            effectiveBaselineEpNum !== null &&
+            highestInBaselineSeason !== undefined &&
+            highestInBaselineSeason >= effectiveBaselineEpNum))
+    );
     const hasRemainingBySingleSeasonMax =
       !isMultiSeason &&
       knownAvailableEpisodes > 0 &&
@@ -1170,29 +1343,24 @@ export function buildPendingListItems(params: {
       stats.highestCompletedEp < knownAvailableEpisodes;
     const hasRemainingByMultiSeasonCount =
       isMultiSeason &&
+      !hasCaughtUpToBaseline &&
       typeof fav.episodesCount === 'number' &&
       fav.episodesCount > 0 &&
       stats.completedCount < fav.episodesCount &&
       (baselineSeason > stats.highestCompletedSeason ||
-        baselineEpNum === null ||
+        effectiveBaselineEpNum === null ||
         highestInBaselineSeason === undefined ||
-        baselineEpNum > highestInBaselineSeason);
+        effectiveBaselineEpNum > highestInBaselineSeason);
 
     const hasUnwatchedBaselineEpisode = Boolean(
-      baseline?.lastEpisodeUrl &&
-        !isEpisodeAlreadyWatched({
-          url: baseline.lastEpisodeUrl,
-          seriesUrl: fav.url,
-          seriesTitle: fav.title,
-          title: baseline.lastEpisodeTitle,
-          numberLabel: baseline.lastEpisodeLabel,
-          seasonNumber: baselineSeason,
-          episodeNumber: baselineEpNum,
-        }) &&
+      !isSpecialBaseline &&
+        !hasCaughtUpToBaseline &&
+        baseline?.lastEpisodeUrl &&
+        !baselineEpAlreadyWatched &&
         (baselineSeason > stats.highestCompletedSeason ||
-          baselineEpNum === null ||
+          effectiveBaselineEpNum === null ||
           highestInBaselineSeason === undefined ||
-          baselineEpNum > highestInBaselineSeason)
+          effectiveBaselineEpNum > highestInBaselineSeason)
     );
 
     if (
@@ -1208,10 +1376,10 @@ export function buildPendingListItems(params: {
       ? Math.max(1, knownAvailableEpisodes - stats.highestCompletedEp)
       : isMultiSeason &&
           baselineSeason === stats.highestCompletedSeason &&
-          baselineEpNum !== null &&
+          effectiveBaselineEpNum !== null &&
           highestInBaselineSeason !== undefined &&
-          baselineEpNum > highestInBaselineSeason
-        ? Math.max(1, baselineEpNum - highestInBaselineSeason)
+          effectiveBaselineEpNum > highestInBaselineSeason
+        ? Math.max(1, effectiveBaselineEpNum - highestInBaselineSeason)
         : hasRemainingByMultiSeasonCount && fav.episodesCount
           ? Math.max(1, fav.episodesCount - stats.completedCount)
           : undefined;

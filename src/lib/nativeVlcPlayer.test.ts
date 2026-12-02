@@ -298,10 +298,15 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     'utf-8'
   );
 
-  it('detaches LibVLC views and stops playback cleanly in onStop()', () => {
+  it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
     assert.ok(onStopMatch, 'missing onStop() lifecycle override');
-    assert.match(onStopMatch[0], /mediaPlayer\.stop\(\)/);
+    assert.match(onStopMatch[0], /stopMediaPlayerAsync\(/);
+    assert.doesNotMatch(
+      onStopMatch[0],
+      /mediaPlayer\.stop\(\)/,
+      'onStop() must not call synchronous mediaPlayer.stop() on the main UI thread'
+    );
     assert.match(onStopMatch[0], /mediaPlayer\.detachViews\(\)/);
     assert.match(onStopMatch[0], /shouldStartPlaybackOnStart\s*=\s*true/);
   });
@@ -334,7 +339,7 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
 
   it('registers and removes IVLCVout.Callback and handles Event.Vout for surface recovery', () => {
     assert.match(activityJava, /mediaPlayer\.getVLCVout\(\)\.addCallback\(voutCallback\)/);
-    assert.match(activityJava, /mediaPlayer\.getVLCVout\(\)\.removeCallback\(voutCallback\)/);
+    assert.match(activityJava, /\.getVLCVout\(\)\.removeCallback\(voutCallback\)/);
     assert.match(activityJava, /case MediaPlayer\.Event\.Vout:/);
     assert.match(activityJava, /public void onWindowFocusChanged\(boolean hasFocus\)/);
   });
@@ -647,6 +652,47 @@ describe('Android TopAnimesEpisodeResolver & LocalProxyPlugin improvements', () 
     assert.match(playerTsx, /updateNativeVlcServerOptions\(episodeUrl,\s*playerOptions\)/);
     assert.match(appTsx, /updateNativeVlcServerOptions\(ep\.url,\s*extraOpts\)/);
     assert.match(appTsx, /addNativeVlcEpisodeChangedListener\(/);
+  });
+
+  it('prevents Android UI freezes and ANRs on OdaCDN/HLS by offloading LibVLC stop/release and aborting proxy sessions immediately', () => {
+    const activityJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
+      'utf8'
+    );
+    const proxyJava = readFileSync(
+      resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/LocalProxyPlugin.java'),
+      'utf8'
+    );
+
+    // VlcPlayerActivity serializes LibVLC stop/release on a dedicated background executor instead of Main UI thread
+    assert.match(activityJava, /private final ExecutorService vlcControlExecutor = Executors\.newSingleThreadExecutor\(/);
+    assert.match(activityJava, /private void stopMediaPlayerAsync\(boolean cancelProxySession, final Runnable onStoppedUi\)/);
+    assert.match(activityJava, /private void cancelActiveProxySession\(\)/);
+    assert.match(activityJava, /LocalProxyPlugin\.cancelStreamSession\(prevSid\)/);
+    assert.match(activityJava, /pendingAsyncStops\.get\(\) <= 0/);
+
+    // onDestroy() must also stop/release LibVLC off the UI thread
+    const onDestroyMatch = activityJava.match(/protected void onDestroy\(\)[\s\S]*?\r?\n {4}\}/);
+    assert.ok(onDestroyMatch, 'missing onDestroy()');
+    assert.match(onDestroyMatch[0], /vlcControlExecutor\.execute\(/);
+    assert.doesNotMatch(
+      onDestroyMatch[0],
+      /mediaPlayer\.stop\(\)|mediaPlayer\.release\(\)/,
+      'onDestroy() must not call synchronous mediaPlayer.stop()/release() on the main UI thread'
+    );
+
+    // shouldSkipDirectFallbackForUrl covers disguised PNG-TS / anti-bot CDN hosts
+    assert.match(activityJava, /lower\.contains\("b-cdn\.net"\)/);
+    assert.match(activityJava, /lower\.contains\("qooglecdn\.com"\)/);
+    assert.match(activityJava, /lower\.contains\("\/antivirus"\)/);
+
+    // LocalProxyPlugin supports instant session cancellation, fast 4KB TS unmask probe, and bounded HLS timeouts
+    assert.match(proxyJava, /public static void cancelStreamSession\(long sessionId\)/);
+    assert.match(proxyJava, /activeProxyConnectionsBySession/);
+    assert.match(proxyJava, /cancelledProxySessions/);
+    assert.match(proxyJava, /TS_FAST_PROBE_BUFFER_SIZE\s*=\s*4096/);
+    assert.match(proxyJava, /HLS_SEGMENT_CONNECT_TIMEOUT_MS\s*=\s*8000/);
+    assert.match(proxyJava, /HLS_SEGMENT_READ_TIMEOUT_MS\s*=\s*12000/);
   });
 });
 

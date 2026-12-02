@@ -155,6 +155,7 @@ export function LibraryListsView({
   });
   const [expandedAnimeKeys, setExpandedAnimeKeys] = useState<Record<string, boolean>>({});
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [historyVisibleLimit, setHistoryVisibleLimit] = useState<number>(48);
 
   const pendingSort = tabSorts.pending;
   const favoritesSort = tabSorts.favorites;
@@ -190,6 +191,9 @@ export function LibraryListsView({
   const downloadsSearch = tabQueries.downloads;
 
   const setTabQuery = (tab: LibraryTabId, value: string) => {
+    if (tab === 'history') {
+      setHistoryVisibleLimit(48);
+    }
     setTabQueries((prev) => ({ ...prev, [tab]: value }));
   };
 
@@ -668,7 +672,7 @@ export function LibraryListsView({
                           <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
                             {item.title}
                           </h2>
-                          <p className="truncate text-xs font-medium text-slate-300">
+                          <p className="line-clamp-2 break-words text-xs font-medium leading-snug text-slate-300">
                             Começar a assistir: {episodeLabel}
                           </p>
                           {metaLine && (
@@ -804,7 +808,7 @@ export function LibraryListsView({
                           <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
                             {item.title}
                           </h2>
-                          <p className="truncate text-xs font-medium text-slate-300">
+                          <p className="line-clamp-2 break-words text-xs font-medium leading-snug text-slate-300">
                             {item.subtitle}
                           </p>
                           {metaLine && (
@@ -882,7 +886,9 @@ export function LibraryListsView({
                         <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
                           {item.title}
                         </h2>
-                        <p className="truncate text-xs text-slate-300">{item.subtitle}</p>
+                        <p className="line-clamp-2 break-words text-xs leading-snug text-slate-300">
+                          {item.subtitle}
+                        </p>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                           <div
                             className="h-full rounded-full bg-[#f97316]"
@@ -1086,8 +1092,25 @@ export function LibraryListsView({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {filteredHistory.map((entry, idx) => renderHistoryCard(entry, idx))}
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {filteredHistory
+                  .slice(0, historyVisibleLimit)
+                  .map((entry, idx) => renderHistoryCard(entry, idx))}
+              </div>
+              {filteredHistory.length > historyVisibleLimit && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryVisibleLimit((prev) => prev + 48)}
+                    className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-white/12 bg-[#151921] px-4 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white"
+                  >
+                    <span>
+                      Mostrar mais ({filteredHistory.length - historyVisibleLimit} restantes)
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

@@ -1022,13 +1022,14 @@ test('isEpisodeMarkableAsWatched allows playable and aired-unavailable episodes,
   assert.equal(isEpisodeMarkableAsWatched(null, nowMs), false);
 });
 
-test('formatSeasonProgressBadge shows total season episode count in parentheses when upcoming episodes exist', () => {
+test('formatSeasonProgressBadge always shows total season episode count in parentheses when total > 0', () => {
   assert.equal(formatSeasonProgressBadge(0, 9, 12), '0/9 (12)');
   assert.equal(formatSeasonProgressBadge(9, 9, 12), '9/9 (12)');
-  assert.equal(formatSeasonProgressBadge(4, 12, 12), '4/12');
-  assert.equal(formatSeasonProgressBadge(0, 12, 12), '0/12');
-  assert.equal(formatSeasonProgressBadge(0, 0, 12), '0/12');
-  assert.equal(formatSeasonProgressBadge(3, 9, 9), '3/9');
+  assert.equal(formatSeasonProgressBadge(4, 12, 12), '4/12 (12)');
+  assert.equal(formatSeasonProgressBadge(0, 12, 12), '0/12 (12)');
+  assert.equal(formatSeasonProgressBadge(0, 0, 12), '0/0 (12)');
+  assert.equal(formatSeasonProgressBadge(3, 9, 9), '3/9 (9)');
+  assert.equal(formatSeasonProgressBadge(0, 0, 0), '0/0');
 });
 
 test('mergeServerAndCatalogEpisodes preserves catalogUrl so watched marks on unavailable episodes carry over once published', () => {

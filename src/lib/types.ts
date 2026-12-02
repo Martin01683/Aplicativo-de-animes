@@ -133,6 +133,15 @@ export interface CatalogPreferences {
   >;
 }
 
+export interface ScheduleNotice {
+  message: string;
+  originalMessage?: string;
+  timestampSec?: number;
+  sentiment?: 'negative' | 'neutral' | 'positive';
+  translationSource?: 'deepl' | 'google' | 'original';
+  sourceUrl?: string;
+}
+
 export interface ScheduleReleaseInfo {
   livechartId: number;
   releaseLabel: string;
@@ -145,6 +154,7 @@ export interface ScheduleReleaseInfo {
   englishTitle?: string;
   nativeTitle?: string;
   format?: string;
+  scheduleNotice?: ScheduleNotice;
 }
 
 export interface CatalogMediaItem {
@@ -316,6 +326,7 @@ export interface AnimeEpisodeLink {
   tvdbEpisodeId?: number;
   uncensored?: boolean;
   titleLocalized?: boolean;
+  overviewLocalized?: boolean;
 }
 
 export interface AnimeAudioTrackData {
@@ -391,6 +402,7 @@ export interface AnimeDetails {
   audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   relations?: CatalogMediaItem[];
   requestedSeasonNumber?: number;
+  scheduleNotices?: ScheduleNotice[];
 }
 
 export type MediaDetails = AnimeDetails;

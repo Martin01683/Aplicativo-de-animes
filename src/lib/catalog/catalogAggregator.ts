@@ -45,6 +45,7 @@ import {
   type LiveAvailabilityVerifier,
 } from './providers/anilistProvider.ts';
 import {
+  fetchLiveChartAnimeSchedulingNotices,
   fetchLiveChartWeeklySchedule,
   findLiveChartScheduleHint,
 } from './providers/livechartProvider.ts';
@@ -702,6 +703,12 @@ export async function getAggregatedMediaDetails(
         ...base.externalIds,
         livechartId: lc.livechartId || undefined,
       };
+      const scheduleNotices =
+        lc.livechartId && lc.livechartId > 0
+          ? await fetchLiveChartAnimeSchedulingNotices(fetchHttp, lc.livechartId, {
+              timeoutMs: 2500,
+            }).catch(() => [])
+          : [];
       return {
         ...base,
         poster: base.poster || liveChartHint?.poster || '',
@@ -710,11 +717,18 @@ export async function getAggregatedMediaDetails(
         externalLinks: buildExternalDatabaseLinks(mergedIds, {
           mediaType: (base.kind as CanonicalMediaType) || 'anime',
         }),
+        ...(scheduleNotices.length > 0 ? { scheduleNotices } : {}),
       };
     }
 
     // Minimal graceful fallback if neither server nor TheTVDB matched
     const fallbackIds = lc.livechartId ? { livechartId: lc.livechartId } : undefined;
+    const fallbackNotices =
+      lc.livechartId && lc.livechartId > 0
+        ? await fetchLiveChartAnimeSchedulingNotices(fetchHttp, lc.livechartId, {
+            timeoutMs: 2500,
+          }).catch(() => [])
+        : [];
     const fallbackEpisodes = liveChartHint
       ? mergeServerAndCatalogEpisodes({
           serverTitle: lc.title || lc.englishTitle || options?.hintTitle || 'Anime',
@@ -741,6 +755,7 @@ export async function getAggregatedMediaDetails(
       genres: [],
       audioType: null,
       episodes: fallbackEpisodes,
+      ...(fallbackNotices.length > 0 ? { scheduleNotices: fallbackNotices } : {}),
     };
   }
 

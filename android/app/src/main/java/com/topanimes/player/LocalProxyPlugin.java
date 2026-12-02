@@ -69,8 +69,10 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -130,8 +132,108 @@ public class LocalProxyPlugin extends Plugin {
     private static volatile File sharedOfflineRootDir = null;
     private static final int MPEG_TS_PACKET_SIZE = 188;
     private static final int MPEG_TS_SYNC_BYTE = 0x47;
+    private static final int TS_FAST_PROBE_BUFFER_SIZE = 4096;
     private static final int TS_PROBE_BUFFER_SIZE = 32768;
+    private static final int HLS_SEGMENT_CONNECT_TIMEOUT_MS = 8000;
+    private static final int HLS_SEGMENT_READ_TIMEOUT_MS = 12000;
+    private static final int STREAM_DEFAULT_TIMEOUT_MS = 15000;
     private static final long BUFFER_REPORT_STEP_BYTES = 131072L;
+
+    private static final class ActiveProxyConnection {
+        final Socket clientSocket;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile HttpURLConnection upstreamConnection;
+
+        ActiveProxyConnection(Socket clientSocket) {
+            this.clientSocket = clientSocket;
+        }
+
+        void abort() {
+            if (!cancelled.compareAndSet(false, true)) return;
+            HttpURLConnection conn = upstreamConnection;
+            upstreamConnection = null;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+            if (clientSocket != null) {
+                try {
+                    clientSocket.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static final ConcurrentHashMap<Long, Set<ActiveProxyConnection>> activeProxyConnectionsBySession =
+        new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Long> cancelledProxySessions = new ConcurrentHashMap<>();
+    private static final ExecutorService proxyAbortExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "TopAnimesProxyAbort");
+        t.setDaemon(true);
+        return t;
+    });
+
+    static boolean isStreamSessionCancelled(long sessionId) {
+        if (sessionId <= 0L) return false;
+        return cancelledProxySessions.containsKey(sessionId);
+    }
+
+    private static void registerProxyConnection(long sessionId, ActiveProxyConnection handle) {
+        if (sessionId <= 0L || handle == null) return;
+        if (isStreamSessionCancelled(sessionId)) {
+            handle.abort();
+            return;
+        }
+        Set<ActiveProxyConnection> set = activeProxyConnectionsBySession.computeIfAbsent(
+            sessionId,
+            k -> ConcurrentHashMap.newKeySet()
+        );
+        set.add(handle);
+        if (isStreamSessionCancelled(sessionId)) {
+            set.remove(handle);
+            handle.abort();
+        }
+    }
+
+    private static void unregisterProxyConnection(long sessionId, ActiveProxyConnection handle) {
+        if (sessionId <= 0L || handle == null) return;
+        Set<ActiveProxyConnection> set = activeProxyConnectionsBySession.get(sessionId);
+        if (set != null) {
+            set.remove(handle);
+            if (set.isEmpty()) {
+                activeProxyConnectionsBySession.remove(sessionId, set);
+            }
+        }
+    }
+
+    /**
+     * Immediately aborts all active upstream HTTP reads and loopback client sockets belonging to
+     * {@code sessionId} off the calling thread so LibVLC's input/demuxer thread unblocks in
+     * milliseconds instead of hanging for 20+ seconds on stalled HLS/OdaCDN segment fetches.
+     */
+    public static void cancelStreamSession(long sessionId) {
+        if (sessionId <= 0L) return;
+        long now = System.currentTimeMillis();
+        cancelledProxySessions.put(sessionId, now);
+        if (cancelledProxySessions.size() > 64) {
+            for (Map.Entry<Long, Long> entry : cancelledProxySessions.entrySet()) {
+                if (now - entry.getValue() > 120000L) {
+                    cancelledProxySessions.remove(entry.getKey());
+                }
+            }
+        }
+        clearBufferProgressListener(sessionId);
+        final Set<ActiveProxyConnection> active = activeProxyConnectionsBySession.remove(sessionId);
+        if (active == null || active.isEmpty()) return;
+        proxyAbortExecutor.execute(() -> {
+            for (ActiveProxyConnection conn : active) {
+                conn.abort();
+            }
+        });
+    }
 
     public interface BufferProgressListener {
         void onByteRangeBuffered(long sessionId, long rangeStart, long rangeEnd, long totalBytes);
@@ -148,6 +250,7 @@ public class LocalProxyPlugin extends Plugin {
             activeBufferListener = null;
             return;
         }
+        cancelledProxySessions.remove(sessionId);
         activeBufferListenerSessionId = sessionId;
         activeBufferListener = listener;
     }
@@ -1717,11 +1820,41 @@ public class LocalProxyPlugin extends Plugin {
                 return;
             }
 
+            if (sessionId > 0L && isStreamSessionCancelled(sessionId)) {
+                writeSimpleResponse(out, 503, "Service Unavailable", "Sessão cancelada");
+                return;
+            }
+
+            ActiveProxyConnection proxyHandle = sessionId > 0L ? new ActiveProxyConnection(sock) : null;
+            if (proxyHandle != null) {
+                registerProxyConnection(sessionId, proxyHandle);
+                if (proxyHandle.cancelled.get()) {
+                    return;
+                }
+            }
+
             String rangeHeader = reqHeaders.get("range");
+            int connectTimeoutMs = isHlsSegment ? HLS_SEGMENT_CONNECT_TIMEOUT_MS : STREAM_DEFAULT_TIMEOUT_MS;
+            int readTimeoutMs = isHlsSegment ? HLS_SEGMENT_READ_TIMEOUT_MS : STREAM_DEFAULT_TIMEOUT_MS;
             HttpURLConnection conn = null;
             try {
-                RedirectResult upstream = openWithRedirects(targetUrl, referer, "*/*", rangeHeader, 20000);
+                RedirectResult upstream = openWithRedirects(
+                    targetUrl,
+                    referer,
+                    "*/*",
+                    rangeHeader,
+                    connectTimeoutMs,
+                    readTimeoutMs,
+                    "GET",
+                    null,
+                    null,
+                    null,
+                    proxyHandle
+                );
                 conn = upstream.connection;
+                if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                    return;
+                }
                 int status = conn.getResponseCode();
                 String contentType = conn.getContentType();
                 boolean isPlaylist = (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("mpegurl"))
@@ -1730,6 +1863,9 @@ public class LocalProxyPlugin extends Plugin {
 
                 if (isPlaylist && status >= 200 && status < 300) {
                     String rawManifest = readStreamAsString(conn.getInputStream());
+                    if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                        return;
+                    }
                     String rewritten = rewriteM3u8Playlist(rawManifest, upstream.finalUrl, referer, sessionId);
                     byte[] payload = rewritten.getBytes(StandardCharsets.UTF_8);
                     writeCorsHeaders(
@@ -1772,9 +1908,10 @@ public class LocalProxyPlugin extends Plugin {
 
                 InputStream bodyStream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
 
-                // KojimaCDN and similar HLS hosts disguise MPEG-TS segments with a prepended fake
-                // PNG/image header and image/* Content-Type (which breaks LibVLC's adaptive demuxer).
-                // Probe the initial bytes and strip any leading wrapper before 0x47 TS sync packets.
+                // KojimaCDN / OdaCDN and similar HLS hosts disguise MPEG-TS segments with a prepended
+                // fake PNG/image header and image/* Content-Type (which breaks LibVLC's adaptive demuxer).
+                // Probe 4 KB first (enough to unmask PNG+TS headers immediately with minimal TTFB),
+                // expanding up to 32 KB only when needed.
                 boolean shouldProbeTs = status >= 200
                     && status < 300
                     && !isDownload
@@ -1783,9 +1920,32 @@ public class LocalProxyPlugin extends Plugin {
                     && (isHlsSegment || isDisguisedContentType(contentType));
 
                 if (shouldProbeTs) {
-                    byte[] probeBuf = new byte[TS_PROBE_BUFFER_SIZE];
-                    int probeLen = readUpTo(bodyStream, probeBuf);
-                    boolean reachedEof = probeLen < probeBuf.length;
+                    byte[] fastProbeBuf = new byte[TS_FAST_PROBE_BUFFER_SIZE];
+                    int probeLen = readUpTo(bodyStream, fastProbeBuf);
+                    if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                        return;
+                    }
+                    boolean reachedEof = probeLen < fastProbeBuf.length;
+                    byte[] probeBuf = fastProbeBuf;
+
+                    int tsOffset = looksLikeM3u8Manifest(probeBuf, probeLen)
+                        ? -1
+                        : findMpegTsSyncOffset(probeBuf, probeLen, reachedEof);
+
+                    if (!reachedEof && tsOffset < 0 && !looksLikeM3u8Manifest(probeBuf, probeLen)) {
+                        byte[] expandedBuf = new byte[TS_PROBE_BUFFER_SIZE];
+                        System.arraycopy(fastProbeBuf, 0, expandedBuf, 0, probeLen);
+                        int extraLen = readUpToOffset(bodyStream, expandedBuf, probeLen, expandedBuf.length - probeLen);
+                        if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                            return;
+                        }
+                        probeLen += extraLen;
+                        reachedEof = probeLen < expandedBuf.length;
+                        probeBuf = expandedBuf;
+                        tsOffset = looksLikeM3u8Manifest(probeBuf, probeLen)
+                            ? -1
+                            : findMpegTsSyncOffset(probeBuf, probeLen, reachedEof);
+                    }
 
                     if (looksLikeM3u8Manifest(probeBuf, probeLen)) {
                         ByteArrayOutputStream manifestOut = new ByteArrayOutputStream(probeLen + 8192);
@@ -1794,6 +1954,7 @@ public class LocalProxyPlugin extends Plugin {
                             byte[] restBuf = new byte[8192];
                             int rn;
                             while ((rn = bodyStream.read(restBuf)) != -1) {
+                                if (proxyHandle != null && proxyHandle.cancelled.get()) return;
                                 manifestOut.write(restBuf, 0, rn);
                             }
                         }
@@ -1817,7 +1978,6 @@ public class LocalProxyPlugin extends Plugin {
                         return;
                     }
 
-                    int tsOffset = findMpegTsSyncOffset(probeBuf, probeLen, reachedEof);
                     int outStatus = status;
                     String outStatusText = statusText;
                     String outContentType = contentType != null ? contentType : "application/octet-stream";
@@ -1866,6 +2026,7 @@ public class LocalProxyPlugin extends Plugin {
                         if (probeLen > startOff) {
                             int firstChunk = probeLen - startOff;
                             out.write(probeBuf, startOff, firstChunk);
+                            out.flush();
                             totalSent += firstChunk;
                             if (shouldReportBuffer && (reachedEof || totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES)) {
                                 lastReportedSent = totalSent;
@@ -1878,6 +2039,7 @@ public class LocalProxyPlugin extends Plugin {
                             byte[] buf = new byte[65536];
                             int read;
                             while ((read = bodyStream.read(buf)) != -1) {
+                                if (proxyHandle != null && proxyHandle.cancelled.get()) return;
                                 out.write(buf, 0, read);
                                 totalSent += read;
                                 if (shouldReportBuffer && totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES) {
@@ -1915,6 +2077,7 @@ public class LocalProxyPlugin extends Plugin {
                     long totalSent = 0L;
                     long lastReportedSent = 0L;
                     while ((read = bodyStream.read(buf)) != -1) {
+                        if (proxyHandle != null && proxyHandle.cancelled.get()) return;
                         out.write(buf, 0, read);
                         totalSent += read;
                         if (shouldReportBuffer && totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES) {
@@ -1932,11 +2095,25 @@ public class LocalProxyPlugin extends Plugin {
                 }
                 out.flush();
             } finally {
+                if (proxyHandle != null) {
+                    proxyHandle.upstreamConnection = null;
+                    unregisterProxyConnection(sessionId, proxyHandle);
+                }
                 if (conn != null) conn.disconnect();
             }
         } catch (Exception e) {
             Log.d(TAG, "Proxy socket closed: " + e.getMessage());
         }
+    }
+
+    private static int readUpToOffset(InputStream in, byte[] dst, int offset, int maxLen) throws IOException {
+        int total = 0;
+        while (total < maxLen) {
+            int n = in.read(dst, offset + total, maxLen - total);
+            if (n == -1) break;
+            total += n;
+        }
+        return total;
     }
 
     private static String guessOfflineMimeType(String filename) {
@@ -2125,7 +2302,7 @@ public class LocalProxyPlugin extends Plugin {
         String rangeHeader,
         int timeoutMs
     ) throws IOException {
-        return openWithRedirects(rawUrl, referer, accept, rangeHeader, timeoutMs, "GET", null, null, null);
+        return openWithRedirects(rawUrl, referer, accept, rangeHeader, timeoutMs, timeoutMs, "GET", null, null, null, null);
     }
 
     static RedirectResult openWithRedirects(
@@ -2136,7 +2313,33 @@ public class LocalProxyPlugin extends Plugin {
         int timeoutMs,
         String initialMethod
     ) throws IOException {
-        return openWithRedirects(rawUrl, referer, accept, rangeHeader, timeoutMs, initialMethod, null, null, null);
+        return openWithRedirects(rawUrl, referer, accept, rangeHeader, timeoutMs, timeoutMs, initialMethod, null, null, null, null);
+    }
+
+    private static RedirectResult openWithRedirects(
+        String rawUrl,
+        String referer,
+        String accept,
+        String rangeHeader,
+        int timeoutMs,
+        String initialMethod,
+        String requestBody,
+        String contentType,
+        Map<String, String> customHeaders
+    ) throws IOException {
+        return openWithRedirects(
+            rawUrl,
+            referer,
+            accept,
+            rangeHeader,
+            timeoutMs,
+            timeoutMs,
+            initialMethod,
+            requestBody,
+            contentType,
+            customHeaders,
+            null
+        );
     }
 
     /**
@@ -2156,11 +2359,13 @@ public class LocalProxyPlugin extends Plugin {
         String referer,
         String accept,
         String rangeHeader,
-        int timeoutMs,
+        int connectTimeoutMs,
+        int readTimeoutMs,
         String initialMethod,
         String requestBody,
         String contentType,
-        Map<String, String> customHeaders
+        Map<String, String> customHeaders,
+        ActiveProxyConnection proxyHandle
     ) throws IOException {
         String currentUrl = rawUrl;
         String currentMethod = "POST".equalsIgnoreCase(initialMethod)
@@ -2172,14 +2377,24 @@ public class LocalProxyPlugin extends Plugin {
                     : "GET";
         String currentBody = "POST".equals(currentMethod) ? requestBody : null;
         for (int hop = 0; hop <= 4; hop++) {
+            if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                throw new IOException("Sessão de proxy cancelada.");
+            }
             if (!isSafeHttpUrl(currentUrl)) {
                 throw new IOException("URL bloqueada por segurança.");
             }
             URL parsed = new URL(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) parsed.openConnection();
+            if (proxyHandle != null) {
+                proxyHandle.upstreamConnection = conn;
+                if (proxyHandle.cancelled.get()) {
+                    conn.disconnect();
+                    throw new IOException("Sessão de proxy cancelada.");
+                }
+            }
             conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestMethod(currentMethod);
             conn.setRequestProperty("User-Agent", DEFAULT_UA);
             conn.setRequestProperty("Accept", accept != null ? accept : "*/*");

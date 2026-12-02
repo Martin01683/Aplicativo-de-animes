@@ -260,3 +260,195 @@ export async function translateTitlesBatchWithFallback(
 
   return result;
 }
+
+const scheduleNoticeTranslationCache = new Map<string, { value: TranslatedText; expiresAt: number }>();
+const SCHEDULE_NOTICE_TRANSLATION_TTL_MS = 30 * 60 * 1000;
+const MAX_SCHEDULE_NOTICE_CACHE = 200;
+
+/**
+ * Translates a short English scheduling notice (e.g. "Recap episode in Japan",
+ * "Delayed by 1 week due to special programming") to PT-BR using DeepL first and
+ * falling back automatically to Google Translate.
+ */
+export async function translateScheduleNoticeToPtBr(
+  fetchHttp: HttpFetcher,
+  rawEnglishNotice: string,
+  options: { useCache?: boolean; timeoutMs?: number } = {},
+): Promise<TranslatedText | null> {
+  const clean = cleanSynopsisWhitespace(rawEnglishNotice);
+  if (!clean) return null;
+  const useCache = options.useCache !== false;
+  const cacheKey = clean.toLowerCase();
+
+  if (useCache) {
+    const hit = scheduleNoticeTranslationCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value;
+    }
+    if (hit) scheduleNoticeTranslationCache.delete(cacheKey);
+  }
+
+  const writeCache = (val: TranslatedText) => {
+    if (!useCache) return;
+    if (scheduleNoticeTranslationCache.size >= MAX_SCHEDULE_NOTICE_CACHE) {
+      const oldest = scheduleNoticeTranslationCache.keys().next().value;
+      if (oldest !== undefined) scheduleNoticeTranslationCache.delete(oldest);
+    }
+    scheduleNoticeTranslationCache.set(cacheKey, {
+      value: val,
+      expiresAt: Date.now() + SCHEDULE_NOTICE_TRANSLATION_TTL_MS,
+    });
+  };
+
+  const timeoutMs = options.timeoutMs ?? 4500;
+
+  if (isDeeplTranslatorAvailable()) {
+    const translated = await translateTextsWithDeepl(fetchHttp, [clean], {
+      sourceLang: 'en',
+      timeoutMs: Math.min(timeoutMs, DEEPL_DEFAULT_TIMEOUT_MS),
+    });
+    const out = cleanSynopsisWhitespace(translated?.[0] || '');
+    if (out && out.toLowerCase() !== clean.toLowerCase()) {
+      const result: TranslatedText = { text: out, engine: 'deepl' };
+      writeCache(result);
+      return result;
+    }
+  }
+
+  const viaGoogle = await translateEnglishToPtBr(fetchHttp, clean);
+  const cleanGoogle = cleanSynopsisWhitespace(viaGoogle || '');
+  if (cleanGoogle && cleanGoogle.toLowerCase() !== clean.toLowerCase()) {
+    const result: TranslatedText = { text: cleanGoogle, engine: 'google' };
+    writeCache(result);
+    return result;
+  }
+
+  return null;
+}
+
+const overviewTranslationCache = new Map<string, { text: string; expiresAt: number }>();
+const OVERVIEW_TRANSLATION_TTL_MS = 60 * 60 * 1000;
+const MAX_OVERVIEW_TRANSLATION_CACHE = 400;
+
+/**
+ * Batch-translates English episode overviews to PT-BR: packs multiple short overviews into
+ * DeepL requests (staying under DeepL's 1500-char limit), falling back to Google Translate
+ * for any items DeepL could not resolve.
+ */
+export async function translateEpisodeOverviewsBatchWithFallback(
+  fetchHttp: HttpFetcher,
+  rawOverviews: string[],
+  options: { useCache?: boolean; timeoutMs?: number } = {},
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const useCache = options.useCache !== false;
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const now = Date.now();
+
+  const uniquePending: Array<{ raw: string; clean: string }> = [];
+  const seenClean = new Set<string>();
+
+  for (const raw of rawOverviews) {
+    const clean = cleanSynopsisWhitespace(raw);
+    if (!clean) continue;
+    if (useCache) {
+      const cached = overviewTranslationCache.get(clean);
+      if (cached && cached.expiresAt > now) {
+        result.set(raw, cached.text);
+        continue;
+      }
+      if (cached) overviewTranslationCache.delete(clean);
+    }
+    if (seenClean.has(clean)) continue;
+    seenClean.add(clean);
+    uniquePending.push({ raw, clean });
+  }
+
+  const saveCache = (clean: string, translated: string) => {
+    if (!useCache) return;
+    if (overviewTranslationCache.size >= MAX_OVERVIEW_TRANSLATION_CACHE) {
+      const oldest = overviewTranslationCache.keys().next().value;
+      if (oldest !== undefined) overviewTranslationCache.delete(oldest);
+    }
+    overviewTranslationCache.set(clean, {
+      text: translated,
+      expiresAt: Date.now() + OVERVIEW_TRANSLATION_TTL_MS,
+    });
+  };
+
+  if (uniquePending.length === 0) return result;
+
+  // Group into chunks safely under DeepL's 1400-char limit
+  const chunks: Array<Array<{ raw: string; clean: string }>> = [];
+  let currentChunk: Array<{ raw: string; clean: string }> = [];
+  let currentChars = 0;
+
+  for (const item of uniquePending) {
+    const len = item.clean.length;
+    if (currentChunk.length > 0 && (currentChars + len > 1250 || currentChunk.length >= 6)) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentChars = 0;
+    }
+    currentChunk.push(item);
+    currentChars += len;
+  }
+  if (currentChunk.length > 0) chunks.push(currentChunk);
+
+  const translatedByClean = new Map<string, string>();
+
+  const runChunk = async (chunk: Array<{ raw: string; clean: string }>) => {
+    let unresolved = chunk;
+
+    if (isDeeplTranslatorAvailable() && chunk.every((c) => c.clean.length <= DEEPL_SYNOPSIS_CHUNK_CHARS)) {
+      const translated = await translateTextsWithDeepl(
+        fetchHttp,
+        chunk.map((c) => c.clean),
+        { sourceLang: 'en', timeoutMs: Math.min(timeoutMs, DEEPL_DEFAULT_TIMEOUT_MS) },
+      );
+      if (translated && translated.length === chunk.length) {
+        unresolved = [];
+        chunk.forEach((item, idx) => {
+          const out = cleanSynopsisWhitespace(translated[idx] || '');
+          const echoed =
+            item.clean.length >= MIN_UNTRANSLATED_ECHO_CHARS && out === item.clean;
+          if (out && !echoed) {
+            translatedByClean.set(item.clean, out);
+            saveCache(item.clean, out);
+          } else {
+            unresolved.push(item);
+          }
+        });
+      }
+    }
+
+    if (unresolved.length > 0) {
+      await Promise.all(
+        unresolved.map(async (item) => {
+          const out = cleanSynopsisWhitespace((await translateEnglishToPtBr(fetchHttp, item.clean)) || '');
+          if (out) {
+            translatedByClean.set(item.clean, out);
+            saveCache(item.clean, out);
+          }
+        })
+      );
+    }
+  };
+
+  const CHUNK_CONCURRENCY = 2;
+  for (let i = 0; i < chunks.length; i += CHUNK_CONCURRENCY) {
+    await Promise.all(chunks.slice(i, i + CHUNK_CONCURRENCY).map(runChunk));
+  }
+
+  // Map back to every original raw key (including duplicates with different whitespace)
+  for (const raw of rawOverviews) {
+    if (result.has(raw)) continue;
+    const clean = cleanSynopsisWhitespace(raw);
+    const translated = translatedByClean.get(clean);
+    if (translated) {
+      result.set(raw, translated);
+    }
+  }
+
+  return result;
+}
