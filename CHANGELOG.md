@@ -2,6 +2,14 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.48] — 2026-12-02
+
+### Novidades
+- Adiciona trava regressiva de 10s para confirmar limpeza total do histórico (`29edca1`)
+
+### Correções
+- Oculta sinopse dos episódios por padrão no perfil do anime (`7d3ae71`)
+
 ## [v1.0.47] — 2026-12-02
 
 ### Novidades
