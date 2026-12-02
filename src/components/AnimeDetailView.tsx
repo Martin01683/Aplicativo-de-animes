@@ -17,6 +17,8 @@ import {
   CloudOff,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Film,
   Globe,
   HardDrive,
@@ -2351,7 +2353,6 @@ export function AnimeDetailView({
                       const epDisplayOverview = (hydratedOverview || ep.overview || '').trim();
                       const epOverviewKey = `${ep.url}::${ep.seasonNumber ?? 1}::${ep.episodeNumber ?? ep.numberLabel}`;
                       const isOverviewExpanded = Boolean(expandedEpisodeOverviews[epOverviewKey]);
-                      const hasLongOverview = epDisplayOverview.length > 135;
                       const epTitleLoading = isEpisodeTitleLoading(ep);
                       const epDisplayTitle = hydratedTitle || formatEpisodeCardTitle(ep, isMovie);
                       const uncensored = isEpisodeUncensored(ep);
@@ -2477,28 +2478,42 @@ export function AnimeDetailView({
                                 )}
 
                                 {epDisplayOverview && (
-                                  <div className="mt-1">
-                                    <p
-                                      data-episode-synopsis="true"
-                                      className={`text-xs leading-relaxed text-slate-400 ${
-                                        isOverviewExpanded ? '' : 'line-clamp-2'
+                                  <div className="mt-1.5">
+                                    <button
+                                      type="button"
+                                      data-episode-synopsis-toggle="true"
+                                      aria-expanded={isOverviewExpanded}
+                                      onClick={() =>
+                                        setExpandedEpisodeOverviews((prev) => ({
+                                          ...prev,
+                                          [epOverviewKey]: !prev[epOverviewKey],
+                                        }))
+                                      }
+                                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                        isOverviewExpanded
+                                          ? 'border-[#f97316]/35 bg-[#f97316]/10 text-[#fdba74] hover:bg-[#f97316]/15'
+                                          : 'border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/20 hover:bg-white/[0.06] hover:text-slate-200'
                                       }`}
                                     >
-                                      {epDisplayOverview}
-                                    </p>
-                                    {hasLongOverview && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setExpandedEpisodeOverviews((prev) => ({
-                                            ...prev,
-                                            [epOverviewKey]: !prev[epOverviewKey],
-                                          }))
-                                        }
-                                        className="mt-0.5 text-[11px] font-medium text-[#fb923c] hover:underline"
+                                      {isOverviewExpanded ? (
+                                        <>
+                                          <EyeOff className="h-3 w-3 shrink-0" />
+                                          <span>Ocultar sinopse</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Eye className="h-3 w-3 shrink-0" />
+                                          <span>Ver sinopse</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    {isOverviewExpanded && (
+                                      <p
+                                        data-episode-synopsis="true"
+                                        className="mt-1.5 text-xs leading-relaxed text-slate-400"
                                       >
-                                        {isOverviewExpanded ? 'Ver menos' : 'Ver mais'}
-                                      </button>
+                                        {epDisplayOverview}
+                                      </p>
                                     )}
                                   </div>
                                 )}
@@ -2668,29 +2683,43 @@ export function AnimeDetailView({
                               </button>
 
                               {epDisplayOverview && (
-                                <div className="mt-1">
-                                  <p
-                                    data-episode-synopsis="true"
-                                    className={`text-xs leading-relaxed text-slate-400 ${
-                                      isOverviewExpanded ? '' : 'line-clamp-2'
+                                <div className="mt-1.5">
+                                  <button
+                                    type="button"
+                                    data-episode-synopsis-toggle="true"
+                                    aria-expanded={isOverviewExpanded}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setExpandedEpisodeOverviews((prev) => ({
+                                        ...prev,
+                                        [epOverviewKey]: !prev[epOverviewKey],
+                                      }));
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                      isOverviewExpanded
+                                        ? 'border-[#f97316]/35 bg-[#f97316]/10 text-[#fdba74] hover:bg-[#f97316]/15'
+                                        : 'border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/20 hover:bg-white/[0.06] hover:text-slate-200'
                                     }`}
                                   >
-                                    {epDisplayOverview}
-                                  </p>
-                                  {hasLongOverview && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setExpandedEpisodeOverviews((prev) => ({
-                                          ...prev,
-                                          [epOverviewKey]: !prev[epOverviewKey],
-                                        }));
-                                      }}
-                                      className="mt-0.5 text-[11px] font-medium text-[#fb923c] hover:underline"
+                                    {isOverviewExpanded ? (
+                                      <>
+                                        <EyeOff className="h-3 w-3 shrink-0" />
+                                        <span>Ocultar sinopse</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Eye className="h-3 w-3 shrink-0" />
+                                        <span>Ver sinopse</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  {isOverviewExpanded && (
+                                    <p
+                                      data-episode-synopsis="true"
+                                      className="mt-1.5 text-xs leading-relaxed text-slate-400"
                                     >
-                                      {isOverviewExpanded ? 'Ver menos' : 'Ver mais'}
-                                    </button>
+                                      {epDisplayOverview}
+                                    </p>
                                   )}
                                 </div>
                               )}
