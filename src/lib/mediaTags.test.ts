@@ -7,6 +7,7 @@ import {
   packTagsIntoRows,
   partitionMediaTags,
   resolveActiveMediaTag,
+  selectVisiblePackedTagRows,
   selectVisibleRegularTags,
 } from './mediaTags';
 import type { AnimeMediaTag } from './types';
@@ -205,6 +206,57 @@ test('packTagsIntoRows maximizes tags per row using exact measured chip widths (
       ['F', 'G', 'H'],
     ]
   );
+});
+
+test('selectVisiblePackedTagRows completes the last visible row instead of leaving an orphaned tag above Ver mais', () => {
+  const tags: AnimeMediaTag[] = [
+    { name: 'Magic', label: 'Magia', rank: 92, isSpoiler: false },
+    { name: 'School', label: 'Escola', rank: 85, isSpoiler: false },
+    { name: 'Age Regression', label: 'Regressão de Idade', rank: 85, isSpoiler: false },
+    { name: 'Class Struggle', label: 'Luta de Classes', rank: 80, isSpoiler: false },
+    { name: 'Primarily Child Cast', label: 'Elenco Principalmente Jovem', rank: 79, isSpoiler: false },
+    { name: 'Male Protagonist', label: 'Protagonista Masculino', rank: 78, isSpoiler: false },
+    { name: 'Swordplay', label: 'Espadachins', rank: 66, isSpoiler: false },
+    { name: 'Ensemble Cast', label: 'Elenco Coral', rank: 62, isSpoiler: false },
+    { name: 'Orphan', label: 'Órfão', rank: 60, isSpoiler: false },
+    { name: 'Kuudere', label: 'Kuudere', rank: 60, isSpoiler: false },
+    { name: 'CGI', label: 'Computação Gráfica (CGI)', rank: 46, isSpoiler: false },
+    { name: 'LGBTQ', label: 'Temas LGBTQ+', rank: 42, isSpoiler: false },
+  ];
+
+  const widths: Record<string, number> = {
+    Magic: 110,
+    School: 110,
+    'Age Regression': 148,
+    'Class Struggle': 140,
+    'Primarily Child Cast': 215,
+    'Male Protagonist': 195,
+    Swordplay: 145,
+    'Ensemble Cast': 145,
+    Orphan: 115,
+    Kuudere: 120,
+    CGI: 195,
+    LGBTQ: 150,
+  };
+
+  const packedRows = packTagsIntoRows(tags, 306, {
+    gapPx: 6,
+    activeReservePx: 1,
+    measureChipWidthPx: (tag) => widths[tag.name],
+  });
+  const collapsed = selectVisiblePackedTagRows(packedRows, false, 9);
+
+  // Row 6 pairs Órfão + Kuudere cleanly so Órfão isn't stranded alone while Kuudere hides behind "Ver mais"
+  assert.equal(collapsed.visibleTags.length, 10);
+  assert.equal(collapsed.hiddenCount, 2);
+  assert.deepEqual(
+    collapsed.visibleRows[collapsed.visibleRows.length - 1].map((t) => t.name),
+    ['Orphan', 'Kuudere']
+  );
+
+  const expanded = selectVisiblePackedTagRows(packedRows, true, 9);
+  assert.equal(expanded.visibleTags.length, 12);
+  assert.equal(expanded.hiddenCount, 0);
 });
 
 

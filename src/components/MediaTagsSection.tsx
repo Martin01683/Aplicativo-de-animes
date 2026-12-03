@@ -17,7 +17,7 @@ import {
   packTagsIntoRows,
   partitionMediaTags,
   resolveActiveMediaTag,
-  selectVisibleRegularTags,
+  selectVisiblePackedTagRows,
 } from '../lib/mediaTags';
 import type { AnimeMediaTag } from '../lib/types';
 
@@ -130,16 +130,51 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
       : null;
   }, [categories, selectedCategory]);
 
-  const { visibleRegularTags, hiddenRegularCount } = useMemo(
+  const filteredRegularTags = useMemo(
     () =>
-      selectVisibleRegularTags(
-        regularTags,
-        effectiveCategory,
-        showAllRegular,
+      effectiveCategory
+        ? regularTags.filter((tag) => tag.category?.trim() === effectiveCategory)
+        : regularTags,
+    [effectiveCategory, regularTags]
+  );
+
+  const packedRegularRows = useMemo(
+    () =>
+      packTagsIntoRows(filteredRegularTags, rowContainerWidth, {
+        gapPx: isDesktop ? 8 : 6,
+        activeReservePx: 1,
+        measureLabelPx,
+        measureChipWidthPx: (tag) => measuredChipWidths[tag.name],
+      }),
+    [filteredRegularTags, isDesktop, measureLabelPx, measuredChipWidths, rowContainerWidth]
+  );
+
+  const collapsedRegularSelection = useMemo(
+    () =>
+      selectVisiblePackedTagRows(
+        packedRegularRows,
+        false,
         INITIAL_VISIBLE_REGULAR_TAGS
       ),
-    [effectiveCategory, regularTags, showAllRegular]
+    [packedRegularRows]
   );
+
+  const isExpandedRegular = showAllRegular || Boolean(effectiveCategory);
+  const visibleRegularRows = isExpandedRegular
+    ? packedRegularRows
+    : collapsedRegularSelection.visibleRows;
+  const visibleRegularTags = useMemo(
+    () =>
+      isExpandedRegular
+        ? packedRegularRows.flat()
+        : collapsedRegularSelection.visibleTags,
+    [collapsedRegularSelection.visibleTags, isExpandedRegular, packedRegularRows]
+  );
+  const hiddenRegularCount = isExpandedRegular
+    ? 0
+    : collapsedRegularSelection.hiddenCount;
+  const canToggleMoreRegular =
+    !effectiveCategory && collapsedRegularSelection.hiddenCount > 0;
 
   // Synchronously measure the exact natural pixel width (text + optional icon + gap + percentage + padding)
   // of every rendered tag button across mobile and desktop so row packing utilizes all available width cleanly.
@@ -421,6 +456,28 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
     );
   };
 
+  const renderPackedRowsWithInlineDetail = (
+    packedRows: readonly (readonly AnimeMediaTag[])[]
+  ) => (
+    <div className="space-y-1.5 sm:space-y-2">
+      {packedRows.map((row) => {
+        const rowHasActive = Boolean(
+          activeTag && row.some((t) => t.name === activeTag.name)
+        );
+        return (
+          <Fragment key={row.map((t) => t.name).join('|')}>
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              {row.map((tag) => (
+                <Fragment key={tag.name}>{renderTagTile(tag)}</Fragment>
+              ))}
+            </div>
+            {rowHasActive && renderActiveTagDetail()}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+
   const renderTagListWithInlineDetail = (items: readonly AnimeMediaTag[]) => {
     const packedRows = packTagsIntoRows(items, rowContainerWidth, {
       gapPx: isDesktop ? 8 : 6,
@@ -428,26 +485,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
       measureLabelPx,
       measureChipWidthPx: (tag) => measuredChipWidths[tag.name],
     });
-
-    return (
-      <div className="space-y-1.5 sm:space-y-2">
-        {packedRows.map((row) => {
-          const rowHasActive = Boolean(
-            activeTag && row.some((t) => t.name === activeTag.name)
-          );
-          return (
-            <Fragment key={row.map((t) => t.name).join('|')}>
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                {row.map((tag) => (
-                  <Fragment key={tag.name}>{renderTagTile(tag)}</Fragment>
-                ))}
-              </div>
-              {rowHasActive && renderActiveTagDetail()}
-            </Fragment>
-          );
-        })}
-      </div>
-    );
+    return renderPackedRowsWithInlineDetail(packedRows);
   };
 
   return (
@@ -475,35 +513,6 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
             </span>
           </span>
         </div>
-
-        {spoilerTags.length > 0 && (
-          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-            <button
-              type="button"
-              data-testid="toggle-spoiler-tags"
-              aria-expanded={showSpoilers}
-              onClick={() => setShowSpoilers((prev) => !prev)}
-              className={`inline-flex min-h-[28px] items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:min-h-[30px] sm:gap-1.5 sm:px-2.5 ${
-                showSpoilers
-                  ? 'border-amber-400/50 bg-amber-500/18 text-amber-100 hover:bg-amber-500/25'
-                  : 'border-amber-500/25 bg-amber-500/[0.07] text-amber-300/95 hover:border-amber-400/45 hover:bg-amber-500/14 hover:text-amber-200'
-              }`}
-            >
-              {showSpoilers ? (
-                <>
-                  <EyeOff className="h-3.5 w-3.5 shrink-0" />
-                  <span>Ocultar</span>
-                  <span className="hidden sm:inline">spoilers</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="h-3.5 w-3.5 shrink-0" />
-                  <span>Spoilers ({spoilerTags.length})</span>
-                </>
-              )}
-            </button>
-          </div>
-        )}
       </div>
 
       {/* Always-Visible Relevance Explanation Callout */}
@@ -549,12 +558,152 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
       {/* Main Content Area */}
       <div className="p-2 sm:p-4">
         <div ref={tagAreaRef} className="space-y-2.5 sm:space-y-3.5">
-          {/* Separated Spoiler Section: rendered at the top right below the Spoilers toggle button */}
+          {/* Tags Toolbar: Category Filter + Spoilers Toggle positioned directly beside the tags */}
+          {(categories.length > 0 || spoilerTags.length > 0) && (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+              {categories.length > 0 && (
+                <div className="min-w-0 flex-1">
+                  {/* Mobile Dropdown Menu (< 640px) */}
+                  <div className="flex items-center gap-1.5 sm:hidden">
+                    <div className="relative min-w-0 flex-1">
+                      <SlidersHorizontal
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
+                          effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+                        }`}
+                      />
+                      <select
+                        data-testid="tag-category-select"
+                        aria-label="Filtrar tags por categoria"
+                        value={effectiveCategory ?? ''}
+                        onChange={(e) => setSelectedCategory(e.target.value || null)}
+                        className={`h-9 w-full appearance-none truncate rounded-lg border pl-8 pr-8 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
+                          effectiveCategory
+                            ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74]'
+                            : 'border-white/[0.09] bg-[#12161e] text-slate-200'
+                        }`}
+                      >
+                        <option value="" className="bg-[#11151d] text-slate-100">
+                          Todas as categorias ({regularTags.length})
+                        </option>
+                        {categories.map((cat) => (
+                          <option
+                            key={cat.name}
+                            value={cat.name}
+                            className="bg-[#11151d] text-slate-100"
+                          >
+                            {cat.name} ({cat.count})
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
+                          effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+                        }`}
+                      />
+                    </div>
+
+                    {effectiveCategory && (
+                      <button
+                        type="button"
+                        data-testid="tag-category-clear"
+                        aria-label="Limpar filtro de categoria"
+                        onClick={() => setSelectedCategory(null)}
+                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Desktop Category Filter Tabs (>= 640px) */}
+                  <div
+                    role="group"
+                    aria-label="Filtrar tags por categoria"
+                    className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-1.5"
+                  >
+                    <button
+                      type="button"
+                      data-tag-category-filter="all"
+                      aria-pressed={effectiveCategory === null}
+                      onClick={() => setSelectedCategory(null)}
+                      className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
+                        effectiveCategory === null
+                          ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
+                          : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
+                      }`}
+                    >
+                      <span>Todas</span>
+                      <span className="font-mono text-[10px] tabular-nums opacity-75">
+                        {regularTags.length}
+                      </span>
+                    </button>
+
+                    {categories.map((cat) => {
+                      const isActive = effectiveCategory === cat.name;
+                      return (
+                        <button
+                          key={cat.name}
+                          type="button"
+                          data-tag-category-filter={cat.name}
+                          aria-pressed={isActive}
+                          onClick={() =>
+                            setSelectedCategory((prev) =>
+                              prev === cat.name ? null : cat.name
+                            )
+                          }
+                          className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
+                            isActive
+                              ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
+                              : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
+                          }`}
+                        >
+                          <span>{cat.name}</span>
+                          <span className="font-mono text-[10px] tabular-nums opacity-75">
+                            {cat.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {spoilerTags.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="toggle-spoiler-tags"
+                  aria-expanded={showSpoilers}
+                  onClick={() => setShowSpoilers((prev) => !prev)}
+                  className={`inline-flex min-h-[34px] w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:min-h-[30px] sm:w-auto sm:text-[11px] ${
+                    showSpoilers
+                      ? 'border-amber-400/50 bg-amber-500/18 text-amber-100 hover:bg-amber-500/25'
+                      : 'border-amber-500/25 bg-amber-500/[0.07] text-amber-300/95 hover:border-amber-400/45 hover:bg-amber-500/14 hover:text-amber-200'
+                  }`}
+                >
+                  {showSpoilers ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                      <span>Ocultar spoilers ({spoilerTags.length})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                      <span>Mostrar spoilers ({spoilerTags.length})</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Separated Spoiler Section: expands directly below the Spoilers button and above regular tags */}
           {showSpoilers && spoilerTags.length > 0 && (
             <div
               data-testid="spoiler-tags-group"
               className={`space-y-2 sm:space-y-2.5 ${
-                categories.length > 0 || visibleRegularTags.length > 0
+                visibleRegularTags.length > 0
                   ? 'border-b border-amber-500/20 pb-2.5 sm:pb-3.5'
                   : ''
               }`}
@@ -572,123 +721,13 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
               {renderTagListWithInlineDetail(spoilerTags)}
             </div>
           )}
-        {/* Category Filter: native dropdown menu on mobile, wrapped buttons on desktop */}
-        {categories.length > 0 && (
-          <div>
-            {/* Mobile Dropdown Menu (< 640px) */}
-            <div className="flex items-center gap-1.5 sm:hidden">
-              <div className="relative min-w-0 flex-1">
-                <SlidersHorizontal
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                    effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
-                  }`}
-                />
-                <select
-                  data-testid="tag-category-select"
-                  aria-label="Filtrar tags por categoria"
-                  value={effectiveCategory ?? ''}
-                  onChange={(e) => setSelectedCategory(e.target.value || null)}
-                  className={`h-9 w-full appearance-none truncate rounded-lg border pl-8 pr-8 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                    effectiveCategory
-                      ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74]'
-                      : 'border-white/[0.09] bg-[#12161e] text-slate-200'
-                  }`}
-                >
-                  <option value="" className="bg-[#11151d] text-slate-100">
-                    Todas as categorias ({regularTags.length})
-                  </option>
-                  {categories.map((cat) => (
-                    <option
-                      key={cat.name}
-                      value={cat.name}
-                      className="bg-[#11151d] text-slate-100"
-                    >
-                      {cat.name} ({cat.count})
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                    effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
-                  }`}
-                />
-              </div>
-
-              {effectiveCategory && (
-                <button
-                  type="button"
-                  data-testid="tag-category-clear"
-                  aria-label="Limpar filtro de categoria"
-                  onClick={() => setSelectedCategory(null)}
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            {/* Desktop Category Filter Tabs (>= 640px) */}
-            <div
-              role="group"
-              aria-label="Filtrar tags por categoria"
-              className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-1.5"
-            >
-              <button
-                type="button"
-                data-tag-category-filter="all"
-                aria-pressed={effectiveCategory === null}
-                onClick={() => setSelectedCategory(null)}
-                className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                  effectiveCategory === null
-                    ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
-                    : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
-                }`}
-              >
-                <span>Todas</span>
-                <span className="font-mono text-[10px] tabular-nums opacity-75">
-                  {regularTags.length}
-                </span>
-              </button>
-
-              {categories.map((cat) => {
-                const isActive = effectiveCategory === cat.name;
-                return (
-                  <button
-                    key={cat.name}
-                    type="button"
-                    data-tag-category-filter={cat.name}
-                    aria-pressed={isActive}
-                    onClick={() =>
-                      setSelectedCategory((prev) =>
-                        prev === cat.name ? null : cat.name
-                      )
-                    }
-                    className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                      isActive
-                        ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
-                        : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
-                    }`}
-                  >
-                    <span>{cat.name}</span>
-                    <span className="font-mono text-[10px] tabular-nums opacity-75">
-                      {cat.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
 
         {/* Regular Tags Section: densely packed rows across mobile & desktop, detail inline below clicked row */}
         {visibleRegularTags.length > 0 && (
           <div className="space-y-2.5 sm:space-y-3">
-            {renderTagListWithInlineDetail(visibleRegularTags)}
+            {renderPackedRowsWithInlineDetail(visibleRegularRows)}
 
-            {!effectiveCategory &&
-              regularTags.length > INITIAL_VISIBLE_REGULAR_TAGS && (
+            {canToggleMoreRegular && (
                 <button
                   type="button"
                   data-testid="toggle-more-tags"

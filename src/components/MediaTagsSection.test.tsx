@@ -94,4 +94,28 @@ describe('MediaTagsSection', () => {
     expect(categorySelect).toHaveValue('');
     expect(screen.getByRole('button', { name: /Tema 1\b/ })).toBeInTheDocument();
   });
+
+  it('fills the last visible row completely before collapsing remaining tags behind Ver mais', () => {
+    const tags: AnimeMediaTag[] = [
+      { name: 'Magic', label: 'Magia', rank: 92, isSpoiler: false },
+      { name: 'School', label: 'Escola', rank: 85, isSpoiler: false },
+      { name: 'Age Regression', label: 'Regressão de Idade', rank: 85, isSpoiler: false },
+      { name: 'Class Struggle', label: 'Luta de Classes', rank: 80, isSpoiler: false },
+      { name: 'Primarily Child Cast', label: 'Elenco Principalmente Jovem', rank: 79, isSpoiler: false },
+      { name: 'Male Protagonist', label: 'Protagonista Masculino', rank: 78, isSpoiler: false },
+      { name: 'Swordplay', label: 'Espadachins', rank: 66, isSpoiler: false },
+      { name: 'Ensemble Cast', label: 'Elenco Coral', rank: 62, isSpoiler: false },
+      { name: 'Orphan', label: 'Órfão', rank: 60, isSpoiler: false },
+      { name: 'Kuudere', label: 'Kuudere', rank: 60, isSpoiler: false },
+      { name: 'CGI', label: 'Computação Gráfica (CGI)', rank: 46, isSpoiler: false },
+      { name: 'LGBTQ', label: 'Temas LGBTQ+', rank: 42, isSpoiler: false },
+    ];
+
+    render(<MediaTagsSection tags={tags} resetKey="anime-row-fill" />);
+
+    expect(screen.getByRole('button', { name: /Órfão/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Kuudere/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Computação Gráfica/ })).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-more-tags')).toHaveTextContent('Ver mais 2 tags');
+  });
 });
