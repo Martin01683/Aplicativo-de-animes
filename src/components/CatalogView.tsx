@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Search,
   X,
@@ -64,14 +64,11 @@ import type {
   SliderMovieItem,
   WatchHistoryEntry,
 } from '../lib/types';
+import { AniListDiscoverPanel } from './AniListDiscoverPanel';
 import type { NavSection } from './Header';
 import { LibraryListsView } from './LibraryListsView';
 import { LiveChartCalendar } from './LiveChartCalendar';
 import { MediaPoster } from './MediaPoster';
-
-const AniListDiscoverPanel = lazy(() =>
-  import('./AniListDiscoverPanel').then((mod) => ({ default: mod.AniListDiscoverPanel }))
-);
 
 const GLOSSARY_TERMS = [
   '#',
@@ -1551,27 +1548,14 @@ export function CatalogView({
               </div>
 
               {catalogMode === 'discover' ? (
-                <Suspense
-                  fallback={
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                      {Array.from({ length: 10 }).map((_, idx) => (
-                        <div
-                          key={idx}
-                          className="anisync-shimmer aspect-[2/3] rounded-xl border border-white/8"
-                        />
-                      ))}
-                    </div>
-                  }
-                >
-                  <AniListDiscoverPanel
-                    active={activeSection === 'catalog' && catalogMode === 'discover'}
-                    isHidden={isHidden}
-                    favorites={favorites}
-                    onOpenItem={onOpenItem}
-                    onPrefetchItem={onPrefetchItem}
-                    onToggleFavorite={onToggleFavorite}
-                  />
-                </Suspense>
+                <AniListDiscoverPanel
+                  active={activeSection === 'catalog' && catalogMode === 'discover'}
+                  isHidden={isHidden}
+                  favorites={favorites}
+                  onOpenItem={onOpenItem}
+                  onPrefetchItem={onPrefetchItem}
+                  onToggleFavorite={onToggleFavorite}
+                />
               ) : (
                 <div className="space-y-7">
                   <div className="rounded-xl border border-white/10 bg-[#151921] p-4 sm:p-5">

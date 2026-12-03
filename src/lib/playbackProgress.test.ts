@@ -282,8 +282,8 @@ test('App.tsx requires confirmation before bulk history clearing (clear all or a
   const clearAllMatches = appTsx.match(/onClearHistory=\{requestClearAllHistory\}/g) ?? [];
   assert.equal(
     clearAllMatches.length,
-    2,
-    'both CatalogView and SettingsModal clear-history actions must ask confirmation'
+    1,
+    'CatalogView clear-history action must ask confirmation'
   );
   assert.match(appTsx, /setClearAllHistoryCountdown\(CLEAR_ALL_HISTORY_LOCK_SECONDS\)/);
   assert.match(appTsx, /if \(pendingHistoryRemoval\.kind === 'all' && clearAllHistoryCountdown > 0\) return;/);

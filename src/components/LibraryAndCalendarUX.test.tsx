@@ -499,4 +499,40 @@ describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => 
     expect(screen.getByText('Horário original na TV japonesa')).toBeInTheDocument();
     expect(screen.queryByText('Horário exibido:')).not.toBeInTheDocument();
   });
+
+  it('toggles the mobile Filtros drawer and shows a compact active summary when filters are active while collapsed', async () => {
+    const user = userEvent.setup();
+    render(
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />
+    );
+
+    const toggleBtn = document.querySelector(
+      '[data-calendar-mobile-filters-toggle="true"]'
+    ) as HTMLButtonElement;
+    expect(toggleBtn).toBeTruthy();
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+
+    await user.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+
+    await user.click(screen.getByRole('button', { name: /Com Dub\s*\(1\)/i }));
+    await user.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.textContent).toMatch(/1/);
+
+    const summary = document.querySelector('[data-calendar-mobile-active-summary="true"]');
+    expect(summary).toBeTruthy();
+    expect(summary?.textContent).toMatch(/Com Dub/);
+  });
 });

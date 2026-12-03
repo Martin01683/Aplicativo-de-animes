@@ -1,5 +1,4 @@
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -13,6 +12,7 @@ import { ArrowLeft, Trash2, WifiOff } from 'lucide-react';
 import { ActiveCastBar } from './components/ActiveCastBar';
 import type { AnimeDetailLoadingStage } from './components/AnimeDetailView';
 import { CatalogView } from './components/CatalogView';
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { Header, type NavSection } from './components/Header';
 import { MobileTabBar } from './components/MobileTabBar';
 import { NotificationToastStack } from './components/NotificationToastStack';
@@ -22,17 +22,24 @@ import {
   type TvCastQualityOption,
   type TvCastSubtitleChoice,
 } from './components/TvCastModal';
+import { lazyWithRetry, retryDynamicImport } from './lib/lazyImport';
 
 const loadAnimeDetailView = () =>
-  import('./components/AnimeDetailView').then((m) => ({ default: m.AnimeDetailView }));
+  retryDynamicImport(() =>
+    import('./components/AnimeDetailView').then((m) => ({ default: m.AnimeDetailView }))
+  );
 const loadEpisodeWorkspace = () =>
-  import('./components/EpisodeWorkspace').then((m) => ({ default: m.EpisodeWorkspace }));
+  retryDynamicImport(() =>
+    import('./components/EpisodeWorkspace').then((m) => ({ default: m.EpisodeWorkspace }))
+  );
 const loadSettingsModal = () =>
-  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }));
+  retryDynamicImport(() =>
+    import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+  );
 
-const AnimeDetailView = lazy(loadAnimeDetailView);
-const EpisodeWorkspace = lazy(loadEpisodeWorkspace);
-const SettingsModal = lazy(loadSettingsModal);
+const AnimeDetailView = lazyWithRetry(loadAnimeDetailView);
+const EpisodeWorkspace = lazyWithRetry(loadEpisodeWorkspace);
+const SettingsModal = lazyWithRetry(loadSettingsModal);
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   usePageImagesPending,
@@ -5628,16 +5635,17 @@ export default function App() {
                 </div>
               </div>
             ) : animeDetails ? (
-              <Suspense
-                fallback={
-                  <RouteSuspenseFallback onPendingChange={setRouteChunkLoading}>
-                    <div className="mx-auto max-w-7xl space-y-4 px-4 py-8 sm:px-6 lg:px-8">
-                      <div className="anisync-shimmer h-64 rounded-2xl border border-white/8" />
-                      <div className="anisync-shimmer h-44 rounded-xl border border-white/8" />
-                    </div>
-                  </RouteSuspenseFallback>
-                }
-              >
+              <ChunkErrorBoundary fallbackTitle="Não foi possível carregar os detalhes do anime">
+                <Suspense
+                  fallback={
+                    <RouteSuspenseFallback onPendingChange={setRouteChunkLoading}>
+                      <div className="mx-auto max-w-7xl space-y-4 px-4 py-8 sm:px-6 lg:px-8">
+                        <div className="anisync-shimmer h-64 rounded-2xl border border-white/8" />
+                        <div className="anisync-shimmer h-44 rounded-xl border border-white/8" />
+                      </div>
+                    </RouteSuspenseFallback>
+                  }
+                >
                 <AnimeDetailView
                   anime={animeDetails}
                   initialSeasonNumber={route.view === 'anime' ? route.initialSeasonNumber : undefined}
@@ -5683,7 +5691,8 @@ export default function App() {
                   metadataPriorityKey={metadataPriorityKey}
                   onBack={() => navigateBackStep()}
                 />
-              </Suspense>
+                </Suspense>
+              </ChunkErrorBoundary>
             ) : null}
           </>
         )}
@@ -5709,16 +5718,17 @@ export default function App() {
                 </div>
               </div>
             ) : episodeDetails ? (
-              <Suspense
-                fallback={
-                  <RouteSuspenseFallback onPendingChange={setRouteChunkLoading}>
-                    <div className="mx-auto max-w-5xl space-y-4 px-4 py-8 sm:px-6 lg:px-8">
-                      <div className="anisync-shimmer aspect-video rounded-xl border border-white/8" />
-                      <div className="anisync-shimmer h-44 rounded-xl border border-white/8" />
-                    </div>
-                  </RouteSuspenseFallback>
-                }
-              >
+              <ChunkErrorBoundary fallbackTitle="Não foi possível carregar o player do episódio">
+                <Suspense
+                  fallback={
+                    <RouteSuspenseFallback onPendingChange={setRouteChunkLoading}>
+                      <div className="mx-auto max-w-5xl space-y-4 px-4 py-8 sm:px-6 lg:px-8">
+                        <div className="anisync-shimmer aspect-video rounded-xl border border-white/8" />
+                        <div className="anisync-shimmer h-44 rounded-xl border border-white/8" />
+                      </div>
+                    </RouteSuspenseFallback>
+                  }
+                >
                 {(() => {
                   const matchedTrackEpisodes = resolveSeriesEpisodesForEpisode(
                     animeDetails,
@@ -5869,7 +5879,8 @@ export default function App() {
                 />
                   );
                 })()}
-              </Suspense>
+                </Suspense>
+              </ChunkErrorBoundary>
             ) : null}
           </>
         )}
@@ -5948,7 +5959,11 @@ export default function App() {
       />
 
       {settingsOpen && (
-        <Suspense fallback={null}>
+        <ChunkErrorBoundary
+          fallbackTitle="Não foi possível abrir as configurações"
+          onReset={closeSettingsModal}
+        >
+          <Suspense fallback={null}>
           <SettingsModal
             open={settingsOpen}
             focusSection={settingsFocusSection}
@@ -5983,8 +5998,6 @@ export default function App() {
             onCancelAppUpdate={handleCancelAppUpdate}
             onDismissApkProgress={handleDismissApkProgress}
             onApplySwUpdate={handleApplySwUpdate}
-            historyCount={history.length}
-            onClearHistory={requestClearAllHistory}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
             offlineDownloads={offlineDownloads}
@@ -5995,7 +6008,8 @@ export default function App() {
             onClearOfflineQueue={handleClearOfflineQueue}
             onDeleteAllOfflineDownloads={() => void handleDeleteAllOfflineDownloads()}
           />
-        </Suspense>
+          </Suspense>
+        </ChunkErrorBoundary>
       )}
 
       {pendingHistoryRemoval && (
