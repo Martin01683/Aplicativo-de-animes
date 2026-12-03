@@ -821,13 +821,49 @@ export function LiveChartCalendar({
           </p>
         </div>
 
-        {/* Tier 2: Day selector strip (primary calendar navigation) */}
+        {/* Tier 2: Day selector (native dropdown on mobile, horizontal strip on desktop) */}
         {days.length > 0 && (
           <div className="px-3.5 py-2.5 sm:px-5 sm:py-3">
+            {/* Mobile Dropdown (< 640px) */}
+            <div className="relative sm:hidden">
+              <Calendar
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#f97316]"
+              />
+              <select
+                data-testid="calendar-day-select"
+                aria-label="Selecionar dia da semana"
+                value={selectedDayId}
+                onChange={(e) => onSelectDay(e.target.value)}
+                className="min-h-[42px] w-full appearance-none truncate rounded-xl border border-white/10 bg-[#0d0f12] py-2 pl-9 pr-9 text-xs font-semibold text-white transition-colors focus:border-[#f97316] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
+              >
+                <option value="all" className="bg-[#11151d] text-slate-100">
+                  Semana inteira ({totalWeekCount}{' '}
+                  {totalWeekCount === 1 ? 'anime' : 'animes'})
+                </option>
+                {days.map((day) => (
+                  <option
+                    key={day.id}
+                    value={day.id}
+                    className="bg-[#11151d] text-slate-100"
+                  >
+                    {day.label}
+                    {day.dateLabel ? ` · ${day.dateLabel}` : ''} ({day.items.length}{' '}
+                    {day.items.length === 1 ? 'anime' : 'animes'})
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                aria-hidden="true"
+                className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+              />
+            </div>
+
+            {/* Desktop Horizontal Day Strip (>= 640px) */}
             <div
               role="tablist"
               aria-label="Dias da semana"
-              className="flex touch-pan-x snap-x snap-mandatory gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [scrollbar-width:none] sm:gap-2 [&::-webkit-scrollbar]:hidden"
+              className="hidden touch-pan-x snap-x snap-mandatory gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [scrollbar-width:none] sm:flex sm:gap-2 [&::-webkit-scrollbar]:hidden"
             >
               <button
                 type="button"

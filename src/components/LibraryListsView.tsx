@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
-  Bell,
   BellOff,
   Check,
   ChevronDown,
@@ -121,8 +120,6 @@ export function LibraryListsView({
   onCheckFavoriteUpdates,
   onOpenAlert,
   onMarkEpisodeWatched,
-  onRequestPushNotifications,
-  onOpenNotificationSettings,
   onOpenDownloadSettings,
   onOpenItem,
   onPrefetchItem,
@@ -475,57 +472,28 @@ export function LibraryListsView({
                 )}
                 <span>{checkingAlerts ? 'Verificando...' : 'Verificar agora'}</span>
               </button>
-
-              {notificationPermission === 'default' && (
-                <button
-                  type="button"
-                  onClick={onRequestPushNotifications}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#f97316]/40 bg-[#f97316]/12 px-3 py-1.5 text-xs font-medium text-[#fb923c] hover:bg-[#f97316]/20"
-                >
-                  <Bell className="h-3.5 w-3.5" />
-                  <span>Ativar alertas</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onOpenNotificationSettings}
-                aria-label="Configurar notificações"
-                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
-                <span>Alertas</span>
-              </button>
             </div>
           </div>
 
           <div
             role="group"
             aria-label="Filtrar pendentes"
-            className="grid w-full grid-cols-2 gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:inline-flex sm:w-auto sm:flex-wrap sm:items-center"
+            className="flex w-full items-center gap-1 rounded-lg border border-white/10 bg-[#151921] p-1 sm:inline-flex sm:w-auto sm:flex-wrap"
           >
             {(
               [
-                { id: 'all', label: 'Todos', mobileLabel: 'Todos', count: pendingModel.counts.all },
-                {
-                  id: 'new_episode',
-                  label: 'Novos episódios',
-                  mobileLabel: 'Novos',
-                  count: pendingModel.counts.newEpisodes,
-                },
+                { id: 'all', label: 'Todos', count: pendingModel.counts.all },
                 {
                   id: 'continue_watching',
                   label: 'Em andamento',
-                  mobileLabel: 'Em andamento',
                   count: pendingModel.counts.continueWatching,
                 },
                 {
-                  id: 'unwatched_favorite',
+                  id: 'unwatched',
                   label: 'Não assistidos',
-                  mobileLabel: 'Não assistidos',
-                  count: pendingModel.counts.unwatchedFavorites,
+                  count: pendingModel.counts.unwatched,
                 },
-              ] as Array<{ id: PendingFilterId; label: string; mobileLabel: string; count: number }>
+              ] as Array<{ id: PendingFilterId; label: string; count: number }>
             ).map((opt) => {
               const selected = pendingFilter === opt.id;
               return (
@@ -535,14 +503,13 @@ export function LibraryListsView({
                   data-pending-filter={opt.id}
                   aria-pressed={selected}
                   onClick={() => setPendingFilter(opt.id)}
-                  className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors sm:shrink-0 sm:px-3 ${
+                  className={`inline-flex min-h-[36px] flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-[11.5px] font-medium tabular-nums transition-colors sm:flex-none sm:shrink-0 sm:gap-1.5 sm:px-3 sm:text-xs ${
                     selected
                       ? 'bg-[#f97316] text-[#0d0f12]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  <span className="sm:hidden">{opt.mobileLabel}</span>
-                  <span className="hidden sm:inline">{opt.label}</span>
+                  <span>{opt.label}</span>
                   <span className={`shrink-0 ${selected ? 'text-[#0d0f12]/80' : 'text-slate-500'}`}>
                     {opt.count}
                   </span>
@@ -561,18 +528,16 @@ export function LibraryListsView({
           {pendingModel.items.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
               <p className="text-sm font-medium text-slate-200">
-                {pendingFilter === 'new_episode'
-                  ? 'Nenhum episódio novo dos seus favoritos no momento.'
-                  : pendingFilter === 'continue_watching'
-                    ? 'Nenhum episódio em andamento para retomar.'
-                    : pendingFilter === 'unwatched_favorite'
-                      ? 'Todos os seus favoritos estão em dia.'
-                      : 'Tudo em dia por aqui.'}
+                {pendingFilter === 'continue_watching'
+                  ? 'Nenhum episódio em andamento para retomar.'
+                  : pendingFilter === 'unwatched'
+                    ? 'Todos os seus favoritos estão em dia.'
+                    : 'Tudo em dia por aqui.'}
               </p>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
                 {favorites.length === 0
-                  ? 'Favorite seus animes para acompanhar episódios não assistidos, novos lançamentos e retomar de onde parou.'
-                  : 'Quando você favoritar um anime com episódios não assistidos, pausar um episódio ou sair um novo lançamento, ele aparece aqui automaticamente.'}
+                  ? 'Favorite seus animes para acompanhar episódios não assistidos e retomar de onde parou.'
+                  : 'Quando você favoritar um anime com episódios não assistidos ou pausar um episódio, ele aparece aqui automaticamente.'}
               </p>
               <button
                 type="button"
@@ -683,7 +648,7 @@ export function LibraryListsView({
                         </div>
                       </button>
 
-                      <div className="flex w-full items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
+                      <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
                         <button
                           type="button"
                           onClick={handlePlayEpisode}
@@ -692,10 +657,11 @@ export function LibraryListsView({
                           <Play className="h-3 w-3 fill-current" />
                           <span>Assistir</span>
                         </button>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1.5">
                           {onMarkEpisodeWatched && (
                             <button
                               type="button"
+                              data-pending-mark-watched="true"
                               onClick={() =>
                                 onMarkEpisodeWatched({
                                   url: item.url,
@@ -707,11 +673,12 @@ export function LibraryListsView({
                                   animeTitle: item.title,
                                 })
                               }
-                              aria-label={`Marcar ${item.title} ${episodeLabel} como assistido`}
-                              title="Marcar como assistido"
-                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300"
+                              aria-label={`Marcar ${item.title} ${episodeLabel} como visto`}
+                              title="Marcar episódio como visto"
+                              className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-[11.5px] font-medium text-slate-200 transition-colors hover:border-emerald-500/55 hover:bg-emerald-500/12 hover:text-emerald-300 sm:text-xs"
                             >
-                              <Check className="h-3.5 w-3.5" />
+                              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <span>Marcar como visto</span>
                             </button>
                           )}
                           {item.animeUrl && (
@@ -730,7 +697,7 @@ export function LibraryListsView({
                               }}
                               aria-label={`Abrir página de ${item.title}`}
                               title="Abrir página do anime"
-                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
+                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                             </button>

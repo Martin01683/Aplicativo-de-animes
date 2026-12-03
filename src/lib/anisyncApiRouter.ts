@@ -73,6 +73,10 @@ import {
   enrichDetailsWithMyAnimeListRating,
   fetchMyAnimeListFallbackDetails,
 } from './catalog/providers/malProvider.ts';
+import {
+  AniListRateLimitError,
+  resetAniListRateLimiterForTests,
+} from './catalog/anilistRateLimit.ts';
 import type { SnapshotAssetReader } from './catalog/serverCatalog.ts';
 import {
   extractEpisodeNumber,
@@ -299,6 +303,7 @@ export function clearAnisyncRouterCaches(): void {
   resolvedEmbedInFlight.clear();
   clearEpisodeSynopsisCache();
   clearAnimeSynopsisCache();
+  resetAniListRateLimiterForTests();
 }
 
 function deriveTitleHintFromMediaTarget(target: string): string | undefined {
@@ -1438,6 +1443,33 @@ export async function dispatchAnisyncApiRequest(
         ? Math.min(100, Math.max(0, Number.parseInt(rawMinTagRank, 10)))
         : undefined;
 
+    let parsedTagMinRanks: Record<string, number> | undefined;
+    const rawTagRanks = (url.searchParams.get('tagRanks') || '').trim();
+    if (rawTagRanks && rawTagRanks.length <= 1024 && tags.length > 0) {
+      try {
+        const parsedJson: unknown = JSON.parse(rawTagRanks);
+        if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+          const canonicalByLower = new Map<string, string>();
+          for (const tag of tags) canonicalByLower.set(tag.toLowerCase(), tag);
+          const entries: Array<[string, number]> = [];
+          for (const [rawKey, rawVal] of Object.entries(parsedJson as Record<string, unknown>)) {
+            if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+            const cleanKey = sanitizeAniListTagName(rawKey);
+            if (!cleanKey) continue;
+            const canonical = canonicalByLower.get(cleanKey.toLowerCase());
+            if (!canonical) continue;
+            entries.push([canonical, Math.min(100, Math.max(0, Math.round(rawVal)))]);
+          }
+          if (entries.length > 0) {
+            entries.sort((a, b) => a[0].localeCompare(b[0]));
+            parsedTagMinRanks = Object.fromEntries(entries);
+          }
+        }
+      } catch {
+        // Ignore malformed tagRanks query param
+      }
+    }
+
     const rawSeason = (url.searchParams.get('season') || '').trim().toUpperCase() as AniListSeason;
     const season: AniListSeason | '' = VALID_ANILIST_SEASONS.has(rawSeason) ? rawSeason : '';
     const rawYear = (url.searchParams.get('year') || '').trim();
@@ -1467,6 +1499,7 @@ export async function dispatchAnisyncApiRequest(
       tags: tags.length > 0 ? tags : undefined,
       excludeTags: excludeTags.length > 0 ? excludeTags : undefined,
       minimumTagRank: parsedMinTagRank,
+      tagMinRanks: parsedTagMinRanks,
       season,
       year,
       format,
@@ -1485,6 +1518,11 @@ export async function dispatchAnisyncApiRequest(
         excludeGenres: filters.excludeGenres ? [...filters.excludeGenres].sort() : undefined,
         tags: filters.tags ? [...filters.tags].sort() : undefined,
         excludeTags: filters.excludeTags ? [...filters.excludeTags].sort() : undefined,
+        tagMinRanks: filters.tagMinRanks
+          ? Object.fromEntries(
+              Object.entries(filters.tagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
+            )
+          : undefined,
       });
       const result = await discoverCache.getOrLoad(
         ck,
@@ -1497,8 +1535,9 @@ export async function dispatchAnisyncApiRequest(
       );
       return { status: 200, body: result };
     } catch (err) {
+      const status = err instanceof AniListRateLimitError ? 429 : 502;
       return {
-        status: 502,
+        status,
         body: {
           error:
             err instanceof Error

@@ -11,6 +11,7 @@ export interface CatalogTagSessionState {
   selectedTags: string[];
   excludedTags: string[];
   minimumTagRank: number;
+  tagMinRanks: Record<string, number>;
 }
 
 const DEFAULT_SESSION: CatalogTagSessionState = {
@@ -19,6 +20,7 @@ const DEFAULT_SESSION: CatalogTagSessionState = {
   selectedTags: [],
   excludedTags: [],
   minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
+  tagMinRanks: {},
 };
 
 let memorySession: CatalogTagSessionState | null = null;
@@ -41,6 +43,29 @@ function sanitizeStringList(raw: unknown, maxLen: number): string[] {
   return out;
 }
 
+function sanitizeTagMinRanks(
+  raw: unknown,
+  selectedTags: readonly string[]
+): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || selectedTags.length === 0) {
+    return {};
+  }
+  const canonicalByLower = new Map<string, string>();
+  for (const tag of selectedTags) {
+    canonicalByLower.set(tag.toLowerCase(), tag);
+  }
+  const out: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    const cleanKey = sanitizeAniListTagName(key);
+    if (!cleanKey) continue;
+    const canonical = canonicalByLower.get(cleanKey.toLowerCase());
+    if (!canonical) continue;
+    out[canonical] = Math.min(100, Math.max(0, Math.round(val)));
+  }
+  return out;
+}
+
 export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
@@ -49,6 +74,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
       selectedTags: [],
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
+      tagMinRanks: {},
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -67,6 +93,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
     typeof rawRank === 'number' && Number.isFinite(rawRank)
       ? Math.min(100, Math.max(0, Math.round(rawRank)))
       : DEFAULT_ANILIST_MIN_TAG_RANK;
+  const tagMinRanks = sanitizeTagMinRanks(obj.tagMinRanks, selectedTags);
 
   return {
     selectedGenres,
@@ -74,6 +101,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
     selectedTags,
     excludedTags,
     minimumTagRank,
+    tagMinRanks,
   };
 }
 
@@ -83,7 +111,8 @@ export function isCatalogTagSessionEmpty(state: CatalogTagSessionState): boolean
     state.excludedGenres.length === 0 &&
     state.selectedTags.length === 0 &&
     state.excludedTags.length === 0 &&
-    state.minimumTagRank === DEFAULT_ANILIST_MIN_TAG_RANK
+    state.minimumTagRank === DEFAULT_ANILIST_MIN_TAG_RANK &&
+    Object.keys(state.tagMinRanks || {}).length === 0
   );
 }
 
@@ -122,6 +151,7 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
           selectedTags: [...parsed.selectedTags],
           excludedTags: [...parsed.excludedTags],
           minimumTagRank: parsed.minimumTagRank,
+          tagMinRanks: { ...parsed.tagMinRanks },
         };
       }
       if (!storageWriteFailed) {
@@ -139,10 +169,13 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
     selectedTags: [...base.selectedTags],
     excludedTags: [...base.excludedTags],
     minimumTagRank: base.minimumTagRank,
+    tagMinRanks: { ...base.tagMinRanks },
   };
 }
 
-export function saveCatalogTagSession(state: CatalogTagSessionState): void {
+export function saveCatalogTagSession(
+  state: Omit<CatalogTagSessionState, 'tagMinRanks'> & { tagMinRanks?: Record<string, number> }
+): void {
   const clean = sanitizeCatalogTagSession(state);
   memorySession = clean;
   const storage = getSessionStorageSafe();

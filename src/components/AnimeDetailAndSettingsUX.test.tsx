@@ -90,8 +90,10 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
       />
     );
 
-    // 1. All season groups (including Specials) are counted in Todas (2) and Mark All
-    expect(screen.getByRole('tab', { name: /^Todas \(2\) 15 eps$/ })).toBeInTheDocument();
+    // 1. All season groups (including Specials) are counted in Todas as temporadas (2) and Mark All
+    expect(
+      screen.getByRole('tab', { name: /^Todas as temporadas \(2\) 15 eps$/ })
+    ).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /^Temporada 1 12$/ })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /^Especiais 3$/ })).toBeInTheDocument();
     expect(screen.getByText(/Marcar tudo como visto/i)).toBeInTheDocument();
@@ -127,6 +129,20 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
       'aria-expanded',
       'true'
     );
+
+    // 5. Mobile season dropdown stays synced and switches active season
+    const seasonSelect = screen.getByRole('combobox', {
+      name: /Selecionar temporada do anime/i,
+    });
+    expect(seasonSelect).toHaveValue('1');
+    expect(
+      within(seasonSelect).getByRole('option', {
+        name: /^Todas as temporadas \(2\) · 15 eps$/,
+      })
+    ).toBeInTheDocument();
+    await user.selectOptions(seasonSelect, '0');
+    expect(seasonSelect).toHaveValue('0');
+    expect(screen.getByText(/Especial 1/)).toBeInTheDocument();
   });
 
   it('keeps episode synopses hidden by default behind a toggle on both playable and unavailable cards', async () => {

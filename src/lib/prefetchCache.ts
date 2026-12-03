@@ -1000,6 +1000,21 @@ export async function fetchDiscoverCatalogCached(
   ) {
     qs.set('minTagRank', String(Math.min(100, Math.max(0, Math.round(filters.minimumTagRank)))));
   }
+  if (filters.tagMinRanks && tags.length > 0) {
+    const canonicalByLower = new Map<string, string>();
+    for (const tag of tags) canonicalByLower.set(tag.toLowerCase(), tag);
+    const normalizedEntries: Array<[string, number]> = [];
+    for (const [rawTag, rawRank] of Object.entries(filters.tagMinRanks)) {
+      if (typeof rawRank !== 'number' || !Number.isFinite(rawRank)) continue;
+      const canonical = canonicalByLower.get(rawTag.trim().toLowerCase());
+      if (!canonical) continue;
+      normalizedEntries.push([canonical, Math.min(100, Math.max(0, Math.round(rawRank)))]);
+    }
+    if (normalizedEntries.length > 0) {
+      normalizedEntries.sort((a, b) => a[0].localeCompare(b[0]));
+      qs.set('tagRanks', JSON.stringify(Object.fromEntries(normalizedEntries)));
+    }
+  }
   if (filters.season) qs.set('season', filters.season);
   if (filters.year) qs.set('year', filters.year);
   if (filters.format) qs.set('format', filters.format);

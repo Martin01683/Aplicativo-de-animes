@@ -591,7 +591,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
                   onChange={(e) => setSelectedCategory(e.target.value || null)}
                   className={`h-9 w-full appearance-none truncate rounded-lg border pl-8 pr-8 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
                     effectiveCategory
-                      ? 'border-[#f97316]/45 bg-[#f97316]/[0.1] text-[#fdba74]'
+                      ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74]'
                       : 'border-white/[0.09] bg-[#12161e] text-slate-200'
                   }`}
                 >

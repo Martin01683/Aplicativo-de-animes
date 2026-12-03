@@ -15,6 +15,7 @@ import {
   enrichDetailsWithAniListMetadata,
   fetchAniListTaxonomy,
   mapRawAniListMediaTags,
+  matchesPerTagMinRanks,
   sanitizeAniListTagName,
 } from './providers/anilistProvider';
 import { resolveActivePriorityRules } from './metadataPriorities';
@@ -612,6 +613,116 @@ test('buildAniListDiscoverVariables and GET /api/discover support excludeGenres 
   assert.deepEqual(capturedVariables.tagIn, ['Isekai']);
   assert.deepEqual(capturedVariables.tagNotIn, ['Harem', 'Gore']);
   assert.equal(capturedVariables.minimumTagRank, 60);
+});
+
+test('per-tag tagMinRanks lowers GraphQL minimumTagRank safely and enforces individual tag thresholds in /api/discover', async () => {
+  const mixedVars = buildAniListDiscoverVariables(
+    {
+      tags: ['Isekai', 'Magic'],
+      minimumTagRank: 60,
+      tagMinRanks: { Isekai: 85, Magic: 20 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(mixedVars.minimumTagRank, 20);
+
+  const singleVars = buildAniListDiscoverVariables(
+    {
+      tags: ['Isekai'],
+      tagMinRanks: { Isekai: 80 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(singleVars.minimumTagRank, 80);
+
+  assert.equal(
+    matchesPerTagMinRanks(
+      [
+        { name: 'Isekai', rank: 90 },
+        { name: 'Magic', rank: 25 },
+      ],
+      ['Isekai', 'Magic'],
+      { Isekai: 85, Magic: 20 },
+      60
+    ),
+    true
+  );
+  assert.equal(
+    matchesPerTagMinRanks(
+      [
+        { name: 'Isekai', rank: 70 },
+        { name: 'Magic', rank: 95 },
+      ],
+      ['Isekai', 'Magic'],
+      { Isekai: 85, Magic: 20 },
+      60
+    ),
+    false
+  );
+
+  clearAnisyncRouterCaches();
+  let capturedVariables: Record<string, unknown> = {};
+  const mockFetch: HttpFetcher = async (url, opts) => {
+    if (url.includes('graphql.anilist.co')) {
+      const parsed = JSON.parse(opts?.body || '{}') as { variables?: Record<string, unknown> };
+      capturedVariables = parsed.variables || {};
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify({
+          data: {
+            Page: {
+              pageInfo: { total: 2, currentPage: 1, lastPage: 1, hasNextPage: false },
+              media: [
+                {
+                  id: 101,
+                  title: { romaji: 'Strong Isekai Mild Magic' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [
+                    { name: 'Isekai', rank: 92 },
+                    { name: 'Magic', rank: 30 },
+                  ],
+                },
+                {
+                  id: 102,
+                  title: { romaji: 'Weak Isekai Strong Magic' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [
+                    { name: 'Isekai', rank: 55 },
+                    { name: 'Magic', rank: 90 },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const tagRanksParam = encodeURIComponent(JSON.stringify({ Isekai: 85, Magic: 25 }));
+  const res = await dispatchAnisyncApiRequest(
+    `/api/discover?tags=Isekai,Magic&tagRanks=${tagRanksParam}&onlyAvailable=0`,
+    { method: 'GET' },
+    { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(capturedVariables.minimumTagRank, 25);
+  const body = res.body as { items: Array<{ title: string }> };
+  assert.deepEqual(
+    body.items.map((item) => item.title),
+    ['Strong Isekai Mild Magic']
+  );
 });
 
 test('mapRawAniListMediaTags translates tags, preserves spoiler flags, and filters adult/low-rank tags', () => {
