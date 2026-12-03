@@ -124,6 +124,50 @@ export function selectVisibleRegularTags(
   };
 }
 
+/**
+ * Slices pre-packed tag rows for collapsed view without breaking the last visible row:
+ * keeps adding complete rows until at least `minVisibleTags` tags are shown, so a short
+ * tag on the final visible row is paired with any following tag that fits beside it
+ * instead of stretching alone above the "Ver mais" button.
+ */
+export function selectVisiblePackedTagRows(
+  packedRows: readonly (readonly AnimeMediaTag[])[],
+  showAll: boolean,
+  minVisibleTags = INITIAL_VISIBLE_REGULAR_TAGS
+): {
+  visibleRows: AnimeMediaTag[][];
+  visibleTags: AnimeMediaTag[];
+  hiddenCount: number;
+} {
+  if (showAll) {
+    const visibleRows = packedRows.map((row) => [...row]);
+    return {
+      visibleRows,
+      visibleTags: visibleRows.flat(),
+      hiddenCount: 0,
+    };
+  }
+
+  const visibleRows: AnimeMediaTag[][] = [];
+  const visibleTags: AnimeMediaTag[] = [];
+  for (const row of packedRows) {
+    visibleRows.push([...row]);
+    visibleTags.push(...row);
+    if (visibleTags.length >= minVisibleTags) {
+      break;
+    }
+  }
+
+  const totalCount = packedRows.reduce((sum, row) => sum + row.length, 0);
+  const hiddenCount = Math.max(0, totalCount - visibleTags.length);
+
+  return {
+    visibleRows,
+    visibleTags,
+    hiddenCount,
+  };
+}
+
 export function resolveActiveMediaTag(
   activeTagName: string | null,
   visibleRegularTags: readonly AnimeMediaTag[],
