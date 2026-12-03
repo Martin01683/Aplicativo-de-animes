@@ -7,6 +7,10 @@
 }
 
 @layer base {
+  html {
+    color-scheme: dark;
+  }
+
   html,
   body {
     -webkit-user-select: none;

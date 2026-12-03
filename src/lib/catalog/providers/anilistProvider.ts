@@ -44,6 +44,10 @@ import {
   type CanonicalMediaType,
 } from '../idCodec.ts';
 import {
+  AniListRateLimitError,
+  defaultAniListRateLimiter,
+} from '../anilistRateLimit.ts';
+import {
   ensureProviderIndexLoaded,
   matchTitlesAgainstProviderIndex,
   type ProviderIndexStats,
@@ -255,6 +259,10 @@ query AnisyncDiscover(
       status
       episodes
       genres
+      tags {
+        name
+        rank
+      }
     }
   }
 }
@@ -504,13 +512,25 @@ export function buildAniListDiscoverVariables(
   if (validExcludeTags.length > 0) {
     vars.tagNotIn = validExcludeTags;
   }
-  if (
-    typeof filters.minimumTagRank === 'number' &&
-    Number.isFinite(filters.minimumTagRank)
-  ) {
-    const clampedRank = Math.min(100, Math.max(0, Math.round(filters.minimumTagRank)));
-    if (clampedRank !== DEFAULT_ANILIST_MIN_TAG_RANK || validTags.length > 0 || validExcludeTags.length > 0) {
-      vars.minimumTagRank = clampedRank;
+  const hasExplicitMinRank =
+    typeof filters.minimumTagRank === 'number' && Number.isFinite(filters.minimumTagRank);
+  const baseMinRank = hasExplicitMinRank
+    ? Math.min(100, Math.max(0, Math.round(filters.minimumTagRank!)))
+    : DEFAULT_ANILIST_MIN_TAG_RANK;
+
+  const customTagMinRanks = normalizePerTagMinRanks(validTags, filters.tagMinRanks);
+  if (Object.keys(customTagMinRanks).length > 0) {
+    const effectiveRanks = validTags.map((tag) =>
+      Object.hasOwn(customTagMinRanks, tag) ? customTagMinRanks[tag] : baseMinRank
+    );
+    vars.minimumTagRank = Math.min(...effectiveRanks);
+  } else if (hasExplicitMinRank) {
+    if (
+      baseMinRank !== DEFAULT_ANILIST_MIN_TAG_RANK ||
+      validTags.length > 0 ||
+      validExcludeTags.length > 0
+    ) {
+      vars.minimumTagRank = baseMinRank;
     }
   }
   if (filters.season && VALID_ANILIST_SEASONS.has(filters.season)) {
@@ -539,6 +559,67 @@ export function buildAniListDiscoverVariables(
   }
 
   return vars;
+}
+
+function normalizePerTagMinRanks(
+  validTags: readonly string[],
+  rawTagMinRanks?: Record<string, number>
+): Record<string, number> {
+  if (!rawTagMinRanks || validTags.length === 0) return {};
+  const canonicalByLower = new Map<string, string>();
+  for (const tag of validTags) {
+    canonicalByLower.set(tag.toLowerCase(), tag);
+  }
+  const out: Record<string, number> = {};
+  for (const [rawKey, rawVal] of Object.entries(rawTagMinRanks)) {
+    if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+    const cleanKey = sanitizeAniListTagName(rawKey);
+    if (!cleanKey) continue;
+    const canonical = canonicalByLower.get(cleanKey.toLowerCase());
+    if (!canonical) continue;
+    out[canonical] = Math.min(100, Math.max(0, Math.round(rawVal)));
+  }
+  return out;
+}
+
+/**
+ * Verifies that an AniList media entry satisfies individual per-tag minimum relevance
+ * thresholds (`tagMinRanks`). Returns `true` immediately when no per-tag overrides apply.
+ */
+export function matchesPerTagMinRanks(
+  mediaTags: readonly Pick<RawAniListTag, 'name' | 'rank'>[] | null | undefined,
+  includedTags: readonly string[],
+  tagMinRanks?: Record<string, number>,
+  fallbackMinRank: number = DEFAULT_ANILIST_MIN_TAG_RANK
+): boolean {
+  const normalizedOverrides = normalizePerTagMinRanks(includedTags, tagMinRanks);
+  if (Object.keys(normalizedOverrides).length === 0) {
+    return true;
+  }
+
+  const clampedFallback = Math.min(100, Math.max(0, Math.round(fallbackMinRank)));
+  const rankByLower = new Map<string, number>();
+  if (Array.isArray(mediaTags)) {
+    for (const tag of mediaTags) {
+      const cleanName = typeof tag?.name === 'string' ? tag.name.trim().toLowerCase() : '';
+      if (!cleanName) continue;
+      if (typeof tag.rank === 'number' && Number.isFinite(tag.rank)) {
+        rankByLower.set(cleanName, tag.rank);
+      }
+    }
+  }
+
+  for (const includedTag of includedTags) {
+    const requiredRank = Object.hasOwn(normalizedOverrides, includedTag)
+      ? normalizedOverrides[includedTag]
+      : clampedFallback;
+    if (requiredRank <= 0) continue;
+    const actualRank = rankByLower.get(includedTag.toLowerCase());
+    if (typeof actualRank !== 'number' || actualRank < requiredRank) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function collectAniListTitles(media: RawAniListMedia): {
@@ -654,6 +735,22 @@ function mapRawAniListMediaToCatalogItem(
   };
 }
 
+function postAniListGraphQL(
+  fetchHttp: HttpFetcher,
+  body: string,
+  timeoutMs: number
+) {
+  return defaultAniListRateLimiter.execute(body, () =>
+    fetchHttp(ANILIST_GRAPHQL_URL, {
+      method: 'POST',
+      contentType: 'application/json',
+      accept: 'application/json',
+      body,
+      timeoutMs,
+    })
+  );
+}
+
 async function queryAniListPage(
   fetchHttp: HttpFetcher,
   filters: AniListDiscoverFilters,
@@ -665,15 +762,15 @@ async function queryAniListPage(
   total?: number;
 }> {
   const variables = buildAniListDiscoverVariables(filters, page, perPage);
-  const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-    method: 'POST',
-    contentType: 'application/json',
-    accept: 'application/json',
-    body: JSON.stringify({ query: DISCOVER_QUERY, variables }),
-    timeoutMs: 11000,
-  });
+  const body = JSON.stringify({ query: DISCOVER_QUERY, variables });
+  const res = await postAniListGraphQL(fetchHttp, body, 11000);
 
   if (!res.ok) {
+    if (res.status === 429) {
+      throw new AniListRateLimitError(
+        defaultAniListRateLimiter.getRemainingCooldownSeconds() || 15
+      );
+    }
     throw new Error(`AniList retornou HTTP ${res.status}.`);
   }
 
@@ -726,8 +823,28 @@ export async function discoverAniListCatalog(
     filters.audio === 'DUB' || filters.audio === 'LEG' ? filters.audio : 'ALL';
   const startPage = Math.max(1, Math.floor(filters.page || 1));
   const targetPageSize = options.targetPageSize ?? 20;
-  const maxScanPages = onlyAvailable ? (options.maxScanPages ?? 4) : 1;
-  const perPage = onlyAvailable ? 40 : targetPageSize;
+
+  const rawIncludedTags = [
+    ...(Array.isArray(filters.tags) ? filters.tags : []),
+    ...(filters.tag ? [filters.tag] : []),
+  ];
+  const validIncludedTags = Array.from(
+    new Set(
+      rawIncludedTags
+        .map((t) => sanitizeAniListTagName(t))
+        .filter((t): t is string => Boolean(t))
+    )
+  ).slice(0, 6);
+  const effectiveTagMinRanks = normalizePerTagMinRanks(validIncludedTags, filters.tagMinRanks);
+  const hasCustomPerTagRanks = Object.keys(effectiveTagMinRanks).length > 0;
+  const fallbackMinRank =
+    typeof filters.minimumTagRank === 'number' && Number.isFinite(filters.minimumTagRank)
+      ? Math.min(100, Math.max(0, Math.round(filters.minimumTagRank)))
+      : DEFAULT_ANILIST_MIN_TAG_RANK;
+
+  const needsBackfill = onlyAvailable || hasCustomPerTagRanks;
+  const maxScanPages = needsBackfill ? (options.maxScanPages ?? 3) : 1;
+  const perPage = needsBackfill ? 40 : targetPageSize;
   const matcher = options.matcher ?? matchTitlesAgainstProviderIndex;
   const loadIndex = options.ensureIndex ?? ((f: HttpFetcher) => ensureProviderIndexLoaded(f));
   const liveVerifier = options.liveVerifier;
@@ -754,7 +871,18 @@ export async function discoverAniListCatalog(
   let totalAniListItems = firstPageResult.total;
 
   const processPage = async (mediaList: RawAniListMedia[]) => {
-    const preEvaluated = mediaList.map((raw) => {
+    const filteredMedia = hasCustomPerTagRanks
+      ? mediaList.filter((raw) =>
+          matchesPerTagMinRanks(
+            raw.tags,
+            validIncludedTags,
+            effectiveTagMinRanks,
+            fallbackMinRank
+          )
+        )
+      : mediaList;
+
+    const preEvaluated = filteredMedia.map((raw) => {
       const { allTitles } = collectAniListTitles(raw);
       const mediaKind: 'anime' | 'movie' = raw.format === 'MOVIE' ? 'movie' : 'anime';
       const availability = matcher({
@@ -827,10 +955,10 @@ export async function discoverAniListCatalog(
 
   await processPage(lastPageResult.media);
 
-  // Backfill additional AniList pages when filtering strictly by provider availability
+  // Backfill additional AniList pages when filtering strictly by provider availability or per-tag ranks
   let scannedPages = 1;
   while (
-    onlyAvailable &&
+    needsBackfill &&
     collected.length < targetPageSize &&
     lastPageResult.hasNextPage &&
     currentScanPage < MAX_DISCOVER_PAGE &&
@@ -1189,16 +1317,14 @@ async function fetchAniListMediaByIdUncached(
   aniListId: number
 ): Promise<{ value: AniListMediaLookupDetails | null; transientError: boolean }> {
   try {
-    const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-      method: 'POST',
-      contentType: 'application/json',
-      accept: 'application/json',
-      body: JSON.stringify({
+    const res = await postAniListGraphQL(
+      fetchHttp,
+      JSON.stringify({
         query: MEDIA_BY_ID_QUERY,
         variables: { id: Math.trunc(aniListId) },
       }),
-      timeoutMs: ANILIST_METADATA_TIMEOUT_MS,
-    });
+      ANILIST_METADATA_TIMEOUT_MS
+    );
     if (!res.ok) {
       return {
         value: null,
@@ -1348,16 +1474,14 @@ export async function fetchAniListMetadataForAnime(
 
       if (malId) {
         try {
-          const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-            method: 'POST',
-            contentType: 'application/json',
-            accept: 'application/json',
-            body: JSON.stringify({
+          const res = await postAniListGraphQL(
+            fetchHttp,
+            JSON.stringify({
               query: MEDIA_BY_MAL_ID_QUERY,
               variables: { idMal: malId },
             }),
-            timeoutMs: ANILIST_METADATA_TIMEOUT_MS,
-          });
+            ANILIST_METADATA_TIMEOUT_MS
+          );
           if (res.ok) {
             const parsed = JSON.parse(res.body) as { data?: { Media?: RawAniListMedia | null } };
             if (parsed.data?.Media) {
@@ -1374,16 +1498,14 @@ export async function fetchAniListMetadataForAnime(
       const isMovie = lookup.kind === 'movie';
       for (const query of titleCandidates.slice(0, 2)) {
         try {
-          const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-            method: 'POST',
-            contentType: 'application/json',
-            accept: 'application/json',
-            body: JSON.stringify({
+          const res = await postAniListGraphQL(
+            fetchHttp,
+            JSON.stringify({
               query: MEDIA_SEARCH_DETAILS_QUERY,
               variables: { search: query.slice(0, 90) },
             }),
-            timeoutMs: ANILIST_METADATA_TIMEOUT_MS,
-          });
+            ANILIST_METADATA_TIMEOUT_MS
+          );
           if (!res.ok) {
             if (res.status === 0 || res.status === 429 || res.status >= 500) {
               hadTransientError = true;
@@ -1692,13 +1814,11 @@ export async function fetchAniListTaxonomy(
   }
 
   try {
-    const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-      method: 'POST',
-      contentType: 'application/json',
-      accept: 'application/json',
-      body: JSON.stringify({ query: TAXONOMY_QUERY }),
-      timeoutMs: 10000,
-    });
+    const res = await postAniListGraphQL(
+      fetchHttp,
+      JSON.stringify({ query: TAXONOMY_QUERY }),
+      10000
+    );
     if (!res.ok) {
       return cachedTaxonomy?.data || buildFallbackTaxonomy();
     }
@@ -1843,18 +1963,27 @@ export async function fetchAniListWeeklySchedule(
   const allNodes: RawAniListAiringScheduleNode[] = [];
   const maxPages = 3;
   for (let page = 1; page <= maxPages; page += 1) {
-    const res = await fetchHttp(ANILIST_GRAPHQL_URL, {
-      method: 'POST',
-      contentType: 'application/json',
-      accept: 'application/json',
-      body: JSON.stringify({
-        query: WEEKLY_SCHEDULE_QUERY,
-        variables: { page, perPage: 50, start: startSec, end: endSec },
-      }),
-      timeoutMs: 10000,
-    });
+    let res;
+    try {
+      res = await postAniListGraphQL(
+        fetchHttp,
+        JSON.stringify({
+          query: WEEKLY_SCHEDULE_QUERY,
+          variables: { page, perPage: 50, start: startSec, end: endSec },
+        }),
+        10000
+      );
+    } catch (err) {
+      if (page === 1) throw err;
+      break;
+    }
     if (!res.ok) {
       if (page === 1) {
+        if (res.status === 429) {
+          throw new AniListRateLimitError(
+            defaultAniListRateLimiter.getRemainingCooldownSeconds() || 15
+          );
+        }
         throw new Error(`AniList retornou HTTP ${res.status} ao consultar calendário.`);
       }
       break;

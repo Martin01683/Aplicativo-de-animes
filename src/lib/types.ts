@@ -37,6 +37,7 @@ export interface AniListDiscoverFilters {
   tags?: string[];
   excludeTags?: string[];
   minimumTagRank?: number;
+  tagMinRanks?: Record<string, number>;
   season?: AniListSeason | '';
   year?: string;
   format?: AniListFormat | '';

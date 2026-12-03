@@ -174,4 +174,94 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
       expect(pickerTrigger).toHaveFocus();
     });
   });
+
+  it('opens an inline percentage editor when clicking a tag chip outside X, and explains genres have no percentages', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+
+    // Open picker and select genre Action + tags Isekai and Witch
+    const pickerTrigger = screen.getByRole('button', {
+      name: 'Selecionar gêneros e tags do AniList',
+    });
+    await user.click(pickerTrigger);
+
+    await user.click(await screen.findByRole('button', { name: /^Ação/i }));
+    const searchInput = screen.getByLabelText('Buscar gênero ou tag do AniList');
+    await user.type(searchInput, 'isekai');
+    await user.click(await screen.findByRole('button', { name: /^Isekai/i }));
+    await user.clear(searchInput);
+    await user.type(searchInput, 'bruxas');
+    await user.click(await screen.findByRole('button', { name: /^Bruxas/i }));
+    await user.keyboard('{Escape}');
+
+    // Clicking the Isekai tag body (outside X) opens the inline percentage editor
+    const isekaiTrigger = screen.getByRole('button', {
+      name: /Definir porcentagem mínima da tag Isekai/i,
+    });
+    await user.click(isekaiTrigger);
+    expect(screen.getByTestId('per-tag-rank-editor')).toHaveAttribute('data-editing-tag', 'Isekai');
+
+    // All 0%..100% (step 10%) preset buttons are available; selecting 80% updates the badge and queries discover with tagMinRanks
+    for (const step of [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]) {
+      expect(screen.getByRole('button', { name: `${step}%` })).toBeInTheDocument();
+    }
+    await user.click(screen.getByRole('button', { name: '80%' }));
+    expect(screen.getByTestId('per-tag-rank-value')).toHaveTextContent('≥ 80%');
+
+    // + and - step by 1% on tap and keep repeating when held down
+    const incBtn = screen.getByTestId('per-tag-rank-inc');
+    const decBtn = screen.getByTestId('per-tag-rank-dec');
+    await user.pointer({ keys: '[MouseLeft>]', target: incBtn });
+    expect(screen.getByTestId('per-tag-rank-value')).toHaveTextContent('≥ 81%');
+    await new Promise((r) => setTimeout(r, 470));
+    await user.pointer({ keys: '[/MouseLeft]', target: incBtn });
+    const heldValue = Number.parseInt(
+      (screen.getByTestId('per-tag-rank-value').textContent || '').replace(/\D+/g, ''),
+      10
+    );
+    expect(heldValue).toBeGreaterThanOrEqual(83);
+
+    await user.pointer({ keys: '[MouseLeft>]', target: decBtn });
+    await user.pointer({ keys: '[/MouseLeft]', target: decBtn });
+    expect(screen.getByTestId('per-tag-rank-value')).toHaveTextContent(`≥ ${heldValue - 1}%`);
+
+    await user.click(screen.getByRole('button', { name: '80%' }));
+    expect(screen.getByTestId('per-tag-rank-value')).toHaveTextContent('≥ 80%');
+    await waitFor(
+      () => {
+        const lastCall =
+          fetchDiscoverCatalogCachedMock.mock.calls[
+            fetchDiscoverCatalogCachedMock.mock.calls.length - 1
+          ];
+        expect(lastCall?.[0]?.tagMinRanks).toEqual({ Isekai: 80 });
+      },
+      { timeout: 2000 }
+    );
+
+    // Clicking X on Witch removes it without switching the editor to Witch
+    await user.click(screen.getByRole('button', { name: 'Remover tag Bruxas' }));
+    expect(
+      screen.queryByRole('button', { name: /Definir porcentagem mínima da tag Bruxas/i })
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('per-tag-rank-editor')).toHaveAttribute('data-editing-tag', 'Isekai');
+
+    // Clicking the Action genre body (outside X) does not remove it and shows the explanation
+    const actionBody = screen.getByRole('button', { name: /^Ação/i });
+    await user.click(actionBody);
+    expect(screen.getByTestId('genre-rank-info')).toHaveTextContent(/não possuem porcentagem/i);
+    expect(screen.getByRole('button', { name: 'Remover gênero Ação' })).toBeInTheDocument();
+  });
 });

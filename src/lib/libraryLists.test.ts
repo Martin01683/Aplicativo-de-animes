@@ -310,6 +310,7 @@ describe('libraryLists pure logic', () => {
     assert.equal(result.counts.newEpisodes, 1);
     assert.equal(result.counts.continueWatching, 1);
     assert.equal(result.counts.unwatchedFavorites, 3); // Frieren (0 watched), Dungeon Meshi (6/24), Your Name (movie)
+    assert.equal(result.counts.unwatched, 4); // Solo Leveling EP 12 + 3 unwatched favorites
     assert.equal(result.counts.all, 5);
 
     const titles = result.items.map((item) => item.title);
@@ -337,6 +338,20 @@ describe('libraryLists pure logic', () => {
     assert.deepEqual(
       onlyUnwatched.items.map((i) => i.title),
       ['Dungeon Meshi', 'Sousou no Frieren', 'Your Name']
+    );
+
+    const unifiedUnwatched = buildPendingListItems({
+      alerts: [],
+      history,
+      favorites,
+      baselines,
+      progressMap,
+      filter: 'unwatched',
+      sort: 'alpha',
+    });
+    assert.deepEqual(
+      unifiedUnwatched.items.map((i) => i.title),
+      ['Dungeon Meshi', 'Solo Leveling', 'Sousou no Frieren', 'Your Name']
     );
 
     // Once Solo Leveling EP 12 is marked watched, it must automatically disappear from Pendentes

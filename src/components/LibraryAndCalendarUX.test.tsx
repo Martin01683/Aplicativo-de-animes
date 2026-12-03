@@ -232,7 +232,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(dlHeadings).toEqual(['Sousou no Frieren', 'Dandadan']);
   });
 
-  it('renders non-contiguous watched favorite under Não assistidos and omits Começar a assistir prefix on new_episode cards', () => {
+  it('renders non-contiguous watched favorite under Não assistidos and omits Começar a assistir prefix on new_episode cards', async () => {
     const overgearedFav: CatalogMediaItem = {
       id: 'fav-overgeared',
       title: 'Overgeared',
@@ -301,6 +301,8 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       audioType: 'LEG',
     };
 
+    const onMarkEpisodeWatched = vi.fn();
+    const user = userEvent.setup();
     const { container } = render(
       <LibraryListsView
         activeTab="pending"
@@ -317,6 +319,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
         checkingAlerts={false}
         onOpenItem={vi.fn()}
         onOpenAlert={vi.fn()}
+        onMarkEpisodeWatched={onMarkEpisodeWatched}
         onCheckFavoriteUpdates={vi.fn()}
         onRequestPushNotifications={vi.fn()}
         onOpenNotificationSettings={vi.fn()}
@@ -335,6 +338,15 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       />
     );
 
+    // Novos filter button is removed; Não assistidos combines both unwatched favorites and newly detected episodes
+    expect(container.querySelector('[data-pending-filter="new_episode"]')).toBeNull();
+    const unwatchedFilterBtn = container.querySelector(
+      '[data-pending-filter="unwatched"]'
+    ) as HTMLButtonElement;
+    expect(unwatchedFilterBtn).not.toBeNull();
+    expect(unwatchedFilterBtn).toHaveTextContent('Não assistidos2');
+    await user.click(unwatchedFilterBtn);
+
     const unwatchedCard = container.querySelector('[data-pending-item="unwatched_favorite"]');
     expect(unwatchedCard).not.toBeNull();
     expect(unwatchedCard?.textContent).toContain('Overgeared');
@@ -346,6 +358,16 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(newEpCard?.textContent).toContain('Sousou no Frieren');
     expect(newEpCard?.textContent).toContain('Episódio 12');
     expect(newEpCard?.textContent).not.toContain('Começar a assistir:');
+
+    const markWatchedBtn = newEpCard?.querySelector(
+      '[data-pending-mark-watched="true"]'
+    ) as HTMLButtonElement;
+    expect(markWatchedBtn).not.toBeNull();
+    expect(markWatchedBtn).toHaveTextContent('Marcar como visto');
+    await user.click(markWatchedBtn);
+    expect(onMarkEpisodeWatched).toHaveBeenCalledWith(
+      expect.objectContaining({ url: genuineAlert.episodeUrl })
+    );
   });
 });
 
@@ -534,5 +556,32 @@ describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => 
     const summary = document.querySelector('[data-calendar-mobile-active-summary="true"]');
     expect(summary).toBeTruthy();
     expect(summary?.textContent).toMatch(/Com Dub/);
+  });
+
+  it('renders a mobile day dropdown synced with selectedDayId and calls onSelectDay when changed', async () => {
+    const user = userEvent.setup();
+    const onSelectDay = vi.fn();
+    render(
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={onSelectDay}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />
+    );
+
+    const daySelect = screen.getByRole('combobox', {
+      name: /Selecionar dia da semana/i,
+    });
+    expect(daySelect).toHaveValue('hoje');
+
+    await user.selectOptions(daySelect, 'all');
+    expect(onSelectDay).toHaveBeenCalledWith('all');
   });
 });

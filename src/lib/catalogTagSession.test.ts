@@ -23,17 +23,19 @@ describe('catalogTagSession', () => {
       selectedTags: [],
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
+      tagMinRanks: {},
     });
     expect(isCatalogTagSessionEmpty(state)).toBe(true);
   });
 
-  it('persists selected/excluded genres, tags, and minimumTagRank across remounts in the same session', () => {
+  it('persists selected/excluded genres, tags, minimumTagRank, and per-tag tagMinRanks across remounts in the same session', () => {
     saveCatalogTagSession({
       selectedGenres: ['Action', 'Fantasy'],
       excludedGenres: ['Horror'],
       selectedTags: ['Isekai', 'Magic'],
       excludedTags: ['Ecchi'],
       minimumTagRank: 75,
+      tagMinRanks: { Isekai: 90, Magic: 40 },
     });
 
     const loaded = loadCatalogTagSession();
@@ -43,6 +45,7 @@ describe('catalogTagSession', () => {
       selectedTags: ['Isekai', 'Magic'],
       excludedTags: ['Ecchi'],
       minimumTagRank: 75,
+      tagMinRanks: { Isekai: 90, Magic: 40 },
     });
     expect(window.sessionStorage.length).toBe(1);
   });
@@ -54,6 +57,7 @@ describe('catalogTagSession', () => {
       selectedTags: ['Isekai'],
       excludedTags: [],
       minimumTagRank: 80,
+      tagMinRanks: { Isekai: 85 },
     });
     expect(window.sessionStorage.length).toBe(1);
 
@@ -63,18 +67,20 @@ describe('catalogTagSession', () => {
       selectedTags: [],
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
+      tagMinRanks: {},
     });
     expect(window.sessionStorage.length).toBe(0);
     expect(isCatalogTagSessionEmpty(loadCatalogTagSession())).toBe(true);
   });
 
-  it('sanitizes duplicates, overlapping include/exclude entries, and out-of-range ranks', () => {
+  it('sanitizes duplicates, overlapping include/exclude entries, orphaned tagMinRanks, and out-of-range ranks', () => {
     const sanitized = sanitizeCatalogTagSession({
       selectedGenres: ['Action', 'Action', '  '],
       excludedGenres: ['Action', 'Drama'],
       selectedTags: ['Isekai'],
       excludedTags: ['Isekai', 'Mecha'],
       minimumTagRank: 180,
+      tagMinRanks: { isekai: 145, Magic: 80, Mecha: 50 },
     });
     expect(sanitized).toEqual({
       selectedGenres: ['Action'],
@@ -82,6 +88,7 @@ describe('catalogTagSession', () => {
       selectedTags: ['Isekai'],
       excludedTags: ['Mecha'],
       minimumTagRank: 100,
+      tagMinRanks: { Isekai: 100 },
     });
   });
 

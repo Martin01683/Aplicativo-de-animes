@@ -1,10 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   Heart,
   Loader2,
+  Minus,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Star,
   X,
 } from 'lucide-react';
@@ -25,6 +35,7 @@ import {
   saveCatalogTagSession,
 } from '../lib/catalogTagSession';
 import { createFavoriteLookup } from '../lib/favoriteAlerts';
+import { getTagRelevanceLabel } from '../lib/mediaTags';
 import {
   fetchDiscoverCatalogCached,
   fetchDiscoverTaxonomyCached,
@@ -108,6 +119,14 @@ export function AniListDiscoverPanel({
   const [debouncedMinTagRank, setDebouncedMinTagRank] = useState<number>(
     () => initialTagSessionRef.current!.minimumTagRank
   );
+  const [tagMinRanks, setTagMinRanks] = useState<Record<string, number>>(
+    () => initialTagSessionRef.current!.tagMinRanks
+  );
+  const [debouncedTagMinRanks, setDebouncedTagMinRanks] = useState<Record<string, number>>(
+    () => initialTagSessionRef.current!.tagMinRanks
+  );
+  const [editingTagRankName, setEditingTagRankName] = useState<string | null>(null);
+  const [genreRankInfoName, setGenreRankInfoName] = useState<string | null>(null);
   const [season, setSeason] = useState<AniListSeason | ''>('');
   const [year, setYear] = useState('');
   const [format, setFormat] = useState<AniListFormat | ''>('');
@@ -173,20 +192,54 @@ export function AniListDiscoverPanel({
       selectedTags,
       excludedTags,
       minimumTagRank,
+      tagMinRanks,
     });
-  }, [selectedGenres, excludedGenres, selectedTags, excludedTags, minimumTagRank]);
+  }, [selectedGenres, excludedGenres, selectedTags, excludedTags, minimumTagRank, tagMinRanks]);
 
   // Debounce minimumTagRank commits so press-and-hold or dragging only fires 1 API call on release
   useEffect(() => {
     if (minimumTagRank === debouncedMinTagRank) return;
     const timer = window.setTimeout(() => {
       setDebouncedMinTagRank(minimumTagRank);
-    }, 250);
+    }, 400);
     return () => window.clearTimeout(timer);
   }, [minimumTagRank, debouncedMinTagRank]);
 
+  const tagMinRanksKey = useMemo(
+    () =>
+      JSON.stringify(
+        Object.entries(tagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
+      ),
+    [tagMinRanks]
+  );
+  const debouncedTagMinRanksKey = useMemo(
+    () =>
+      JSON.stringify(
+        Object.entries(debouncedTagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
+      ),
+    [debouncedTagMinRanks]
+  );
+
+  // Debounce per-tag minimum rank slider drags and rapid preset clicks cleanly
+  useEffect(() => {
+    if (tagMinRanksKey === debouncedTagMinRanksKey) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedTagMinRanks(tagMinRanks);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [tagMinRanks, tagMinRanksKey, debouncedTagMinRanksKey]);
+
   const hasTagFilters = selectedTags.length > 0 || excludedTags.length > 0;
   const isCustomMinTagRank = minimumTagRank !== DEFAULT_ANILIST_MIN_TAG_RANK;
+
+  const activeTagMinRanks = useMemo<Record<string, number> | undefined>(() => {
+    if (selectedTags.length === 0) return undefined;
+    const selectedSet = new Set(selectedTags);
+    const entries = Object.entries(debouncedTagMinRanks).filter(([tag]) =>
+      selectedSet.has(tag)
+    );
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  }, [selectedTags, debouncedTagMinRanks]);
 
   const activeFilters = useMemo<AniListDiscoverFilters>(
     () => ({
@@ -199,6 +252,7 @@ export function AniListDiscoverPanel({
         hasTagFilters && debouncedMinTagRank !== DEFAULT_ANILIST_MIN_TAG_RANK
           ? debouncedMinTagRank
           : undefined,
+      tagMinRanks: activeTagMinRanks,
       season,
       year: year || undefined,
       format,
@@ -215,6 +269,7 @@ export function AniListDiscoverPanel({
       excludedTags,
       hasTagFilters,
       debouncedMinTagRank,
+      activeTagMinRanks,
       season,
       year,
       format,
@@ -234,8 +289,107 @@ export function AniListDiscoverPanel({
     [season, year, format, status, country, audio !== 'ALL' ? audio : ''].filter(Boolean).length;
   const hasCustomFilter = activeFilterCount > 0;
 
+  const prunePerTagRank = useCallback((tagName: string) => {
+    setTagMinRanks((prev) => {
+      if (!Object.hasOwn(prev, tagName)) return prev;
+      const next = { ...prev };
+      delete next[tagName];
+      return next;
+    });
+    setDebouncedTagMinRanks((prev) => {
+      if (!Object.hasOwn(prev, tagName)) return prev;
+      const next = { ...prev };
+      delete next[tagName];
+      return next;
+    });
+    setEditingTagRankName((prev) => (prev === tagName ? null : prev));
+  }, []);
+
+  const setPerTagMinRank = useCallback((tagName: string, rank: number) => {
+    const clamped = Math.min(100, Math.max(0, Math.round(rank)));
+    setTagMinRanks((prev) => ({ ...prev, [tagName]: clamped }));
+  }, []);
+
+  const resetPerTagMinRank = useCallback((tagName: string) => {
+    setTagMinRanks((prev) => {
+      if (!Object.hasOwn(prev, tagName)) return prev;
+      const next = { ...prev };
+      delete next[tagName];
+      return next;
+    });
+    setDebouncedTagMinRanks((prev) => {
+      if (!Object.hasOwn(prev, tagName)) return prev;
+      const next = { ...prev };
+      delete next[tagName];
+      return next;
+    });
+  }, []);
+
+  const latestMinimumTagRankRef = useRef(minimumTagRank);
+  latestMinimumTagRankRef.current = minimumTagRank;
+  const latestSelectedTagsRef = useRef(selectedTags);
+  latestSelectedTagsRef.current = selectedTags;
+  const perTagHoldTimeoutRef = useRef<number | null>(null);
+  const perTagHoldIntervalRef = useRef<number | null>(null);
+
+  const stopPerTagHoldRepeat = useCallback(() => {
+    if (perTagHoldTimeoutRef.current !== null) {
+      window.clearTimeout(perTagHoldTimeoutRef.current);
+      perTagHoldTimeoutRef.current = null;
+    }
+    if (perTagHoldIntervalRef.current !== null) {
+      window.clearInterval(perTagHoldIntervalRef.current);
+      perTagHoldIntervalRef.current = null;
+    }
+  }, []);
+
+  const stepPerTagMinRank = useCallback((tagName: string, delta: number) => {
+    setTagMinRanks((prev) => {
+      const current = Object.hasOwn(prev, tagName)
+        ? prev[tagName]
+        : latestMinimumTagRankRef.current;
+      const next = Math.min(100, Math.max(0, current + delta));
+      if (next === current) return prev;
+      return { ...prev, [tagName]: next };
+    });
+  }, []);
+
+  const startPerTagHoldRepeat = useCallback(
+    (tagName: string, delta: number, event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      event.preventDefault();
+      stopPerTagHoldRepeat();
+      stepPerTagMinRank(tagName, delta);
+
+      perTagHoldTimeoutRef.current = window.setTimeout(() => {
+        perTagHoldIntervalRef.current = window.setInterval(() => {
+          stepPerTagMinRank(tagName, delta);
+        }, 55);
+      }, 340);
+    },
+    [stepPerTagMinRank, stopPerTagHoldRepeat]
+  );
+
+  useEffect(() => {
+    const handleGlobalRelease = () => stopPerTagHoldRepeat();
+    window.addEventListener('pointerup', handleGlobalRelease);
+    window.addEventListener('pointercancel', handleGlobalRelease);
+    window.addEventListener('blur', handleGlobalRelease);
+    return () => {
+      stopPerTagHoldRepeat();
+      window.removeEventListener('pointerup', handleGlobalRelease);
+      window.removeEventListener('pointercancel', handleGlobalRelease);
+      window.removeEventListener('blur', handleGlobalRelease);
+    };
+  }, [stopPerTagHoldRepeat]);
+
+  useEffect(() => {
+    stopPerTagHoldRepeat();
+  }, [editingTagRankName, stopPerTagHoldRepeat]);
+
   // Atomic tri-state cycle: neutral -> include -> exclude -> neutral
   const toggleGenre = useCallback((genreValue: string) => {
+    setGenreRankInfoName((prev) => (prev === genreValue ? null : prev));
     setTagSelections((prev) => {
       if (prev.selectedGenres.includes(genreValue)) {
         return {
@@ -270,41 +424,48 @@ export function AniListDiscoverPanel({
   }, []);
 
   // Atomic tri-state cycle for tags: neutral -> include -> exclude -> neutral
-  const toggleTag = useCallback((tagName: string) => {
-    setTagSelections((prev) => {
-      if (prev.selectedTags.includes(tagName)) {
-        return {
-          ...prev,
-          selectedTags: prev.selectedTags.filter((t) => t !== tagName),
-          excludedTags:
-            prev.excludedTags.includes(tagName) || prev.excludedTags.length >= 12
-              ? prev.excludedTags
-              : [...prev.excludedTags, tagName],
-        };
+  const toggleTag = useCallback(
+    (tagName: string) => {
+      if (latestSelectedTagsRef.current.includes(tagName)) {
+        prunePerTagRank(tagName);
       }
-      if (prev.excludedTags.includes(tagName)) {
-        return {
-          ...prev,
-          excludedTags: prev.excludedTags.filter((t) => t !== tagName),
-        };
-      }
-      if (prev.selectedTags.length < 6) {
-        return {
-          ...prev,
-          selectedTags: [...prev.selectedTags, tagName],
-        };
-      }
-      if (prev.excludedTags.length < 12) {
-        return {
-          ...prev,
-          excludedTags: [...prev.excludedTags, tagName],
-        };
-      }
-      return prev;
-    });
-  }, []);
+      setTagSelections((prev) => {
+        if (prev.selectedTags.includes(tagName)) {
+          return {
+            ...prev,
+            selectedTags: prev.selectedTags.filter((t) => t !== tagName),
+            excludedTags:
+              prev.excludedTags.includes(tagName) || prev.excludedTags.length >= 12
+                ? prev.excludedTags
+                : [...prev.excludedTags, tagName],
+          };
+        }
+        if (prev.excludedTags.includes(tagName)) {
+          return {
+            ...prev,
+            excludedTags: prev.excludedTags.filter((t) => t !== tagName),
+          };
+        }
+        if (prev.selectedTags.length < 6) {
+          return {
+            ...prev,
+            selectedTags: [...prev.selectedTags, tagName],
+          };
+        }
+        if (prev.excludedTags.length < 12) {
+          return {
+            ...prev,
+            excludedTags: [...prev.excludedTags, tagName],
+          };
+        }
+        return prev;
+      });
+    },
+    [prunePerTagRank]
+  );
 
   const removeIncludedGenre = useCallback((genreValue: string) => {
+    setGenreRankInfoName((prev) => (prev === genreValue ? null : prev));
     setTagSelections((prev) => ({
       ...prev,
       selectedGenres: prev.selectedGenres.filter((g) => g !== genreValue),
@@ -318,12 +479,16 @@ export function AniListDiscoverPanel({
     }));
   }, []);
 
-  const removeIncludedTag = useCallback((tagName: string) => {
-    setTagSelections((prev) => ({
-      ...prev,
-      selectedTags: prev.selectedTags.filter((t) => t !== tagName),
-    }));
-  }, []);
+  const removeIncludedTag = useCallback(
+    (tagName: string) => {
+      prunePerTagRank(tagName);
+      setTagSelections((prev) => ({
+        ...prev,
+        selectedTags: prev.selectedTags.filter((t) => t !== tagName),
+      }));
+    },
+    [prunePerTagRank]
+  );
 
   const removeExcludedTag = useCallback((tagName: string) => {
     setTagSelections((prev) => ({
@@ -341,6 +506,10 @@ export function AniListDiscoverPanel({
     });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+    setTagMinRanks({});
+    setDebouncedTagMinRanks({});
+    setEditingTagRankName(null);
+    setGenreRankInfoName(null);
   }, []);
 
   const clearAllFilters = useCallback(() => {
@@ -353,6 +522,10 @@ export function AniListDiscoverPanel({
     });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+    setTagMinRanks({});
+    setDebouncedTagMinRanks({});
+    setEditingTagRankName(null);
+    setGenreRankInfoName(null);
     setSeason('');
     setYear('');
     setFormat('');
@@ -433,10 +606,20 @@ export function AniListDiscoverPanel({
     [activeFilters]
   );
 
-  // Load page 1 whenever panel becomes active or filters change
+  const hasTriggeredInitialLoadRef = useRef(false);
+
+  // Load page 1 immediately on first activation, and briefly coalesce rapid filter clicks afterward
   useEffect(() => {
     if (!active) return;
-    void loadPage(1, false);
+    if (!hasTriggeredInitialLoadRef.current) {
+      hasTriggeredInitialLoadRef.current = true;
+      void loadPage(1, false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadPage(1, false);
+    }, 280);
+    return () => window.clearTimeout(timer);
   }, [active, loadPage]);
 
   // Cleanup hover prefetch timer on unmount
@@ -689,94 +872,415 @@ export function AniListDiscoverPanel({
           selectedTags.length > 0 ||
           excludedTags.length > 0 ||
           isCustomMinTagRank) && (
-          <div
-            data-testid="anilist-selected-tags"
-            className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-white/8 pt-2.5"
-          >
-            {selectedGenres.map((genreValue) => {
-              const label = genreLabelLookup.get(genreValue) || genreValue;
-              const showEn = label.toLowerCase() !== genreValue.toLowerCase();
-              return (
+          <div className="mt-2.5 border-t border-white/8 pt-2.5">
+            <div
+              data-testid="anilist-selected-tags"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {selectedGenres.map((genreValue) => {
+                const label = genreLabelLookup.get(genreValue) || genreValue;
+                const showEn = label.toLowerCase() !== genreValue.toLowerCase();
+                const isInfoOpen = genreRankInfoName === genreValue;
+                return (
+                  <div
+                    key={`genre-${genreValue}`}
+                    data-genre-chip={genreValue}
+                    className={`inline-flex max-w-full items-stretch rounded-md border text-[11px] font-medium transition-colors ${
+                      isInfoOpen
+                        ? 'border-[#f97316] bg-[#f97316]/25 text-white'
+                        : 'border-[#f97316]/45 bg-[#f97316]/15 text-[#fdba74]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      data-genre-info-trigger={genreValue}
+                      aria-expanded={isInfoOpen}
+                      onClick={() => {
+                        setEditingTagRankName(null);
+                        setGenreRankInfoName((prev) => (prev === genreValue ? null : genreValue));
+                      }}
+                      className="inline-flex min-w-0 items-center gap-1 rounded-l-md py-1 pl-2 pr-1.5 text-left transition-colors hover:bg-[#f97316]/20 hover:text-white"
+                    >
+                      <span className="truncate whitespace-nowrap">{label}</span>
+                      {showEn && (
+                        <span className="hidden shrink-0 whitespace-nowrap text-[10px] text-[#fdba74]/70 sm:inline">
+                          · {genreValue}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeIncludedGenre(genreValue)}
+                      aria-label={`Remover gênero ${label}`}
+                      className="inline-flex shrink-0 items-center justify-center rounded-r-md border-l border-[#f97316]/30 px-1.5 text-[#fdba74]/85 transition-colors hover:bg-[#f97316]/30 hover:text-white"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+              {excludedGenres.map((genreValue) => {
+                const label = genreLabelLookup.get(genreValue) || genreValue;
+                const showEn = label.toLowerCase() !== genreValue.toLowerCase();
+                return (
+                  <button
+                    key={`exclude-genre-${genreValue}`}
+                    type="button"
+                    data-excluded-genre-chip={genreValue}
+                    onClick={() => removeExcludedGenre(genreValue)}
+                    aria-label={`Remover exclusão do gênero ${label}`}
+                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-1 text-left text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 hover:text-white"
+                  >
+                    <span className="truncate whitespace-nowrap">Sem {label}</span>
+                    {showEn && (
+                      <span className="hidden shrink-0 whitespace-nowrap text-[10px] text-rose-300/70 sm:inline">
+                        · {genreValue}
+                      </span>
+                    )}
+                    <X className="h-3 w-3 shrink-0" />
+                  </button>
+                );
+              })}
+              {selectedTags.map((tagName) => {
+                const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
+                const showEn = label.toLowerCase() !== tagName.toLowerCase();
+                const hasCustomRank = Object.hasOwn(tagMinRanks, tagName);
+                const effectiveRank = hasCustomRank ? tagMinRanks[tagName] : minimumTagRank;
+                const isEditing = editingTagRankName === tagName;
+                return (
+                  <div
+                    key={`tag-${tagName}`}
+                    data-tag-chip={tagName}
+                    className={`inline-flex max-w-full items-stretch rounded-md border text-[11px] font-medium transition-colors ${
+                      isEditing
+                        ? 'border-sky-300 bg-sky-500/25 text-white ring-1 ring-sky-400/40'
+                        : hasCustomRank
+                          ? 'border-sky-400/60 bg-sky-500/18 text-sky-100'
+                          : 'border-sky-400/35 bg-sky-500/12 text-sky-200'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      data-tag-rank-trigger={tagName}
+                      aria-expanded={isEditing}
+                      aria-label={`Definir porcentagem mínima da tag ${label} (atual ${effectiveRank}%)`}
+                      title="Clique para ajustar a porcentagem mínima desta tag"
+                      onClick={() => {
+                        setGenreRankInfoName(null);
+                        setEditingTagRankName((prev) => (prev === tagName ? null : tagName));
+                      }}
+                      className="inline-flex min-w-0 items-center gap-1 rounded-l-md py-1 pl-2 pr-1.5 text-left transition-colors hover:bg-sky-500/20 hover:text-white"
+                    >
+                      <span className="truncate whitespace-nowrap">#{label}</span>
+                      {showEn && (
+                        <span className="hidden shrink-0 whitespace-nowrap text-[10px] text-sky-300/70 sm:inline">
+                          · {tagName}
+                        </span>
+                      )}
+                      <span
+                        data-tag-rank-badge={tagName}
+                        className={`ml-0.5 shrink-0 whitespace-nowrap rounded px-1 py-px font-mono text-[10px] tabular-nums ${
+                          hasCustomRank
+                            ? 'bg-[#f97316]/25 text-[#fdba74]'
+                            : 'bg-sky-400/15 text-sky-300/85'
+                        }`}
+                      >
+                        ≥{effectiveRank}%
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-tag-remove={tagName}
+                      onClick={() => removeIncludedTag(tagName)}
+                      aria-label={`Remover tag ${label}`}
+                      className="inline-flex shrink-0 items-center justify-center rounded-r-md border-l border-sky-400/25 px-1.5 text-sky-300/80 transition-colors hover:bg-rose-500/20 hover:text-rose-200"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+              {excludedTags.map((tagName) => {
+                const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
+                const showEn = label.toLowerCase() !== tagName.toLowerCase();
+                return (
+                  <button
+                    key={`exclude-tag-${tagName}`}
+                    type="button"
+                    data-excluded-tag-chip={tagName}
+                    onClick={() => removeExcludedTag(tagName)}
+                    aria-label={`Remover exclusão da tag ${label}`}
+                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-1 text-left text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 hover:text-white"
+                  >
+                    <span className="truncate whitespace-nowrap">Sem #{label}</span>
+                    {showEn && (
+                      <span className="hidden shrink-0 whitespace-nowrap text-[10px] text-rose-300/70 sm:inline">
+                        · {tagName}
+                      </span>
+                    )}
+                    <X className="h-3 w-3 shrink-0" />
+                  </button>
+                );
+              })}
+              {isCustomMinTagRank && (
                 <button
-                  key={`genre-${genreValue}`}
                   type="button"
-                  onClick={() => removeIncludedGenre(genreValue)}
-                  aria-label={`Remover gênero ${label}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#f97316]/45 bg-[#f97316]/15 px-2 py-0.5 text-[11px] font-medium text-[#fdba74] transition-colors hover:bg-[#f97316]/25 hover:text-white"
+                  data-testid="min-tag-rank-chip"
+                  onClick={() => {
+                    setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+                    setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+                  }}
+                  aria-label={`Restaurar porcentagem mínima padrão das tags (${DEFAULT_ANILIST_MIN_TAG_RANK}%)`}
+                  className="inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-md border border-white/20 bg-white/[0.06] px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white"
                 >
-                  <span>{label}</span>
-                  {showEn && <span className="text-[10px] text-[#fdba74]/70">· {genreValue}</span>}
-                  <X className="h-3 w-3" />
+                  <span className="font-mono tabular-nums">Padrão ≥ {minimumTagRank}%</span>
+                  <X className="h-3 w-3 shrink-0" />
                 </button>
-              );
-            })}
-            {excludedGenres.map((genreValue) => {
-              const label = genreLabelLookup.get(genreValue) || genreValue;
-              const showEn = label.toLowerCase() !== genreValue.toLowerCase();
+              )}
+            </div>
+
+            {editingTagRankName && selectedTags.includes(editingTagRankName) && (() => {
+              const activeTag = editingTagRankName;
+              const activeLabel =
+                tagLabelLookup.get(activeTag) || formatPopularAniListTagLabel(activeTag);
+              const showEn = activeLabel.toLowerCase() !== activeTag.toLowerCase();
+              const hasCustomRank = Object.hasOwn(tagMinRanks, activeTag);
+              const currentRank = hasCustomRank ? tagMinRanks[activeTag] : minimumTagRank;
+              const relevanceHint =
+                currentRank === 0
+                  ? 'Qualquer presença'
+                  : getTagRelevanceLabel(currentRank);
               return (
-                <button
-                  key={`exclude-genre-${genreValue}`}
-                  type="button"
-                  data-excluded-genre-chip={genreValue}
-                  onClick={() => removeExcludedGenre(genreValue)}
-                  aria-label={`Remover exclusão do gênero ${label}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 hover:text-white"
+                <div
+                  data-testid="per-tag-rank-editor"
+                  data-editing-tag={activeTag}
+                  className="mt-3 overflow-hidden rounded-xl border border-white/10 bg-[#11151d] shadow-lg shadow-black/30"
                 >
-                  <span>Sem {label}</span>
-                  {showEn && <span className="text-[10px] text-rose-300/70">· {genreValue}</span>}
-                  <X className="h-3 w-3" />
-                </button>
+                  {/* Header: Clean untruncated wrapping on mobile, single balanced bar on desktop */}
+                  <div className="border-b border-white/[0.07] px-3.5 py-2.5 sm:flex sm:items-center sm:justify-between sm:gap-3 sm:px-4">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2 sm:items-center sm:justify-start">
+                        <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span className="break-words text-sm font-semibold leading-snug text-white">
+                            #{activeLabel}
+                          </span>
+                          {showEn && (
+                            <span className="break-words text-[11px] leading-snug text-slate-400">
+                              · {activeTag}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2 sm:hidden">
+                          <span
+                            className={`whitespace-nowrap font-mono text-sm font-bold tabular-nums ${
+                              hasCustomRank ? 'text-[#fb923c]' : 'text-slate-100'
+                            }`}
+                          >
+                            ≥ {currentRank}%
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEditingTagRankName(null)}
+                            aria-label="Fechar ajuste de porcentagem da tag"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.03] text-slate-400 transition-colors hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 sm:mt-0.5 sm:justify-start">
+                        <p className="min-w-0 text-[11px] text-slate-400">
+                          <span className={currentRank >= 80 ? 'text-[#fdba74]' : 'text-slate-300'}>
+                            {relevanceHint}
+                          </span>
+                          <span
+                            className={hasCustomRank ? 'hidden sm:inline' : 'inline'}
+                          >
+                            <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                              ·
+                            </span>
+                            <span>
+                              {hasCustomRank
+                                ? 'Ajuste individual'
+                                : `Padrão (${minimumTagRank}%)`}
+                            </span>
+                          </span>
+                        </p>
+                        {hasCustomRank && (
+                          <button
+                            type="button"
+                            onClick={() => resetPerTagMinRank(activeTag)}
+                            title={`Voltar para o padrão (${minimumTagRank}%)`}
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/20 hover:bg-white/[0.08] hover:text-white sm:hidden"
+                          >
+                            <RotateCcw className="h-3 w-3 shrink-0" />
+                            <span>Padrão ({minimumTagRank}%)</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="hidden shrink-0 items-center gap-2 sm:flex">
+                      <span
+                        data-testid="per-tag-rank-value"
+                        className={`font-mono text-sm font-bold tabular-nums ${
+                          hasCustomRank ? 'text-[#fb923c]' : 'text-slate-100'
+                        }`}
+                      >
+                        ≥ {currentRank}%
+                      </span>
+                      {hasCustomRank && (
+                        <button
+                          type="button"
+                          data-testid="per-tag-rank-reset"
+                          onClick={() => resetPerTagMinRank(activeTag)}
+                          title={`Voltar para o padrão (${minimumTagRank}%)`}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11px] font-medium text-slate-300 transition-colors hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
+                        >
+                          <RotateCcw className="h-3 w-3 shrink-0" />
+                          <span>Usar padrão ({minimumTagRank}%)</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEditingTagRankName(null)}
+                        aria-label="Fechar ajuste de porcentagem da tag"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.03] text-slate-400 transition-colors hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Body: Fine slider with steppers + full 0%–100% (step 10%) segmented bar */}
+                  <div className="space-y-3 px-3.5 py-3 sm:px-4">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <button
+                        type="button"
+                        data-testid="per-tag-rank-dec"
+                        disabled={currentRank <= 0}
+                        aria-label={`Diminuir porcentagem mínima da tag ${activeLabel} em 1%`}
+                        title="Diminuir 1% (segure para diminuir continuamente)"
+                        onPointerDown={(e) => startPerTagHoldRepeat(activeTag, -1, e)}
+                        onPointerUp={stopPerTagHoldRepeat}
+                        onPointerLeave={stopPerTagHoldRepeat}
+                        onPointerCancel={stopPerTagHoldRepeat}
+                        onClick={(e) => {
+                          if (e.detail !== 0) return;
+                          stepPerTagMinRank(activeTag, -1);
+                        }}
+                        className="inline-flex h-9 w-9 shrink-0 touch-none select-none items-center justify-center rounded-lg border border-white/10 bg-[#0b0e13] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white active:bg-[#f97316]/20 disabled:cursor-not-allowed disabled:opacity-35 sm:h-8 sm:w-8"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                      </button>
+
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={currentRank}
+                        aria-label={`Porcentagem mínima da tag ${activeLabel}`}
+                        onChange={(e) =>
+                          setPerTagMinRank(activeTag, Number.parseInt(e.target.value, 10))
+                        }
+                        className="block h-2 w-full flex-1 cursor-pointer accent-[#f97316]"
+                      />
+
+                      <button
+                        type="button"
+                        data-testid="per-tag-rank-inc"
+                        disabled={currentRank >= 100}
+                        aria-label={`Aumentar porcentagem mínima da tag ${activeLabel} em 1%`}
+                        title="Aumentar 1% (segure para aumentar continuamente)"
+                        onPointerDown={(e) => startPerTagHoldRepeat(activeTag, 1, e)}
+                        onPointerUp={stopPerTagHoldRepeat}
+                        onPointerLeave={stopPerTagHoldRepeat}
+                        onPointerCancel={stopPerTagHoldRepeat}
+                        onClick={(e) => {
+                          if (e.detail !== 0) return;
+                          stepPerTagMinRank(activeTag, 1);
+                        }}
+                        className="inline-flex h-9 w-9 shrink-0 touch-none select-none items-center justify-center rounded-lg border border-white/10 bg-[#0b0e13] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white active:bg-[#f97316]/20 disabled:cursor-not-allowed disabled:opacity-35 sm:h-8 sm:w-8"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label="Atalhos de porcentagem de 0% a 100%"
+                      className="flex flex-col gap-1 rounded-lg border border-white/[0.08] bg-[#0b0e13] p-1 sm:grid sm:grid-cols-11"
+                    >
+                      <div className="grid grid-cols-6 gap-1 sm:contents">
+                        {[0, 10, 20, 30, 40, 50].map((preset) => {
+                          const isActivePreset = hasCustomRank && currentRank === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              aria-pressed={isActivePreset}
+                              onClick={() => setPerTagMinRank(activeTag, preset)}
+                              className={`min-h-[34px] rounded-md font-mono text-[11px] tabular-nums transition-colors sm:min-h-[30px] ${
+                                isActivePreset
+                                  ? 'bg-[#f97316] font-semibold text-[#0d0f12] shadow-sm'
+                                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                              }`}
+                            >
+                              {preset}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="grid grid-cols-5 gap-1 sm:contents">
+                        {[60, 70, 80, 90, 100].map((preset) => {
+                          const isActivePreset = hasCustomRank && currentRank === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              aria-pressed={isActivePreset}
+                              onClick={() => setPerTagMinRank(activeTag, preset)}
+                              className={`min-h-[34px] rounded-md font-mono text-[11px] tabular-nums transition-colors sm:min-h-[30px] ${
+                                isActivePreset
+                                  ? 'bg-[#f97316] font-semibold text-[#0d0f12] shadow-sm'
+                                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                              }`}
+                            >
+                              {preset}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               );
-            })}
-            {selectedTags.map((tagName) => {
-              const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
-              const showEn = label.toLowerCase() !== tagName.toLowerCase();
-              return (
-                <button
-                  key={`tag-${tagName}`}
-                  type="button"
-                  onClick={() => removeIncludedTag(tagName)}
-                  aria-label={`Remover tag ${label}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/25 hover:text-white"
-                >
-                  <span>#{label}</span>
-                  {showEn && <span className="text-[10px] text-sky-300/70">· {tagName}</span>}
-                  <X className="h-3 w-3" />
-                </button>
-              );
-            })}
-            {excludedTags.map((tagName) => {
-              const label = tagLabelLookup.get(tagName) || formatPopularAniListTagLabel(tagName);
-              const showEn = label.toLowerCase() !== tagName.toLowerCase();
-              return (
-                <button
-                  key={`exclude-tag-${tagName}`}
-                  type="button"
-                  data-excluded-tag-chip={tagName}
-                  onClick={() => removeExcludedTag(tagName)}
-                  aria-label={`Remover exclusão da tag ${label}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 transition-colors hover:bg-rose-500/25 hover:text-white"
-                >
-                  <span>Sem #{label}</span>
-                  {showEn && <span className="text-[10px] text-rose-300/70">· {tagName}</span>}
-                  <X className="h-3 w-3" />
-                </button>
-              );
-            })}
-            {isCustomMinTagRank && (
-              <button
-                type="button"
-                data-testid="min-tag-rank-chip"
-                onClick={() => {
-                  setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
-                  setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
-                }}
-                aria-label={`Restaurar porcentagem mínima da tag para o padrão (${DEFAULT_ANILIST_MIN_TAG_RANK}%)`}
-                className="inline-flex items-center gap-1 rounded-md border border-white/20 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white"
+            })()}
+
+            {genreRankInfoName && selectedGenres.includes(genreRankInfoName) && (
+              <div
+                data-testid="genre-rank-info"
+                className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-[#f97316]/25 bg-[#0d0f12] px-2.5 py-2 text-[11px] text-slate-300"
               >
-                <span className="font-mono tabular-nums">Tag ≥ {minimumTagRank}%</span>
-                <X className="h-3 w-3" />
-              </button>
+                <span>
+                  No AniList, gêneros como{' '}
+                  <strong className="font-semibold text-[#fdba74]">
+                    {genreLabelLookup.get(genreRankInfoName) || genreRankInfoName}
+                  </strong>{' '}
+                  não possuem porcentagem — o ajuste individual por % funciona nas tags (
+                  <span className="font-mono text-sky-300">#</span>).
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGenreRankInfoName(null)}
+                  aria-label="Fechar aviso sobre porcentagem em gêneros"
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         )}

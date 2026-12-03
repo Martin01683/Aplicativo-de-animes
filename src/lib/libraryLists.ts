@@ -29,7 +29,8 @@ export type PendingFilterId =
   | 'all'
   | 'new_episode'
   | 'continue_watching'
-  | 'unwatched_favorite';
+  | 'unwatched_favorite'
+  | 'unwatched';
 export type PendingSortId = 'recent' | 'alpha';
 
 export type SettingsCategoryId =
@@ -557,6 +558,7 @@ export function buildPendingListItems(params: {
     unreadAlerts: number;
     continueWatching: number;
     unwatchedFavorites: number;
+    unwatched: number;
   };
 } {
   const {
@@ -1484,14 +1486,17 @@ export function buildPendingListItems(params: {
   }
 
   const allItems = [...newEpisodeItems, ...continueItems, ...unwatchedFavoriteItems];
+  const allUnwatchedItems = [...newEpisodeItems, ...unwatchedFavoriteItems];
   const filtered =
     filter === 'new_episode'
       ? newEpisodeItems
       : filter === 'continue_watching'
         ? continueItems
-        : filter === 'unwatched_favorite'
-          ? unwatchedFavoriteItems
-          : allItems;
+        : filter === 'unwatched'
+          ? allUnwatchedItems
+          : filter === 'unwatched_favorite'
+            ? unwatchedFavoriteItems
+            : allItems;
 
   const sorted = [...filtered].sort((a, b) => {
     if (sort === 'alpha') {
@@ -1521,6 +1526,7 @@ export function buildPendingListItems(params: {
       unreadAlerts: alerts.filter((a) => !a.read).length,
       continueWatching: continueItems.length,
       unwatchedFavorites: unwatchedFavoriteItems.length,
+      unwatched: allUnwatchedItems.length,
     },
   };
 }

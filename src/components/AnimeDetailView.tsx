@@ -1817,66 +1817,115 @@ export function AnimeDetailView({
         )}
 
         {!isMovie && baseSeasonGroups.length > 1 && (
-          <div
-            data-season-tabs="true"
-            role="tablist"
-            aria-label="Temporadas do anime"
-            className="mb-4 flex items-center gap-2 overflow-x-auto pb-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSeasonTab === 'all'}
-              onClick={() =>
-                setSelectedSeasonState({ animeUrl: anime.url, season: 'all' })
-              }
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                activeSeasonTab === 'all'
-                  ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c]'
-                  : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
-              }`}
+          <div className="mb-4">
+            {/* Mobile Dropdown (< 640px) */}
+            <div className="relative sm:hidden">
+              <Layers
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#f97316]"
+              />
+              <select
+                data-testid="anime-season-select"
+                aria-label="Selecionar temporada do anime"
+                value={activeSeasonTab === 'all' ? 'all' : String(activeSeasonTab)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedSeasonState({
+                    animeUrl: anime.url,
+                    season: val === 'all' ? 'all' : Number(val),
+                  });
+                }}
+                className="min-h-[42px] w-full appearance-none truncate rounded-xl border border-white/12 bg-[#151921] py-2 pl-9 pr-9 text-xs font-semibold text-white transition-colors focus:border-[#f97316] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
+              >
+                <option value="all" className="bg-[#11151d] text-slate-100">
+                  Todas as temporadas ({baseSeasonGroups.length}) · {activeEpisodes.length} eps
+                </option>
+                {baseSeasonGroups.map((group) => {
+                  const groupMarkable = group.episodes.filter(isMarkableEpisode);
+                  const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
+                  const groupAllWatched =
+                    groupMarkable.length > 0 && groupWatched === groupMarkable.length;
+                  return (
+                    <option
+                      key={group.seasonNumber}
+                      value={String(group.seasonNumber)}
+                      className="bg-[#11151d] text-slate-100"
+                    >
+                      {group.label} ({group.episodes.length}{' '}
+                      {group.episodes.length === 1 ? 'ep' : 'eps'})
+                      {groupAllWatched ? ' · Visto' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              <ChevronDown
+                aria-hidden="true"
+                className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+              />
+            </div>
+
+            {/* Desktop Horizontal Season Tabs (>= 640px) */}
+            <div
+              data-season-tabs="true"
+              role="tablist"
+              aria-label="Temporadas do anime"
+              className="hidden items-center gap-2 overflow-x-auto pb-1 sm:flex"
             >
-              <span>Todas ({baseSeasonGroups.length})</span>
-              <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
-                {activeEpisodes.length} eps
-              </span>
-            </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSeasonTab === 'all'}
+                onClick={() =>
+                  setSelectedSeasonState({ animeUrl: anime.url, season: 'all' })
+                }
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  activeSeasonTab === 'all'
+                    ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c]'
+                    : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                <span>Todas as temporadas ({baseSeasonGroups.length})</span>
+                <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
+                  {activeEpisodes.length} eps
+                </span>
+              </button>
 
-            {baseSeasonGroups.map((group) => {
-              const isSelected = activeSeasonTab === group.seasonNumber;
-              const groupMarkable = group.episodes.filter(isMarkableEpisode);
-              const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
-              const groupAllWatched =
-                groupMarkable.length > 0 && groupWatched === groupMarkable.length;
+              {baseSeasonGroups.map((group) => {
+                const isSelected = activeSeasonTab === group.seasonNumber;
+                const groupMarkable = group.episodes.filter(isMarkableEpisode);
+                const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
+                const groupAllWatched =
+                  groupMarkable.length > 0 && groupWatched === groupMarkable.length;
 
-              return (
-                <button
-                  key={group.seasonNumber}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  onClick={() =>
-                    setSelectedSeasonState({
-                      animeUrl: anime.url,
-                      season: group.seasonNumber,
-                    })
-                  }
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                    isSelected
-                      ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c] ring-1 ring-[#f97316]/35'
-                      : groupAllWatched
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/55'
-                        : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
-                  }`}
-                >
-                  {groupAllWatched && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
-                  <span>{group.label}</span>
-                  <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
-                    {group.episodes.length}
-                  </span>
-                </button>
-              );
-            })}
+                return (
+                  <button
+                    key={group.seasonNumber}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() =>
+                      setSelectedSeasonState({
+                        animeUrl: anime.url,
+                        season: group.seasonNumber,
+                      })
+                    }
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      isSelected
+                        ? 'border-[#f97316] bg-[#f97316]/15 text-[#fb923c] ring-1 ring-[#f97316]/35'
+                        : groupAllWatched
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400/55'
+                          : 'border-white/12 bg-[#151921] text-slate-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    {groupAllWatched && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                    <span>{group.label}</span>
+                    <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
+                      {group.episodes.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
