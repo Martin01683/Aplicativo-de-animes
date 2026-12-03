@@ -2,6 +2,15 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.50] — 2026-12-03
+
+### Novidades
+- Adiciona porcentagem individual por tag, proteção contra rate limit do AniList e melhorias responsivas (`047e021`)
+- Aprimora layout responsivo de Temas e Tags, filtros e resiliência de chunks (`95b66a7`)
+
+### Correções
+- Corrige contadores de episódios pendentes e limpeza de progresso do player (`d3a8082`)
+
 ## [v1.0.49] — 2026-12-02
 
 ### Novidades
