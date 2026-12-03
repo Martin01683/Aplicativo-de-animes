@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.51] — 2026-12-03
+
+### Correções
+- Completa última linha visível de tags e aproxima botão de spoilers sem truncamento (`8ee4c5e`)
+
 ## [v1.0.50] — 2026-12-03
 
 ### Novidades
