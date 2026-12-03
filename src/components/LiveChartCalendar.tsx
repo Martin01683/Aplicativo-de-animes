@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
+  ChevronDown,
   Clock,
   Heart,
   Info,
@@ -9,6 +10,7 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Star,
   X,
 } from 'lucide-react';
@@ -216,6 +218,7 @@ export function LiveChartCalendar({
   const [audioFilter, setAudioFilter] = useState<AudioTrackFilter>('ALL');
   const [serviceFilter, setServiceFilter] = useState<string>('ALL');
   const [searchFilter, setSearchFilter] = useState('');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hoverTimerRef = useRef<number | null>(null);
 
@@ -701,119 +704,87 @@ export function LiveChartCalendar({
     );
   };
 
+  const activeDrawerFilterCount =
+    (audioFilter !== 'ALL' ? 1 : 0) +
+    (serviceFilter !== 'ALL' ? 1 : 0) +
+    (!isAniListCalendar && scheduleMode !== 'streams' ? 1 : 0);
+
+  const audioFilterLabels: Record<AudioTrackFilter, string> = {
+    ALL: 'Todos',
+    DUB: 'Com Dub',
+    SUB: 'Legendado',
+    JP: 'Só TV (JP)',
+  };
+
   return (
-    <section className="space-y-6">
-      {/* Header + Mode / Layout controls */}
-      <div className="rounded-xl border border-white/10 bg-[#151921] p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Calendar className="h-5 w-5 text-[#f97316]" />
-              <h1 className="text-xl font-bold text-white">Calendário de Animes</h1>
-              <span
-                data-calendar-source-badge="true"
-                className="rounded-md border border-[#f97316]/30 bg-[#f97316]/12 px-2 py-0.5 text-[11px] font-semibold text-[#fb923c]"
-              >
-                {isAniListCalendar ? 'AniList' : 'LiveChart.me'}
-              </span>
-            </div>
-            <p className="mt-1 text-xs text-slate-400">
-              Horários no seu fuso local, áudio/legenda e plataformas oficiais. Toque em um anime para ver detalhes e assistir.
-            </p>
-            <p
-              role="note"
-              data-schedule-disclaimer="true"
-              className="mt-2 inline-flex items-start gap-1.5 rounded-lg border border-[#f97316]/25 bg-[#f97316]/[0.07] px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-300"
-            >
-              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#fb923c]" />
-              <span>
-                Os horários e contagens regressivas são{' '}
-                <strong className="font-semibold text-white">previsões de lançamentos oficiais</strong>,
-                e não o momento em que o episódio ficará disponível nos servidores.
-              </span>
-            </p>
-          </div>
-
-          <div className="flex flex-col items-start gap-2 sm:items-end">
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Schedule preference mode (changes WHICH broadcast/release clock times LiveChart returns) */}
-              {!isAniListCalendar ? (
-                <div
-                  data-calendar-schedule-mode-group="true"
-                  className="flex flex-wrap items-center gap-1.5"
-                >
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400">
-                    <Clock aria-hidden="true" className="h-3 w-3 text-[#f97316]" />
-                    <span>Horário exibido:</span>
-                  </span>
-                  <div
-                    role="group"
-                    aria-label="Horário exibido na grade do calendário"
-                    className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
-                  >
-                    {MODE_OPTIONS.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        title={m.title}
-                        aria-pressed={scheduleMode === m.id}
-                        onClick={() => onChangeScheduleMode(m.id)}
-                        onMouseEnter={() => onPrefetchScheduleMode?.(m.id)}
-                        onFocus={() => onPrefetchScheduleMode?.(m.id)}
-                        onTouchStart={() => onPrefetchScheduleMode?.(m.id)}
-                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                          scheduleMode === m.id
-                            ? 'bg-[#f97316] text-[#0d0f12] font-semibold'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
+    <section className="space-y-5 sm:space-y-6">
+      {/* Header + Day Strip + Mode / Filter Controls */}
+      <div
+        data-calendar-header-card="true"
+        className="divide-y divide-white/8 rounded-2xl border border-white/10 bg-[#151921]"
+      >
+        {/* Tier 1: Title, source metadata, view switcher & refresh */}
+        <div className="space-y-2 px-3.5 py-3.5 sm:px-5 sm:py-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Calendar className="h-4.5 w-4.5 shrink-0 text-[#f97316] sm:h-5 sm:w-5" />
+                <h1 className="truncate text-lg font-bold tracking-tight text-white sm:text-xl">
+                  Calendário<span className="hidden sm:inline"> de Animes</span>
+                </h1>
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 whitespace-nowrap text-[11px] text-slate-400 sm:text-xs">
                 <span
-                  data-calendar-anilist-schedule-note="true"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1.5 text-[11px] font-medium text-slate-300"
+                  data-calendar-source-badge="true"
+                  className="font-semibold text-[#fb923c]"
                 >
-                  <Clock aria-hidden="true" className="h-3 w-3 text-[#f97316]" />
-                  <span>Horário original na TV japonesa</span>
+                  {isAniListCalendar ? 'AniList' : 'LiveChart.me'}
                 </span>
-              )}
+                <span aria-hidden="true" className="text-slate-600">
+                  ·
+                </span>
+                <span className="truncate">
+                  <span className="sm:hidden">Fuso local</span>
+                  <span className="hidden sm:inline">Horários no seu fuso local</span>
+                </span>
+              </div>
+            </div>
 
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               {/* Grid vs Timeline switcher */}
               <div
                 role="group"
                 aria-label="Layout do calendário"
-                className="inline-flex rounded-lg border border-white/10 bg-[#0d0f12] p-0.5"
+                className="inline-flex rounded-xl border border-white/10 bg-[#0d0f12] p-0.5"
               >
                 <button
                   type="button"
                   onClick={() => setLayout('grid')}
                   aria-pressed={layout === 'grid'}
+                  aria-label="Visualizar em grade"
                   title="Grade compacta"
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors sm:min-h-[36px] sm:px-3 ${
                     layout === 'grid'
                       ? 'bg-white/12 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <LayoutGrid className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5" />
                   <span className="hidden sm:inline">Grade</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setLayout('timeline')}
                   aria-pressed={layout === 'timeline'}
+                  aria-label="Visualizar em lista por horário"
                   title="Linha do tempo por horário"
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex min-h-[36px] min-w-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors sm:min-h-[36px] sm:px-3 ${
                     layout === 'timeline'
                       ? 'bg-white/12 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  <List className="h-3.5 w-3.5" />
+                  <List className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5" />
                   <span className="hidden sm:inline">Horários</span>
                 </button>
               </div>
@@ -823,221 +794,385 @@ export function LiveChartCalendar({
                 disabled={loading}
                 onClick={onRefresh}
                 aria-label="Atualizar calendário"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
+                title="Atualizar calendário"
+                className="inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50"
               >
                 {loading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                  <Loader2 className="h-4 w-4 animate-spin text-[#f97316]" />
                 ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw className="h-4 w-4" />
                 )}
               </button>
             </div>
-
-            {!isAniListCalendar && (
-              <p
-                data-calendar-schedule-mode-hint="true"
-                className="text-[11px] leading-snug text-slate-400 sm:text-right"
-              >
-                {activeModeMeta.description}
-              </p>
-            )}
           </div>
+
+          <p
+            role="note"
+            data-schedule-disclaimer="true"
+            className="flex items-start gap-1.5 text-[11px] leading-snug text-slate-400"
+          >
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#fb923c]/85" />
+            <span>
+              <strong className="font-medium text-slate-200">
+                Previsões de lançamentos oficiais
+              </strong>{' '}
+              — a disponibilidade nos servidores pode variar.
+            </span>
+          </p>
         </div>
 
-        {/* Day selector strip */}
+        {/* Tier 2: Day selector strip (primary calendar navigation) */}
         {days.length > 0 && (
-          <div
-            role="tablist"
-            aria-label="Dias da semana"
-            className="mt-4 flex gap-1.5 overflow-x-auto pb-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={selectedDayId === 'all'}
-              onClick={() => onSelectDay('all')}
-              className={`flex shrink-0 flex-col items-start rounded-lg border px-3 py-1.5 text-left transition-colors ${
-                selectedDayId === 'all'
-                  ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                  : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
-              }`}
-            >
-              <span className="text-xs font-semibold">Semana</span>
-              <span className="text-[10px] tabular-nums opacity-75">
-                {totalWeekCount} animes
-              </span>
-            </button>
-
-            {days.map((day) => {
-              const active = selectedDayId === day.id;
-              return (
-                <button
-                  key={day.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => onSelectDay(day.id)}
-                  className={`flex shrink-0 flex-col items-start rounded-lg border px-3 py-1.5 text-left transition-colors ${
-                    active
-                      ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                      : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5 text-xs font-semibold">
-                    <span>{day.label}</span>
-                    <span className="rounded bg-white/10 px-1 py-0.2 text-[10px] tabular-nums">
-                      {day.items.length}
-                    </span>
-                  </span>
-                  {day.dateLabel && (
-                    <span className="text-[10px] tabular-nums opacity-75">
-                      {day.dateLabel}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Filter bar: Quick Search + Audio Type + Streaming Services */}
-        <div className="mt-3.5 space-y-2.5 border-t border-white/8 pt-3.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-              <input
-                type="text"
-                value={searchFilter}
-                onChange={(e) => setSearchFilter(e.target.value)}
-                placeholder="Filtrar anime ou serviço..."
-                aria-label="Filtrar animes no calendário"
-                className="w-full rounded-lg border border-white/10 bg-[#0d0f12] py-1.5 pl-8 pr-7 text-xs text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
-              />
-              {searchFilter && (
-                <button
-                  type="button"
-                  onClick={() => setSearchFilter('')}
-                  aria-label="Limpar filtro"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
+          <div className="px-3.5 py-2.5 sm:px-5 sm:py-3">
             <div
-              role="group"
-              aria-label="Filtrar resultados do calendário por tipo de lançamento"
-              data-calendar-audio-filter-group="true"
-              className="flex flex-wrap items-center gap-1.5"
+              role="tablist"
+              aria-label="Dias da semana"
+              className="flex touch-pan-x snap-x snap-mandatory gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [scrollbar-width:none] sm:gap-2 [&::-webkit-scrollbar]:hidden"
             >
-              <span className="text-[11px] font-semibold text-slate-400">
-                Filtrar lista:
-              </span>
-              {(
-                [
-                  {
-                    id: 'ALL',
-                    label: 'Todos',
-                    title: 'Exibir todos os lançamentos desta grade',
-                  },
-                  {
-                    id: 'DUB',
-                    label: 'Com Dub',
-                    title: 'Filtrar apenas animes com versão dublada nesta grade (não altera os horários)',
-                  },
-                  {
-                    id: 'SUB',
-                    label: 'Legendado',
-                    title: 'Filtrar apenas animes com legenda (simulcast) nesta grade',
-                  },
-                  {
-                    id: 'JP',
-                    label: 'Só TV (JP)',
-                    title: 'Filtrar apenas animes sem streaming oficial, exibidos só na TV/streaming do Japão',
-                  },
-                ] as Array<{ id: AudioTrackFilter; label: string; title: string }>
-              ).map((opt) => {
-                const count = audioTrackCountsSelectedDays[opt.id];
-                const isSelected = audioFilter === opt.id;
-                const isEmptyOption = opt.id !== 'ALL' && count === 0 && !isSelected;
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedDayId === 'all'}
+                onClick={() => onSelectDay('all')}
+                className={`flex min-h-[48px] shrink-0 snap-start flex-col justify-center rounded-xl border px-3 py-1.5 text-left transition-colors sm:min-w-[92px] sm:px-3.5 ${
+                  selectedDayId === 'all'
+                    ? 'border-[#f97316] bg-[#f97316]/15 text-white'
+                    : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:border-white/20 hover:text-white'
+                }`}
+              >
+                <span className="whitespace-nowrap text-xs font-semibold">Semana</span>
+                <span className="mt-0.5 whitespace-nowrap font-mono text-[10.5px] tabular-nums opacity-75">
+                  {totalWeekCount} animes
+                </span>
+              </button>
+
+              {days.map((day) => {
+                const active = selectedDayId === day.id;
                 return (
                   <button
-                    key={opt.id}
+                    key={day.id}
                     type="button"
-                    title={opt.title}
-                    disabled={isEmptyOption}
-                    onClick={() => setAudioFilter(opt.id)}
-                    aria-pressed={isSelected}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                      isSelected
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => onSelectDay(day.id)}
+                    className={`flex min-h-[48px] shrink-0 snap-start flex-col justify-center rounded-xl border px-3 py-1.5 text-left transition-colors sm:min-w-[92px] sm:px-3.5 ${
+                      active
                         ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                        : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
+                        : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:border-white/20 hover:text-white'
                     }`}
                   >
-                    <span>{opt.label}</span>
-                    {opt.id !== 'ALL' && (
-                      <span className="font-mono text-[10.5px] tabular-nums opacity-70">
-                        ({count})
+                    <span className="flex items-center justify-between gap-2 whitespace-nowrap text-xs font-semibold">
+                      <span>{day.label}</span>
+                      <span
+                        className={`font-mono text-[10.5px] tabular-nums ${
+                          active ? 'text-[#fb923c]' : 'text-slate-500'
+                        }`}
+                      >
+                        {day.items.length}
+                      </span>
+                    </span>
+                    {day.dateLabel && (
+                      <span className="mt-0.5 whitespace-nowrap text-[10.5px] tabular-nums opacity-75">
+                        {day.dateLabel}
                       </span>
                     )}
                   </button>
                 );
               })}
             </div>
-
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={() => {
-                  setAudioFilter('ALL');
-                  setServiceFilter('ALL');
-                  setSearchFilter('');
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-[#f97316]/35 bg-[#f97316]/10 px-2.5 py-1 text-xs font-medium text-[#fb923c] hover:bg-[#f97316]/20"
-              >
-                <X className="h-3 w-3" />
-                <span>Limpar</span>
-              </button>
-            )}
           </div>
+        )}
 
-          {/* Streaming Service Filter Pills */}
-          {allServices.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1.5">
+        {/* Tier 3: Search + Schedule Mode + Filters (collapsible drawer on mobile, organized 2-row toolbar on desktop) */}
+        <div className="space-y-3 px-3.5 py-3 sm:px-5 sm:py-3.5">
+          {/* Search + Mobile Filters toggle (and Desktop Schedule Mode right-aligned) */}
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+            <div className="flex items-center gap-2 lg:w-80 lg:shrink-0">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="text"
+                  value={searchFilter}
+                  onChange={(e) => setSearchFilter(e.target.value)}
+                  placeholder="Buscar no calendário..."
+                  aria-label="Filtrar animes no calendário"
+                  className="min-h-[42px] w-full rounded-xl border border-white/10 bg-[#0d0f12] py-2 pl-9 pr-8 text-xs text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none sm:min-h-[38px] sm:rounded-lg"
+                />
+                {searchFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchFilter('')}
+                    aria-label="Limpar filtro"
+                    className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
               <button
                 type="button"
-                onClick={() => setServiceFilter('ALL')}
-                className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                  serviceFilter === 'ALL'
-                    ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                    : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:text-white'
+                data-calendar-mobile-filters-toggle="true"
+                aria-expanded={mobileFiltersOpen}
+                onClick={() => setMobileFiltersOpen((prev) => !prev)}
+                className={`inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-medium transition-colors sm:hidden ${
+                  mobileFiltersOpen || activeDrawerFilterCount > 0
+                    ? 'border-[#f97316]/55 bg-[#f97316]/12 text-[#fb923c]'
+                    : 'border-white/10 bg-[#0d0f12] text-slate-200 hover:border-white/20 hover:text-white'
                 }`}
               >
-                Todas plataformas
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span>Filtros</span>
+                {activeDrawerFilterCount > 0 && (
+                  <span className="font-mono text-[11px] font-semibold tabular-nums text-[#fb923c]">
+                    {activeDrawerFilterCount}
+                  </span>
+                )}
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                    mobileFiltersOpen ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
-              {allServices.slice(0, 10).map((svc) => {
-                const active = serviceFilter === svc.name;
-                const style = getServiceBadgeStyle(svc.name);
-                return (
+            </div>
+
+            {/* Active filters compact summary on mobile when drawer is closed */}
+            {!mobileFiltersOpen && activeDrawerFilterCount > 0 && (
+              <div
+                data-calendar-mobile-active-summary="true"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#0d0f12]/80 px-2.5 py-1.5 text-[11px] text-slate-300 sm:hidden"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  {!isAniListCalendar && scheduleMode !== 'streams' && (
+                    <span className="font-medium text-[#fb923c]">
+                      Horário: {activeModeMeta.label}
+                    </span>
+                  )}
+                  {audioFilter !== 'ALL' && (
+                    <span>{audioFilterLabels[audioFilter]}</span>
+                  )}
+                  {serviceFilter !== 'ALL' && (
+                    <span>{serviceFilter}</span>
+                  )}
+                </div>
+                {hasActiveFilters && (
                   <button
-                    key={svc.name}
                     type="button"
-                    onClick={() => setServiceFilter(active ? 'ALL' : svc.name)}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      active
-                        ? style.badge
-                        : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-white/25 hover:text-white'
+                    onClick={() => {
+                      setAudioFilter('ALL');
+                      setServiceFilter('ALL');
+                      setSearchFilter('');
+                    }}
+                    className="shrink-0 font-semibold text-[#fb923c] hover:underline"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Schedule Mode Switcher (always visible on sm+/desktop; inside mobile drawer on <sm) */}
+            <div
+              className={`${
+                mobileFiltersOpen ? 'block' : 'hidden sm:block'
+              } space-y-1.5 lg:flex lg:flex-col lg:items-end`}
+            >
+              {!isAniListCalendar ? (
+                <>
+                  <div
+                    data-calendar-schedule-mode-group="true"
+                    className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2"
+                  >
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-semibold text-slate-400">
+                      <Clock aria-hidden="true" className="h-3.5 w-3.5 text-[#f97316]" />
+                      <span>Horário exibido:</span>
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Horário exibido na grade do calendário"
+                      className="grid grid-cols-3 rounded-xl border border-white/10 bg-[#0d0f12] p-0.5 sm:inline-flex sm:rounded-lg"
+                    >
+                      {MODE_OPTIONS.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          title={m.title}
+                          aria-pressed={scheduleMode === m.id}
+                          onClick={() => onChangeScheduleMode(m.id)}
+                          onMouseEnter={() => onPrefetchScheduleMode?.(m.id)}
+                          onFocus={() => onPrefetchScheduleMode?.(m.id)}
+                          onTouchStart={() => onPrefetchScheduleMode?.(m.id)}
+                          className={`min-h-[38px] whitespace-nowrap rounded-lg px-2 py-1.5 text-center text-xs font-medium transition-colors sm:min-h-[32px] sm:rounded-md sm:px-3 ${
+                            scheduleMode === m.id
+                              ? 'bg-[#f97316] font-semibold text-[#0d0f12]'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <p
+                    data-calendar-schedule-mode-hint="true"
+                    className="text-[11px] leading-snug text-slate-400 lg:text-right"
+                  >
+                    {activeModeMeta.description}
+                  </p>
+                </>
+              ) : (
+                <span
+                  data-calendar-anilist-schedule-note="true"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1.5 text-[11px] font-medium text-slate-300"
+                >
+                  <Clock aria-hidden="true" className="h-3.5 w-3.5 text-[#f97316]" />
+                  <span>Horário original na TV japonesa</span>
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Audio Track & Platform Filters (always visible on sm+/desktop; inside mobile drawer on <sm) */}
+          <div
+            data-calendar-filters-panel="true"
+            className={`${
+              mobileFiltersOpen ? 'block' : 'hidden sm:block'
+            } space-y-3 border-t border-white/8 pt-3`}
+          >
+            {/* Audio Track Filter Row */}
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+              <div
+                role="group"
+                aria-label="Filtrar resultados do calendário por tipo de lançamento"
+                data-calendar-audio-filter-group="true"
+                className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2"
+              >
+                <span className="whitespace-nowrap text-[11px] font-semibold text-slate-400">
+                  Filtrar lista:
+                </span>
+                <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center">
+                  {(
+                    [
+                      {
+                        id: 'ALL',
+                        label: 'Todos',
+                        title: 'Exibir todos os lançamentos desta grade',
+                      },
+                      {
+                        id: 'DUB',
+                        label: 'Com Dub',
+                        title:
+                          'Filtrar apenas animes com versão dublada nesta grade (não altera os horários)',
+                      },
+                      {
+                        id: 'SUB',
+                        label: 'Legendado',
+                        title: 'Filtrar apenas animes com legenda (simulcast) nesta grade',
+                      },
+                      {
+                        id: 'JP',
+                        label: 'Só TV (JP)',
+                        title:
+                          'Filtrar apenas animes sem streaming oficial, exibidos só na TV/streaming do Japão',
+                      },
+                    ] as Array<{ id: AudioTrackFilter; label: string; title: string }>
+                  ).map((opt) => {
+                    const count = audioTrackCountsSelectedDays[opt.id];
+                    const isSelected = audioFilter === opt.id;
+                    const isEmptyOption = opt.id !== 'ALL' && count === 0 && !isSelected;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.title}
+                        disabled={isEmptyOption}
+                        onClick={() => setAudioFilter(opt.id)}
+                        aria-pressed={isSelected}
+                        className={`inline-flex min-h-[38px] items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-[32px] sm:justify-start sm:py-1 ${
+                          isSelected
+                            ? 'border-[#f97316] bg-[#f97316]/15 text-white'
+                            : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:border-white/20 hover:text-white'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {opt.id !== 'ALL' && (
+                          <span className="font-mono text-[10.5px] tabular-nums opacity-70">
+                            ({count})
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAudioFilter('ALL');
+                    setServiceFilter('ALL');
+                    setSearchFilter('');
+                  }}
+                  className="inline-flex min-h-[36px] w-full items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#f97316]/35 bg-[#f97316]/10 px-2.5 py-1 text-xs font-medium text-[#fb923c] hover:bg-[#f97316]/20 sm:ml-auto sm:min-h-[32px] sm:w-auto"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Limpar filtros</span>
+                </button>
+              )}
+            </div>
+
+            {/* Streaming Service Filter Row: wrapped rows on all viewports so all buttons are visible without horizontal scrolling */}
+            {allServices.length > 1 && (
+              <div
+                role="group"
+                aria-label="Filtrar resultados do calendário por plataforma"
+                data-calendar-platform-filter-group="true"
+                className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-2"
+              >
+                <span className="whitespace-nowrap pt-0.5 text-[11px] font-semibold text-slate-400 sm:pt-1.5">
+                  Plataforma:
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={serviceFilter === 'ALL'}
+                    onClick={() => setServiceFilter('ALL')}
+                    className={`min-h-[36px] whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors sm:min-h-[30px] ${
+                      serviceFilter === 'ALL'
+                        ? 'border-[#f97316] bg-[#f97316]/15 text-white'
+                        : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:border-white/20 hover:text-white'
                     }`}
                   >
-                    <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-                    <span>{svc.name}</span>
-                    <span className="tabular-nums opacity-65">({svc.count})</span>
+                    Todas plataformas
                   </button>
-                );
-              })}
-            </div>
-          )}
+                  {allServices.map((svc) => {
+                    const active = serviceFilter === svc.name;
+                    const style = getServiceBadgeStyle(svc.name);
+                    return (
+                      <button
+                        key={svc.name}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setServiceFilter(active ? 'ALL' : svc.name)}
+                        className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors sm:min-h-[30px] ${
+                          active
+                            ? style.badge
+                            : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-white/25 hover:text-white'
+                        }`}
+                      >
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`} />
+                        <span>{svc.name}</span>
+                        <span className="font-mono text-[10.5px] tabular-nums opacity-65">
+                          ({svc.count})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

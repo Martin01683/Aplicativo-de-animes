@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AnimeDetailView } from './AnimeDetailView';
 import { LibraryListsView } from './LibraryListsView';
@@ -259,8 +259,11 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
   });
 });
 
-describe('SettingsModal maintenance section and LibraryListsView history pagination / multi-line subtitles', () => {
-  it('omits the removed "Limpar avisos" button in Settings -> Backup e Sistema', () => {
+describe('SettingsModal system section and LibraryListsView history pagination / multi-line subtitles', () => {
+  it('places "Restaurar padrões" inside the backup card and removes the "Manutenção local" / "Limpar histórico" controls from Settings -> Backup e Sistema', async () => {
+    const user = userEvent.setup();
+    const onResetSettings = vi.fn();
+
     render(
       <SettingsModal
         open={true}
@@ -270,7 +273,7 @@ describe('SettingsModal maintenance section and LibraryListsView history paginat
         settings={DEFAULT_APP_SETTINGS}
         settingsMeta={{ lastEpisodeCheckAt: null, lastAppUpdateCheckAt: null }}
         onUpdateSettings={vi.fn()}
-        onResetSettings={vi.fn()}
+        onResetSettings={onResetSettings}
         favoritesCount={3}
         mutedFavoritesCount={0}
         checkingEpisodes={false}
@@ -297,15 +300,86 @@ describe('SettingsModal maintenance section and LibraryListsView history paginat
         onCancelAppUpdate={vi.fn()}
         onDismissApkProgress={vi.fn()}
         onApplySwUpdate={vi.fn()}
-        historyCount={12}
-        onClearHistory={vi.fn()}
         onExportBackup={vi.fn()}
         onImportBackup={vi.fn()}
       />
     );
 
-    expect(screen.getByText(/Limpar histórico/i)).toBeInTheDocument();
+    const backupSection = document.querySelector('[data-backup-section="true"]') as HTMLElement;
+    expect(backupSection).toBeTruthy();
+    expect(within(backupSection).getByRole('button', { name: /Exportar backup/i })).toBeInTheDocument();
+    expect(within(backupSection).getByRole('button', { name: /Importar backup/i })).toBeInTheDocument();
+
+    const resetBtn = within(backupSection).getByRole('button', { name: /Restaurar padrões/i });
+    expect(resetBtn).toBeInTheDocument();
+
+    expect(screen.queryByText(/Manutenção local/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Limpar histórico/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Limpar avisos/i)).not.toBeInTheDocument();
+
+    await user.click(resetBtn);
+    expect(onResetSettings).not.toHaveBeenCalled();
+    const confirmBtn = within(backupSection).getByRole('button', {
+      name: /Confirmar restauração\?/i,
+    });
+    await user.click(confirmBtn);
+    expect(onResetSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the X close button in the mobile Settings header on the top-level categories screen', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    render(
+      <SettingsModal
+        open={true}
+        focusSection="general"
+        openToCategory={false}
+        onClose={onClose}
+        settings={DEFAULT_APP_SETTINGS}
+        settingsMeta={{ lastEpisodeCheckAt: null, lastAppUpdateCheckAt: null }}
+        onUpdateSettings={vi.fn()}
+        onResetSettings={vi.fn()}
+        favoritesCount={0}
+        mutedFavoritesCount={0}
+        checkingEpisodes={false}
+        notificationPermission="default"
+        onCheckEpisodesNow={vi.fn()}
+        onRequestPushNotifications={vi.fn()}
+        onSendTestNotification={vi.fn()}
+        onUnmuteAllFavorites={vi.fn()}
+        buildInfo={{
+          version: '1.0.46',
+          commitSha: 'eeba88a',
+          builtAt: '2026-12-01T00:00:00Z',
+          repository: 'Martin01683/Aplicativo-de-animes',
+        }}
+        isNativeAndroid={false}
+        appUpdateResult={null}
+        checkingAppUpdate={false}
+        appUpdateError=""
+        downloadingAppUpdate={false}
+        apkDownloadProgress={null}
+        swUpdateAvailable={false}
+        onCheckAppUpdateNow={vi.fn()}
+        onDownloadAppUpdate={vi.fn()}
+        onCancelAppUpdate={vi.fn()}
+        onDismissApkProgress={vi.fn()}
+        onApplySwUpdate={vi.fn()}
+        onExportBackup={vi.fn()}
+        onImportBackup={vi.fn()}
+      />
+    );
+
+    const mobileHeader = document.querySelector('[data-settings-mobile-header="true"]') as HTMLElement;
+    expect(mobileHeader).toBeTruthy();
+    const mobileCloseBtn = mobileHeader.querySelector(
+      '[data-settings-mobile-close="true"]'
+    ) as HTMLButtonElement;
+    expect(mobileCloseBtn).toBeTruthy();
+
+    await user.click(mobileCloseBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('paginates large watch history lists with "Mostrar mais" and avoids single-line truncation on Pendentes subtitles', async () => {

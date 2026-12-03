@@ -110,8 +110,6 @@ interface SettingsModalProps {
   onDismissApkProgress: () => void;
   onApplySwUpdate: () => void;
   // Local data actions
-  historyCount: number;
-  onClearHistory: () => void;
   onExportBackup: (destination?: 'downloads' | 'share') => Promise<void> | void;
   onImportBackup: (payload: AnisyncBackupPayload, mode: BackupImportMode) => void;
   // Offline video downloads settings & quick jump
@@ -198,8 +196,6 @@ export function SettingsModal({
   onCancelAppUpdate,
   onDismissApkProgress,
   onApplySwUpdate,
-  historyCount,
-  onClearHistory,
   onExportBackup,
   onImportBackup,
   offlineDownloads = [],
@@ -616,7 +612,7 @@ export function SettingsModal({
     {
       id: 'system',
       label: 'Backup e Sistema',
-      description: 'Backup JSON, atualizações do aplicativo e limpeza de dados locais.',
+      description: 'Backup JSON, restauração de padrões e atualizações do aplicativo.',
       summary: hasUpdate
         ? `${currentVersionLabel} · Atualização disponível`
         : swUpdateAvailable
@@ -1333,110 +1329,145 @@ export function SettingsModal({
         {/* Backup JSON */}
         <div
           data-backup-section="true"
-          className="space-y-3 rounded-xl border border-white/10 bg-[#151921] p-4 md:bg-[#0d0f12]/70"
+          className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#151921] md:bg-[#0d0f12]/70"
         >
-          <div className="space-y-1">
-            <h4 className="text-sm font-semibold text-white">Backup de dados locais</h4>
-            <p className="text-xs leading-relaxed text-slate-400">
-              Exporte ou restaure favoritos, histórico, episódios assistidos e configurações em JSON.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-backup-export-downloads="true"
-              disabled={exportingBackup !== null}
-              onClick={() => void handleExportBackupClick('downloads')}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-[#f97316]/45 bg-[#f97316]/12 px-3.5 py-2 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/20 hover:text-white disabled:opacity-50"
-            >
-              {exportingBackup === 'downloads' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-              ) : (
-                <Download className="h-3.5 w-3.5 text-[#f97316]" />
-              )}
-              <span>{isNativeAndroid ? 'Salvar em Downloads' : 'Exportar backup'}</span>
-            </button>
-            {isNativeAndroid && (
+          <div className="space-y-4 p-4">
+            <div className="space-y-1">
+              <h4 className="text-sm font-semibold text-white">Backup de dados locais</h4>
+              <p className="text-xs leading-relaxed text-slate-400">
+                Exporte ou importe favoritos, histórico, episódios assistidos e configurações em JSON.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap sm:items-center">
               <button
                 type="button"
-                data-backup-export-share="true"
+                data-backup-export-downloads="true"
                 disabled={exportingBackup !== null}
-                onClick={() => void handleExportBackupClick('share')}
-                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 md:bg-[#151921]"
+                onClick={() => void handleExportBackupClick('downloads')}
+                className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#f97316]/45 bg-[#f97316]/12 px-2.5 py-2 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/20 hover:text-white disabled:opacity-50 sm:px-3.5 ${
+                  isNativeAndroid ? 'col-span-2 sm:col-span-1' : ''
+                }`}
               >
-                {exportingBackup === 'share' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                {exportingBackup === 'downloads' ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
                 ) : (
-                  <Share2 className="h-3.5 w-3.5 text-[#f97316]" />
+                  <Download className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
                 )}
-                <span>Compartilhar</span>
+                <span className="truncate">
+                  {isNativeAndroid ? 'Salvar em Downloads' : 'Exportar backup'}
+                </span>
               </button>
+              {isNativeAndroid && (
+                <button
+                  type="button"
+                  data-backup-export-share="true"
+                  disabled={exportingBackup !== null}
+                  onClick={() => void handleExportBackupClick('share')}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 sm:px-3.5 md:bg-[#151921]"
+                >
+                  {exportingBackup === 'share' ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
+                  ) : (
+                    <Share2 className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
+                  )}
+                  <span className="truncate">Compartilhar</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-backup-import="true"
+                onClick={() => backupFileInputRef.current?.click()}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white sm:px-3.5 md:bg-[#151921]"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
+                <span className="truncate">Importar backup</span>
+              </button>
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleBackupFileSelected(e)}
+                className="hidden"
+                aria-label="Selecionar arquivo de backup JSON"
+              />
+            </div>
+
+            {backupError && (
+              <div className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                {backupError}
+              </div>
             )}
-            <button
-              type="button"
-              data-backup-import="true"
-              onClick={() => backupFileInputRef.current?.click()}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white md:bg-[#151921]"
-            >
-              <Upload className="h-3.5 w-3.5 text-[#f97316]" />
-              <span>Importar backup</span>
-            </button>
-            <input
-              ref={backupFileInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => void handleBackupFileSelected(e)}
-              className="hidden"
-              aria-label="Selecionar arquivo de backup JSON"
-            />
+
+            {pendingBackupImport && (
+              <div className="space-y-2.5 rounded-lg border border-[#f97316]/30 bg-[#0d0f12] p-3 md:bg-[#151921]">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-white">
+                      Restaurar {pendingBackupImport.filename}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      {pendingBackupImport.summary.favoritesCount} favoritos ·{' '}
+                      {pendingBackupImport.summary.historyCount} no histórico ·{' '}
+                      {pendingBackupImport.summary.progressCount} episódios com progresso
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingBackupImport(null)}
+                    aria-label="Cancelar importação"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/10 bg-[#151921] text-slate-400 hover:text-white md:bg-[#0d0f12]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmBackupImport('merge')}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
+                  >
+                    Mesclar com dados atuais
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmBackupImport('replace')}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400 hover:text-white"
+                  >
+                    Substituir tudo
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {backupError && (
-            <div className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-              {backupError}
+          <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-slate-100">Preferências padrão</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
+                Restaura todas as configurações do aplicativo para os valores iniciais.
+              </p>
             </div>
-          )}
-
-          {pendingBackupImport && (
-            <div className="space-y-2.5 rounded-lg border border-[#f97316]/30 bg-[#0d0f12] p-3 md:bg-[#151921]">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-semibold text-white">
-                    Restaurar {pendingBackupImport.filename}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    {pendingBackupImport.summary.favoritesCount} favoritos ·{' '}
-                    {pendingBackupImport.summary.historyCount} no histórico ·{' '}
-                    {pendingBackupImport.summary.progressCount} episódios com progresso
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPendingBackupImport(null)}
-                  aria-label="Cancelar importação"
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/10 bg-[#151921] text-slate-400 hover:text-white md:bg-[#0d0f12]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleConfirmBackupImport('merge')}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
-                >
-                  Mesclar com dados atuais
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleConfirmBackupImport('replace')}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400 hover:text-white"
-                >
-                  Substituir tudo
-                </button>
-              </div>
-            </div>
-          )}
+            <button
+              type="button"
+              data-settings-reset-defaults="true"
+              onClick={() => {
+                if (confirmResetAll) {
+                  setConfirmResetAll(false);
+                  onResetSettings();
+                } else {
+                  setConfirmResetAll(true);
+                }
+              }}
+              className={`inline-flex min-h-[40px] w-full shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors sm:w-auto ${
+                confirmResetAll
+                  ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                  : 'border-white/12 bg-[#0d0f12] text-slate-300 hover:border-white/25 hover:text-white md:bg-[#151921]'
+              }`}
+            >
+              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+              <span>{confirmResetAll ? 'Confirmar restauração?' : 'Restaurar padrões'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Atualizações do aplicativo */}
@@ -1771,46 +1802,6 @@ export function SettingsModal({
             )}
           </div>
         </div>
-
-        {/* Manutenção */}
-        <div className="space-y-3 rounded-xl border border-white/10 bg-[#151921] p-4 md:bg-[#0d0f12]/70">
-          <div>
-            <h4 className="text-sm font-semibold text-white">Manutenção local</h4>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Ações de limpeza do histórico e restauração das preferências padrão.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={historyCount === 0}
-              onClick={onClearHistory}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-200 disabled:opacity-40 md:bg-[#151921]"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Limpar histórico ({historyCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (confirmResetAll) {
-                  setConfirmResetAll(false);
-                  onResetSettings();
-                } else {
-                  setConfirmResetAll(true);
-                }
-              }}
-              className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                confirmResetAll
-                  ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
-                  : 'border-white/12 bg-[#0d0f12] text-slate-300 hover:border-white/25 hover:text-white md:bg-[#151921]'
-              }`}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>{confirmResetAll ? 'Confirmar restauração?' : 'Restaurar padrões'}</span>
-            </button>
-          </div>
-        </div>
       </div>
     );
   };
@@ -1896,11 +1887,9 @@ export function SettingsModal({
             data-settings-mobile-back-action={mobileDetailOpen ? mobileBackAction : 'close'}
             onClick={mobileDetailOpen ? handleMobileBack : onClose}
             aria-label={
-              !mobileDetailOpen
-                ? 'Fechar configurações'
-                : mobileBackAction === 'close'
-                  ? 'Voltar para tela anterior'
-                  : 'Voltar para categorias de configurações'
+              !mobileDetailOpen || mobileBackAction === 'close'
+                ? 'Voltar para tela anterior'
+                : 'Voltar para categorias de configurações'
             }
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#151921] text-slate-200 transition-colors hover:text-white"
           >
@@ -1920,17 +1909,15 @@ export function SettingsModal({
               </p>
             ) : null}
           </div>
-          {mobileDetailOpen && (
-            <button
-              type="button"
-              data-settings-mobile-close="true"
-              onClick={onClose}
-              aria-label="Fechar configurações"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#151921] text-slate-200 transition-colors hover:border-white/25 hover:text-white"
-            >
-              <X className="h-4.5 w-4.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            data-settings-mobile-close="true"
+            onClick={onClose}
+            aria-label="Fechar configurações"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#151921] text-slate-200 transition-colors hover:border-white/25 hover:text-white"
+          >
+            <X className="h-4.5 w-4.5" />
+          </button>
         </div>
 
         {/* MOBILE CATEGORY INDEX (Level 1) */}

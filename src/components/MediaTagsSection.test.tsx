@@ -4,10 +4,12 @@ import { describe, expect, it } from 'vitest';
 import type { AnimeMediaTag } from '../lib/types';
 import { MediaTagsSection } from './MediaTagsSection';
 
-function buildTags(): AnimeMediaTag[] {
+function buildTags(withCategories = false): AnimeMediaTag[] {
+  const categories = ['Fantasia', 'Cenário', 'Elenco Principal'];
   const regular: AnimeMediaTag[] = Array.from({ length: 11 }, (_, idx) => ({
     name: `Tag ${idx + 1}`,
     label: `Tema ${idx + 1}`,
+    category: withCategories ? categories[idx % categories.length] : undefined,
     rank: idx === 0 ? 120.4 : 90 - idx * 4,
     description: `Descrição do tema ${idx + 1}.`,
     isSpoiler: false,
@@ -16,6 +18,7 @@ function buildTags(): AnimeMediaTag[] {
     {
       name: 'Plot Twist',
       label: 'Reviravolta',
+      category: withCategories ? 'Drama' : undefined,
       rank: 77,
       description: 'Revelação importante do enredo.',
       isSpoiler: true,
@@ -57,5 +60,38 @@ describe('MediaTagsSection', () => {
 
     await user.click(spoilerToggle);
     expect(screen.queryByTestId('media-tag-detail-box')).not.toBeInTheDocument();
+  });
+
+  it('supports category filtering and shows the relevance explanation notice by default', async () => {
+    const user = userEvent.setup();
+    render(<MediaTagsSection tags={buildTags(true)} resetKey="anime-2" />);
+
+    // Relevance guide is always visible when ranked tags are present
+    expect(screen.getByTestId('tag-rank-info-box')).toBeInTheDocument();
+    expect(screen.queryByTestId('tag-rank-info-toggle')).not.toBeInTheDocument();
+
+    // Category filter slices regular tags cleanly and clears stale active detail when switched
+    await user.click(screen.getByRole('button', { name: /Tema 1/ }));
+    expect(screen.getByTestId('media-tag-detail-box')).toHaveTextContent('Fantasia');
+
+    await user.click(screen.getByRole('button', { name: /Cenário/ }));
+    expect(screen.queryByTestId('media-tag-detail-box')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Tema 2/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Tema 1\b/ })).not.toBeInTheDocument();
+
+    // Mobile dropdown stays synced and can switch or reset categories
+    const categorySelect = screen.getByRole('combobox', {
+      name: /Filtrar tags por categoria/i,
+    });
+    expect(categorySelect).toHaveValue('Cenário');
+
+    await user.selectOptions(categorySelect, 'Elenco Principal');
+    expect(categorySelect).toHaveValue('Elenco Principal');
+    expect(screen.getByRole('button', { name: /Tema 3/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Tema 2\b/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Limpar filtro de categoria/i }));
+    expect(categorySelect).toHaveValue('');
+    expect(screen.getByRole('button', { name: /Tema 1\b/ })).toBeInTheDocument();
   });
 });

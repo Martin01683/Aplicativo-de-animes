@@ -3,9 +3,19 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 import {initApiClient, isNativeAndroidApp, preloadApiRouter} from './lib/apiClient';
+import {canAttemptStaleChunkReload} from './lib/lazyImport';
 
-if (!isNativeAndroidApp()) {
+if (!isNativeAndroidApp() && import.meta.env.PROD) {
   registerSW({immediate: true});
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    if (canAttemptStaleChunkReload()) {
+      window.location.reload();
+    }
+  });
 }
 
 function isEditableTouchTarget(target: EventTarget | null): boolean {
