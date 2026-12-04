@@ -682,8 +682,8 @@ export interface DooPlayAjaxConfig {
 
 export function extractDooPlayAjaxConfig(html: string): DooPlayAjaxConfig {
   const defaults: DooPlayAjaxConfig = {
-    ajaxUrl: 'https://topanimes.net/wp-admin/admin-ajax.php',
-    playerApi: 'https://topanimes.net/wp-json/dooplayer/v2/',
+    ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+    playerApi: 'https://topanimes.org/wp-json/dooplayer/v2/',
     playMethod: 'admin_ajax',
   };
   if (!html) return defaults;
@@ -746,7 +746,7 @@ export function extractMissingDooPlayerOptions(html: string): MissingDooPlayerOp
   return missing;
 }
 
-export function parseDooPlayerAjaxResponse(body: string, baseUrl = 'https://topanimes.net/'): string {
+export function parseDooPlayerAjaxResponse(body: string, baseUrl = 'https://topanimes.org/'): string {
   const trimmed = String(body || '').trim();
   if (!trimmed) return '';
 
@@ -1172,6 +1172,23 @@ export function parseEpisodePageHtml(html: string, pageUrl: string): EpisodeDeta
     const breadcrumbSeries = $('a[href*="/animes/"]').first().attr('href');
     const normalized = normalizeTopAnimesUrl(breadcrumbSeries || '');
     if (normalized) seriesUrl = normalized;
+  }
+
+  if (!seriesUrl && !isMovie) {
+    try {
+      const parsedEpUrl = new URL(canonicalUrl);
+      const epSlugMatch = parsedEpUrl.pathname.match(
+        /^\/episodio\/([a-z0-9-]+?)-episodio-\d+(?:-\d+)?\/?$/i
+      );
+      if (epSlugMatch?.[1]) {
+        const derived = normalizeTopAnimesUrl(
+          `${parsedEpUrl.origin}/animes/${epSlugMatch[1]}/`
+        );
+        if (derived) seriesUrl = derived;
+      }
+    } catch {
+      // ignore invalid episode URL
+    }
   }
 
   const epSplit = title.split(/\s+-\s+(?:EP\s*\d+|Epis[oó]dio\s*\d+)/i);

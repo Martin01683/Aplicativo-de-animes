@@ -436,13 +436,6 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         history={[inProgressLongTitle, ...manyHistory]}
         alerts={[]}
         offlineDownloads={[]}
-        checkingAlerts={false}
-        lastEpisodeCheckAt={null}
-        notificationPermission="granted"
-        onCheckFavoriteUpdates={vi.fn()}
-        onOpenAlert={vi.fn()}
-        onRequestPushNotifications={vi.fn()}
-        onOpenNotificationSettings={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
         onOpenItem={vi.fn()}
         onClearHistory={vi.fn()}
@@ -478,13 +471,6 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         history={[inProgressLongTitle, ...manyHistory]}
         alerts={[]}
         offlineDownloads={[]}
-        checkingAlerts={false}
-        lastEpisodeCheckAt={null}
-        notificationPermission="granted"
-        onCheckFavoriteUpdates={vi.fn()}
-        onOpenAlert={vi.fn()}
-        onRequestPushNotifications={vi.fn()}
-        onOpenNotificationSettings={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
         onOpenItem={vi.fn()}
         onClearHistory={vi.fn()}

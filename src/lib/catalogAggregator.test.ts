@@ -649,10 +649,10 @@ test('getAggregatedMediaDetails falls back to streaming provider when TheTVDB is
     if (url.includes('thetvdb.com')) {
       return { status: 503, ok: false, finalUrl: url, body: '' };
     }
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { status: 200, ok: true, finalUrl: url, body: providerSearchHtml };
     }
-    if (url.includes('topanimes.net/animes/nintama-rantarou')) {
+    if (/topanimes\.(?:org|net)\/animes\/nintama-rantarou/i.test(url)) {
       return {
         status: 200,
         ok: true,

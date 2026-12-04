@@ -29,7 +29,7 @@ import type {
   EpisodeSourceLookupQuery,
 } from '../types.ts';
 
-const TOPANIMES_DEFAULT_ORIGIN = 'https://topanimes.net';
+const TOPANIMES_DEFAULT_ORIGIN = 'https://topanimes.org';
 const TOPANIMES_LOOKUP_CACHE_TTL_MS = 10 * 60 * 1000;
 
 interface CachedLookupEntry<T> {

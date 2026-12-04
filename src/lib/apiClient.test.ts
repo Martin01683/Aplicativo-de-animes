@@ -50,7 +50,7 @@ test('routeNativeApiRequest serves /api/home, /api/catalog, /api/search, and /ap
     </div>`;
 
   const fetchPage = async (targetUrl: string) => {
-    if (targetUrl === 'https://topanimes.net/' || targetUrl === 'https://topanimes.net') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/?$/i.test(targetUrl)) {
       return { status: 200, ok: true, finalUrl: targetUrl, body: topHomeHtml };
     }
     if (targetUrl.includes('/wp-json/dooplay/search/')) {
@@ -379,7 +379,7 @@ test('routeNativeApiRequest resolves canonical TheTVDB anisync://episode across 
               </body></html>`,
           };
         }
-        if (targetUrl.includes('topanimes.net/?s=')) {
+        if (/topanimes\.(?:org|net)\/\?s=/i.test(targetUrl)) {
           return {
             status: 200,
             ok: true,
@@ -396,7 +396,7 @@ test('routeNativeApiRequest resolves canonical TheTVDB anisync://episode across 
               </div>`,
           };
         }
-        if (targetUrl.includes('topanimes.net/animes/sousou-no-frieren/')) {
+        if (/topanimes\.(?:org|net)\/animes\/sousou-no-frieren\//i.test(targetUrl)) {
           return {
             status: 200,
             ok: true,
@@ -419,7 +419,7 @@ test('routeNativeApiRequest resolves canonical TheTVDB anisync://episode across 
               </body></html>`,
           };
         }
-        if (targetUrl.includes('topanimes.net/episodio/sousou-no-frieren-episodio-2/')) {
+        if (/topanimes\.(?:org|net)\/episodio\/sousou-no-frieren-episodio-2\//i.test(targetUrl)) {
           return {
             status: 200,
             ok: true,
@@ -750,7 +750,7 @@ test('dispatchAnisyncApiRequest coalesces parallel stage=quick and fast=1 /api/m
 
   const fetchHttp = async (targetUrl: string) => {
     fetchedUrls.push(targetUrl);
-    if (targetUrl === 'https://topanimes.net/animes/solo-demo/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/solo-demo\/$/i.test(targetUrl)) {
       await new Promise((r) => setTimeout(r, 15));
       return { status: 200, ok: true, finalUrl: targetUrl, body: animeHtml };
     }
@@ -849,7 +849,7 @@ test('dispatchAnisyncApiRequest coalesces parallel stage=quick and fast=1 /api/m
 
     // Parallel quick + full must coalesce into a single TopAnimes anime HTML request
     const animePageHits = fetchedUrls.filter(
-      (u) => u === 'https://topanimes.net/animes/solo-demo/'
+      (u) => /^https:\/\/topanimes\.(?:org|net)\/animes\/solo-demo\/$/i.test(u)
     );
     assert.equal(animePageHits.length, 1, 'stage=quick and fast=1 must coalesce raw server HTML fetch');
 
@@ -915,13 +915,13 @@ test('dispatchAnisyncApiRequest coalesces Hinata Soul homepage between /api/home
       await new Promise((r) => setTimeout(r, 15));
       return { status: 200, ok: true, finalUrl: targetUrl, body: hinataHomeHtml };
     }
-    if (targetUrl === 'https://topanimes.net/' || targetUrl === 'https://topanimes.net') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/?$/i.test(targetUrl)) {
       return { status: 200, ok: true, finalUrl: targetUrl, body: topHomeHtml };
     }
-    if (targetUrl.startsWith('https://topanimes.net/episodio/')) {
+    if (/^https:\/\/topanimes\.(?:org|net)\/episodio\//i.test(targetUrl)) {
       return { status: 200, ok: true, finalUrl: targetUrl, body: topHomeHtml };
     }
-    if (targetUrl.startsWith('https://topanimes.net/animes/')) {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\//i.test(targetUrl)) {
       return { status: 200, ok: true, finalUrl: targetUrl, body: topArchiveHtml };
     }
     return { status: 404, ok: false, finalUrl: targetUrl, body: '' };
@@ -956,13 +956,13 @@ test('dispatchAnisyncApiRequest coalesces Hinata Soul homepage between /api/home
       { method: 'GET' },
       { fetchHttp, serviceName: 'test', useCache: true }
     );
-    const hitsAfterFirst = fetchedUrls.filter((u) => u.startsWith('https://topanimes.net/animes/')).length;
+    const hitsAfterFirst = fetchedUrls.filter((u) => /^https:\/\/topanimes\.(?:org|net)\/animes\//i.test(u)).length;
     const cat2 = await dispatchAnisyncApiRequest(
       '/api/catalog?category=animes&page=1',
       { method: 'GET' },
       { fetchHttp, serviceName: 'test', useCache: true }
     );
-    const hitsAfterSecond = fetchedUrls.filter((u) => u.startsWith('https://topanimes.net/animes/')).length;
+    const hitsAfterSecond = fetchedUrls.filter((u) => /^https:\/\/topanimes\.(?:org|net)\/animes\//i.test(u)).length;
 
     assert.equal(cat1.status, 200);
     assert.equal(cat2.status, 200);
@@ -997,7 +997,7 @@ test('dispatchAnisyncApiRequest /api/media starts TheTVDB profile resolution in 
     </body></html>`;
 
   const fetchHttp = async (targetUrl: string) => {
-    if (targetUrl === 'https://topanimes.net/animes/frieren-parallel/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/frieren-parallel\/$/i.test(targetUrl)) {
       events.push('provider:start');
       await new Promise((r) => setTimeout(r, 35));
       events.push('provider:end');

@@ -94,8 +94,8 @@ test('ProviderIndexStore loads sitemaps sequentially, merges LEG/DUB, and stops 
   assert.equal(stats.sourceMode, 'live');
   assert.equal(stats.totalEntries, 3);
   assert.deepEqual(requestedUrls, [
-    'https://topanimes.net/tvshows-sitemap1.xml',
-    'https://topanimes.net/movies-sitemap.xml',
+    'https://topanimes.org/tvshows-sitemap1.xml',
+    'https://topanimes.org/movies-sitemap.xml',
   ]);
 
   // Exact match with both LEG and DUB
@@ -134,7 +134,7 @@ test('ProviderIndexStore loads sitemaps sequentially, merges LEG/DUB, and stops 
     return { status: 429, ok: false, finalUrl: url, body: '' };
   };
   await rlStore.ensureLoaded(rlFetch, { delayMs: 0 });
-  assert.deepEqual(rlCalls, ['https://topanimes.net/tvshows-sitemap1.xml']);
+  assert.deepEqual(rlCalls, ['https://topanimes.org/tvshows-sitemap1.xml']);
 });
 
 test('ProviderIndexStore passively indexes HinataSoul anime titles while ignoring episode URLs', () => {

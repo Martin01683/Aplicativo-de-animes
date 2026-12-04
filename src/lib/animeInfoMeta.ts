@@ -1,5 +1,6 @@
+import { buildMediaUri } from './catalog/idCodec';
 import { formatEpisodeReleaseDate } from './episodeAvailability';
-import type { AnimeDetails, AudioType, MediaKind } from './types';
+import type { AnimeDetails, AudioType, ExternalMediaIds, MediaKind } from './types';
 
 const LANGUAGE_PT_BR_MAP: Record<string, string> = {
   ja: 'Japonês',
@@ -950,6 +951,31 @@ export function formatSeasonDisplayHeading(
   }
   return `${fallbackLabel} · ${custom}`;
 }
+
+/**
+ * Resolves the effective parent series URL for an episode, falling back to a canonical
+ * `anisync://` TVDB/AniList URI when the video provider failed to supply a `seriesUrl`.
+ * This keeps metadata, AniList tags, and "Ver todos os episódios" decoupled from provider outages.
+ */
+export function resolveEffectiveEpisodeSeriesUrl(params: {
+  seriesUrl?: string;
+  isMovie?: boolean;
+  mediaType?: 'anime' | 'series' | 'movie';
+  externalIds?: ExternalMediaIds;
+}): string | undefined {
+  const explicit = params.seriesUrl?.trim();
+  if (explicit) return explicit;
+  if (params.isMovie || params.mediaType === 'movie') return undefined;
+  const mediaType = params.mediaType === 'series' ? 'series' : 'anime';
+  if (params.externalIds?.tvdbId && params.externalIds.tvdbId > 0) {
+    return buildMediaUri(mediaType, 'thetvdb', params.externalIds.tvdbId);
+  }
+  if (params.externalIds?.aniListId && params.externalIds.aniListId > 0) {
+    return buildMediaUri('anime', 'anilist', params.externalIds.aniListId);
+  }
+  return undefined;
+}
+
 
 
 
