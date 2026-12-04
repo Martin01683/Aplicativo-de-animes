@@ -115,13 +115,6 @@ function LibraryHarness() {
       history={history}
       alerts={[]}
       offlineDownloads={offlineDownloads}
-      checkingAlerts={false}
-      lastEpisodeCheckAt={null}
-      notificationPermission="granted"
-      onCheckFavoriteUpdates={vi.fn()}
-      onOpenAlert={vi.fn()}
-      onRequestPushNotifications={vi.fn()}
-      onOpenNotificationSettings={vi.fn()}
       onOpenDownloadSettings={vi.fn()}
       onOpenItem={vi.fn()}
       onClearHistory={vi.fn()}
@@ -232,7 +225,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(dlHeadings).toEqual(['Sousou no Frieren', 'Dandadan']);
   });
 
-  it('renders non-contiguous watched favorite under Não assistidos and omits Começar a assistir prefix on new_episode cards', async () => {
+  it('renders all unwatched favorites uniformly under Não assistidos without any Novos or alert-polling UI', async () => {
     const overgearedFav: CatalogMediaItem = {
       id: 'fav-overgeared',
       title: 'Overgeared',
@@ -242,6 +235,14 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       audioType: 'DUB',
       episodesCount: 10,
       anilistStatus: 'RELEASING',
+    };
+    const frierenFav: CatalogMediaItem = {
+      id: 'fav-frieren',
+      title: 'Sousou no Frieren',
+      url: 'https://topanimes.net/animes/sousou-no-frieren/',
+      kind: 'anime',
+      poster: '',
+      audioType: 'LEG',
     };
     const baselines = {
       'https://topanimes.net/animes/overgeared-dublado/': {
@@ -301,28 +302,19 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       audioType: 'LEG',
     };
 
-    const onMarkEpisodeWatched = vi.fn();
     const user = userEvent.setup();
     const { container } = render(
       <LibraryListsView
         activeTab="pending"
         onChangeTab={vi.fn()}
         alerts={[genuineAlert]}
-        favorites={[overgearedFav]}
+        favorites={[overgearedFav, frierenFav]}
         baselines={baselines}
         releases={releases}
         history={[]}
         progressMap={progressMap}
         offlineDownloads={[]}
-        lastEpisodeCheckAt={null}
-        notificationPermission="denied"
-        checkingAlerts={false}
         onOpenItem={vi.fn()}
-        onOpenAlert={vi.fn()}
-        onMarkEpisodeWatched={onMarkEpisodeWatched}
-        onCheckFavoriteUpdates={vi.fn()}
-        onRequestPushNotifications={vi.fn()}
-        onOpenNotificationSettings={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
@@ -338,8 +330,14 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
       />
     );
 
-    // Novos filter button is removed; Não assistidos combines both unwatched favorites and newly detected episodes
+    // No Novos filter, no Verificar agora button, no Última verificação text, no new_episode cards
     expect(container.querySelector('[data-pending-filter="new_episode"]')).toBeNull();
+    expect(container.querySelector('[data-pending-item="new_episode"]')).toBeNull();
+    expect(screen.queryByText(/Verificar agora|Verificando/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Última verificação/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Novo episódio/i)).not.toBeInTheDocument();
+    expect(screen.getByText('2 itens pendentes')).toBeInTheDocument();
+
     const unwatchedFilterBtn = container.querySelector(
       '[data-pending-filter="unwatched"]'
     ) as HTMLButtonElement;
@@ -347,27 +345,18 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(unwatchedFilterBtn).toHaveTextContent('Não assistidos2');
     await user.click(unwatchedFilterBtn);
 
-    const unwatchedCard = container.querySelector('[data-pending-item="unwatched_favorite"]');
-    expect(unwatchedCard).not.toBeNull();
-    expect(unwatchedCard?.textContent).toContain('Overgeared');
-    expect(unwatchedCard?.textContent).toContain('Favorito · Episódios restantes');
-    expect(unwatchedCard?.textContent).toContain('2 assistidos · 8 episódios restantes');
+    const unwatchedCards = Array.from(container.querySelectorAll('[data-pending-item="unwatched"]'));
+    expect(unwatchedCards).toHaveLength(2);
 
-    const newEpCard = container.querySelector('[data-pending-item="new_episode"]');
-    expect(newEpCard).not.toBeNull();
-    expect(newEpCard?.textContent).toContain('Sousou no Frieren');
-    expect(newEpCard?.textContent).toContain('Episódio 12');
-    expect(newEpCard?.textContent).not.toContain('Começar a assistir:');
+    const overgearedCard = unwatchedCards.find((el) => el.textContent?.includes('Overgeared'));
+    expect(overgearedCard).not.toBeUndefined();
+    expect(overgearedCard?.textContent).toContain('Favorito · Episódios restantes');
+    expect(overgearedCard?.textContent).toContain('2 assistidos · 8 episódios restantes');
 
-    const markWatchedBtn = newEpCard?.querySelector(
-      '[data-pending-mark-watched="true"]'
-    ) as HTMLButtonElement;
-    expect(markWatchedBtn).not.toBeNull();
-    expect(markWatchedBtn).toHaveTextContent('Marcar como visto');
-    await user.click(markWatchedBtn);
-    expect(onMarkEpisodeWatched).toHaveBeenCalledWith(
-      expect.objectContaining({ url: genuineAlert.episodeUrl })
-    );
+    const frierenCard = unwatchedCards.find((el) => el.textContent?.includes('Sousou no Frieren'));
+    expect(frierenCard).not.toBeUndefined();
+    expect(frierenCard?.textContent).toContain('Favorito · Não assistido');
+    expect(frierenCard?.textContent).toContain('12 episódios não assistidos');
   });
 });
 

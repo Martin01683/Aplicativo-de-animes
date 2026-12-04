@@ -147,11 +147,6 @@ export function Header({
                 }`}
               >
                 {item.label}
-                {item.id === 'library' && unreadCount > 0 && (
-                  <span className="ml-1.5 inline-flex min-w-[18px] items-center justify-center rounded-full bg-[#f97316] px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums text-[#0d0f12]">
-                    {unreadCount > 9 ? '9+' : unreadCount}
-                  </span>
-                )}
               </button>
             );
           })}

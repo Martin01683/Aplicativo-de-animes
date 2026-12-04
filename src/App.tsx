@@ -3679,6 +3679,8 @@ export default function App() {
       urls.add(entry.url);
       const norm = normalizeTopAnimesUrl(entry.url);
       if (norm) urls.add(norm);
+      const canon = canonicalEpisodeProgressKey(entry.url);
+      if (canon) urls.add(canon);
       for (const unifiedKey of getUnifiedEpisodeKeys(entry)) {
         urls.add(unifiedKey);
       }
@@ -3688,6 +3690,8 @@ export default function App() {
       urls.add(item.url);
       const norm = normalizeTopAnimesUrl(item.url);
       if (norm) urls.add(norm);
+      const canon = canonicalEpisodeProgressKey(item.url);
+      if (canon) urls.add(canon);
       for (const unifiedKey of getUnifiedEpisodeKeys(item)) {
         urls.add(unifiedKey);
       }
@@ -5457,9 +5461,6 @@ export default function App() {
             history={history}
             alerts={alerts}
             baselines={baselines}
-            checkingAlerts={checkingAlerts}
-            lastEpisodeCheckAt={settingsMeta.lastEpisodeCheckAt}
-            notificationPermission={notificationPermission}
             onRetryCatalog={fetchCatalog}
             onSearch={handleSearch}
             onLoadMoreSearch={handleLoadMoreSearch}
@@ -5492,29 +5493,6 @@ export default function App() {
             onPrefetchMoreSearch={handlePrefetchMoreSearch}
             onToggleFavorite={toggleFavorite}
             onToggleMuteFavorite={handleToggleMuteFavorite}
-            onCheckFavoriteUpdates={() => void checkFavoriteUpdates({ manual: true })}
-            onOpenAlert={handleOpenAlert}
-            onMarkEpisodeWatched={(ep) =>
-              handleToggleEpisodesWatched(
-                [
-                  {
-                    url: ep.url,
-                    title: ep.title,
-                    numberLabel: ep.numberLabel,
-                    episodeNumber: ep.episodeNumber,
-                    poster: ep.poster,
-                  },
-                ],
-                true,
-                {
-                  animeUrl: ep.animeUrl,
-                  animeTitle: ep.animeTitle,
-                  animePoster: ep.poster,
-                }
-              )
-            }
-            onRequestPushNotifications={() => void handleRequestPushNotifications()}
-            onOpenNotificationSettings={() => openSettingsModal('notifications', true)}
             onOpenDownloadSettings={() => openSettingsModal('downloads', true)}
             onClearHistory={requestClearAllHistory}
             onRemoveHistoryEntry={(entry) => {
@@ -5740,8 +5718,7 @@ export default function App() {
                     Boolean(
                       animeDetails &&
                         episodeDetails.seriesUrl &&
-                        normalizeTopAnimesUrl(animeDetails.url) ===
-                          normalizeTopAnimesUrl(episodeDetails.seriesUrl)
+                        isSameEpisodeUrl(animeDetails.url, episodeDetails.seriesUrl)
                     );
                   return (
                     <EpisodeWorkspace
@@ -5896,7 +5873,6 @@ export default function App() {
 
       <MobileTabBar
         activeSection={activeSection}
-        unreadCount={unreadAlertCount}
         onSelectSection={handleSelectSection}
         onPrefetchSection={handlePrefetchSection}
       />

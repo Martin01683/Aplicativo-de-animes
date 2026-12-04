@@ -3,8 +3,6 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
-  BellOff,
-  Check,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -14,7 +12,6 @@ import {
   Heart,
   Loader2,
   Play,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -38,7 +35,6 @@ import {
   type LibraryTabId,
   type PendingFilterId,
 } from '../lib/libraryLists';
-import type { NotificationPermissionStatus } from '../lib/notifications';
 import {
   formatDownloadSpeed,
   type OfflineDownloadRecord,
@@ -49,7 +45,6 @@ import {
   type EpisodeProgressMap,
 } from '../lib/playbackProgress';
 import type { MediaNavigationSeed } from '../lib/prefetchCache';
-import { formatRelativeTimestamp } from '../lib/settings';
 import type {
   CatalogMediaItem,
   FavoriteAlertEntry,
@@ -65,28 +60,12 @@ interface LibraryListsViewProps {
   onChangeTab: (tab: LibraryTabId) => void;
   favorites: CatalogMediaItem[];
   history: WatchHistoryEntry[];
-  alerts: FavoriteAlertEntry[];
+  alerts?: FavoriteAlertEntry[];
   baselines?: FavoriteBaselineMap;
   releases?: CatalogMediaItem[];
   progressMap?: EpisodeProgressMap;
   watchedEpisodeKeys?: Set<string>;
   offlineDownloads: OfflineDownloadRecord[];
-  checkingAlerts: boolean;
-  lastEpisodeCheckAt: string | null;
-  notificationPermission: NotificationPermissionStatus;
-  onCheckFavoriteUpdates: () => void;
-  onOpenAlert: (alert: FavoriteAlertEntry) => void;
-  onMarkEpisodeWatched?: (episode: {
-    url: string;
-    title?: string;
-    numberLabel?: string;
-    episodeNumber?: number | null;
-    poster?: string;
-    animeUrl?: string;
-    animeTitle?: string;
-  }) => void;
-  onRequestPushNotifications: () => void;
-  onOpenNotificationSettings: () => void;
   onOpenDownloadSettings: () => void;
   onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
@@ -108,18 +87,12 @@ export function LibraryListsView({
   onChangeTab,
   favorites,
   history,
-  alerts,
+  alerts = [],
   baselines,
   releases,
   progressMap,
   watchedEpisodeKeys,
   offlineDownloads,
-  checkingAlerts,
-  lastEpisodeCheckAt,
-  notificationPermission,
-  onCheckFavoriteUpdates,
-  onOpenAlert,
-  onMarkEpisodeWatched,
   onOpenDownloadSettings,
   onOpenItem,
   onPrefetchItem,
@@ -360,12 +333,11 @@ export function LibraryListsView({
     </div>
   );
 
-  const tabs: Array<{ id: LibraryTabId; label: string; count: number; highlightCount?: boolean }> = [
+  const tabs: Array<{ id: LibraryTabId; label: string; count: number }> = [
     {
       id: 'pending',
       label: 'Pendentes',
       count: pendingModel.counts.all,
-      highlightCount: pendingModel.counts.newEpisodes > 0,
     },
     { id: 'favorites', label: 'Favoritos', count: favorites.length },
     { id: 'history', label: 'Histórico', count: history.length },
@@ -390,7 +362,11 @@ export function LibraryListsView({
           </h1>
           <span className="text-xs tabular-nums text-slate-400">
             {activeTab === 'pending' &&
-              `Última verificação: ${formatRelativeTimestamp(lastEpisodeCheckAt)}`}
+              (pendingModel.counts.all > 0
+                ? `${pendingModel.counts.all} ${
+                    pendingModel.counts.all === 1 ? 'item pendente' : 'itens pendentes'
+                  }`
+                : 'Tudo em dia')}
             {activeTab === 'favorites' &&
               `${favorites.length} ${favorites.length === 1 ? 'título salvo' : 'títulos salvos'}`}
             {activeTab === 'history' &&
@@ -429,11 +405,7 @@ export function LibraryListsView({
                 {tab.count > 0 && (
                   <span
                     className={`shrink-0 font-mono text-xs tabular-nums ${
-                      active
-                        ? 'text-[#fb923c]'
-                        : tab.highlightCount
-                          ? 'text-[#f97316]'
-                          : 'text-slate-500'
+                      active ? 'text-[#fb923c]' : 'text-slate-500'
                     }`}
                   >
                     {tab.count}
@@ -445,7 +417,7 @@ export function LibraryListsView({
         </div>
       </div>
 
-      {/* TAB 1: PENDENTES (Novos Episódios + Em Andamento + Favoritos Não Assistidos) */}
+      {/* TAB 1: PENDENTES (Em Andamento + Favoritos Não Assistidos) */}
       {activeTab === 'pending' && (
         <section aria-label="Pendentes" className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -458,20 +430,6 @@ export function LibraryListsView({
             })}
             <div className="flex flex-wrap items-center gap-2">
               {renderTabSortButton('pending')}
-
-              <button
-                type="button"
-                disabled={checkingAlerts || favorites.length === 0}
-                onClick={onCheckFavoriteUpdates}
-                className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-45"
-              >
-                {checkingAlerts ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
-                )}
-                <span>{checkingAlerts ? 'Verificando...' : 'Verificar agora'}</span>
-              </button>
             </div>
           </div>
 
@@ -518,13 +476,6 @@ export function LibraryListsView({
             })}
           </div>
 
-          {notificationPermission === 'denied' && (
-            <p className="flex items-center gap-2 text-xs text-slate-400">
-              <BellOff className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-              <span>Notificações do aparelho desativadas — episódios pendentes continuam aparecendo aqui.</span>
-            </p>
-          )}
-
           {pendingModel.items.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
               <p className="text-sm font-medium text-slate-200">
@@ -564,151 +515,7 @@ export function LibraryListsView({
           ) : (
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               {filteredPendingItems.map((item) => {
-                if (item.sourceType === 'new_episode') {
-                  const alert = item.alert;
-                  const episodeLabel = item.episodeLabel || item.subtitle || 'Novo episódio';
-                  const episodeTitle = item.episodeTitle || `${item.title} — ${episodeLabel}`;
-                  const detectedIso = alert?.detectedAt || (item.timestamp > 0 ? new Date(item.timestamp).toISOString() : null);
-                  const metaLine = [
-                    item.audioType === 'DUB'
-                      ? 'Dublado'
-                      : item.audioType === 'LEG'
-                        ? 'Legendado'
-                        : null,
-                    detectedIso ? formatRelativeTimestamp(detectedIso) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
-
-                  const handlePlayEpisode = () => {
-                    if (alert) {
-                      onOpenAlert(alert);
-                    } else {
-                      onOpenItem(item.url, 'episode', {
-                        title: episodeTitle,
-                        seriesTitle: item.title,
-                        seriesUrl: item.animeUrl,
-                        poster: item.poster,
-                        backdrop: item.poster,
-                        episodeLabel,
-                        kind: 'episode',
-                      });
-                    }
-                  };
-
-                  return (
-                    <article
-                      key={item.id}
-                      data-pending-item="new_episode"
-                      className={`group flex flex-col gap-3 rounded-xl border p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5 ${
-                        alert && !alert.read
-                          ? 'border-[#f97316]/40 bg-[#151921]'
-                          : 'border-white/10 bg-[#151921]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onMouseEnter={() =>
-                          onPrefetchItem?.(item.url, 'episode', {
-                            title: episodeTitle,
-                            seriesTitle: item.title,
-                            seriesUrl: item.animeUrl,
-                            poster: item.poster,
-                            backdrop: item.poster,
-                            episodeLabel,
-                            kind: 'episode',
-                          })
-                        }
-                        onClick={handlePlayEpisode}
-                        className="flex w-full min-w-0 flex-1 items-start gap-3.5 text-left"
-                      >
-                        <MediaPoster
-                          src={item.poster}
-                          alt={item.title}
-                          aspect="portrait"
-                          className="h-22 w-15 shrink-0 rounded-lg border border-white/10"
-                        />
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[11px] font-semibold text-[#fb923c]">
-                              Novo episódio · Não assistido
-                            </span>
-                          </div>
-                          <h2 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
-                            {item.title}
-                          </h2>
-                          <p className="line-clamp-2 break-words text-xs font-medium leading-snug text-slate-300">
-                            {episodeLabel}
-                          </p>
-                          {metaLine && (
-                            <p className="truncate text-xs tabular-nums text-slate-400">
-                              {metaLine}
-                            </p>
-                          )}
-                        </div>
-                      </button>
-
-                      <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-white/8 pt-2.5 sm:w-auto sm:shrink-0 sm:flex-col sm:items-end sm:gap-1.5 sm:border-0 sm:pt-0">
-                        <button
-                          type="button"
-                          onClick={handlePlayEpisode}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
-                        >
-                          <Play className="h-3 w-3 fill-current" />
-                          <span>Assistir</span>
-                        </button>
-                        <div className="flex items-center gap-1.5">
-                          {onMarkEpisodeWatched && (
-                            <button
-                              type="button"
-                              data-pending-mark-watched="true"
-                              onClick={() =>
-                                onMarkEpisodeWatched({
-                                  url: item.url,
-                                  title: episodeTitle,
-                                  numberLabel: episodeLabel,
-                                  episodeNumber: item.episodeNumber ?? null,
-                                  poster: item.poster,
-                                  animeUrl: item.animeUrl,
-                                  animeTitle: item.title,
-                                })
-                              }
-                              aria-label={`Marcar ${item.title} ${episodeLabel} como visto`}
-                              title="Marcar episódio como visto"
-                              className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-[11.5px] font-medium text-slate-200 transition-colors hover:border-emerald-500/55 hover:bg-emerald-500/12 hover:text-emerald-300 sm:text-xs"
-                            >
-                              <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                              <span>Marcar como visto</span>
-                            </button>
-                          )}
-                          {item.animeUrl && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const targetKind =
-                                  item.favoriteItem?.kind && item.favoriteItem.kind !== 'episode'
-                                    ? item.favoriteItem.kind
-                                    : inferMediaKindFromTarget(item.animeUrl!);
-                                onOpenItem(item.animeUrl!, targetKind, {
-                                  title: item.title,
-                                  poster: item.poster,
-                                  kind: targetKind,
-                                });
-                              }}
-                              aria-label={`Abrir página de ${item.title}`}
-                              title="Abrir página do anime"
-                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white"
-                            >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </article>
-                  );
-                }
-
-                if (item.sourceType === 'unwatched_favorite') {
+                if (item.sourceType === 'unwatched') {
                   const fav = item.favoriteItem;
                   const metaLine = [
                     item.audioType === 'DUB'
@@ -738,7 +545,7 @@ export function LibraryListsView({
                   return (
                     <article
                       key={item.id}
-                      data-pending-item="unwatched_favorite"
+                      data-pending-item="unwatched"
                       className="group flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-3.5 transition-colors hover:border-[#f97316]/55 sm:flex-row sm:items-start sm:gap-3.5"
                     >
                       <button

@@ -156,6 +156,7 @@ import {
   isHinataSoulUrl,
   isSupportedServerSiteUrl,
   normalizeHinataSoulUrl,
+  toLiveTopAnimesUrl,
 } from './urlSafety.ts';
 
 export interface AnisyncApiResponse {
@@ -487,8 +488,9 @@ async function fetchRawServerAnimeDetailsCoalesced(
       };
     }
 
-    const origin = new URL(target).origin;
-    const response = await fetchHttp(target, {
+    const liveTarget = toLiveTopAnimesUrl(target);
+    const origin = new URL(liveTarget).origin;
+    const response = await fetchHttp(liveTarget, {
       referer: `${origin}/`,
       timeoutMs: 10000,
     });
@@ -500,7 +502,7 @@ async function fetchRawServerAnimeDetailsCoalesced(
       throw err;
     }
 
-    const rawDetails = parseAnimePageHtml(response.body, target);
+    const rawDetails = parseAnimePageHtml(response.body, liveTarget);
     return {
       ...rawDetails,
       ...(rawDetails.synopsis ? { synopsisSource: 'provider' as const, synopsisLanguage: 'pt-BR' as const } : {}),
@@ -702,8 +704,12 @@ async function enrichEpisodePayloadWithTheTvdb(
     catalogPrefs?.metadataGlobalDisabledSources
   );
   const generalInfoOrder = getMetadataPriorityRule('generalInfo', activePriorityRules).order;
+  const genresOrder = getMetadataPriorityRule('genres', activePriorityRules).order;
   const tvdbGeneralEnabled = isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules);
   const tvdbGenresEnabled = isSourceActiveForDomain('genres', 'thetvdb', activePriorityRules);
+  const anilistGeneralEnabled = isSourceActiveForDomain('generalInfo', 'anilist', activePriorityRules);
+  const anilistGenresEnabled = isSourceActiveForDomain('genres', 'anilist', activePriorityRules);
+  const anilistTagsEnabled = isSourceActiveForDomain('tags', 'anilist', activePriorityRules);
   const tvdbIsPrimaryGeneral = generalInfoOrder[0] === 'thetvdb';
 
   const cachedMeta = getCachedSeriesMeta(ep.seriesUrl, {
@@ -724,7 +730,7 @@ async function enrichEpisodePayloadWithTheTvdb(
   let genresSource = cachedMeta.genres?.length
     ? cachedMeta.genresSource
     : ep.genresSource || (ep.genres.length ? 'provider' : undefined);
-  const mediaTags = ep.mediaTags?.length ? ep.mediaTags : cachedMeta.mediaTags;
+  let mediaTags = ep.mediaTags?.length ? ep.mediaTags : cachedMeta.mediaTags;
   let year = ep.year || cachedMeta.year;
   let poster = cachedMeta.poster || ep.poster;
   let backdrop = cachedMeta.matchedEpisode?.thumb || cachedMeta.backdrop || ep.backdrop || poster;
@@ -859,8 +865,86 @@ async function enrichEpisodePayloadWithTheTvdb(
     }
   }
 
+  // Also populate AniList tags/genres/IDs directly per Metadata Priority so episode metadata
+  // never disappears when the video provider's seriesUrl is missing or not yet cached.
+  const currentGenresSourceId =
+    genresSource === 'provider' ? 'providers' : genresSource;
+  const anilistOutranksCurrentGenres =
+    anilistGenresEnabled &&
+    (!currentGenresSourceId ||
+      genresOrder.indexOf('anilist') !== -1 &&
+        (genresOrder.indexOf(currentGenresSourceId as 'anilist' | 'thetvdb' | 'myanimelist' | 'providers') === -1 ||
+          genresOrder.indexOf('anilist') <
+            genresOrder.indexOf(
+              currentGenresSourceId as 'anilist' | 'thetvdb' | 'myanimelist' | 'providers'
+            )));
+  const needsAniListEpisodeEnrichment =
+    ep.mediaType !== 'series' &&
+    ((anilistTagsEnabled && !mediaTags?.length) ||
+      anilistOutranksCurrentGenres ||
+      (anilistGeneralEnabled && !externalIds?.tvdbId && !externalIds?.aniListId));
+
+  if (needsAniListEpisodeEnrichment) {
+    const alTitles = Array.from(
+      new Set(
+        [seriesTitle, originalTitle, ...(alternativeTitles || [])].filter((t): t is string =>
+          Boolean(t && t.trim())
+        )
+      )
+    );
+    if (alTitles.length > 0 || externalIds?.aniListId || externalIds?.malId) {
+      const alMeta = await Promise.race([
+        fetchAniListMetadataForAnime(fetchHttp, {
+          aniListId: externalIds?.aniListId,
+          malId: externalIds?.malId,
+          titles: alTitles,
+          year,
+          kind: ep.isMovie ? 'movie' : 'anime',
+        }).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
+      ]);
+      if (alMeta) {
+        externalIds = {
+          ...externalIds,
+          aniListId: externalIds?.aniListId || alMeta.aniListId,
+          ...(alMeta.malId && !externalIds?.malId ? { malId: alMeta.malId } : {}),
+        };
+        if (anilistTagsEnabled && !mediaTags?.length && alMeta.mediaTags?.length) {
+          mediaTags = alMeta.mediaTags;
+        }
+        if (anilistOutranksCurrentGenres && alMeta.genres?.length) {
+          genres = alMeta.genres;
+          genresSource = 'anilist';
+        }
+        if (anilistGeneralEnabled && generalInfoOrder[0] === 'anilist') {
+          if (alMeta.title) seriesTitle = alMeta.title;
+          if (!poster && alMeta.poster) poster = alMeta.poster;
+          if (!backdrop && (alMeta.backdrop || alMeta.poster)) {
+            backdrop = alMeta.backdrop || alMeta.poster || backdrop;
+          }
+        }
+      }
+    }
+  }
+
+  // Synthesize a canonical seriesUrl (anisync://anime/thetvdb/<id> or anisync://anime/anilist/<id>)
+  // when the video provider omitted seriesUrl, keeping "Ver todos os episódios", breadcrumb,
+  // and full metadata completely decoupled from provider HTML breakage.
+  const resolvedSeriesUrl =
+    ep.seriesUrl ||
+    (!ep.isMovie && externalIds?.tvdbId
+      ? buildMediaUri(
+          ep.mediaType === 'series' ? 'series' : 'anime',
+          'thetvdb',
+          String(externalIds.tvdbId)
+        )
+      : !ep.isMovie && externalIds?.aniListId
+        ? buildMediaUri('anime', 'anilist', String(externalIds.aniListId))
+        : undefined);
+
   return {
     ...ep,
+    ...(resolvedSeriesUrl ? { seriesUrl: resolvedSeriesUrl } : {}),
     title,
     seriesTitle,
     originalTitle,
@@ -1714,7 +1798,8 @@ export async function dispatchAnisyncApiRequest(
     // uses the video providers as the last fallback.
     const activePriorityRules = resolveActivePriorityRules(
       catalogPrefs?.metadataPriorities,
-      catalogPrefs?.metadataDisabledCapabilities
+      catalogPrefs?.metadataDisabledCapabilities,
+      catalogPrefs?.metadataGlobalDisabledSources
     );
 
     if (stage === 'metadata') {
@@ -2032,6 +2117,7 @@ export async function dispatchAnisyncApiRequest(
             isSourceActiveForDomain('ratings', 'anilist', activePriorityRules) ||
             isSourceActiveForDomain('tags', 'anilist', activePriorityRules);
 
+          let providerFetchError: unknown = null;
           const [baseDetails, preloadedTvdb, preloadedAniList] = await Promise.all([
             fetchRawServerAnimeDetailsCoalesced(
               fetchHttp,
@@ -2039,7 +2125,10 @@ export async function dispatchAnisyncApiRequest(
               normKey,
               isHinataSoul,
               useCache
-            ),
+            ).catch((err) => {
+              providerFetchError = err;
+              return null;
+            }),
             tvdbAnyEnabled ? loadCoalescedTvdbPreload() : Promise.resolve(null),
             !anilistAnyEnabled || hintMediaType === 'series'
               ? Promise.resolve(null)
@@ -2049,6 +2138,77 @@ export async function dispatchAnisyncApiRequest(
                   kind: hintMediaType || 'anime',
                 }).catch(() => null),
           ]);
+
+          if (!baseDetails) {
+            const generalInfoOrder = getMetadataPriorityRule(
+              'generalInfo',
+              activePriorityRules
+            ).order;
+            const targetTitleTerms = isAnisyncUri(target)
+              ? []
+              : [effectiveTitleHint, deriveTitleHintFromMediaTarget(target)].filter(
+                  (t): t is string => Boolean(t && t.trim())
+                );
+            const safeFallbackTvdb =
+              preloadedTvdb &&
+              (isAnisyncUri(target) ||
+                targetTitleTerms.length === 0 ||
+                doesPreloadedTvdbMatchServerTitles(targetTitleTerms, preloadedTvdb))
+                ? preloadedTvdb
+                : null;
+
+            for (const sourceId of generalInfoOrder) {
+              if (sourceId === 'thetvdb' && safeFallbackTvdb) {
+                const fallbackBase = buildFastMetadataDetailsFromTvdbProfile(
+                  safeFallbackTvdb,
+                  target,
+                  {
+                    kind: hintMediaType,
+                    titleHint: effectiveTitleHint,
+                    priorityRules: activePriorityRules,
+                  }
+                );
+                const enrichedFallback = await applyAniListAndMalMetadataEnrichment(
+                  fetchHttp,
+                  fallbackBase,
+                  {
+                    preloadedAniList: preloadedAniList || undefined,
+                    priorityRules: activePriorityRules,
+                  }
+                );
+                return applyFieldLevelMetadataRulesToDetails(fetchHttp, enrichedFallback, {
+                  catalogPrefs,
+                  preloadedTvdb: safeFallbackTvdb,
+                  preloadedAniList: preloadedAniList || undefined,
+                });
+              }
+              if (sourceId === 'anilist' && preloadedAniList) {
+                const fallbackAl = buildFastMetadataDetailsFromAniList(preloadedAniList, target, {
+                  kind: hintMediaType,
+                  priorityRules: activePriorityRules,
+                });
+                const withMalRating = await enrichDetailsWithMyAnimeListRating(
+                  fetchHttp,
+                  fallbackAl,
+                  { priorityRules: activePriorityRules }
+                ).catch(() => fallbackAl);
+                const withMal = await enrichDetailsWithMyAnimeListFallback(
+                  fetchHttp,
+                  withMalRating,
+                  { priorityRules: activePriorityRules }
+                ).catch(() => withMalRating);
+                return applyFieldLevelMetadataRulesToDetails(fetchHttp, withMal, {
+                  catalogPrefs,
+                  preloadedTvdb: safeFallbackTvdb,
+                  preloadedAniList,
+                });
+              }
+            }
+            throw (
+              providerFetchError ||
+              new Error('Falha ao carregar detalhes e episódios.')
+            );
+          }
 
           const tvdbEnriched = await enrichServerDetailsWithTheTvdb(
             fetchHttp,
@@ -2562,18 +2722,19 @@ export async function dispatchAnisyncApiRequest(
         epCacheKey,
         async () => {
           const startedAt = Date.now();
-          const origin = new URL(target).origin;
-          const response = await fetchHttp(target, {
+          const liveTarget = toLiveTopAnimesUrl(target);
+          const origin = new URL(liveTarget).origin;
+          const response = await fetchHttp(liveTarget, {
             referer: `${origin}/`,
             timeoutMs: 10000,
           });
           if (!response.ok) {
             throw new Error('Não foi possível extrair os servidores deste episódio.');
           }
-          const parsed = parseEpisodePageHtml(response.body, target);
+          const parsed = parseEpisodePageHtml(response.body, liveTarget);
           const inferredEpNum =
             parsed.episodeNumber ??
-            extractEpisodeNumber(target) ??
+            extractEpisodeNumber(liveTarget) ??
             extractEpisodeNumber(parsed.episodeLabel || '') ??
             extractEpisodeNumber(parsed.title) ??
             1;
@@ -2584,7 +2745,7 @@ export async function dispatchAnisyncApiRequest(
             const hydrated = await hydrateDooPlayEpisodeOptions(
               fetchHttp,
               response.body,
-              target,
+              liveTarget,
               parsed.options
             );
             const primaryOptions: PlayerOption[] = hydrated.map((o) => ({
@@ -2704,7 +2865,7 @@ export async function dispatchAnisyncApiRequest(
           }
 
           const [hydrated, tvdbEnrichedBase, extraWithAliases] = await Promise.all([
-            hydrateDooPlayEpisodeOptions(fetchHttp, response.body, target, parsed.options),
+            hydrateDooPlayEpisodeOptions(fetchHttp, response.body, liveTarget, parsed.options),
             enrichEpisodePayloadWithTheTvdb(
               fetchHttp,
               {

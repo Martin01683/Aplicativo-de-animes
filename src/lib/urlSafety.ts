@@ -1,4 +1,11 @@
-const TOPANIMES_HOSTS = new Set(['topanimes.net', 'www.topanimes.net']);
+export const TOPANIMES_CANONICAL_ORIGIN = 'https://topanimes.org';
+
+const TOPANIMES_HOSTS = new Set([
+  'topanimes.org',
+  'www.topanimes.org',
+  'topanimes.net',
+  'www.topanimes.net',
+]);
 const HINATASOUL_HOSTS = new Set(['hinatasoul.com', 'www.hinatasoul.com']);
 
 const IPV4_PRIVATE_PATTERNS = [
@@ -65,7 +72,10 @@ export function isTopAnimesUrl(rawUrl: string): boolean {
   }
 }
 
-export function normalizeTopAnimesUrl(rawUrl: string, fallbackBase = 'https://topanimes.net'): string {
+export function normalizeTopAnimesUrl(
+  rawUrl: string,
+  fallbackBase = TOPANIMES_CANONICAL_ORIGIN
+): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed === '#' || trimmed.startsWith('javascript:')) return '';
@@ -76,6 +86,24 @@ export function normalizeTopAnimesUrl(rawUrl: string, fallbackBase = 'https://to
   } catch {
     return '';
   }
+}
+
+/**
+ * Rewrites legacy `topanimes.net` / `www.topanimes.*` URLs to the live `https://topanimes.org`
+ * origin so upstream HTTP GET/POST requests avoid 301 redirect penalties and dropped POST bodies.
+ */
+export function toLiveTopAnimesUrl(rawUrl: string): string {
+  const normalized = normalizeTopAnimesUrl(rawUrl);
+  if (!normalized) return rawUrl;
+  try {
+    const parsed = new URL(normalized);
+    if (TOPANIMES_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return `${TOPANIMES_CANONICAL_ORIGIN}${parsed.pathname}${parsed.search}`;
+    }
+  } catch {
+    // keep rawUrl
+  }
+  return normalized;
 }
 
 export function isHinataSoulUrl(rawUrl: string): boolean {
@@ -114,7 +142,10 @@ export function isSupportedServerSiteUrl(rawUrl: string): boolean {
  * Unwraps TopAnimes `/aviso/?url=<encoded>` wrappers and fixes missing `?` on `poster=` params
  * that TopAnimes sometimes embeds (e.g. `https://csst.online/embed/1095810&poster=...`).
  */
-export function unwrapAvisoUrl(rawUrl: string, baseOrigin = 'https://topanimes.net'): string {
+export function unwrapAvisoUrl(
+  rawUrl: string,
+  baseOrigin = TOPANIMES_CANONICAL_ORIGIN
+): string {
   if (!rawUrl || typeof rawUrl !== 'string' || rawUrl === 'about:blank') return '';
   let candidate = rawUrl.trim();
 

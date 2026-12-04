@@ -25,6 +25,7 @@ import {
 import { apiFetch } from '../lib/apiClient';
 import { formatBytes } from '../lib/appUpdater';
 import {
+  resolveEffectiveEpisodeSeriesUrl,
   resolveEpisodeAudioBadges,
   resolveEpisodeMediaKind,
   resolveVisibleGenres,
@@ -309,6 +310,23 @@ export function EpisodeWorkspace({
   const activeEpisodeUrlRef = useRef(episode.url);
   activeEpisodeUrlRef.current = episode.url;
 
+  const effectiveSeriesUrl = useMemo(
+    () =>
+      resolveEffectiveEpisodeSeriesUrl({
+        seriesUrl: episode.seriesUrl,
+        isMovie: episode.isMovie,
+        mediaType: episode.mediaType,
+        externalIds: episode.externalIds || initialSeriesExternalIds,
+      }),
+    [
+      episode.externalIds,
+      episode.isMovie,
+      episode.mediaType,
+      episode.seriesUrl,
+      initialSeriesExternalIds,
+    ]
+  );
+
   useEffect(() => {
     return subscribeEpisodeProgressCleared((event) => {
       if (event.all) {
@@ -327,7 +345,7 @@ export function EpisodeWorkspace({
           isSameUnifiedEpisode(
             {
               url: currentUrl,
-              seriesUrl: episode.seriesUrl,
+              seriesUrl: effectiveSeriesUrl,
               seriesTitle: episode.seriesTitle,
               seasonNumber: episode.seasonNumber,
               episodeNumber: episode.episodeNumber,
@@ -342,11 +360,11 @@ export function EpisodeWorkspace({
       }
     });
   }, [
+    effectiveSeriesUrl,
     episode.episodeNumber,
     episode.isMovie,
     episode.seasonNumber,
     episode.seriesTitle,
-    episode.seriesUrl,
     episode.title,
   ]);
   const playerCastHelpersRef = useRef<{
@@ -382,8 +400,8 @@ export function EpisodeWorkspace({
     Map<string, { kind?: MediaKind; audioType?: AudioType; seriesTitle?: string }>
   >(new Map());
   const lastMetadataPriorityKeyRef = useRef(metadataPriorityKey);
-  const initialSeriesKey = episode.seriesUrl
-    ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+  const initialSeriesKey = effectiveSeriesUrl
+    ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
     : '';
   const [seriesEpisodesState, setSeriesEpisodesState] = useState<{
     seriesKey: string;
@@ -413,14 +431,14 @@ export function EpisodeWorkspace({
     priorityKey: string;
     genres: string[];
   }>(() => {
-    const initialKey = episode.seriesUrl
-      ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+    const initialKey = effectiveSeriesUrl
+      ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
       : '';
     if (initialSeriesGenres?.length) {
       return { seriesKey: initialKey, priorityKey: metadataPriorityKey, genres: initialSeriesGenres };
     }
-    if (episode.seriesUrl) {
-      const cached = getCachedAnimeDetailsFull(episode.seriesUrl);
+    if (effectiveSeriesUrl) {
+      const cached = getCachedAnimeDetailsFull(effectiveSeriesUrl);
       if (cached?.genres?.length) {
         return { seriesKey: initialKey, priorityKey: metadataPriorityKey, genres: cached.genres };
       }
@@ -432,14 +450,14 @@ export function EpisodeWorkspace({
     priorityKey: string;
     tags: AnimeMediaTag[];
   }>(() => {
-    const initialKey = episode.seriesUrl
-      ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+    const initialKey = effectiveSeriesUrl
+      ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
       : '';
     if (initialSeriesMediaTags?.length) {
       return { seriesKey: initialKey, priorityKey: metadataPriorityKey, tags: initialSeriesMediaTags };
     }
-    if (episode.seriesUrl) {
-      const cached = getCachedAnimeDetailsFull(episode.seriesUrl);
+    if (effectiveSeriesUrl) {
+      const cached = getCachedAnimeDetailsFull(effectiveSeriesUrl);
       if (cached?.mediaTags?.length) {
         return { seriesKey: initialKey, priorityKey: metadataPriorityKey, tags: cached.mediaTags };
       }
@@ -452,10 +470,10 @@ export function EpisodeWorkspace({
     audioType?: AudioType;
     seriesTitle?: string;
   }>(() => {
-    const initialKey = episode.seriesUrl
-      ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+    const initialKey = effectiveSeriesUrl
+      ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
       : '';
-    const cached = episode.seriesUrl ? getCachedAnimeDetailsFull(episode.seriesUrl) : undefined;
+    const cached = effectiveSeriesUrl ? getCachedAnimeDetailsFull(effectiveSeriesUrl) : undefined;
     return {
       seriesKey: initialKey,
       kind: initialSeriesKind || cached?.kind,
@@ -464,7 +482,7 @@ export function EpisodeWorkspace({
     };
   });
   const [seriesMediaReadyForUrl, setSeriesMediaReadyForUrl] = useState<string>(
-    initialSeriesEpisodes && initialSeriesEpisodes.length > 0 ? episode.seriesUrl || '' : ''
+    initialSeriesEpisodes && initialSeriesEpisodes.length > 0 ? effectiveSeriesUrl || '' : ''
   );
   const [hydratedSeriesTitlesState, setHydratedSeriesTitlesState] = useState<{
     scopeKey: string;
@@ -632,11 +650,11 @@ export function EpisodeWorkspace({
 
   // Fetch and cache the series episode list so in-fullscreen episode selection, TheTVDB IDs, genres & artwork are populated
   useEffect(() => {
-    const seriesKey = episode.seriesUrl
-      ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+    const seriesKey = effectiveSeriesUrl
+      ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
       : '';
 
-    if (episode.isMovie || !episode.seriesUrl) {
+    if (episode.isMovie || !effectiveSeriesUrl) {
       setSeriesEpisodesState({ seriesKey, episodes: [] });
       setSeriesExternalIdsState({
         seriesKey,
@@ -647,8 +665,8 @@ export function EpisodeWorkspace({
         priorityKey: metadataPriorityKey,
         artwork: initialSeriesArtwork || {},
       });
-      const movieCached = episode.seriesUrl
-        ? getCachedAnimeDetailsFull(episode.seriesUrl)
+      const movieCached = effectiveSeriesUrl
+        ? getCachedAnimeDetailsFull(effectiveSeriesUrl)
         : undefined;
       setSeriesGenresState({
         seriesKey,
@@ -676,11 +694,11 @@ export function EpisodeWorkspace({
         audioType: initialSeriesAudioType ?? movieCached?.audioType ?? null,
         seriesTitle: movieCached?.catalogSource === 'thetvdb' ? movieCached.title : undefined,
       });
-      setSeriesMediaReadyForUrl(episode.seriesUrl || '__none__');
+      setSeriesMediaReadyForUrl(effectiveSeriesUrl || '__none__');
       return;
     }
 
-    const seriesUrl = episode.seriesUrl;
+    const seriesUrl = effectiveSeriesUrl;
     if (initialSeriesExternalIds) {
       seriesExternalIdsCacheRef.current.set(seriesKey, initialSeriesExternalIds);
     }
@@ -919,11 +937,11 @@ export function EpisodeWorkspace({
       cancelled = true;
     };
   }, [
+    effectiveSeriesUrl,
     episode.externalIds,
     episode.isMovie,
     episode.mediaType,
     episode.seriesTitle,
-    episode.seriesUrl,
     episode.url,
     episode.year,
     initialSeriesArtwork,
@@ -936,8 +954,8 @@ export function EpisodeWorkspace({
     metadataPriorityKey,
   ]);
 
-  const currentSeriesKey = episode.seriesUrl
-    ? normalizeTopAnimesUrl(episode.seriesUrl) || episode.seriesUrl
+  const currentSeriesKey = effectiveSeriesUrl
+    ? normalizeTopAnimesUrl(effectiveSeriesUrl) || effectiveSeriesUrl
     : '';
   const seriesEpisodes = useMemo(
     () =>
@@ -1018,10 +1036,10 @@ export function EpisodeWorkspace({
         isMovie: episode.isMovie,
         mediaType: episode.mediaType,
         seriesKind: effectiveSeriesKind,
-        seriesUrl: episode.seriesUrl,
+        seriesUrl: effectiveSeriesUrl,
         url: episode.url,
       }),
-    [effectiveSeriesKind, episode.isMovie, episode.mediaType, episode.seriesUrl, episode.url]
+    [effectiveSeriesKind, effectiveSeriesUrl, episode.isMovie, episode.mediaType, episode.url]
   );
 
   const visibleGenres = useMemo(
@@ -1029,7 +1047,7 @@ export function EpisodeWorkspace({
     [effectiveSeriesGenres, episode.genres, parentMediaKind]
   );
 
-  const seriesTitlesScopeKey = episode.seriesUrl || episode.url;
+  const seriesTitlesScopeKey = effectiveSeriesUrl || episode.url;
   const unlocalizedSeriesEpisodeIds = useMemo(
     () => collectUnlocalizedEpisodeIds(seriesEpisodes, episode.isMovie),
     [episode.isMovie, seriesEpisodes]
@@ -1240,7 +1258,7 @@ export function EpisodeWorkspace({
     }
 
     // If still on a bare optimistic seed without series context yet, wait for real episode metadata
-    if (loadingEpisode && episode.options.length === 0 && !episode.seriesUrl) {
+    if (loadingEpisode && episode.options.length === 0 && !effectiveSeriesUrl) {
       return;
     }
 
@@ -1359,8 +1377,8 @@ export function EpisodeWorkspace({
 
     // Wait for /api/media if we don't yet have catalog identifiers (TVDB/MAL/AniList) so we avoid duplicate searches
     const waitingForSeriesIds =
-      Boolean(episode.seriesUrl) &&
-      seriesMediaReadyForUrl !== episode.seriesUrl &&
+      Boolean(effectiveSeriesUrl) &&
+      seriesMediaReadyForUrl !== effectiveSeriesUrl &&
       !tvdbEpisodeId &&
       !tvdbId &&
       !tvdbSlug &&
@@ -1458,8 +1476,8 @@ export function EpisodeWorkspace({
     episode.options.length,
     episode.originalTitle,
     episode.seasonNumber,
+    effectiveSeriesUrl,
     episode.seriesTitle,
-    episode.seriesUrl,
     episode.synopsis,
     episode.synopsisSource,
     episode.title,
@@ -1750,13 +1768,13 @@ export function EpisodeWorkspace({
         title: episode.title,
         seriesTitle: episode.seriesTitle,
         url: episode.url,
-        seriesUrl: episode.seriesUrl,
+        seriesUrl: effectiveSeriesUrl,
         options: playableOptions,
       }),
     [
       effectiveSeriesAudioType,
+      effectiveSeriesUrl,
       episode.seriesTitle,
-      episode.seriesUrl,
       episode.title,
       episode.url,
       matchedSeriesEpisode?.audioType,
@@ -1778,8 +1796,8 @@ export function EpisodeWorkspace({
 
   const isSeriesMediaLoading =
     !episode.isMovie &&
-    Boolean(episode.seriesUrl) &&
-    seriesMediaReadyForUrl !== episode.seriesUrl;
+    Boolean(effectiveSeriesUrl) &&
+    seriesMediaReadyForUrl !== effectiveSeriesUrl;
   const isEpisodeSynopsisPending =
     scopedSynopsis.loading ||
     (!getCachedEpisodeSynopsis(synopsisCacheKey).hit &&
@@ -1871,7 +1889,7 @@ export function EpisodeWorkspace({
             ? `${episode.seriesTitle} — ${matched.numberLabel}`
             : episode.seriesTitle),
         seriesTitle: episode.seriesTitle,
-        seriesUrl: episode.seriesUrl,
+        seriesUrl: effectiveSeriesUrl,
         poster: effectiveSeriesPoster,
         backdrop: matched?.thumb || effectiveEpisodePoster,
         episodeLabel: matched?.numberLabel || undefined,
@@ -1889,12 +1907,12 @@ export function EpisodeWorkspace({
       effectiveEpisodePoster,
       effectiveSeriesGenres,
       effectiveSeriesPoster,
+      effectiveSeriesUrl,
       episode.catalogSource,
       episode.externalIds,
       episode.genres,
       episode.isMovie,
       episode.seriesTitle,
-      episode.seriesUrl,
       episode.year,
       localizedSeriesEpisodes,
       seriesExternalIds,
@@ -1902,7 +1920,7 @@ export function EpisodeWorkspace({
   );
 
   const seriesNavSeed = useMemo<MediaNavigationSeed | undefined>(() => {
-    if (!episode.seriesUrl) return undefined;
+    if (!effectiveSeriesUrl) return undefined;
     return {
       title: episode.seriesTitle,
       poster: effectiveSeriesPoster,
@@ -1917,13 +1935,13 @@ export function EpisodeWorkspace({
   }, [
     effectiveSeriesGenres,
     effectiveSeriesPoster,
+    effectiveSeriesUrl,
     episode.backdrop,
     episode.catalogSource,
     episode.externalIds,
     episode.genres,
     episode.isMovie,
     episode.seriesTitle,
-    episode.seriesUrl,
     episode.year,
     parentMediaKind,
     seriesArtwork.backdrop,
@@ -1962,15 +1980,15 @@ export function EpisodeWorkspace({
             <ArrowLeft className="h-4 w-4" />
             <span>Voltar</span>
           </button>
-          {episode.seriesUrl && (
+          {effectiveSeriesUrl && (
             <>
               <span>/</span>
               <button
                 type="button"
-                onMouseEnter={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                onFocus={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                onTouchStart={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                onClick={() => onNavigateUrl(episode.seriesUrl!, parentMediaKind, seriesNavSeed)}
+                onMouseEnter={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                onFocus={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                onTouchStart={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                onClick={() => onNavigateUrl(effectiveSeriesUrl, parentMediaKind, seriesNavSeed)}
                 className="truncate font-medium text-slate-300 transition-colors hover:text-[#f97316]"
               >
                 {effectiveSeriesTitle}
@@ -2121,7 +2139,7 @@ export function EpisodeWorkspace({
           <AnimePlayer
             title={resolvedEpisodeTitleInfo.playerTitle}
             episodeUrl={episode.url}
-            seriesUrl={episode.seriesUrl}
+            seriesUrl={effectiveSeriesUrl}
             seriesTitle={effectiveSeriesTitle}
             seasonNumber={episode.seasonNumber}
             episodeNumber={episode.episodeNumber}
@@ -2194,7 +2212,7 @@ export function EpisodeWorkspace({
                       episodeUrl: episode.url,
                       title: resolvedEpisodeTitleInfo.playerTitle,
                       seriesTitle: episode.seriesTitle,
-                      seriesUrl: episode.seriesUrl,
+                      seriesUrl: effectiveSeriesUrl,
                       episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
                       poster: effectiveEpisodePoster,
                       isMovie: episode.isMovie,
@@ -2378,14 +2396,14 @@ export function EpisodeWorkspace({
             )}
 
             {/* Ver todos os episódios button — positioned directly above Marcar como visto & Favoritar */}
-            {episode.seriesUrl && (
+            {effectiveSeriesUrl && (
               <div>
                 <button
                   type="button"
-                  onMouseEnter={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                  onFocus={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                  onTouchStart={() => onPrefetchAnime?.(episode.seriesUrl!, seriesNavSeed)}
-                  onClick={() => onNavigateUrl(episode.seriesUrl!, parentMediaKind, seriesNavSeed)}
+                  onMouseEnter={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                  onFocus={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                  onTouchStart={() => onPrefetchAnime?.(effectiveSeriesUrl, seriesNavSeed)}
+                  onClick={() => onNavigateUrl(effectiveSeriesUrl, parentMediaKind, seriesNavSeed)}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white sm:w-auto"
                 >
                   <Layers className="h-3.5 w-3.5 text-[#f97316]" />
@@ -2402,7 +2420,7 @@ export function EpisodeWorkspace({
                 {onToggleEpisodeWatched && (() => {
                   const epWatchMeta = {
                     seriesTitle: effectiveSeriesTitle,
-                    seriesUrl: episode.seriesUrl,
+                    seriesUrl: effectiveSeriesUrl,
                     seasonNumber: episode.seasonNumber,
                     episodeNumber: episode.episodeNumber,
                     title: episode.title,
@@ -2459,9 +2477,9 @@ export function EpisodeWorkspace({
                       extractEpisodeNumber(episode.url);
                     onToggleFavorite(
                       {
-                        id: episode.seriesUrl || episode.url,
+                        id: effectiveSeriesUrl || episode.url,
                         title: effectiveSeriesTitle,
-                        url: episode.seriesUrl || episode.url,
+                        url: effectiveSeriesUrl || episode.url,
                         kind: parentMediaKind,
                         poster: effectiveSeriesPoster,
                         audioType: null,
@@ -2504,7 +2522,7 @@ export function EpisodeWorkspace({
                 {isFavorite && onToggleMuteFavorite && (
                   <button
                     type="button"
-                    onClick={() => onToggleMuteFavorite(episode.seriesUrl || episode.url)}
+                    onClick={() => onToggleMuteFavorite(effectiveSeriesUrl || episode.url)}
                     aria-pressed={isMuted}
                     aria-label={
                       isMuted
@@ -2647,7 +2665,7 @@ export function EpisodeWorkspace({
                             episodeUrl: episode.url,
                             title: resolvedEpisodeTitleInfo.playerTitle,
                             seriesTitle: effectiveSeriesTitle,
-                            seriesUrl: episode.seriesUrl,
+                            seriesUrl: effectiveSeriesUrl,
                             episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
                             poster: effectiveEpisodePoster,
                             isMovie: episode.isMovie,
@@ -2708,7 +2726,7 @@ export function EpisodeWorkspace({
                             resolved.streams[0];
                           const epIdentityMeta = {
                             seriesTitle: effectiveSeriesTitle,
-                            seriesUrl: episode.seriesUrl,
+                            seriesUrl: effectiveSeriesUrl,
                             seasonNumber: episode.seasonNumber,
                             episodeNumber: episode.episodeNumber,
                             title: episode.title,
@@ -2740,7 +2758,7 @@ export function EpisodeWorkspace({
                                 episodeUrl: episode.url,
                                 title: resolvedEpisodeTitleInfo.playerTitle,
                                 seriesTitle: effectiveSeriesTitle,
-                                seriesUrl: episode.seriesUrl,
+                                seriesUrl: effectiveSeriesUrl,
                                 poster: effectiveEpisodePoster,
                                 isMovie: episode.isMovie,
                                 selectedServerNume: selectedOption?.nume,

@@ -198,10 +198,11 @@ export function canonicalOfflineEpisodeUrl(rawUrl: string): string {
     return trimmed.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
   }
   const normalized = normalizeTopAnimesUrl(trimmed);
-  if (normalized) {
-    return normalized.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
-  }
-  return trimmed.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  const candidate = (normalized || trimmed).replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  return candidate.replace(
+    /^(https?:\/\/)(?:www\.)?topanimes\.(?:org|net)(?=\/|$)/i,
+    '$1topanimes.net'
+  );
 }
 
 function fnv1a32(input: string, seed: number): string {

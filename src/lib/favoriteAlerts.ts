@@ -27,6 +27,12 @@ export function normalizeTopAnimesUrl(rawUrl: string): string {
   }
 }
 
+function canonicalizeMirrorHost(hostname: string): string {
+  const bare = hostname.toLowerCase().replace(/^www\./, '');
+  if (bare === 'topanimes.org') return 'topanimes.net';
+  return bare;
+}
+
 export function canonicalEpisodeKey(rawUrl: string): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return '';
@@ -36,12 +42,13 @@ export function canonicalEpisodeKey(rawUrl: string): string {
   const normalized = normalizeTopAnimesUrl(trimmed) || trimmed;
   try {
     const parsed = new URL(normalized);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = canonicalizeMirrorHost(parsed.hostname);
     const pathname = parsed.pathname.replace(/\/+$/, '').toLowerCase();
     return `${host}${pathname}${parsed.search}`;
   } catch {
     return normalized
       .replace(/^https?:\/\/(?:www\.)?/i, '')
+      .replace(/^topanimes\.org(?=\/|$)/i, 'topanimes.net')
       .replace(/\/+$/, '')
       .toLowerCase();
   }
@@ -229,7 +236,7 @@ export function toSeriesFavoriteItem(item: CatalogMediaItem): CatalogMediaItem {
   }
   const slug = extractMediaSlug(item.url);
   if (!slug) return item;
-  let origin = 'https://topanimes.net';
+  let origin = 'https://topanimes.org';
   try {
     origin = new URL(item.url).origin;
   } catch {

@@ -85,7 +85,7 @@ export const TOPANIMES_BUILTIN_SOURCE: EpisodeSourceConfig = {
   kind: 'topanimes',
   enabled: true,
   priority: 10,
-  baseUrl: 'https://topanimes.net',
+  baseUrl: 'https://topanimes.org',
   supportsMedia: ['anime', 'movie'],
   notes: 'Fonte integrada de servidores para animes (Legendado e Dublado) e filmes de anime.',
   builtIn: true,
@@ -124,7 +124,7 @@ export const EPISODE_SOURCE_KIND_META: Record<
     label: 'TopAnimes (Integrado)',
     category: 'site',
     description: 'Busca automática de servidores KojimaCDN, Zuplay, Vidstreaming e Ruplay.',
-    urlPlaceholder: 'https://topanimes.net',
+    urlPlaceholder: 'https://topanimes.org',
     defaultMedia: ['anime', 'movie'],
   },
   hinatasoul: {

@@ -375,13 +375,13 @@ test('enrichServerDetailsWithTheTvdb unifies split Season 1 and Season 2 provide
         body: tvdbSeriesHtml,
       };
     }
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topAnimesSearchHtml };
     }
-    if (url.includes('topanimes.net/animes/sousou-no-frieren-2')) {
+    if (/topanimes\.(?:org|net)\/animes\/sousou-no-frieren-2/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topAnimesS2Html };
     }
-    if (url.includes('topanimes.net/animes/sousou-no-frieren')) {
+    if (/topanimes\.(?:org|net)\/animes\/sousou-no-frieren/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topAnimesS1Html };
     }
     return { ok: false, status: 404, finalUrl: url, body: '' };
@@ -462,7 +462,7 @@ test('unifyServerSeasonsWithCatalog offsets restarting split-cour Part 2 episode
   `;
 
   const mockFetcher: HttpFetcher = async (url) => {
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: searchHtml };
     }
     if (url.includes('spy-x-family-part-2')) {
@@ -883,22 +883,22 @@ test('enrichServerDetailsWithTheTvdb unifies all 5 Kimetsu no Yaiba seasons acro
         body: tvdbSeriesHtml,
       };
     }
-    if (url.includes('topanimes.net/page/2/?s=')) {
+    if (/topanimes\.(?:org|net)\/page\/2\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topSearchPage2Html };
     }
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topSearchPage1Html };
     }
     if (url.includes('hinatasoul.com/busca')) {
       return { ok: true, status: 200, finalUrl: url, body: hsSearchHtml };
     }
-    if (url === 'https://topanimes.net/animes/kimetsu-no-yaiba/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/kimetsu-no-yaiba\/$/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topS1Html };
     }
-    if (url === 'https://topanimes.net/animes/kimetsu-no-yaiba-3-katanakaji-no-sato-hen/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/kimetsu-no-yaiba-3-katanakaji-no-sato-hen\/$/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topKatanakajiHtml };
     }
-    if (url === 'https://topanimes.net/animes/kimetsu-no-yaiba-hashira-geiko-hen/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/kimetsu-no-yaiba-hashira-geiko-hen\/$/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topHashiraHtml };
     }
     if (url === 'https://www.hinatasoul.com/animes/kimetsu-no-yaiba-mugen-ressha-hen') {
@@ -1043,9 +1043,9 @@ test('unifyServerSeasonsWithCatalog skips a 1-episode unmarked movie under /anim
   });
 
   const mockFetcher: HttpFetcher = async (url) => {
-    if (url.includes('topanimes.net/?s=')) return { ok: true, status: 200, finalUrl: url, body: topSearchHtml };
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) return { ok: true, status: 200, finalUrl: url, body: topSearchHtml };
     if (url.includes('hinatasoul.com/busca')) return { ok: true, status: 200, finalUrl: url, body: hsSearchHtml };
-    if (url === 'https://topanimes.net/animes/kimetsu-no-yaiba-mugen-ressha-hen/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/animes\/kimetsu-no-yaiba-mugen-ressha-hen\/$/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topUnmarkedMovieHtml };
     }
     if (url === 'https://www.hinatasoul.com/animes/kimetsu-no-yaiba-mugen-ressha-hen') {
@@ -1449,13 +1449,13 @@ test('enrichServerDetailsWithTheTvdb keeps partial DUB (5 eps) and LEG (21 eps) 
     if (url.includes('thetvdb.com/series/tsuihou-juukishi')) {
       return { ok: true, status: 200, finalUrl: url, body: tvdbSeriesHtml };
     }
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topSearchHtml };
     }
     if (url.includes('hinatasoul.com/busca')) {
       return { ok: true, status: 200, finalUrl: url, body: hsSearchHtml };
     }
-    if (url.includes('topanimes.net/animes/tsuihou-juukishi-dublado')) {
+    if (/topanimes\.(?:org|net)\/animes\/tsuihou-juukishi-dublado/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topDubHtml };
     }
     if (url.includes('hinatasoul.com/animes/tsuihou-juukishi')) {
@@ -1568,7 +1568,7 @@ test('unifyServerSeasonsWithCatalog keeps multi-season DUB (S1+S2) and LEG (S1+S
   `;
 
   const mockFetcher: HttpFetcher = async (url) => {
-    if (url.includes('topanimes.net/?s=')) {
+    if (/topanimes\.(?:org|net)\/\?s=/i.test(url)) {
       return { ok: true, status: 200, finalUrl: url, body: topSearchHtml };
     }
     if (url.includes('animes/jujutsu-kaisen-2-dublado')) {

@@ -92,7 +92,18 @@ describe('libraryLists pure logic', () => {
     );
   });
 
-  it('buildPendingListItems combines new favorite alerts and incomplete watch history with filters & sorting', () => {
+  it('buildPendingListItems combines unwatched favorites (enriched by alerts) and incomplete watch history without leaking unfavorited alerts', () => {
+    const favorites: CatalogMediaItem[] = [
+      {
+        id: 'fav-solo',
+        title: 'Solo Leveling',
+        url: 'https://example.com/anime/solo',
+        kind: 'anime',
+        poster: 'https://img/solo.jpg',
+        audioType: 'LEG',
+      },
+    ];
+
     const alerts: FavoriteAlertEntry[] = [
       {
         id: 'a1',
@@ -103,6 +114,17 @@ describe('libraryLists pure logic', () => {
         episodeLabel: 'Episódio 12',
         poster: 'https://img/solo.jpg',
         detectedAt: '2026-11-28T18:00:00.000Z',
+        read: false,
+      },
+      {
+        id: 'a-unfav',
+        animeUrl: 'https://example.com/anime/removed-fav',
+        animeTitle: 'Removed Favorite',
+        episodeUrl: 'https://example.com/ep/removed-fav-5',
+        episodeTitle: 'Removed Favorite - Episódio 5',
+        episodeLabel: 'Episódio 5',
+        poster: 'https://img/removed.jpg',
+        detectedAt: '2026-11-28T19:00:00.000Z',
         read: false,
       },
     ];
@@ -132,25 +154,44 @@ describe('libraryLists pure logic', () => {
       },
     ];
 
-    const allRecent = buildPendingListItems({ alerts, history, filter: 'all', sort: 'recent' });
-    assert.equal(allRecent.counts.all, 2);
-    assert.equal(allRecent.counts.newEpisodes, 1);
-    assert.equal(allRecent.counts.unreadAlerts, 1);
-    assert.equal(allRecent.counts.continueWatching, 1);
-    assert.equal(allRecent.items[0].sourceType, 'continue_watching');
-    assert.equal(allRecent.items[0].title, 'Frieren');
-    assert.equal(allRecent.items[1].sourceType, 'new_episode');
-
-    const onlyNew = buildPendingListItems({
+    const allRecent = buildPendingListItems({
       alerts,
+      favorites,
       history,
-      filter: 'new_episode',
+      filter: 'all',
       sort: 'recent',
     });
-    assert.equal(onlyNew.items.length, 1);
-    assert.equal(onlyNew.items[0].id, 'alert:a1');
+    assert.equal(allRecent.counts.all, 2);
+    assert.equal(allRecent.counts.continueWatching, 1);
+    assert.equal(allRecent.counts.unwatched, 1);
+    assert.equal(allRecent.items[0].sourceType, 'continue_watching');
+    assert.equal(allRecent.items[0].title, 'Frieren');
+    assert.equal(allRecent.items[1].sourceType, 'unwatched');
+    assert.equal(allRecent.items[1].title, 'Solo Leveling');
+    assert.equal(allRecent.items[1].subtitle, '12 episódios não assistidos');
+    assert.ok(
+      !allRecent.items.some((i) => i.title === 'Removed Favorite'),
+      'Unfavorited alerts must not appear in Pendentes'
+    );
 
-    const alpha = buildPendingListItems({ alerts, history, filter: 'all', sort: 'alpha' });
+    const onlyUnwatched = buildPendingListItems({
+      alerts,
+      favorites,
+      history,
+      filter: 'unwatched',
+      sort: 'recent',
+    });
+    assert.equal(onlyUnwatched.items.length, 1);
+    assert.equal(onlyUnwatched.items[0].title, 'Solo Leveling');
+    assert.equal(onlyUnwatched.items[0].sourceType, 'unwatched');
+
+    const alpha = buildPendingListItems({
+      alerts,
+      favorites,
+      history,
+      filter: 'all',
+      sort: 'alpha',
+    });
     assert.equal(alpha.items[0].title, 'Frieren');
     assert.equal(alpha.items[1].title, 'Solo Leveling');
   });
@@ -307,14 +348,12 @@ describe('libraryLists pure logic', () => {
       sort: 'recent',
     });
 
-    assert.equal(result.counts.newEpisodes, 1);
     assert.equal(result.counts.continueWatching, 1);
-    assert.equal(result.counts.unwatchedFavorites, 3); // Frieren (0 watched), Dungeon Meshi (6/24), Your Name (movie)
-    assert.equal(result.counts.unwatched, 4); // Solo Leveling EP 12 + 3 unwatched favorites
+    assert.equal(result.counts.unwatched, 4); // Solo Leveling (11/12), Frieren (0 watched), Dungeon Meshi (6/24), Your Name (movie)
     assert.equal(result.counts.all, 5);
 
     const titles = result.items.map((item) => item.title);
-    assert.ok(titles.includes('Solo Leveling'), 'Cleared alert episode must stay in Pendentes');
+    assert.ok(titles.includes('Solo Leveling'), 'Cleared alert episode must stay in Pendentes as unwatched favorite');
     assert.ok(titles.includes('Dandadan'), 'In-progress episode must stay in Pendentes');
     assert.ok(titles.includes('Sousou no Frieren'), 'Unwatched favorite must appear in Pendentes');
     assert.ok(titles.includes('Dungeon Meshi'), 'Partially watched favorite with remaining episodes must appear');
@@ -322,23 +361,13 @@ describe('libraryLists pure logic', () => {
     assert.ok(!titles.includes('Jujutsu Kaisen'), 'Fully caught-up favorite must not appear');
     assert.ok(!titles.includes('Future Anime'), 'Unreleased anime must not appear');
 
-    const meshiItem = result.items.find((item) => item.title === 'Dungeon Meshi');
-    assert.equal(meshiItem?.sourceType, 'unwatched_favorite');
-    assert.match(meshiItem?.subtitle || '', /Viu até o EP 6 · 18 episódios restantes/);
+    const soloItem = result.items.find((item) => item.title === 'Solo Leveling');
+    assert.equal(soloItem?.sourceType, 'unwatched');
+    assert.match(soloItem?.subtitle || '', /Viu até o EP 11 · 1 episódio restante/);
 
-    const onlyUnwatched = buildPendingListItems({
-      alerts: [],
-      history,
-      favorites,
-      baselines,
-      progressMap,
-      filter: 'unwatched_favorite',
-      sort: 'alpha',
-    });
-    assert.deepEqual(
-      onlyUnwatched.items.map((i) => i.title),
-      ['Dungeon Meshi', 'Sousou no Frieren', 'Your Name']
-    );
+    const meshiItem = result.items.find((item) => item.title === 'Dungeon Meshi');
+    assert.equal(meshiItem?.sourceType, 'unwatched');
+    assert.match(meshiItem?.subtitle || '', /Viu até o EP 6 · 18 episódios restantes/);
 
     const unifiedUnwatched = buildPendingListItems({
       alerts: [],
@@ -376,7 +405,7 @@ describe('libraryLists pure logic', () => {
       filter: 'all',
       sort: 'recent',
     });
-    assert.equal(afterWatchingSolo.counts.newEpisodes, 0);
+    assert.equal(afterWatchingSolo.counts.unwatched, 3);
     assert.ok(!afterWatchingSolo.items.some((i) => i.title === 'Solo Leveling'));
   });
 
@@ -511,6 +540,14 @@ describe('libraryLists pure logic', () => {
         episodesCount: 12,
         anilistStatus: 'FINISHED',
       },
+      {
+        id: 'fav-hotaru',
+        title: 'Hotaru no Yomeiri Dublado',
+        url: 'https://topanimes.net/animes/hotaru-no-yomeiri-dublado/',
+        kind: 'anime',
+        poster: 'https://img/hotaru.jpg',
+        audioType: null,
+      },
     ];
 
     const alerts: FavoriteAlertEntry[] = [
@@ -563,9 +600,10 @@ describe('libraryLists pure logic', () => {
     assert.equal(logh?.title, 'Legend of Galactic Heroes');
     assert.equal(logh?.audioType, 'LEG');
 
-    const hotaru = result.items.find((i) => i.id === 'alert:alert-dub');
+    const hotaru = result.items.find((i) => i.id.includes('hotaru-no-yomeiri'));
     assert.equal(hotaru?.title, 'Hotaru no Yomeiri');
-    assert.equal(hotaru?.episodeTitle, 'Hotaru no Yomeiri — Episódio 3');
+    assert.equal(hotaru?.sourceType, 'unwatched');
+    assert.equal(hotaru?.subtitle, '3 episódios não assistidos');
     assert.equal(hotaru?.audioType, 'DUB');
 
     const dandadan = result.items.find((i) => i.sourceType === 'continue_watching');
@@ -1051,7 +1089,7 @@ describe('libraryLists pure logic', () => {
     assert.equal(formatClearAllHistoryConfirmLabel(-3), 'Limpar histórico');
   });
 
-  it('keeps favorited anime with non-contiguous watched episodes in unwatched_favorite with accurate remaining count instead of promoting existing baseline release to new_episode', () => {
+  it('keeps favorited anime in unified unwatched state with accurate remaining counts as new episodes release', () => {
     const overgearedFav: CatalogMediaItem = {
       id: 'fav-overgeared',
       title: 'Overgeared',
@@ -1085,7 +1123,7 @@ describe('libraryLists pure logic', () => {
       },
     ];
 
-    // Case 1: User marked random EP 2 and EP 3 as watched -> must stay in unwatched_favorite (2 watched, 8 remaining)
+    // Case 1: User marked random EP 2 and EP 3 as watched -> stays unified unwatched (2 watched, 8 remaining)
     const randomProgress23: EpisodeProgressMap = {
       'topanimes.net/episodio/overgeared-dublado-episodio-2': {
         url: 'https://topanimes.net/episodio/overgeared-dublado-episodio-2/',
@@ -1119,9 +1157,8 @@ describe('libraryLists pure logic', () => {
       releases: releasesAtEp10,
       progressMap: randomProgress23,
     });
-    assert.equal(pending23.counts.newEpisodes, 0);
-    assert.equal(pending23.counts.unwatchedFavorites, 1);
-    assert.equal(pending23.items[0].sourceType, 'unwatched_favorite');
+    assert.equal(pending23.counts.unwatched, 1);
+    assert.equal(pending23.items[0].sourceType, 'unwatched');
     assert.equal(pending23.items[0].subtitle, '2 assistidos · 8 episódios restantes');
     assert.equal(pending23.items[0].unwatchedEpisodesCount, 8);
     assert.equal(pending23.items[0].watchedEpisodesCount, 2);
@@ -1151,12 +1188,12 @@ describe('libraryLists pure logic', () => {
       releases: releasesAtEp10,
       progressMap: contiguousProgress12,
     });
-    assert.equal(pending12.counts.newEpisodes, 0);
-    assert.equal(pending12.counts.unwatchedFavorites, 1);
+    assert.equal(pending12.counts.unwatched, 1);
+    assert.equal(pending12.items[0].sourceType, 'unwatched');
     assert.equal(pending12.items[0].subtitle, 'Viu até o EP 2 · 8 episódios restantes');
     assert.equal(pending12.items[0].unwatchedEpisodesCount, 8);
 
-    // Case 3: A genuinely newer release (EP 11 > baseline EP 10) DOES qualify as new_episode
+    // Case 3: A newer release (EP 11 > baseline EP 10) stays unified unwatched and bumps remaining count from 8 -> 9
     const releasesAtEp11: CatalogMediaItem[] = [
       {
         id: 'rel-overgeared-11',
@@ -1176,9 +1213,10 @@ describe('libraryLists pure logic', () => {
       releases: releasesAtEp11,
       progressMap: randomProgress23,
     });
-    assert.equal(pendingEp11.counts.newEpisodes, 1);
-    assert.equal(pendingEp11.items[0].sourceType, 'new_episode');
-    assert.equal(pendingEp11.items[0].episodeNumber, 11);
+    assert.equal(pendingEp11.counts.unwatched, 1);
+    assert.equal(pendingEp11.items[0].sourceType, 'unwatched');
+    assert.equal(pendingEp11.items[0].subtitle, '2 assistidos · 9 episódios restantes');
+    assert.equal(pendingEp11.items[0].unwatchedEpisodesCount, 9);
   });
 
   it('shows full multi-season available episode count (e.g. Frieren T1=28 + T2=10 = 38) instead of only the latest season episode number (10)', () => {
@@ -1210,7 +1248,7 @@ describe('libraryLists pure logic', () => {
       progressMap: {},
     });
     assert.equal(pendingLegacy.items.length, 1);
-    assert.equal(pendingLegacy.items[0].sourceType, 'unwatched_favorite');
+    assert.equal(pendingLegacy.items[0].sourceType, 'unwatched');
     assert.equal(pendingLegacy.items[0].subtitle, '38 episódios não assistidos');
     assert.equal(pendingLegacy.items[0].unwatchedEpisodesCount, 38);
 

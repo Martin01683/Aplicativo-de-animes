@@ -129,7 +129,8 @@ export function normalizeAudioAgnosticSeriesUrlKey(rawUrl: string): string {
   }
   try {
     const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const rawHost = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const host = rawHost === 'topanimes.org' ? 'topanimes.net' : rawHost;
     const rawSegments = parsed.pathname
       .toLowerCase()
       .replace(/^\/+|\/+$/g, '')

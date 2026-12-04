@@ -20,7 +20,16 @@ import {
   parseWpGlossaryJson,
   parseWpSearchJson,
 } from './topanimesParser.ts';
-import { isSafeExternalHttpUrl, isTopAnimesUrl, unwrapAvisoUrl } from './urlSafety.ts';
+import {
+  isSafeExternalHttpUrl,
+  isTopAnimesUrl,
+  normalizeTopAnimesUrl,
+  toLiveTopAnimesUrl,
+  unwrapAvisoUrl,
+} from './urlSafety.ts';
+import { canonicalEpisodeKey } from './favoriteAlerts.ts';
+import { normalizeAudioAgnosticSeriesUrlKey } from './playbackProgress.ts';
+import { buildOfflineDownloadId, canonicalOfflineEpisodeUrl } from './offlineDownloads.ts';
 
 const ROOT = process.cwd();
 const HOME_CAPTURE = path.join(
@@ -398,7 +407,7 @@ describe('topanimesParser', () => {
 
     assert.equal(extractDooPlayNonce(html), '84ea18fe09');
     const ajaxCfg = extractDooPlayAjaxConfig(html);
-    assert.equal(ajaxCfg.ajaxUrl, 'https://topanimes.net/wp-admin/admin-ajax.php');
+    assert.equal(ajaxCfg.ajaxUrl, 'https://topanimes.org/wp-admin/admin-ajax.php');
     assert.equal(ajaxCfg.playMethod, 'admin_ajax');
 
     const missing = extractMissingDooPlayerOptions(html);
@@ -550,5 +559,90 @@ describe('topanimesParser', () => {
     assert.equal(anime.episodes[1].episodeNumber, 7);
     assert.equal(anime.episodes[1].url, 'https://topanimes.net/episodio/solo-leveling-episodio-7/');
   });
+
+  it('accepts topanimes.org across urlSafety, episode navigation, anime episodes, and aviso unwrapping', () => {
+    assert.equal(isTopAnimesUrl('https://topanimes.org/animes/test/'), true);
+    assert.equal(isTopAnimesUrl('https://www.topanimes.org/episodio/test-episodio-1/'), true);
+    assert.equal(
+      normalizeTopAnimesUrl('https://topanimes.org/animes/kikansha-no-mahou-wa-tokubetsu-desu-2/'),
+      'https://topanimes.org/animes/kikansha-no-mahou-wa-tokubetsu-desu-2/'
+    );
+    assert.equal(
+      toLiveTopAnimesUrl('https://topanimes.net/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-7/'),
+      'https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-7/'
+    );
+    assert.equal(
+      unwrapAvisoUrl('https://topanimes.org/aviso/?url=https%3A%2F%2Fcsst.online%2Fembed%2F12345'),
+      'https://csst.online/embed/12345'
+    );
+
+    const epHtml = `
+      <html><body>
+        <span id="titleHis">Kikansha no Mahou wa Tokubetsu desu 2 - Episódio 7</span>
+        <div class="pag_episodes">
+          <div class="item"><a href="https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-6/"><span>Anterior</span></a></div>
+          <div class="item"><a href="https://topanimes.org/animes/kikansha-no-mahou-wa-tokubetsu-desu-2/"><span></span></a></div>
+          <div class="item"><a href="https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-8/"><span>Próximo</span></a></div>
+        </div>
+        <ul id="playeroptionsul">
+          <li class="dooplay_player_option" data-nume="1"><span class="title">KojimaCDN</span></li>
+        </ul>
+        <div id="source-player-1"><iframe src="https://topanimes.org/aviso/?url=https%3A%2F%2Fcdn.example.com%2Fantivirus%2Fabc"></iframe></div>
+      </body></html>
+    `;
+    const ep = parseEpisodePageHtml(
+      epHtml,
+      'https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-7/'
+    );
+    assert.equal(ep.seriesUrl, 'https://topanimes.org/animes/kikansha-no-mahou-wa-tokubetsu-desu-2/');
+    assert.equal(ep.prevUrl, 'https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-6/');
+    assert.equal(ep.nextUrl, 'https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-8/');
+    assert.equal(ep.options.length, 1);
+    assert.equal(ep.options[0].embedUrl, 'https://cdn.example.com/antivirus/abc');
+
+    const minimalEpHtml = `<html><body><span id="titleHis">Frieren - Episódio 3</span></body></html>`;
+    const fallbackEp = parseEpisodePageHtml(
+      minimalEpHtml,
+      'https://topanimes.org/episodio/sousou-no-frieren-episodio-3/'
+    );
+    assert.equal(fallbackEp.seriesUrl, 'https://topanimes.org/animes/sousou-no-frieren/');
+
+    const animeHtml = `
+      <div class="sheader"><div class="data"><h1>Kikansha 2</h1></div></div>
+      <div id="seasons">
+        <div class="se-cu">
+          <div class="se-q"><span class="se-t">1</span><span class="title">Temporada 1</span></div>
+          <ul class="episodios">
+            <li><div class="numerando">1 - 7</div><div class="episodiotitle"><a href="https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-7/">Episódio 7</a></div></li>
+          </ul>
+        </div>
+      </div>
+    `;
+    const anime = parseAnimePageHtml(
+      animeHtml,
+      'https://topanimes.org/animes/kikansha-no-mahou-wa-tokubetsu-desu-2/'
+    );
+    assert.equal(anime.episodes.length, 1);
+    assert.equal(
+      anime.episodes[0].url,
+      'https://topanimes.org/episodio/kikansha-no-mahou-wa-tokubetsu-desu-2-episodio-7/'
+    );
+  });
+
+  it('preserves canonical key equivalence between legacy topanimes.net and live topanimes.org URLs', () => {
+    const netEp = 'https://topanimes.net/episodio/one-piece-episodio-1100/';
+    const orgEp = 'https://topanimes.org/episodio/one-piece-episodio-1100/';
+    assert.equal(canonicalEpisodeKey(netEp), canonicalEpisodeKey(orgEp));
+    assert.equal(canonicalOfflineEpisodeUrl(netEp), canonicalOfflineEpisodeUrl(orgEp));
+    assert.equal(buildOfflineDownloadId(netEp), buildOfflineDownloadId(orgEp));
+
+    const netSeries = 'https://topanimes.net/animes/one-piece-dublado/';
+    const orgSeries = 'https://topanimes.org/animes/one-piece-dublado/';
+    assert.equal(
+      normalizeAudioAgnosticSeriesUrlKey(netSeries),
+      normalizeAudioAgnosticSeriesUrlKey(orgSeries)
+    );
+  });
 });
+
 

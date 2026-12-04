@@ -115,7 +115,7 @@ test('TopAnimes works strictly as the integrated episode server source via title
 
 test('aggregateEpisodeServers, resolveServerOptionToStreams, and testEpisodeSource work end-to-end', async () => {
   const mockFetcher: HttpFetcher = async (url) => {
-    if (url === 'https://topanimes.net' || url === 'https://topanimes.net/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/?$/i.test(url)) {
       return { status: 200, ok: true, finalUrl: url, body: '<html>OK</html>' };
     }
     if (url.includes('/?s=')) {
@@ -429,7 +429,7 @@ test('resolveEmbedByUrl resolves MixDrop packed embeds with origin referer and p
 test('TopAnimes resolves Season 1 and Season 2 (LEG + DUB) when queried from Hinata Soul titles like "Sousou no Frieren 2nd Season - Dublado"', async () => {
   const searchedKeywords: string[] = [];
   const mockFetcher: HttpFetcher = async (url) => {
-    if (url === 'https://topanimes.net/') {
+    if (/^https:\/\/topanimes\.(?:org|net)\/?$/i.test(url)) {
       return {
         status: 200,
         ok: true,

@@ -3,7 +3,6 @@ import type { NavSection } from './Header';
 
 interface MobileTabBarProps {
   activeSection: NavSection;
-  unreadCount?: number;
   onSelectSection: (section: NavSection) => void;
   onPrefetchSection?: (section: NavSection) => void;
 }
@@ -17,7 +16,6 @@ const MOBILE_TABS: Array<{ id: NavSection; label: string; icon: typeof Flame }> 
 
 export function MobileTabBar({
   activeSection,
-  unreadCount = 0,
   onSelectSection,
   onPrefetchSection,
 }: MobileTabBarProps) {
@@ -45,11 +43,6 @@ export function MobileTabBar({
             >
               <span className="relative">
                 <Icon className="h-5 w-5" />
-                {tab.id === 'library' && unreadCount > 0 && (
-                  <span className="absolute -right-2 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#f97316] px-1 text-[9px] font-bold leading-none text-[#0d0f12] tabular-nums">
-                    {unreadCount > 9 ? '9+' : unreadCount}
-                  </span>
-                )}
               </span>
               <span>{tab.label}</span>
             </button>

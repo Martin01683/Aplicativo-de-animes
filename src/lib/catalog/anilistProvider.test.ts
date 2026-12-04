@@ -927,7 +927,7 @@ test('Metadata hierarchy prioritizes TVDB > AniList > MyAnimeList > Providers fo
   // Case 3: TVDB, AniList, AND MyAnimeList all miss -> Provider-only content STILL loads as last fallback!
   clearAnisyncRouterCaches();
   const providerOnlyFetch: HttpFetcher = async (url) => {
-    if (url.includes('topanimes.net/animes/exclusivo-do-provedor')) {
+    if (/topanimes\.(?:org|net)\/animes\/exclusivo-do-provedor/i.test(url)) {
       return {
         status: 200,
         ok: true,

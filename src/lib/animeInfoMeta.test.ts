@@ -7,6 +7,7 @@ import {
   parseMetaValueList,
   parseProviderNames,
   resolveAnimeHeroAudioBadges,
+  resolveEffectiveEpisodeSeriesUrl,
   resolveEpisodeAudioBadges,
   resolveEpisodeMediaKind,
   resolveVisibleGenres,
@@ -361,6 +362,54 @@ test('localizes originalLanguage and originalCountry from English names and ISO 
   assert.equal(countryItem?.value, 'Japão');
   assert.deepEqual(countryItem?.items, ['Japão']);
 });
+
+test('resolveEffectiveEpisodeSeriesUrl falls back to canonical TVDB or AniList URI when provider seriesUrl is missing', () => {
+  assert.equal(
+    resolveEffectiveEpisodeSeriesUrl({
+      seriesUrl: 'https://topanimes.org/animes/solo-leveling/',
+      externalIds: { tvdbId: 389597, aniListId: 151807 },
+    }),
+    'https://topanimes.org/animes/solo-leveling/'
+  );
+
+  assert.equal(
+    resolveEffectiveEpisodeSeriesUrl({
+      seriesUrl: undefined,
+      mediaType: 'anime',
+      externalIds: { tvdbId: 389597, aniListId: 151807 },
+    }),
+    'anisync://anime/thetvdb/389597'
+  );
+
+  assert.equal(
+    resolveEffectiveEpisodeSeriesUrl({
+      seriesUrl: '',
+      mediaType: 'series',
+      externalIds: { tvdbId: 392256 },
+    }),
+    'anisync://series/thetvdb/392256'
+  );
+
+  assert.equal(
+    resolveEffectiveEpisodeSeriesUrl({
+      seriesUrl: undefined,
+      mediaType: 'anime',
+      externalIds: { aniListId: 151807 },
+    }),
+    'anisync://anime/anilist/151807'
+  );
+
+  assert.equal(
+    resolveEffectiveEpisodeSeriesUrl({
+      seriesUrl: undefined,
+      isMovie: true,
+      mediaType: 'movie',
+      externalIds: { tvdbId: 99999 },
+    }),
+    undefined
+  );
+});
+
 
 
 

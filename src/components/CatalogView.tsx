@@ -29,10 +29,7 @@ import {
   inferAudioTypeFromText,
   type LibraryTabId,
 } from '../lib/libraryLists';
-import {
-  isFavoriteMuted,
-  type NotificationPermissionStatus,
-} from '../lib/notifications';
+import { isFavoriteMuted } from '../lib/notifications';
 import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
 import {
   countAnimeTrackedEpisodes,
@@ -144,9 +141,6 @@ interface CatalogViewProps {
   history: WatchHistoryEntry[];
   alerts: FavoriteAlertEntry[];
   baselines?: FavoriteBaselineMap;
-  checkingAlerts: boolean;
-  lastEpisodeCheckAt: string | null;
-  notificationPermission: NotificationPermissionStatus;
   onRetryCatalog: () => void;
   onSearch: (query: string) => void;
   onLoadMoreSearch: () => void;
@@ -175,19 +169,6 @@ interface CatalogViewProps {
   isHidden?: boolean;
   onToggleFavorite: (item: CatalogMediaItem) => void;
   onToggleMuteFavorite: (animeUrl: string) => void;
-  onCheckFavoriteUpdates: () => void;
-  onOpenAlert: (alert: FavoriteAlertEntry) => void;
-  onMarkEpisodeWatched?: (episode: {
-    url: string;
-    title?: string;
-    numberLabel?: string;
-    episodeNumber?: number | null;
-    poster?: string;
-    animeUrl?: string;
-    animeTitle?: string;
-  }) => void;
-  onRequestPushNotifications: () => void;
-  onOpenNotificationSettings: () => void;
   onOpenDownloadSettings: () => void;
   onClearHistory: () => void;
   onRemoveHistoryEntry: (entry: WatchHistoryEntry) => void;
@@ -297,9 +278,6 @@ export function CatalogView({
   history,
   alerts,
   baselines,
-  checkingAlerts,
-  lastEpisodeCheckAt,
-  notificationPermission,
   onRetryCatalog,
   onSearch,
   onLoadMoreSearch,
@@ -328,11 +306,6 @@ export function CatalogView({
   isHidden = false,
   onToggleFavorite,
   onToggleMuteFavorite,
-  onCheckFavoriteUpdates,
-  onOpenAlert,
-  onMarkEpisodeWatched,
-  onRequestPushNotifications,
-  onOpenNotificationSettings,
   onOpenDownloadSettings,
   onClearHistory,
   onRemoveHistoryEntry,
@@ -1173,14 +1146,6 @@ export function CatalogView({
           progressMap={progressMap}
           watchedEpisodeKeys={watchedEpisodeKeys}
           offlineDownloads={offlineDownloads}
-          checkingAlerts={checkingAlerts}
-          lastEpisodeCheckAt={lastEpisodeCheckAt}
-          notificationPermission={notificationPermission}
-          onCheckFavoriteUpdates={onCheckFavoriteUpdates}
-          onOpenAlert={onOpenAlert}
-          onMarkEpisodeWatched={onMarkEpisodeWatched}
-          onRequestPushNotifications={onRequestPushNotifications}
-          onOpenNotificationSettings={onOpenNotificationSettings}
           onOpenDownloadSettings={onOpenDownloadSettings}
           onOpenItem={onOpenItem}
           onPrefetchItem={onPrefetchItem}
