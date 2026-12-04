@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.52] — 2026-12-04
+
+### Correções
+- Migra TopAnimes para .org, desacopla metadados por prioridade e organiza servidores Dub/Leg (`86c05a5`)
+
 ## [v1.0.51] — 2026-12-03
 
 ### Correções
