@@ -2,6 +2,10 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.54] — 2026-12-05
+
+- Build de manutenção sem novos commits desde a versão anterior.
+
 ## [v1.0.52] — 2026-12-04
 
 ### Correções
