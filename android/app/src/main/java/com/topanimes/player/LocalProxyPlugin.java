@@ -94,6 +94,11 @@ public class LocalProxyPlugin extends Plugin {
     private static final int APK_DOWNLOAD_MAX_ATTEMPTS = 4;
     private static final long APK_RETRY_INITIAL_DELAY_MS = 800L;
     private static final long APK_RETRY_MAX_DELAY_MS = 6000L;
+    private static final Pattern APK_ARIA2_PERCENT_PATTERN = Pattern.compile("\\((\\d{1,3})%\\)");
+    private static final Pattern APK_ARIA2_SPEED_PATTERN = Pattern.compile(
+        "DL:([0-9.]+)(KiB|MiB|GiB|B)",
+        Pattern.CASE_INSENSITIVE
+    );
     private static final Random RETRY_RANDOM = new Random();
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -557,6 +562,7 @@ public class LocalProxyPlugin extends Plugin {
     private ExecutorService executor;
     private final AtomicLong activeApkDownloadId = new AtomicLong(0L);
     private volatile HttpURLConnection activeApkConnection = null;
+    private volatile java.lang.Process activeApkProcess = null;
     private volatile PackageInstaller.Session activeApkSession = null;
     private volatile int activeApkSessionId = -1;
 
@@ -1009,12 +1015,24 @@ public class LocalProxyPlugin extends Plugin {
     }
 
     private synchronized boolean cancelActiveApkDownloadInternal() {
-        boolean hadActive = activeApkConnection != null || activeApkSession != null || activeApkSessionId >= 0;
+        boolean hadActive = activeApkConnection != null
+            || activeApkProcess != null
+            || activeApkSession != null
+            || activeApkSessionId >= 0;
         activeApkDownloadId.incrementAndGet();
         clearPendingInstallConfirmation(getContext());
         cleanupVerifiedStagingApk();
         activeSessionRequestedSilent = false;
         activeSessionUserActionShown = false;
+
+        final java.lang.Process proc = activeApkProcess;
+        activeApkProcess = null;
+        if (proc != null) {
+            try {
+                proc.destroyForcibly();
+            } catch (Exception ignored) {
+            }
+        }
 
         final HttpURLConnection conn = activeApkConnection;
         activeApkConnection = null;
@@ -1238,6 +1256,275 @@ public class LocalProxyPlugin extends Plugin {
                 Log.w(TAG, "Session watchdog exited: " + e.getMessage());
             }
         });
+    }
+
+    private static final class ResolvedApkUrlInfo {
+        final String finalUrl;
+        final long totalBytes;
+
+        ResolvedApkUrlInfo(String finalUrl, long totalBytes) {
+            this.finalUrl = finalUrl;
+            this.totalBytes = totalBytes;
+        }
+    }
+
+    private ResolvedApkUrlInfo resolveGitHubApkTarget(String initialUrl, long downloadId) throws IOException {
+        String currentUrl = initialUrl;
+        for (int hop = 0; hop <= 6; hop++) {
+            ensureApkDownloadActive(downloadId);
+            if (!isAllowedGitHubCdnUrl(currentUrl)) {
+                throw new IOException("Redirecionamento fora dos domínios oficiais do GitHub.");
+            }
+            HttpURLConnection conn = null;
+            try {
+                URL parsed = new URL(currentUrl);
+                conn = (HttpURLConnection) parsed.openConnection();
+                activeApkConnection = conn;
+                ensureApkDownloadActive(downloadId);
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(20000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", DEFAULT_UA);
+                conn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*");
+                conn.setRequestProperty("Range", "bytes=0-0");
+
+                int code = conn.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) {
+                        throw new IOException("Redirecionamento vazio ao baixar APK.");
+                    }
+                    currentUrl = new URL(parsed, loc).toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new IOException("GitHub retornou HTTP " + code + " ao preparar download do APK.");
+                }
+                long totalBytes = -1L;
+                if (code == 206) {
+                    totalBytes = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                }
+                if (totalBytes <= 0L) {
+                    try {
+                        String cl = conn.getHeaderField("Content-Length");
+                        if (cl != null) totalBytes = Long.parseLong(cl.trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                return new ResolvedApkUrlInfo(currentUrl, totalBytes);
+            } finally {
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                    if (activeApkConnection == conn) {
+                        activeApkConnection = null;
+                    }
+                }
+            }
+        }
+        throw new IOException("Excesso de redirecionamentos ao preparar download do APK.");
+    }
+
+    private static long parseApkAria2SpeedToBps(String numStr, String unit) {
+        try {
+            double val = Double.parseDouble(numStr);
+            if (!Double.isFinite(val) || val < 0d) return -1L;
+            String u = unit != null ? unit.toLowerCase(Locale.ROOT) : "b";
+            if ("gib".equals(u)) return Math.round(val * 1024d * 1024d * 1024d);
+            if ("mib".equals(u)) return Math.round(val * 1024d * 1024d);
+            if ("kib".equals(u)) return Math.round(val * 1024d);
+            return Math.round(val);
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
+    private long[] downloadApkWithAria2(
+        Context ctx,
+        String initialUrl,
+        File stagingApk,
+        long downloadId
+    ) throws IOException {
+        if (!DownloadEngineManager.isAria2Available(ctx)) {
+            throw new IOException("Binário aria2c indisponível.");
+        }
+        ensureApkDownloadActive(downloadId);
+
+        // Pre-resolve every GitHub redirect hop with strict allowlist validation before spawning aria2c
+        ResolvedApkUrlInfo resolved = resolveGitHubApkTarget(initialUrl, downloadId);
+        if (!isAllowedGitHubCdnUrl(resolved.finalUrl)) {
+            throw new IOException("URL final do APK fora dos domínios oficiais do GitHub.");
+        }
+
+        File outDir = stagingApk.getParentFile();
+        if (outDir == null) {
+            throw new IOException("Diretório temporário indisponível para atualização.");
+        }
+        File ctrlFile = new File(outDir, stagingApk.getName() + ".aria2");
+        if (stagingApk.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            stagingApk.delete();
+        }
+        if (ctrlFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            ctrlFile.delete();
+        }
+
+        java.util.List<String> cmd = DownloadEngineManager.buildAria2SingleFileCommand(
+            ctx,
+            resolved.finalUrl,
+            "https://github.com/",
+            outDir,
+            stagingApk.getName()
+        );
+        if (cmd.isEmpty()) {
+            throw new IOException("Não foi possível montar comando aria2c.");
+        }
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(outDir);
+        pb.redirectErrorStream(true);
+        java.lang.Process proc = pb.start();
+        activeApkProcess = proc;
+
+        final java.util.concurrent.atomic.AtomicInteger parsedPct = new java.util.concurrent.atomic.AtomicInteger(0);
+        final AtomicLong parsedSpeedBps = new AtomicLong(-1L);
+        final StringBuilder errorTail = new StringBuilder();
+
+        Thread logReader = new Thread(() -> {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8)
+            )) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    Matcher pm = APK_ARIA2_PERCENT_PATTERN.matcher(line);
+                    if (pm.find()) {
+                        try {
+                            int p = Integer.parseInt(pm.group(1));
+                            if (p >= 0 && p <= 100) {
+                                parsedPct.set(Math.min(99, p));
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    Matcher sm = APK_ARIA2_SPEED_PATTERN.matcher(line);
+                    if (sm.find()) {
+                        long bps = parseApkAria2SpeedToBps(sm.group(1), sm.group(2));
+                        if (bps >= 0L) {
+                            parsedSpeedBps.set(bps);
+                        }
+                    }
+                    if (line.contains("ERROR") || line.contains("errorCode=")) {
+                        if (errorTail.length() < 600) {
+                            errorTail.append(line).append('\n');
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "AnisyncApkAria2Log");
+        logReader.setDaemon(true);
+        logReader.start();
+
+        final long totalBytes = resolved.totalBytes;
+        try {
+            while (proc.isAlive()) {
+                ensureApkDownloadActive(downloadId);
+                int pct = parsedPct.get();
+                long fileBytes = stagingApk.isFile() ? stagingApk.length() : 0L;
+                if (pct <= 0 && totalBytes > 0L && fileBytes > 0L) {
+                    pct = (int) Math.min(99L, (fileBytes * 99L) / totalBytes);
+                }
+                long reportedDownloaded = fileBytes;
+                if (totalBytes > 0L && pct > 0) {
+                    long estimated = (totalBytes * pct) / 100L;
+                    if (reportedDownloaded > totalBytes || reportedDownloaded == 0L) {
+                        reportedDownloaded = estimated;
+                    }
+                }
+                emitDownloadProgress(
+                    reportedDownloaded,
+                    totalBytes,
+                    pct,
+                    "downloading",
+                    null,
+                    parsedSpeedBps.get(),
+                    "aria2c"
+                );
+                try {
+                    Thread.sleep(220L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException("Atualização cancelada.");
+                }
+            }
+
+            int exitCode = proc.waitFor();
+            try {
+                logReader.join(1000L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+
+            ensureApkDownloadActive(downloadId);
+            long finalSize = stagingApk.isFile() ? stagingApk.length() : 0L;
+            if (exitCode != 0 || finalSize <= 0L) {
+                throw new IOException(
+                    "aria2c falhou ao baixar atualização (código " + exitCode + "): " + errorTail.toString().trim()
+                );
+            }
+            if (totalBytes > 0L && finalSize < totalBytes) {
+                throw new IOException(
+                    "Download via aria2c incompleto (" + finalSize + "/" + totalBytes + " bytes)."
+                );
+            }
+            if (ctrlFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                ctrlFile.delete();
+            }
+            return new long[] { finalSize, totalBytes > 0L ? totalBytes : finalSize };
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            proc.destroyForcibly();
+            throw new CancellationException("Atualização cancelada.");
+        } finally {
+            if (activeApkProcess == proc) {
+                activeApkProcess = null;
+            }
+            if (proc.isAlive()) {
+                proc.destroyForcibly();
+            }
+            if (ctrlFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                ctrlFile.delete();
+            }
+        }
+    }
+
+    private long[] downloadApkBestEngine(
+        Context ctx,
+        String targetUrl,
+        File stagingApk,
+        long downloadId
+    ) throws IOException {
+        if (DownloadEngineManager.isAria2Available(ctx)) {
+            try {
+                Log.i(TAG, "Starting APK update download via aria2c");
+                return downloadApkWithAria2(ctx, targetUrl, stagingApk, downloadId);
+            } catch (CancellationException ce) {
+                throw ce;
+            } catch (Exception ariaErr) {
+                Log.w(TAG, "aria2c APK update fallback to HttpURLConnection resume: " + ariaErr.getMessage());
+                if (stagingApk.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stagingApk.delete();
+                }
+            }
+        }
+        return downloadApkWithResume(targetUrl, stagingApk, downloadId);
     }
 
     private long[] downloadApkWithResume(String initialUrl, File stagingApk, long downloadId) throws IOException {
@@ -1555,7 +1842,7 @@ public class LocalProxyPlugin extends Plugin {
 
                 long[] stats;
                 try {
-                    stats = downloadApkWithResume(rawUrl.trim(), stagingApk, downloadId);
+                    stats = downloadApkBestEngine(ctx, rawUrl.trim(), stagingApk, downloadId);
                 } catch (IOException directErr) {
                     ensureApkDownloadActive(downloadId);
                     String apiSignedUrl = resolveGitHubAssetViaApi(rawUrl.trim(), downloadId);
@@ -1567,7 +1854,7 @@ public class LocalProxyPlugin extends Plugin {
                         //noinspection ResultOfMethodCallIgnored
                         stagingApk.delete();
                     }
-                    stats = downloadApkWithResume(apiSignedUrl, stagingApk, downloadId);
+                    stats = downloadApkBestEngine(ctx, apiSignedUrl, stagingApk, downloadId);
                 }
 
                 long downloaded = stats[0];
@@ -1645,6 +1932,18 @@ public class LocalProxyPlugin extends Plugin {
         String stage,
         String message
     ) {
+        emitDownloadProgress(downloadedBytes, totalBytes, percent, stage, message, -1L, null);
+    }
+
+    private void emitDownloadProgress(
+        long downloadedBytes,
+        long totalBytes,
+        int percent,
+        String stage,
+        String message,
+        long speedBytesPerSec,
+        String engine
+    ) {
         JSObject payload = new JSObject();
         payload.put("downloadedBytes", downloadedBytes);
         payload.put("totalBytes", totalBytes);
@@ -1652,6 +1951,12 @@ public class LocalProxyPlugin extends Plugin {
         payload.put("stage", stage);
         if (message != null && !message.isEmpty()) {
             payload.put("message", message);
+        }
+        if (speedBytesPerSec > 0L) {
+            payload.put("speedBytesPerSec", speedBytesPerSec);
+        }
+        if (engine != null && !engine.isEmpty()) {
+            payload.put("engine", engine);
         }
         notifyListeners("apkDownloadProgress", payload);
     }

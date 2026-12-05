@@ -357,8 +357,76 @@ async function createAppServer(): Promise<void> {
   app.post('/api/sources/resolve', handleAggregatedRoute);
   app.post('/api/sources/test', handleAggregatedRoute);
   app.post('/api/catalog/test', handleAggregatedRoute);
-  app.get('/api/resolve-embed', handleAggregatedRoute);
-  app.post('/api/resolve-embed', handleAggregatedRoute);
+  const handleResolveEmbedWithYtDlpFallback = async (req: Request, res: Response) => {
+    const catalogPrefs = decodeCatalogPrefsHeader(req);
+    const result = await dispatchAnisyncApiRequest(
+      req.originalUrl,
+      {
+        method: req.method,
+        jsonBody: req.method === 'POST' ? req.body : undefined,
+      },
+      {
+        fetchHttp: nodeHttpFetcher,
+        serviceName: 'anisync',
+        catalogPrefs,
+        snapshotReader: nodeSnapshotReader,
+        useCache: true,
+      }
+    );
+
+    const payload = result.body as
+      | {
+          status?: string;
+          streams?: unknown[];
+          embedUrl?: string;
+          referer?: string;
+          provider?: string;
+        }
+      | undefined;
+
+    if (
+      result.status === 200 &&
+      payload &&
+      (payload.status !== 'resolved' || !Array.isArray(payload.streams) || payload.streams.length === 0)
+    ) {
+      const fallbackEmbedUrl = String(
+        payload.embedUrl ||
+          (req.method === 'POST' ? (req.body as { embedUrl?: string })?.embedUrl : req.query.url) ||
+          ''
+      ).trim();
+      const fallbackReferer = String(
+        payload.referer ||
+          (req.method === 'POST' ? (req.body as { directReferer?: string })?.directReferer : '') ||
+          DEFAULT_STREAM_REFERER
+      ).trim();
+
+      if (fallbackEmbedUrl && isSafeExternalHttpUrl(fallbackEmbedUrl)) {
+        try {
+          await assertPublicTarget(fallbackEmbedUrl);
+          const ytResolved = await resolveEmbedWithServerYtDlp(fallbackEmbedUrl, fallbackReferer);
+          if (ytResolved.ok && ytResolved.streams.length > 0) {
+            res.status(200).json({
+              embedUrl: fallbackEmbedUrl,
+              provider: payload.provider ? `${payload.provider} (yt-dlp)` : 'yt-dlp',
+              status: 'resolved',
+              streams: ytResolved.streams,
+              subtitles: ytResolved.subtitles,
+              referer: ytResolved.referer || fallbackReferer,
+              preferDirect: false,
+            });
+            return;
+          }
+        } catch {
+          // Keep original custom resolver payload when yt-dlp fallback is blocked or unavailable
+        }
+      }
+    }
+
+    res.status(result.status).json(result.body);
+  };
+
+  app.get('/api/resolve-embed', handleResolveEmbedWithYtDlpFallback);
+  app.post('/api/resolve-embed', handleResolveEmbedWithYtDlpFallback);
 
   // ---------------------------------------------------------------------------
   // High-Speed Download Engines (aria2c max-connections + yt-dlp fallback)

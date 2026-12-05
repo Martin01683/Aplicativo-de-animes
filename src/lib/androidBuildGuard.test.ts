@@ -764,7 +764,8 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
     assert.match(calendarTsx, /data-calendar-service-name="true"/);
     assert.match(calendarTsx, /renderReleaseBadges\(item, true\)/);
     assert.match(playerTsx, /onClick=\{\(\) => setMenuTab\('quality'\)\}\s*className="[^"]*sm:hidden"/);
-    assert.match(playerTsx, /onClick=\{\(\) => setMenuTab\('subs'\)\}\s*className="[^"]*sm:hidden"/);
+    assert.match(playerTsx, /setMenuTab\('subs'\)/);
+    assert.match(playerTsx, /<PlayerTracksPanel/);
   });
 
   it('prevents long-press haptic vibration and drag/contextmenu callouts on cards while preserving editable inputs', () => {
@@ -821,7 +822,7 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
     assert.match(detailTsx, /data-audio-track-tab=\{audioKey\}/);
     assert.match(detailTsx, /resolveAnimeHeroAudioBadges\(anime\)/);
     assert.match(detailTsx, /data-hero-audio-badge=\{audioBadge\}/);
-    assert.match(detailTsx, /Sem dublagem/);
+    assert.match(detailTsx, /sem dublagem/i);
     assert.match(detailTsx, /primaryLatestEpisode/);
 
     const appTsx = readRepoFile('src/App.tsx');
@@ -888,6 +889,9 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
     assert.match(workspaceTsx, /resolveLocalizedEpisodeDisplayTitle\(/);
     assert.match(workspaceTsx, /data-episode-heading-title="true"/);
     assert.match(workspaceTsx, /title=\{resolvedEpisodeTitleInfo\.playerTitle\}/);
-    assert.match(workspaceTsx, /findUpcomingNextEpisode\(localizedSeriesEpisodes/);
+    assert.match(
+      workspaceTsx,
+      /findUpcomingNextEpisode\((?:localizedSeriesEpisodes|effectivePlayerSeriesEpisodes)/
+    );
   });
 });

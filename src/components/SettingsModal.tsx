@@ -1731,14 +1731,34 @@ export function SettingsModal({
                             }}
                           />
                         </div>
-                        {apkDownloadProgress && apkDownloadProgress.downloadedBytes > 0 && (
-                          <div className="flex justify-end font-mono text-[11px] tabular-nums text-slate-400">
-                            {formatBytes(apkDownloadProgress.downloadedBytes)}
-                            {apkDownloadProgress.totalBytes > 0
-                              ? ` / ${formatBytes(apkDownloadProgress.totalBytes)}`
-                              : ''}
-                          </div>
-                        )}
+                        {apkDownloadProgress &&
+                          (apkDownloadProgress.downloadedBytes > 0 ||
+                            (apkDownloadProgress.speedBytesPerSec ?? 0) > 0) && (
+                            <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-400">
+                              <span>
+                                {apkDownloadProgress.stage === 'downloading' &&
+                                (apkDownloadProgress.speedBytesPerSec ?? 0) > 0
+                                  ? `${formatBytes(apkDownloadProgress.speedBytesPerSec!)}/s${
+                                      apkDownloadProgress.engine
+                                        ? ` · ${apkDownloadProgress.engine}`
+                                        : ''
+                                    }`
+                                  : apkDownloadProgress.engine &&
+                                      apkDownloadProgress.stage === 'downloading'
+                                    ? apkDownloadProgress.engine
+                                    : ''}
+                              </span>
+                              <span>
+                                {apkDownloadProgress.downloadedBytes > 0
+                                  ? `${formatBytes(apkDownloadProgress.downloadedBytes)}${
+                                      apkDownloadProgress.totalBytes > 0
+                                        ? ` / ${formatBytes(apkDownloadProgress.totalBytes)}`
+                                        : ''
+                                    }`
+                                  : ''}
+                              </span>
+                            </div>
+                          )}
                       </div>
                     )}
 
