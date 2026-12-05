@@ -233,6 +233,15 @@ test('resolveEpisodeAudioBadges identifies Dublado or Legendado for episodes ope
     }),
     ['DUB']
   );
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      title: 'Sousou no Frieren - EP 1',
+      url: 'https://topanimes.org/episodio/sousou-no-frieren-episodio-1/',
+      matchedEpisodeAudio: 'LEG',
+      selectedOptionAudio: 'DUB',
+    }),
+    ['DUB']
+  );
 });
 
 test('isSynopsisTextOverflowing shows toggle only when synopsis actually exceeds clamped height', () => {

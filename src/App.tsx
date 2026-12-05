@@ -61,6 +61,10 @@ import {
   type ApkDownloadProgressEvent,
 } from './lib/apiClient';
 import {
+  inferPlayerOptionAudioType,
+  mergeEpisodeServerOptionsAndReports,
+} from './lib/episodeServers';
+import {
   buildReleaseIdentityKey,
   evaluateUpdateStatus,
   getAppBuildInfo,
@@ -79,7 +83,6 @@ import {
 } from './lib/backup';
 import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './lib/catalog/idCodec';
 import { serializeMetadataPrioritiesKey } from './lib/catalog/metadataPriorities';
-import { inferRequestedSeasonNumberFromTitle } from './lib/catalog/seasonUnifier';
 import {
   advanceBaselineWithWatchedEpisodes,
   buildFavoriteBaseline,
@@ -538,6 +541,7 @@ export default function App() {
   } | null>(null);
   const extraServersGenRef = useRef(0);
   const inFlightExtraServersRef = useRef<Set<string>>(new Set());
+  const multiAudioCheckedRef = useRef<Set<string>>(new Set());
   const [detailError, setDetailError] = useState('');
 
   const [favorites, setFavorites] = useState<CatalogMediaItem[]>(() => loadFavorites());
@@ -2356,32 +2360,44 @@ export default function App() {
       if (!ep.url || ep.url.startsWith('anisync://') || !ep.seriesTitle) return;
 
       const reportedIds = new Set((ep.sourceReports || []).map((r) => r.sourceId));
-      if (reportedIds.size === 0) {
-        for (const opt of ep.options || []) {
-          if (opt.sourceId) reportedIds.add(opt.sourceId);
+      const audioBySource = new Map<string, Set<'DUB' | 'LEG'>>();
+      for (const opt of ep.options || []) {
+        const sid = opt.sourceId || (opt.providerKind === 'hinatasoul' ? 'hinatasoul' : 'topanimes');
+        reportedIds.add(sid);
+        const audio = inferPlayerOptionAudioType(opt);
+        if (audio === 'DUB' || audio === 'LEG') {
+          let set = audioBySource.get(sid);
+          if (!set) {
+            set = new Set();
+            audioBySource.set(sid, set);
+          }
+          set.add(audio);
         }
       }
+
+      const inFlightKey = canonicalEpisodeKey(ep.url) || ep.url;
       const pendingSourceNames = settingsRef.current.episodeSources
         .filter((s) => s.enabled && !reportedIds.has(s.id))
         .map((s) => s.name);
-      if (pendingSourceNames.length === 0) return;
 
-      const inFlightKey = canonicalEpisodeKey(ep.url) || ep.url;
+      const hasDub = (ep.options || []).some((o) => inferPlayerOptionAudioType(o) === 'DUB');
+      const hasLeg = (ep.options || []).some((o) => inferPlayerOptionAudioType(o) === 'LEG');
+      const needsMultiAudioLookup = !(hasDub && hasLeg) && !multiAudioCheckedRef.current.has(inFlightKey);
+
+      if (pendingSourceNames.length === 0 && !needsMultiAudioLookup) return;
       if (inFlightExtraServersRef.current.has(inFlightKey)) return;
       inFlightExtraServersRef.current.add(inFlightKey);
 
       const extraGen = ++extraServersGenRef.current;
-      const excludeSourceIds = Array.from(reportedIds);
-      const pageAudioHint: 'DUB' | 'LEG' | null =
-        ep.options.length > 0 && ep.options.every((o) => o.audioType === 'DUB')
-          ? 'DUB'
-          : ep.options.length > 0 && ep.options.every((o) => o.audioType === 'LEG')
-            ? 'LEG'
-            : null;
-      const effectiveAudioPref =
-        settingsRef.current.defaultAudioFilter === 'ALL'
-          ? 'ALL'
-          : pageAudioHint || settingsRef.current.defaultAudioFilter;
+      // Only exclude providers that already returned BOTH Dublado and Legendado servers;
+      // single-audio primary providers stay eligible so their alternate audio version is discovered too.
+      const excludeSourceIds = settingsRef.current.episodeSources
+        .filter((s) => {
+          if (!s.enabled) return true;
+          const audios = audioBySource.get(s.id);
+          return Boolean(audios && audios.has('DUB') && audios.has('LEG'));
+        })
+        .map((s) => s.id);
 
       setLoadingExtraServers({
         episodeUrl: ep.url,
@@ -2402,7 +2418,7 @@ export default function App() {
             mediaType: ep.isMovie ? 'movie' : ep.mediaType || 'anime',
             seasonNumber: ep.seasonNumber || 1,
             episodeNumber: ep.episodeNumber || 1,
-            audioPreference: effectiveAudioPref,
+            audioPreference: 'ALL',
           },
         }),
       })
@@ -2415,36 +2431,22 @@ export default function App() {
             } | null
           ) => {
             if (!extraData) return;
+            multiAudioCheckedRef.current.add(inFlightKey);
             const extraOpts = Array.isArray(extraData.options) ? extraData.options : [];
             const extraReports = Array.isArray(extraData.reports) ? extraData.reports : [];
             if (!extraOpts.length && !extraReports.length) return;
 
             const mergeEpisode = (base: EpisodeDetails): EpisodeDetails => {
-              const seenKeys = new Set(
-                base.options.map(
-                  (o) => `${o.sourceId || ''}::${o.directStreamUrl || o.embedUrl}`
-                )
+              const merged = mergeEpisodeServerOptionsAndReports(
+                base.options,
+                base.sourceReports,
+                extraOpts,
+                extraReports
               );
-              const mergedOptions = [...base.options];
-              for (const opt of extraOpts) {
-                const key = `${opt.sourceId || ''}::${opt.directStreamUrl || opt.embedUrl}`;
-                if (seenKeys.has(key)) continue;
-                seenKeys.add(key);
-                mergedOptions.push(opt);
-              }
-              const seenReportIds = new Set(
-                (base.sourceReports || []).map((r) => r.sourceId)
-              );
-              const mergedReports = [...(base.sourceReports || [])];
-              for (const rep of extraReports) {
-                if (seenReportIds.has(rep.sourceId)) continue;
-                seenReportIds.add(rep.sourceId);
-                mergedReports.push(rep);
-              }
               return {
                 ...base,
-                options: mergedOptions,
-                sourceReports: mergedReports,
+                options: merged.options,
+                sourceReports: merged.sourceReports,
               };
             };
 
@@ -3080,6 +3082,8 @@ export default function App() {
   const handleRefreshEpisodeSources = useCallback(() => {
     const currentRoute = routeRef.current;
     if (currentRoute.view !== 'episode' || !currentRoute.url) return;
+    const epKey = canonicalEpisodeKey(currentRoute.url) || currentRoute.url;
+    multiAudioCheckedRef.current.delete(epKey);
     const reqGen = ++navRequestGenRef.current;
     void loadEpisodeDetailsForRoute(currentRoute.url, reqGen, {
       bypassCache: true,
@@ -3112,19 +3116,8 @@ export default function App() {
       }
 
       const reqGen = ++navRequestGenRef.current;
-      const requestedSeason = opensDetailPage
-        ? typeof seed?.initialSeasonNumber === 'number'
-          ? seed.initialSeasonNumber
-          : inferRequestedSeasonNumberFromTitle(seed?.title, url)
-        : undefined;
       const nextFrame: ActiveRoute = opensDetailPage
-        ? {
-            view: 'anime',
-            url,
-            ...(typeof requestedSeason === 'number'
-              ? { initialSeasonNumber: requestedSeason }
-              : {}),
-          }
+        ? { view: 'anime', url }
         : { view: 'episode', url };
 
       const prevRoute = routeRef.current;
@@ -5626,7 +5619,6 @@ export default function App() {
                 >
                 <AnimeDetailView
                   anime={animeDetails}
-                  initialSeasonNumber={route.view === 'anime' ? route.initialSeasonNumber : undefined}
                   isFavorite={isItemFavorited(animeDetails.url, favorites, {
                     title: animeDetails.title,
                     originalTitle: animeDetails.originalTitle,

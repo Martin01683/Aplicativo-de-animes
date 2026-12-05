@@ -2156,6 +2156,28 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     }
 
+    private String inferServerAudioTag(String serverNume) {
+        if (serverNume == null || serverNume.isEmpty()) return "";
+        for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
+            if (opt != null && serverNume.equals(opt.nume)) {
+                return inferServerOptionAudioTag(opt);
+            }
+        }
+        return "";
+    }
+
+    private static String inferServerOptionAudioTag(TopAnimesEpisodeResolver.ServerOption opt) {
+        if (opt == null || opt.label == null) return "";
+        String lower = opt.label.toLowerCase(Locale.ROOT);
+        if (lower.contains("dub") || lower.contains("pt-br") || lower.contains("portugu")) {
+            return "DUB";
+        }
+        if (lower.contains("leg") || lower.contains("sub") || lower.contains("japon")) {
+            return "LEG";
+        }
+        return "";
+    }
+
     private void triggerBestServerFailover(
         List<TopAnimesEpisodeResolver.ServerOption> candidates,
         long resumePositionMs
@@ -2188,6 +2210,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         stopMediaPlayerAsync(true, null);
 
         bgExecutor.execute(() -> {
+            String currentAudioTag = inferServerAudioTag(selectedServerNume);
             CompletionService<ProbeOutcome> ecs = new ExecutorCompletionService<>(bgExecutor);
             List<Future<ProbeOutcome>> futures = new ArrayList<>();
             for (int i = 0; i < candidates.size(); i++) {
@@ -2198,10 +2221,16 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     synchronized (embedProbeCache) {
                         cached = embedProbeCache.get(opt.embedUrl);
                     }
-                    if (cached == null) {
-                        cached = TopAnimesEpisodeResolver.resolveEmbed(opt.embedUrl);
-                        synchronized (embedProbeCache) {
-                            embedProbeCache.put(opt.embedUrl, cached);
+                    if (cached == null || !cached.ok || cached.streams.isEmpty()) {
+                        cached = TopAnimesEpisodeResolver.resolveEmbedWithFallback(
+                            getApplicationContext(),
+                            opt.embedUrl,
+                            referer
+                        );
+                        if (cached != null && cached.ok && !cached.streams.isEmpty()) {
+                            synchronized (embedProbeCache) {
+                                embedProbeCache.put(opt.embedUrl, cached);
+                            }
                         }
                     }
                     return new ProbeOutcome(opt, idx, cached);
@@ -2209,9 +2238,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
 
             ProbeOutcome best = null;
+            int bestSameAudio = -1;
             int bestQ = -1;
             int bestP = -1;
-            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(9);
+            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
 
             for (int received = 0; received < futures.size(); received++) {
                 long remainingMs = Math.max(100L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
@@ -2222,12 +2252,17 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     ProbeOutcome outcome = done.get();
                     if (outcome != null && outcome.resolved != null
                         && outcome.resolved.ok && !outcome.resolved.streams.isEmpty()) {
+                        int sameAudio = (!currentAudioTag.isEmpty()
+                            && currentAudioTag.equals(inferServerOptionAudioTag(outcome.option))) ? 1 : 0;
                         int q = TopAnimesEpisodeResolver.scoreEmbedQuality(outcome.resolved);
                         int p = TopAnimesEpisodeResolver.providerPriority(outcome.option.providerKind);
-                        if (best == null || q > bestQ
-                            || (q == bestQ && p > bestP)
-                            || (q == bestQ && p == bestP && outcome.orderIndex < best.orderIndex)) {
+                        if (best == null
+                            || sameAudio > bestSameAudio
+                            || (sameAudio == bestSameAudio && q > bestQ)
+                            || (sameAudio == bestSameAudio && q == bestQ && p > bestP)
+                            || (sameAudio == bestSameAudio && q == bestQ && p == bestP && outcome.orderIndex < best.orderIndex)) {
                             best = outcome;
+                            bestSameAudio = sameAudio;
                             bestQ = q;
                             bestP = p;
                         }
@@ -4735,7 +4770,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 });
                 return;
             }
-            TopAnimesEpisodeResolver.ResolvedEmbedData resolved = TopAnimesEpisodeResolver.resolveEmbed(opt.embedUrl);
+            TopAnimesEpisodeResolver.ResolvedEmbedData resolved =
+                TopAnimesEpisodeResolver.resolveEmbedWithFallback(
+                    getApplicationContext(),
+                    opt.embedUrl,
+                    referer
+                );
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
                 if (!resolved.ok || resolved.streams.isEmpty()) {

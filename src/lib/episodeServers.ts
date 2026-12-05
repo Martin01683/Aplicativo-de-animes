@@ -1,0 +1,1807 @@
+import { isEpisodeAvailableOnServer } from './episodeAvailability.ts';
+import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads.ts';
+import { isSameEpisodeUrl, resolveSeriesPrevNext } from './nativeVlcPlayer.ts';
+import type {
+  AnimeAudioTrackData,
+  AnimeEpisodeLink,
+  AudioTrackOption,
+  AudioType,
+  EpisodeSourceReportSummary,
+  PlayerOption,
+} from './types.ts';
+
+export type ServerAudioBucket = 'MULTI' | 'DUB' | 'LEG' | 'OTHER';
+
+export interface CleanServerDisplay {
+  serverName: string;
+  providerId: string;
+  providerName: string;
+  audioType: ServerAudioBucket;
+  isOffline: boolean;
+  isMultiAudio: boolean;
+  isTorrent: boolean;
+  audioLanguages: string[];
+  subtitleLanguages: string[];
+  metaParts: string[];
+}
+
+export interface OrganizedServerOption {
+  option: PlayerOption;
+  display: CleanServerDisplay;
+  isActive: boolean;
+}
+
+export interface ProviderServerGroup {
+  providerId: string;
+  providerName: string;
+  options: OrganizedServerOption[];
+}
+
+export interface AudioServerGroup {
+  audio: ServerAudioBucket;
+  label: string;
+  shortLabel: string;
+  totalCount: number;
+  hasActiveServer: boolean;
+  providers: ProviderServerGroup[];
+}
+
+export interface GroupedEpisodeServers {
+  offlineOption: OrganizedServerOption | null;
+  groups: AudioServerGroup[];
+  multiCount: number;
+  dubCount: number;
+  legCount: number;
+  otherCount: number;
+  onlineTotalCount: number;
+  totalCount: number;
+  hasBothAudioTracks: boolean;
+  hasMultipleAudioBuckets: boolean;
+  activeAudio: ServerAudioBucket | null;
+  activeServerName: string | null;
+  activeProviderName: string | null;
+}
+
+const MULTI_AUDIO_PATTERN =
+  /\[\s*multi(?:[- ]?audio|[- ]?áudio)?\s*\]|\bdual[- ]?audio\b|\bmulti[- ]?[aá]udio\b|\bdub\s*[+/&]\s*leg\b/i;
+const DUB_PATTERN =
+  /\[\s*dub(?:lado)?\s*\]|\bdublado\b|\bdub\b|-dublado\b|-dub(?=\/|-|$|\d)|\/anime-dublado\/|:dub:/i;
+const LEG_PATTERN =
+  /\[\s*leg(?:endado)?\s*\]|\blegendado\b|\bleg\b|-legendado\b|-leg(?=\/|-|$|\d)|:leg:/i;
+
+/**
+ * Infers the primary audio track ('DUB' or 'LEG') of an episode page from its
+ * URL, episode title, series title, or series URL.
+ */
+export function inferEpisodeAudioFromMetadata(params: {
+  url?: string;
+  title?: string;
+  seriesTitle?: string;
+  seriesUrl?: string;
+}): 'DUB' | 'LEG' {
+  const candidates = [params.url, params.title, params.seriesUrl, params.seriesTitle];
+  for (const text of candidates) {
+    if (text && DUB_PATTERN.test(text)) return 'DUB';
+  }
+  return 'LEG';
+}
+
+/**
+ * Resolves the effective audio bucket ('MULTI' | 'DUB' | 'LEG' | 'OTHER') of a PlayerOption.
+ */
+export function inferPlayerOptionAudioType(
+  opt: Pick<
+    PlayerOption,
+    'audioType' | 'label' | 'matchedPageUrl' | 'embedUrl' | 'nume' | 'isMultiAudio' | 'audioTracks'
+  >,
+  fallbackAudio?: AudioType
+): ServerAudioBucket {
+  if (opt.nume === OFFLINE_LOCAL_SERVER_NUME) {
+    if (opt.isMultiAudio || (opt.audioTracks && opt.audioTracks.length > 1)) return 'MULTI';
+    if (opt.audioType === 'DUB' || opt.audioType === 'LEG') return opt.audioType;
+    return 'OTHER';
+  }
+  if (opt.isMultiAudio || (opt.audioTracks && opt.audioTracks.length > 1)) {
+    return 'MULTI';
+  }
+  const probeTexts = [opt.label, opt.matchedPageUrl, opt.nume, opt.embedUrl];
+  for (const text of probeTexts) {
+    if (text && MULTI_AUDIO_PATTERN.test(text)) return 'MULTI';
+  }
+  if (opt.audioType === 'DUB' || opt.audioType === 'LEG') {
+    return opt.audioType;
+  }
+  for (const text of probeTexts) {
+    if (text && DUB_PATTERN.test(text)) return 'DUB';
+  }
+  for (const text of probeTexts) {
+    if (text && LEG_PATTERN.test(text)) return 'LEG';
+  }
+  if (fallbackAudio === 'DUB' || fallbackAudio === 'LEG') {
+    return fallbackAudio;
+  }
+  return 'OTHER';
+}
+
+/**
+ * Canonicalizes a server option key so duplicate options across mirror domains
+ * (e.g. topanimes.net vs topanimes.org) or trailing slashes deduplicate reliably.
+ */
+export function canonicalizeServerOptionKey(
+  opt: Pick<PlayerOption, 'sourceId' | 'providerKind' | 'directStreamUrl' | 'embedUrl'>
+): string {
+  const rawUrl = (opt.directStreamUrl || opt.embedUrl || '').trim();
+  const normalizedUrl = rawUrl
+    .replace(/^http:\/\//i, 'https://')
+    .replace(/^https:\/\/(?:www\.)?topanimes\.(?:org|net)/i, 'https://topanimes.org')
+    .replace(/^https:\/\/(?:www\.)?hinatasoul\.com/i, 'https://www.hinatasoul.com')
+    .replace(/\/+$/, '');
+  const sourceKey =
+    (opt.sourceId || '').trim().toLowerCase() ||
+    (opt.providerKind === 'hinatasoul'
+      ? 'hinatasoul'
+      : opt.providerKind === 'torrent'
+        ? 'torrent'
+        : 'topanimes');
+  return `${sourceKey}::${normalizedUrl}`;
+}
+
+/**
+ * Merges primary and newly discovered server options + source reports without duplicates,
+ * enriching missing audio metadata and recomputing accurate per-source counts.
+ */
+export function mergeEpisodeServerOptionsAndReports(
+  baseOptions: readonly PlayerOption[],
+  baseReports: readonly EpisodeSourceReportSummary[] | undefined,
+  extraOptions: readonly PlayerOption[],
+  extraReports: readonly EpisodeSourceReportSummary[] | undefined
+): {
+  options: PlayerOption[];
+  sourceReports: EpisodeSourceReportSummary[];
+} {
+  const mergedOptions: PlayerOption[] = [];
+  const indexByKey = new Map<string, number>();
+
+  const ingestOption = (opt: PlayerOption) => {
+    const key = canonicalizeServerOptionKey(opt);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = mergedOptions[existingIdx];
+      mergedOptions[existingIdx] = {
+        ...existing,
+        audioType: existing.audioType || opt.audioType,
+        isMultiAudio: existing.isMultiAudio || opt.isMultiAudio,
+        audioTracks:
+          existing.audioTracks && existing.audioTracks.length > 0
+            ? existing.audioTracks
+            : opt.audioTracks,
+        torrentMeta: existing.torrentMeta || opt.torrentMeta,
+        matchedPageUrl: existing.matchedPageUrl || opt.matchedPageUrl,
+        sourceId: existing.sourceId || opt.sourceId,
+        sourceName: existing.sourceName || opt.sourceName,
+        sourceKind: existing.sourceKind || opt.sourceKind,
+        qualityLabel: existing.qualityLabel || opt.qualityLabel,
+      };
+      return;
+    }
+    indexByKey.set(key, mergedOptions.length);
+    mergedOptions.push(opt);
+  };
+
+  for (const opt of baseOptions) ingestOption(opt);
+  for (const opt of extraOptions) ingestOption(opt);
+
+  const countBySourceId = new Map<string, number>();
+  for (const opt of mergedOptions) {
+    if (opt.nume === OFFLINE_LOCAL_SERVER_NUME) continue;
+    const sid =
+      opt.sourceId ||
+      (opt.providerKind === 'hinatasoul'
+        ? 'hinatasoul'
+        : opt.providerKind === 'torrent'
+          ? 'torrent'
+          : 'topanimes');
+    countBySourceId.set(sid, (countBySourceId.get(sid) || 0) + 1);
+  }
+
+  const reportMap = new Map<string, EpisodeSourceReportSummary>();
+  const reportOrder: string[] = [];
+
+  const ingestReport = (rep: EpisodeSourceReportSummary) => {
+    const existing = reportMap.get(rep.sourceId);
+    if (!existing) {
+      reportOrder.push(rep.sourceId);
+      reportMap.set(rep.sourceId, { ...rep });
+      return;
+    }
+    const mergedCount =
+      countBySourceId.get(rep.sourceId) ?? Math.max(existing.optionsCount, rep.optionsCount);
+    const mergedStatus: EpisodeSourceReportSummary['status'] =
+      mergedCount > 0
+        ? 'found'
+        : existing.status === 'found' || rep.status === 'found'
+          ? 'found'
+          : existing.status === 'error' && rep.status === 'error'
+            ? 'error'
+            : existing.status === 'not-found' || rep.status === 'not-found'
+              ? 'not-found'
+              : existing.status;
+
+    reportMap.set(rep.sourceId, {
+      ...existing,
+      status: mergedStatus,
+      optionsCount: mergedCount,
+      matchedTitle: existing.matchedTitle || rep.matchedTitle,
+      matchedUrl: existing.matchedUrl || rep.matchedUrl,
+      errorMessage:
+        mergedStatus === 'error' ? existing.errorMessage || rep.errorMessage : undefined,
+      durationMs: Math.max(existing.durationMs || 0, rep.durationMs || 0),
+    });
+  };
+
+  for (const rep of baseReports || []) ingestReport(rep);
+  for (const rep of extraReports || []) ingestReport(rep);
+
+  const sourceReports = reportOrder.map((id) => {
+    const rep = reportMap.get(id)!;
+    const actualCount = countBySourceId.get(id);
+    if (typeof actualCount === 'number' && actualCount > 0) {
+      return {
+        ...rep,
+        status: 'found' as const,
+        optionsCount: actualCount,
+        errorMessage: undefined,
+      };
+    }
+    return rep;
+  });
+
+  return { options: mergedOptions, sourceReports };
+}
+
+/**
+ * Stably orders options so the preferred audio track appears first (and auto-plays first)
+ * without removing options from the alternate audio track.
+ */
+export function orderOptionsByAudioPreference(
+  options: readonly PlayerOption[],
+  preferredAudio?: 'ALL' | 'DUB' | 'LEG'
+): PlayerOption[] {
+  if (preferredAudio !== 'DUB' && preferredAudio !== 'LEG') {
+    return [...options];
+  }
+  const preferred: PlayerOption[] = [];
+  const rest: PlayerOption[] = [];
+  for (const opt of options) {
+    const audio = inferPlayerOptionAudioType(opt);
+    if (audio === preferredAudio) {
+      preferred.push(opt);
+    } else {
+      rest.push(opt);
+    }
+  }
+  return [...preferred, ...rest];
+}
+
+function inferProviderMeta(opt: PlayerOption): { providerId: string; providerName: string } {
+  if (opt.nume === OFFLINE_LOCAL_SERVER_NUME) {
+    return { providerId: 'offline', providerName: 'Offline' };
+  }
+  if (
+    opt.sourceId === 'hinatasoul' ||
+    opt.providerKind === 'hinatasoul' ||
+    /^hinata\s*soul\b/i.test(opt.sourceName || opt.label)
+  ) {
+    return { providerId: 'hinatasoul', providerName: 'Hinata Soul' };
+  }
+  if (opt.sourceId === 'topanimes' || /^top\s*animes\b/i.test(opt.sourceName || opt.label)) {
+    return { providerId: 'topanimes', providerName: 'TopAnimes' };
+  }
+  if (opt.sourceName && opt.sourceName.trim()) {
+    return {
+      providerId: opt.sourceId || opt.sourceName.trim().toLowerCase(),
+      providerName: opt.sourceName.trim(),
+    };
+  }
+  if (opt.providerKind === 'torrent' || opt.sourceKind === 'torrent') {
+    return { providerId: opt.sourceId || 'torrent', providerName: 'Torrent' };
+  }
+  return { providerId: 'topanimes', providerName: 'TopAnimes' };
+}
+
+export function formatLanguageShortCode(raw?: string | null): string | null {
+  const value = (raw || '').trim();
+  if (!value) return null;
+  const lower = value.toLowerCase();
+  if (/^pt[-_]?br\b|portugu[eê]s.*(?:br|brasil|brazil)|brazilian/i.test(lower)) return 'PT-BR';
+  if (/^pt[-_]?pt\b|portugu[eê]s.*portugal/i.test(lower)) return 'PT-PT';
+  if (/^pt\b|^por\b|portugu[eê]s|portuguese/i.test(lower)) return 'PT';
+  if (/^ja\b|^jp\b|^jpn\b|japon[eê]s|japanese/i.test(lower)) return 'JP';
+  if (/^en\b|^eng\b|ingl[eê]s|english/i.test(lower)) return 'EN';
+  if (/^es[-_]?(?:la|419)\b|espanhol.*lat|latino/i.test(lower)) return 'ES-LA';
+  if (/^es\b|^spa\b|espanhol|espa[ñn]ol|spanish/i.test(lower)) return 'ES';
+  if (/^fr\b|^fra\b|^fre\b|franc[eê]s|french/i.test(lower)) return 'FR';
+  if (/^de\b|^deu\b|^ger\b|alem[aã]o|german/i.test(lower)) return 'DE';
+  if (/^it\b|^ita\b|italiano|italian/i.test(lower)) return 'IT';
+  if (/^ko\b|^kor\b|coreano|korean/i.test(lower)) return 'KO';
+  if (/^zh\b|^zho\b|^chi\b|chin[eê]s|chinese|mandarin/i.test(lower)) return 'ZH';
+  if (/^ru\b|^rus\b|russo|russian/i.test(lower)) return 'RU';
+  if (/^[a-z]{2}(?:-[a-z]{2})?$/i.test(value)) return value.toUpperCase();
+  return null;
+}
+
+function collectUniqueLanguageCodes(values: Array<string | undefined | null>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const val of values) {
+    const code = formatLanguageShortCode(val);
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      result.push(code);
+    }
+  }
+  return result;
+}
+
+function buildServerMetaParts(
+  opt: PlayerOption,
+  isMultiAudio: boolean,
+  audioLanguages: string[],
+  subtitleLanguages: string[]
+): string[] {
+  const parts: string[] = [];
+  const tm = opt.torrentMeta;
+  if (tm?.resolution) parts.push(tm.resolution);
+  else if (opt.qualityLabel && opt.providerKind === 'torrent') parts.push(opt.qualityLabel);
+  if (tm?.sizeLabel) parts.push(tm.sizeLabel);
+  if (typeof tm?.seeders === 'number') {
+    parts.push(`${tm.seeders} ${tm.seeders === 1 ? 'seed' : 'seeds'}`);
+  }
+  if (audioLanguages.length > 1) {
+    parts.push(`Áudio: ${audioLanguages.join(', ')}`);
+  } else if (opt.audioTracks && opt.audioTracks.length > 1) {
+    parts.push(`${opt.audioTracks.length} áudios`);
+  } else if (isMultiAudio && audioLanguages.length === 0) {
+    parts.push('Multi-áudio');
+  }
+  if (subtitleLanguages.length > 0) {
+    parts.push(`Leg: ${subtitleLanguages.join(', ')}`);
+  } else if (opt.directSubtitles && opt.directSubtitles.length > 0) {
+    parts.push(
+      opt.directSubtitles.length === 1
+        ? '1 legenda'
+        : `${opt.directSubtitles.length} legendas`
+    );
+  }
+  return parts;
+}
+
+/**
+ * Strips redundant provider names and [DUB]/[LEG]/[MULTI] prefixes from server button labels
+ * so every button displays a concise, readable name that never truncates on mobile or desktop.
+ */
+export function formatCleanServerOptionDisplay(
+  opt: PlayerOption,
+  fallbackAudio?: AudioType
+): CleanServerDisplay {
+  const isOffline = opt.nume === OFFLINE_LOCAL_SERVER_NUME;
+  const { providerId, providerName } = inferProviderMeta(opt);
+  const audioType = inferPlayerOptionAudioType(opt, fallbackAudio);
+  const isMultiAudio = audioType === 'MULTI';
+  const isTorrent = opt.providerKind === 'torrent' || opt.sourceKind === 'torrent' || Boolean(opt.torrentMeta);
+  const audioLanguages = collectUniqueLanguageCodes(
+    (opt.audioTracks || []).map((t) => t.language || t.label)
+  );
+  const subtitleLanguages = collectUniqueLanguageCodes(
+    (opt.directSubtitles || []).map((s) => s.language || s.label)
+  );
+  const metaParts = buildServerMetaParts(opt, isMultiAudio, audioLanguages, subtitleLanguages);
+
+  if (isOffline) {
+    return {
+      serverName: 'Salvo no dispositivo',
+      providerId,
+      providerName,
+      audioType,
+      isOffline: true,
+      isMultiAudio,
+      isTorrent: false,
+      audioLanguages,
+      subtitleLanguages,
+      metaParts,
+    };
+  }
+
+  let clean = (opt.label || '').replace(/\s+/g, ' ').trim();
+
+  // Strip leading provider prefix like "TopAnimes [DUB] · KojimaCDN" or "Hinata Soul [LEG] · Full HD / HD / SD"
+  clean = clean.replace(
+    /^(?:top\s*animes|hinata\s*soul)\s*(?:\[\s*(?:dub|leg|dublado|legendado|multi(?:[- ]?[aá]udio)?)\s*\])?\s*(?:[·•|:\-–—]\s*)?/i,
+    ''
+  );
+
+  // Strip standalone audio tags if still attached (e.g. "[DUB] · KojimaCDN", "[MULTI] · SubsPlease")
+  clean = clean.replace(
+    /^\[\s*(?:dub|leg|dublado|legendado|multi(?:[- ]?[aá]udio)?)\s*\]\s*(?:[·•|:\-–—]\s*)?/i,
+    ''
+  );
+  clean = clean.replace(
+    /\s*\[\s*(?:dub|leg|dublado|legendado|multi(?:[- ]?[aá]udio)?)\s*\]$/i,
+    ''
+  );
+
+  // Normalize Hinata Soul parenthesized format like "(Full HD / HD / SD)"
+  clean = clean.replace(/^\(([^()]+)\)$/, '$1').trim();
+
+  // If stripping left it empty, synthesize a crisp default
+  if (!clean) {
+    if (opt.torrentMeta?.releaseGroup) {
+      clean = opt.torrentMeta.releaseGroup;
+    } else if (providerId === 'hinatasoul') {
+      clean = opt.qualityLabel ? `Player Direto (${opt.qualityLabel})` : 'Full HD / HD / SD';
+    } else {
+      clean = `Servidor ${opt.nume}`;
+    }
+  }
+
+  return {
+    serverName: clean,
+    providerId,
+    providerName,
+    audioType,
+    isOffline: false,
+    isMultiAudio,
+    isTorrent,
+    audioLanguages,
+    subtitleLanguages,
+    metaParts,
+  };
+}
+
+export interface UnifiedAudioLanguageItem {
+  key: string;
+  label: string;
+  isActive: boolean;
+  isInActiveServer: boolean;
+  embeddedTrackId?: string;
+  targetServerNume?: string;
+  sourceSummary: string;
+  sourceCount: number;
+}
+
+export interface UnifiedSubtitleLanguageItem {
+  key: string;
+  id: string;
+  label: string;
+  isActive: boolean;
+  isInActiveServer: boolean;
+  meta?: string;
+  targetServerNume?: string;
+  targetSubtitleKey?: string;
+}
+
+function formatFriendlyLanguageLabel(code: string, fallbackLabel?: string): string {
+  const cleaned = (fallbackLabel || '').replace(/\s+/g, ' ').trim();
+  if (cleaned) return cleaned;
+  switch (code) {
+    case 'PT-BR':
+      return 'Português (BR)';
+    case 'PT-PT':
+      return 'Português (PT)';
+    case 'PT':
+      return 'Português';
+    case 'JP':
+      return 'Japonês';
+    case 'EN':
+      return 'Inglês';
+    case 'ES-LA':
+      return 'Espanhol (Latino)';
+    case 'ES':
+      return 'Espanhol';
+    case 'FR':
+      return 'Francês';
+    case 'DE':
+      return 'Alemão';
+    case 'IT':
+      return 'Italiano';
+    case 'KO':
+      return 'Coreano';
+    case 'ZH':
+      return 'Chinês';
+    case 'RU':
+      return 'Russo';
+    default:
+      return code;
+  }
+}
+
+/**
+ * Merges the active server's embedded audio tracks with every language advertised across
+ * all servers in the episode so every available language appears directly in the Áudio
+ * column without needing to switch servers one by one.
+ */
+export function buildUnifiedAudioLanguageList(params: {
+  groupedServers: GroupedEpisodeServers;
+  embeddedAudioTracks: readonly AudioTrackOption[];
+  activeEmbeddedAudioId: string | null;
+}): UnifiedAudioLanguageItem[] {
+  const { groupedServers, embeddedAudioTracks, activeEmbeddedAudioId } = params;
+  const hasActiveEmbedded = embeddedAudioTracks.length > 0;
+
+  interface MutableEntry {
+    key: string;
+    label: string;
+    isActive: boolean;
+    isInActiveServer: boolean;
+    embeddedTrackId?: string;
+    targetServerNume?: string;
+    activeMeta?: string;
+    primaryProvider?: string;
+    primaryServer?: string;
+    providers: Set<string>;
+    serverNumes: Set<string>;
+  }
+
+  const order: string[] = [];
+  const entries = new Map<string, MutableEntry>();
+
+  const ensureEntry = (key: string, label: string): MutableEntry => {
+    let existing = entries.get(key);
+    if (!existing) {
+      existing = {
+        key,
+        label,
+        isActive: false,
+        isInActiveServer: false,
+        providers: new Set<string>(),
+        serverNumes: new Set<string>(),
+      };
+      entries.set(key, existing);
+      order.push(key);
+    }
+    return existing;
+  };
+
+  // 1. Seed embedded tracks from the currently playing server (instant switching)
+  for (const track of embeddedAudioTracks) {
+    const code = formatLanguageShortCode(track.language || track.label);
+    const key = code || `EMBEDDED:${track.id}`;
+    const entry = ensureEntry(key, formatFriendlyLanguageLabel(key, track.label));
+    const isTrackActive = activeEmbeddedAudioId === track.id;
+    entry.isInActiveServer = true;
+    entry.embeddedTrackId = track.id;
+    if (isTrackActive) {
+      entry.isActive = true;
+      entry.label = formatFriendlyLanguageLabel(key, track.label);
+    }
+    const techMeta = [track.codec, track.channels].filter(Boolean).join(' · ');
+    if (techMeta) entry.activeMeta = techMeta;
+    if (groupedServers.activeProviderName) {
+      entry.providers.add(groupedServers.activeProviderName);
+      entry.primaryProvider = groupedServers.activeProviderName;
+    }
+    if (groupedServers.activeServerName) {
+      entry.primaryServer = groupedServers.activeServerName;
+    }
+  }
+
+  // 2. Merge every server's advertised audio tracks / primary audio bucket
+  for (const group of groupedServers.groups) {
+    for (const provider of group.providers) {
+      for (const item of provider.options) {
+        const { option, display, isActive } = item;
+
+        if (option.audioTracks && option.audioTracks.length > 0) {
+          for (const track of option.audioTracks) {
+            const code = formatLanguageShortCode(track.language || track.label);
+            const key = code || `TRACK:${track.id}`;
+            const entry = ensureEntry(key, formatFriendlyLanguageLabel(key, track.label));
+            entry.providers.add(display.providerName);
+            entry.serverNumes.add(option.nume);
+
+            if (!entry.isInActiveServer) {
+              if (!entry.targetServerNume) {
+                entry.targetServerNume = option.nume;
+                entry.embeddedTrackId = track.id;
+                entry.primaryProvider = display.providerName;
+                entry.primaryServer = display.serverName;
+              }
+            }
+          }
+          continue;
+        }
+
+        // Standard single-audio server (DUB / LEG / MULTI / OTHER)
+        const mapped =
+          display.audioType === 'DUB'
+            ? { key: 'PT-BR', label: 'Português (Dublado)' }
+            : display.audioType === 'LEG'
+              ? { key: 'JP', label: 'Japonês (Legendado)' }
+              : display.audioType === 'MULTI'
+                ? { key: 'MULTI', label: 'Multi-áudio' }
+                : { key: 'OTHER', label: 'Áudio padrão' };
+
+        const entry = ensureEntry(mapped.key, mapped.label);
+        entry.providers.add(display.providerName);
+        entry.serverNumes.add(option.nume);
+
+        if (isActive && !hasActiveEmbedded) {
+          entry.isActive = true;
+          entry.isInActiveServer = true;
+          entry.targetServerNume = undefined;
+          entry.primaryProvider = display.providerName;
+          entry.primaryServer = display.serverName;
+          entry.label = mapped.label;
+        } else if (!entry.isInActiveServer && !entry.targetServerNume) {
+          entry.targetServerNume = option.nume;
+          entry.primaryProvider = display.providerName;
+          entry.primaryServer = display.serverName;
+        }
+      }
+    }
+  }
+
+  return order.map((key) => {
+    const e = entries.get(key)!;
+    const providerList = Array.from(e.providers);
+    const sourceCount = Math.max(e.serverNumes.size, e.isInActiveServer ? 1 : 0);
+
+    let sourceSummary = '';
+    if (e.isInActiveServer) {
+      const otherProviders = providerList.filter((p) => p !== e.primaryProvider);
+      if (hasActiveEmbedded) {
+        const base = e.activeMeta ? `Servidor atual · ${e.activeMeta}` : 'Servidor atual';
+        sourceSummary = otherProviders.length > 0 ? `${base} · +${otherProviders.join(', ')}` : base;
+      } else {
+        const base =
+          e.primaryProvider && e.primaryServer
+            ? `${e.primaryProvider} · ${e.primaryServer}`
+            : e.primaryProvider || 'Servidor atual';
+        sourceSummary =
+          otherProviders.length > 0 ? `${base} · +${otherProviders.join(', ')}` : base;
+      }
+    } else if (sourceCount === 1 && e.primaryProvider && e.primaryServer) {
+      sourceSummary = `${e.primaryProvider} · ${e.primaryServer}`;
+    } else if (providerList.length > 0) {
+      sourceSummary =
+        sourceCount > 1
+          ? `${providerList.join(' · ')} · ${sourceCount} servidores`
+          : providerList.join(' · ');
+    }
+
+    return {
+      key: e.key,
+      label: e.label,
+      isActive: e.isActive,
+      isInActiveServer: e.isInActiveServer,
+      embeddedTrackId: e.embeddedTrackId,
+      targetServerNume: e.targetServerNume,
+      sourceSummary,
+      sourceCount,
+    };
+  });
+}
+
+/**
+ * Merges the active server's subtitle tracks with subtitle languages advertised by other
+ * servers so users see every available subtitle language directly in the Legendas column.
+ */
+export function buildUnifiedSubtitleLanguageList(params: {
+  groupedServers: GroupedEpisodeServers;
+  activeServerSubtitles: ReadonlyArray<{
+    id: string;
+    label: string;
+    language?: string;
+    format?: string;
+    isLocal?: boolean;
+  }>;
+  activeSubId: string;
+}): UnifiedSubtitleLanguageItem[] {
+  const { groupedServers, activeServerSubtitles, activeSubId } = params;
+  const items: UnifiedSubtitleLanguageItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const sub of activeServerSubtitles) {
+    const code = formatLanguageShortCode(sub.language || sub.label);
+    const key = code || sub.label.trim().toLowerCase() || sub.id;
+    seenKeys.add(key);
+    const meta = [
+      sub.language?.toUpperCase(),
+      sub.format?.toUpperCase(),
+      sub.isLocal ? 'Local' : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    items.push({
+      key,
+      id: sub.id,
+      label: sub.label,
+      isActive: activeSubId === sub.id,
+      isInActiveServer: true,
+      meta: meta || undefined,
+    });
+  }
+
+  for (const group of groupedServers.groups) {
+    for (const provider of group.providers) {
+      for (const item of provider.options) {
+        if (item.isActive || !item.option.directSubtitles?.length) continue;
+        for (const sub of item.option.directSubtitles) {
+          const code = formatLanguageShortCode(sub.language || sub.label);
+          const key = code || sub.label.trim().toLowerCase();
+          if (!key || seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          items.push({
+            key,
+            id: `ext:${item.option.nume}:${key}`,
+            label: formatFriendlyLanguageLabel(key, sub.label),
+            isActive: false,
+            isInActiveServer: false,
+            meta: `${item.display.providerName} · ${item.display.serverName}`,
+            targetServerNume: item.option.nume,
+            targetSubtitleKey: key,
+          });
+        }
+      }
+    }
+  }
+
+  return items;
+}
+
+export type AudioLanguageTone = 'emerald' | 'sky' | 'amber' | 'rose' | 'violet' | 'slate';
+export type AudioServerSortMode = 'default' | 'quality' | 'seeds';
+
+export interface AudioServerFilterChip {
+  id: string;
+  label: string;
+  count: number;
+}
+
+export interface AudioServerTrackChip {
+  id: string;
+  languageKey: string;
+  label: string;
+  tone: AudioLanguageTone;
+  isActive: boolean;
+}
+
+export interface TorrentSeedHealth {
+  count: number;
+  status: 'healthy' | 'medium' | 'slow';
+  label: string;
+}
+
+export interface AudioServerCardItem {
+  nume: string;
+  serverName: string;
+  providerName: string;
+  isActive: boolean;
+  isOffline: boolean;
+  isTorrent: boolean;
+  isMultiAudio: boolean;
+  singleBadge?: {
+    label: string;
+    tone: AudioLanguageTone;
+  };
+  resolution?: string;
+  resolutionHeight: number;
+  sizeLabel?: string;
+  seedHealth?: TorrentSeedHealth;
+  subtitleCount: number;
+  metaLine: string;
+  torrentMetaBeforeSeeds: string[];
+  torrentMetaAfterSeeds: string[];
+  trackChips: AudioServerTrackChip[];
+  filterKeys: string[];
+}
+
+export interface AudioServerPanelModel {
+  cards: AudioServerCardItem[];
+  filters: AudioServerFilterChip[];
+  totalCount: number;
+  hasTorrents: boolean;
+  hasMultipleResolutions: boolean;
+}
+
+export type SubtitleTrackKind = 'signs' | 'full' | 'sdh';
+
+export interface SubtitlePanelItem {
+  key: string;
+  id: string;
+  label: string;
+  isActive: boolean;
+  isInActiveServer: boolean;
+  isLocal: boolean;
+  languageKey: string;
+  languageLabel: string;
+  isPriorityLanguage: boolean;
+  kind: SubtitleTrackKind;
+  kindBadgeLabel: string;
+  formatBadge?: string;
+  detailLine: string;
+  targetServerNume?: string;
+  targetSubtitleKey?: string;
+  filterKeys: string[];
+}
+
+export interface SubtitlePanelModel {
+  items: SubtitlePanelItem[];
+  priorityItems: SubtitlePanelItem[];
+  otherItems: SubtitlePanelItem[];
+  filters: AudioServerFilterChip[];
+  totalCount: number;
+  hasPriorityAndOthers: boolean;
+}
+
+export interface ActiveTrackContextSummary {
+  serverLabel: string;
+  audioLabel: string;
+  subtitleLabel: string;
+}
+
+function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
+  key: string;
+  label: string;
+  shortChipLabel: string;
+  tone: AudioLanguageTone;
+} {
+  const code = formatLanguageShortCode(codeOrLabel);
+  switch (code) {
+    case 'PT-BR':
+    case 'PT-PT':
+    case 'PT':
+      return {
+        key: 'PT',
+        label: 'Português',
+        shortChipLabel: code === 'PT-PT' ? 'PT-PT' : 'PT-BR',
+        tone: 'emerald',
+      };
+    case 'JP':
+      return { key: 'JP', label: 'Japonês', shortChipLabel: 'Japonês', tone: 'sky' };
+    case 'EN':
+      return { key: 'EN', label: 'Inglês', shortChipLabel: 'Inglês', tone: 'amber' };
+    case 'ES-LA':
+    case 'ES':
+      return { key: 'ES', label: 'Espanhol', shortChipLabel: 'Espanhol', tone: 'rose' };
+    case 'FR':
+      return { key: 'FR', label: 'Francês', shortChipLabel: 'Francês', tone: 'violet' };
+    case 'DE':
+      return { key: 'DE', label: 'Alemão', shortChipLabel: 'Alemão', tone: 'violet' };
+    case 'IT':
+      return { key: 'IT', label: 'Italiano', shortChipLabel: 'Italiano', tone: 'violet' };
+    case 'KO':
+      return { key: 'KO', label: 'Coreano', shortChipLabel: 'Coreano', tone: 'violet' };
+    case 'ZH':
+      return { key: 'ZH', label: 'Chinês', shortChipLabel: 'Chinês', tone: 'violet' };
+    case 'RU':
+      return { key: 'RU', label: 'Russo', shortChipLabel: 'Russo', tone: 'violet' };
+    default: {
+      const cleaned = (codeOrLabel || '').replace(/\s+/g, ' ').trim();
+      return {
+        key: code || cleaned.toUpperCase() || 'OTHER',
+        label: cleaned || 'Áudio padrão',
+        shortChipLabel: cleaned || 'Outro',
+        tone: 'slate',
+      };
+    }
+  }
+}
+
+function formatTrackChipLabel(
+  track: AudioTrackOption,
+  duplicateBucketKeys: ReadonlySet<string>,
+  isSingleTorrentTrack = false
+): { label: string; key: string; tone: AudioLanguageTone } {
+  const bucket = normalizeAudioFilterBucket(track.language || track.label);
+  const cleaned = (track.label || '').replace(/\s+/g, ' ').trim();
+  if (duplicateBucketKeys.has(bucket.key) && cleaned) {
+    return { label: cleaned, key: bucket.key, tone: bucket.tone };
+  }
+  if (isSingleTorrentTrack && bucket.key === 'JP') {
+    return { label: 'Japonês · Original', key: bucket.key, tone: bucket.tone };
+  }
+  return {
+    label: bucket.label !== 'Áudio padrão' ? bucket.label : cleaned || bucket.label,
+    key: bucket.key,
+    tone: bucket.tone,
+  };
+}
+
+function isConcreteQualityLabel(label?: string | null): boolean {
+  const value = (label || '').trim();
+  if (!value) return false;
+  return !/^auto(?:m[aá]tico)?$/i.test(value);
+}
+
+function parseResolutionHeight(label?: string | null): number {
+  if (!label) return 0;
+  const match = label.match(/\b(2160|1440|1080|720|540|480|360)p?\b/i);
+  if (match) return Number(match[1]);
+  if (/\b4k\b/i.test(label)) return 2160;
+  if (/\bfull\s*hd\b/i.test(label)) return 1080;
+  if (/\bhd\b/i.test(label)) return 720;
+  if (/\bsd\b/i.test(label)) return 480;
+  return 0;
+}
+
+function buildSeedHealth(seeders?: number): TorrentSeedHealth | undefined {
+  if (typeof seeders !== 'number' || !Number.isFinite(seeders)) return undefined;
+  const count = Math.max(0, Math.round(seeders));
+  if (count <= 5) {
+    return {
+      count,
+      status: 'slow',
+      label: `${count} ${count === 1 ? 'seed' : 'seeds'} (lento)`,
+    };
+  }
+  if (count < 20) {
+    return {
+      count,
+      status: 'medium',
+      label: `${count} seeds`,
+    };
+  }
+  return {
+    count,
+    status: 'healthy',
+    label: `${count} seeds`,
+  };
+}
+
+/**
+ * Builds the flat, filterable list of server cards shown directly inside the Áudio tab,
+ * displaying each server's language badge(s), torrent seed health, subtitle status, and
+ * inline audio track buttons so users never have to switch servers to discover languages.
+ */
+export function buildAudioServerPanelModel(params: {
+  groupedServers: GroupedEpisodeServers;
+  embeddedAudioTracks: readonly AudioTrackOption[];
+  activeEmbeddedAudioId: string | null;
+  activeQualityLabel?: string;
+  activeSubtitlesCount?: number;
+}): AudioServerPanelModel {
+  const {
+    groupedServers,
+    embeddedAudioTracks,
+    activeEmbeddedAudioId,
+    activeQualityLabel,
+    activeSubtitlesCount = 0,
+  } = params;
+
+  const flatItems: OrganizedServerOption[] = [];
+  if (groupedServers.offlineOption) {
+    flatItems.push(groupedServers.offlineOption);
+  }
+  for (const group of groupedServers.groups) {
+    for (const provider of group.providers) {
+      for (const item of provider.options) {
+        flatItems.push(item);
+      }
+    }
+  }
+
+  let hasTorrents = false;
+  let hasNonTorrents = false;
+  const distinctHeights = new Set<number>();
+
+  const cards: AudioServerCardItem[] = flatItems.map(({ option, display, isActive }) => {
+    const rawTracks: readonly AudioTrackOption[] =
+      isActive && embeddedAudioTracks.length > 0
+        ? embeddedAudioTracks
+        : option.audioTracks || [];
+    const isMultiAudio = display.isMultiAudio || rawTracks.length > 1;
+    if (display.isTorrent) hasTorrents = true;
+    else if (!display.isOffline) hasNonTorrents = true;
+
+    const bucketCounts = new Map<string, number>();
+    for (const track of rawTracks) {
+      const b = normalizeAudioFilterBucket(track.language || track.label);
+      bucketCounts.set(b.key, (bucketCounts.get(b.key) || 0) + 1);
+    }
+    const duplicateBuckets = new Set<string>(
+      Array.from(bucketCounts.entries())
+        .filter(([, count]) => count > 1)
+        .map(([k]) => k)
+    );
+
+    const showInlineChips = isMultiAudio || (display.isTorrent && rawTracks.length > 0);
+    const trackChips: AudioServerTrackChip[] = showInlineChips
+      ? rawTracks.map((track) => {
+          const formatted = formatTrackChipLabel(
+            track,
+            duplicateBuckets,
+            display.isTorrent && rawTracks.length === 1
+          );
+          const isChipActive =
+            isActive &&
+            (activeEmbeddedAudioId
+              ? activeEmbeddedAudioId === track.id
+              : rawTracks.length === 1 || Boolean(track.isDefault));
+          return {
+            id: track.id,
+            languageKey: formatted.key,
+            label: formatted.label,
+            tone: formatted.tone,
+            isActive: isChipActive,
+          };
+        })
+      : [];
+
+    // If a single-audio torrent has no explicit audioTracks array, synthesize a clean chip from its audioType
+    if (display.isTorrent && trackChips.length === 0) {
+      if (display.audioType === 'DUB') {
+        trackChips.push({
+          id: `${option.nume}:pt`,
+          languageKey: 'PT',
+          label: 'Português · Dublado',
+          tone: 'emerald',
+          isActive,
+        });
+      } else if (display.audioType === 'LEG') {
+        trackChips.push({
+          id: `${option.nume}:jp`,
+          languageKey: 'JP',
+          label: 'Japonês · Original',
+          tone: 'sky',
+          isActive,
+        });
+      }
+    }
+
+    const filterKeySet = new Set<string>();
+    let singleBadge: AudioServerCardItem['singleBadge'];
+
+    if (display.isTorrent) {
+      filterKeySet.add('TORRENT');
+    }
+
+    if (display.isOffline) {
+      singleBadge = { label: 'Offline', tone: 'emerald' };
+      if (display.audioType === 'DUB') filterKeySet.add('PT');
+      else if (display.audioType === 'LEG') filterKeySet.add('JP');
+    } else if (isMultiAudio) {
+      filterKeySet.add('MULTI');
+      for (const chip of trackChips) {
+        if (chip.languageKey && chip.languageKey !== 'OTHER') {
+          filterKeySet.add(chip.languageKey);
+        }
+      }
+    } else if (rawTracks.length === 1) {
+      const onlyTrack = rawTracks[0];
+      const bucket = normalizeAudioFilterBucket(onlyTrack.language || onlyTrack.label);
+      if (bucket.key !== 'OTHER') filterKeySet.add(bucket.key);
+      if (!display.isTorrent) {
+        if (bucket.key === 'PT') {
+          singleBadge = { label: 'PT-BR · Dublado', tone: 'emerald' };
+        } else if (bucket.key === 'JP') {
+          singleBadge = { label: 'Japonês · Legendado', tone: 'sky' };
+        } else {
+          singleBadge = {
+            label: formatFriendlyLanguageLabel(bucket.key, onlyTrack.label),
+            tone: bucket.tone,
+          };
+        }
+      }
+    } else if (display.audioType === 'DUB') {
+      filterKeySet.add('PT');
+      if (!display.isTorrent) {
+        singleBadge = { label: 'PT-BR · Dublado', tone: 'emerald' };
+      }
+    } else if (display.audioType === 'LEG') {
+      filterKeySet.add('JP');
+      if (!display.isTorrent) {
+        singleBadge = { label: 'Japonês · Legendado', tone: 'sky' };
+      }
+    }
+
+    const tm = option.torrentMeta;
+    const resolution =
+      tm?.resolution ||
+      (option.qualityLabel &&
+      option.qualityLabel.trim().toLowerCase() !== display.serverName.trim().toLowerCase()
+        ? option.qualityLabel.trim()
+        : undefined) ||
+      (isActive && isConcreteQualityLabel(activeQualityLabel)
+        ? activeQualityLabel!.trim()
+        : undefined);
+
+    const resolutionHeight = parseResolutionHeight(resolution || display.serverName);
+    if (resolutionHeight > 0) {
+      distinctHeights.add(resolutionHeight);
+      if (resolutionHeight >= 1080) {
+        filterKeySet.add('1080P');
+      }
+    }
+
+    const subtitleCount = Math.max(
+      option.directSubtitles?.length || 0,
+      isActive ? activeSubtitlesCount : 0
+    );
+
+    const seedHealth = buildSeedHealth(tm?.seeders);
+    const torrentMetaBeforeSeeds: string[] = [];
+    const torrentMetaAfterSeeds: string[] = [];
+
+    if (display.isTorrent) {
+      if (resolution) torrentMetaBeforeSeeds.push(resolution);
+      if (tm?.container) torrentMetaBeforeSeeds.push(tm.container.toUpperCase());
+      if (tm?.sizeLabel) torrentMetaBeforeSeeds.push(tm.sizeLabel);
+      if (subtitleCount > 0) {
+        torrentMetaAfterSeeds.push(
+          subtitleCount === 1 ? '1 legenda' : `${subtitleCount} legendas`
+        );
+      }
+    }
+
+    // Stream / offline metadata line
+    const streamMetaParts: string[] = [];
+    if (!display.isTorrent && !display.isOffline) {
+      if (
+        display.providerName &&
+        display.providerName.trim().toLowerCase() !== display.serverName.trim().toLowerCase()
+      ) {
+        streamMetaParts.push(display.providerName);
+      }
+      streamMetaParts.push('Stream');
+      if (resolution) streamMetaParts.push(resolution);
+      if (subtitleCount > 0) {
+        streamMetaParts.push(
+          subtitleCount === 1 ? '1 legenda externa' : `${subtitleCount} legendas`
+        );
+      } else if (display.audioType === 'LEG') {
+        streamMetaParts.push('Legenda embutida');
+      } else if (display.audioType === 'DUB') {
+        streamMetaParts.push('Sem legenda externa');
+      }
+    } else if (display.isOffline) {
+      if (resolution) streamMetaParts.push(resolution);
+      if (subtitleCount > 0) {
+        streamMetaParts.push(
+          subtitleCount === 1 ? '1 legenda salva' : `${subtitleCount} legendas salvas`
+        );
+      }
+    } else {
+      // Flat fallback string for torrent cards (used in tests / accessibility)
+      streamMetaParts.push(
+        ...torrentMetaBeforeSeeds,
+        ...(seedHealth ? [seedHealth.label] : []),
+        ...torrentMetaAfterSeeds
+      );
+    }
+
+    return {
+      nume: option.nume,
+      serverName: display.serverName,
+      providerName: display.providerName,
+      isActive,
+      isOffline: display.isOffline,
+      isTorrent: display.isTorrent,
+      isMultiAudio,
+      singleBadge,
+      resolution,
+      resolutionHeight,
+      sizeLabel: tm?.sizeLabel,
+      seedHealth,
+      subtitleCount,
+      metaLine: streamMetaParts.join(' · '),
+      torrentMetaBeforeSeeds,
+      torrentMetaAfterSeeds,
+      trackChips,
+      filterKeys: Array.from(filterKeySet),
+    };
+  });
+
+  // Dynamic filter chips: Todos, languages (PT-BR, Japonês, Inglês...), 1080p (if mixed), Torrent (if mixed), Multi-áudio (if present)
+  const preferredOrder = ['PT', 'JP', 'EN', 'ES', 'FR', 'DE', 'IT', 'KO', 'ZH', 'RU'];
+  const langCounts = new Map<string, { label: string; count: number }>();
+  let multiCount = 0;
+  let fullHdCount = 0;
+  let torrentCount = 0;
+
+  for (const card of cards) {
+    for (const key of card.filterKeys) {
+      if (key === 'MULTI') {
+        multiCount += 1;
+        continue;
+      }
+      if (key === '1080P') {
+        fullHdCount += 1;
+        continue;
+      }
+      if (key === 'TORRENT') {
+        torrentCount += 1;
+        continue;
+      }
+      const existing = langCounts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const bucket = normalizeAudioFilterBucket(key);
+        langCounts.set(key, { label: bucket.shortChipLabel, count: 1 });
+      }
+    }
+  }
+
+  const orderedLangKeys = Array.from(langCounts.keys()).sort((a, b) => {
+    const ia = preferredOrder.indexOf(a);
+    const ib = preferredOrder.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+
+  const hasMultipleResolutions = distinctHeights.size > 1;
+  const filters: AudioServerFilterChip[] = [
+    { id: 'ALL', label: 'Todos', count: cards.length },
+    ...orderedLangKeys.map((key) => ({
+      id: key,
+      label: langCounts.get(key)!.label,
+      count: langCounts.get(key)!.count,
+    })),
+    ...(hasMultipleResolutions && fullHdCount > 0 && fullHdCount < cards.length
+      ? [{ id: '1080P', label: '1080p', count: fullHdCount }]
+      : []),
+    ...(hasTorrents && hasNonTorrents
+      ? [{ id: 'TORRENT', label: 'Torrent', count: torrentCount }]
+      : []),
+    ...(multiCount > 0 && !hasTorrents
+      ? [{ id: 'MULTI', label: 'Multi-áudio', count: multiCount }]
+      : []),
+  ];
+
+  return {
+    cards,
+    filters,
+    totalCount: cards.length,
+    hasTorrents,
+    hasMultipleResolutions,
+  };
+}
+
+export function sortAudioServerCards(
+  cards: readonly AudioServerCardItem[],
+  mode: AudioServerSortMode
+): AudioServerCardItem[] {
+  if (mode === 'default') return [...cards];
+  return [...cards].sort((a, b) => {
+    if (mode === 'seeds') {
+      const sa = a.seedHealth?.count ?? -1;
+      const sb = b.seedHealth?.count ?? -1;
+      if (sb !== sa) return sb - sa;
+      return b.resolutionHeight - a.resolutionHeight;
+    }
+    // 'quality'
+    if (b.resolutionHeight !== a.resolutionHeight) {
+      return b.resolutionHeight - a.resolutionHeight;
+    }
+    const sa = a.seedHealth?.count ?? -1;
+    const sb = b.seedHealth?.count ?? -1;
+    return sb - sa;
+  });
+}
+
+function inferSubtitleKind(
+  label: string,
+  explicitKind?: 'full' | 'signs' | 'sdh'
+): SubtitleTrackKind {
+  if (explicitKind) return explicitKind;
+  if (/\b(?:signs?|songs?|placas?|sinais?|forced|for[cç]ad[ao]s?)\b/i.test(label)) {
+    return 'signs';
+  }
+  if (/\b(?:sdh|cc|closed\s*captions?|deficientes?)\b/i.test(label)) {
+    return 'sdh';
+  }
+  return 'full';
+}
+
+function inferSubtitleFormatBadge(format?: string, url?: string): string | undefined {
+  const cleaned = (format || '').replace(/^\./, '').trim().toUpperCase();
+  if (cleaned) return cleaned;
+  if (url) {
+    const m = url.match(/\.(ass|ssa|srt|vtt|sup|pgs)(?:[?#]|$)/i);
+    if (m) return m[1].toUpperCase();
+  }
+  return undefined;
+}
+
+function formatSubtitleKindBadge(kind: SubtitleTrackKind): string {
+  switch (kind) {
+    case 'signs':
+      return 'Placas / Sinais';
+    case 'sdh':
+      return 'SDH';
+    default:
+      return 'Completa';
+  }
+}
+
+/**
+ * Builds the enriched Legendas panel model with Portuguese priority grouping,
+ * subtitle kind/format badges (Placas/Sinais, Completa, ASS/SRT/VTT), and filter chips.
+ */
+export function buildSubtitlePanelModel(params: {
+  groupedServers: GroupedEpisodeServers;
+  activeServerSubtitles: ReadonlyArray<{
+    id: string;
+    label: string;
+    language?: string;
+    format?: string;
+    kind?: 'full' | 'signs' | 'sdh';
+    isLocal?: boolean;
+  }>;
+  activeSubId: string;
+}): SubtitlePanelModel {
+  const { groupedServers, activeServerSubtitles, activeSubId } = params;
+  const items: SubtitlePanelItem[] = [];
+  const seenKeys = new Set<string>();
+
+  const activeServerSourceLabel = groupedServers.activeServerName
+    ? groupedServers.activeProviderName &&
+      /^torrent$/i.test(groupedServers.activeProviderName)
+      ? `${extractConciseTorrentName(groupedServers.activeServerName)} (Torrent)`
+      : groupedServers.activeServerName
+    : 'Servidor atual';
+
+  let trackCounter = 0;
+
+  for (const sub of activeServerSubtitles) {
+    trackCounter += 1;
+    const code = formatLanguageShortCode(sub.language || sub.label);
+    const bucket = normalizeAudioFilterBucket(sub.language || sub.label);
+    const kind = inferSubtitleKind(sub.label, sub.kind);
+    const formatBadge = inferSubtitleFormatBadge(sub.format);
+    const dedupeKey = `${code || sub.label.trim().toLowerCase()}:${kind}`;
+    seenKeys.add(dedupeKey);
+
+    const detailParts: string[] = [`Faixa #${trackCounter}`];
+    if (sub.isLocal) {
+      detailParts.push('Legenda externa sincronizada');
+    } else {
+      detailParts.push(activeServerSourceLabel);
+      if (kind === 'signs') detailParts.push('Ideal para dublado');
+      else if (kind === 'full') detailParts.push('Diálogos completos');
+    }
+
+    const filterKeys = new Set<string>();
+    if (bucket.key !== 'OTHER') filterKeys.add(bucket.key);
+    if (kind === 'signs') filterKeys.add('SIGNS');
+
+    items.push({
+      key: code || sub.id,
+      id: sub.id,
+      label: sub.label,
+      isActive: activeSubId === sub.id,
+      isInActiveServer: true,
+      isLocal: Boolean(sub.isLocal),
+      languageKey: bucket.key,
+      languageLabel: bucket.label,
+      isPriorityLanguage: bucket.key === 'PT',
+      kind,
+      kindBadgeLabel: formatSubtitleKindBadge(kind),
+      formatBadge,
+      detailLine: detailParts.join(' · '),
+      filterKeys: Array.from(filterKeys),
+    });
+  }
+
+  for (const group of groupedServers.groups) {
+    for (const provider of group.providers) {
+      for (const item of provider.options) {
+        if (item.isActive || !item.option.directSubtitles?.length) continue;
+        const sourceTag = item.display.isTorrent
+          ? `${extractConciseTorrentName(item.display.serverName, item.option.torrentMeta?.releaseGroup)} (Torrent)`
+          : `${item.display.providerName} · ${item.display.serverName}`;
+
+        for (const sub of item.option.directSubtitles) {
+          const code = formatLanguageShortCode(sub.language || sub.label);
+          const bucket = normalizeAudioFilterBucket(sub.language || sub.label);
+          const kind = inferSubtitleKind(sub.label, sub.kind);
+          const dedupeKey = `${code || sub.label.trim().toLowerCase()}:${kind}`;
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+          trackCounter += 1;
+
+          const formatBadge = inferSubtitleFormatBadge(sub.format, sub.url);
+          const detailParts: string[] = [`Faixa #${trackCounter}`, sourceTag];
+          if (kind === 'signs') detailParts.push('Ideal para dublado');
+
+          const filterKeys = new Set<string>();
+          if (bucket.key !== 'OTHER') filterKeys.add(bucket.key);
+          if (kind === 'signs') filterKeys.add('SIGNS');
+
+          items.push({
+            key: code || sub.label.trim().toLowerCase(),
+            id: `ext:${item.option.nume}:${trackCounter}`,
+            label: formatFriendlyLanguageLabel(code || '', sub.label),
+            isActive: false,
+            isInActiveServer: false,
+            isLocal: false,
+            languageKey: bucket.key,
+            languageLabel: bucket.label,
+            isPriorityLanguage: bucket.key === 'PT',
+            kind,
+            kindBadgeLabel: formatSubtitleKindBadge(kind),
+            formatBadge,
+            detailLine: detailParts.join(' · '),
+            targetServerNume: item.option.nume,
+            targetSubtitleKey: code || sub.label.trim().toLowerCase(),
+            filterKeys: Array.from(filterKeys),
+          });
+        }
+      }
+    }
+  }
+
+  // Sort signs/forced before full inside priority language so dubbed viewers see Placas/Sinais first
+  const priorityItems = items
+    .filter((i) => i.isPriorityLanguage)
+    .sort((a, b) => (a.kind === 'signs' ? -1 : 0) - (b.kind === 'signs' ? -1 : 0));
+  const otherItems = items.filter((i) => !i.isPriorityLanguage);
+
+  const langCounts = new Map<string, { label: string; count: number }>();
+  let signsCount = 0;
+  for (const item of items) {
+    if (item.languageKey && item.languageKey !== 'OTHER') {
+      const existing = langCounts.get(item.languageKey);
+      if (existing) existing.count += 1;
+      else langCounts.set(item.languageKey, { label: item.languageLabel, count: 1 });
+    }
+    if (item.kind === 'signs') signsCount += 1;
+  }
+
+  const preferredOrder = ['PT', 'EN', 'ES', 'JP', 'FR', 'DE', 'IT', 'KO', 'ZH', 'RU'];
+  const orderedLangs = Array.from(langCounts.keys()).sort((a, b) => {
+    const ia = preferredOrder.indexOf(a);
+    const ib = preferredOrder.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+
+  const filters: AudioServerFilterChip[] = [
+    { id: 'ALL', label: `Todas (${items.length})`, count: items.length },
+    ...orderedLangs.map((key) => ({
+      id: key,
+      label: langCounts.get(key)!.label,
+      count: langCounts.get(key)!.count,
+    })),
+    ...(signsCount > 0 ? [{ id: 'SIGNS', label: 'Placas/Sinais', count: signsCount }] : []),
+  ];
+
+  return {
+    items: [...priorityItems, ...otherItems],
+    priorityItems,
+    otherItems,
+    filters,
+    totalCount: items.length,
+    hasPriorityAndOthers: priorityItems.length > 0 && otherItems.length > 0,
+  };
+}
+
+function extractConciseTorrentName(serverName: string, releaseGroup?: string): string {
+  if (releaseGroup && releaseGroup.trim()) return releaseGroup.trim();
+  const bracketMatch = serverName.match(/^\[([^\]]{2,32})\]/);
+  if (bracketMatch) return bracketMatch[1].trim();
+  return serverName;
+}
+
+export function buildActiveTrackContextSummary(params: {
+  activeCard?: AudioServerCardItem;
+  activeAudioLabel: string;
+  activeSubtitleItem?: SubtitlePanelItem;
+  activeSubId: string;
+}): ActiveTrackContextSummary | null {
+  const { activeCard, activeAudioLabel, activeSubtitleItem, activeSubId } = params;
+  if (!activeCard) return null;
+
+  const conciseServerName = activeCard.isTorrent
+    ? extractConciseTorrentName(activeCard.serverName)
+    : activeCard.serverName;
+  const serverLabel = activeCard.isTorrent
+    ? `${conciseServerName} (Torrent)`
+    : conciseServerName;
+
+  const activeTrackChip = activeCard.trackChips.find((c) => c.isActive);
+  const audioLabel = activeTrackChip
+    ? normalizeAudioFilterBucket(activeTrackChip.languageKey).shortChipLabel
+    : activeAudioLabel;
+
+  let subtitleLabel = 'Sem legenda';
+  if (activeSubId !== 'off' && activeSubtitleItem) {
+    subtitleLabel =
+      activeSubtitleItem.kind === 'signs'
+        ? 'Placas/Sinais'
+        : activeSubtitleItem.languageLabel || activeSubtitleItem.label;
+  } else if (!activeCard.isTorrent && activeCard.singleBadge?.label.includes('Legendado')) {
+    subtitleLabel = 'Embutida';
+  }
+
+  return {
+    serverLabel,
+    audioLabel,
+    subtitleLabel,
+  };
+}
+
+/**
+ * Organizes all playable episode servers into clean Audio groups (Multi-áudio / Dublado / Legendado)
+ * and nested Provider sub-groups (TopAnimes / Hinata Soul / future torrent indexers) with stable ordering.
+ */
+export function groupEpisodeServersByAudio(
+  options: readonly PlayerOption[],
+  params: {
+    fallbackAudio?: AudioType;
+    activeOptionNume?: string | null;
+    leadAudio?: 'DUB' | 'LEG' | null;
+  } = {}
+): GroupedEpisodeServers {
+  const { fallbackAudio, activeOptionNume, leadAudio } = params;
+
+  let offlineOption: OrganizedServerOption | null = null;
+  const buckets: Record<ServerAudioBucket, OrganizedServerOption[]> = {
+    MULTI: [],
+    DUB: [],
+    LEG: [],
+    OTHER: [],
+  };
+
+  let activeAudio: ServerAudioBucket | null = null;
+  let activeServerName: string | null = null;
+  let activeProviderName: string | null = null;
+
+  for (const opt of options) {
+    const display = formatCleanServerOptionDisplay(opt, fallbackAudio);
+    const isActive = Boolean(activeOptionNume && opt.nume === activeOptionNume);
+    const item: OrganizedServerOption = { option: opt, display, isActive };
+
+    if (isActive) {
+      activeAudio = display.audioType;
+      activeServerName = display.serverName;
+      activeProviderName = display.providerName;
+    }
+
+    if (display.isOffline) {
+      offlineOption = item;
+      continue;
+    }
+
+    buckets[display.audioType].push(item);
+  }
+
+  const buildProviderGroups = (items: OrganizedServerOption[]): ProviderServerGroup[] => {
+    const byProvider = new Map<string, ProviderServerGroup>();
+    const order: string[] = [];
+    for (const item of items) {
+      const pid = item.display.providerId;
+      let group = byProvider.get(pid);
+      if (!group) {
+        group = {
+          providerId: pid,
+          providerName: item.display.providerName,
+          options: [],
+        };
+        byProvider.set(pid, group);
+        order.push(pid);
+      }
+      group.options.push(item);
+    }
+    return order.map((pid) => byProvider.get(pid)!);
+  };
+
+  const audioOrder: ServerAudioBucket[] =
+    leadAudio === 'DUB' ? ['MULTI', 'DUB', 'LEG', 'OTHER'] : ['MULTI', 'LEG', 'DUB', 'OTHER'];
+
+  const labels: Record<ServerAudioBucket, { label: string; shortLabel: string }> = {
+    MULTI: { label: 'Multi-áudio', shortLabel: 'MULTI' },
+    DUB: { label: 'Dublado', shortLabel: 'DUB' },
+    LEG: { label: 'Legendado', shortLabel: 'LEG' },
+    OTHER: { label: 'Outros servidores', shortLabel: 'SRV' },
+  };
+
+  const groups: AudioServerGroup[] = [];
+  for (const audio of audioOrder) {
+    const items = buckets[audio];
+    if (items.length === 0) continue;
+    groups.push({
+      audio,
+      label: labels[audio].label,
+      shortLabel: labels[audio].shortLabel,
+      totalCount: items.length,
+      hasActiveServer: items.some((i) => i.isActive),
+      providers: buildProviderGroups(items),
+    });
+  }
+
+  const multiCount = buckets.MULTI.length;
+  const dubCount = buckets.DUB.length;
+  const legCount = buckets.LEG.length;
+  const otherCount = buckets.OTHER.length;
+  const onlineTotalCount = multiCount + dubCount + legCount + otherCount;
+
+  return {
+    offlineOption,
+    groups,
+    multiCount,
+    dubCount,
+    legCount,
+    otherCount,
+    onlineTotalCount,
+    totalCount: onlineTotalCount + (offlineOption ? 1 : 0),
+    hasBothAudioTracks: dubCount > 0 && legCount > 0,
+    hasMultipleAudioBuckets: groups.length > 1,
+    activeAudio,
+    activeServerName,
+    activeProviderName,
+  };
+}
+
+/**
+ * Formats a compact, readable label for the player control bar audio/subtitle button
+ * (e.g. 'PT-BR', 'JP', 'DUB', 'LEG', 'MULTI') without ever clipping or wrapping.
+ */
+export function formatCompactAudioBarLabel(params: {
+  activeEmbeddedTrack?: AudioTrackOption | null;
+  activeServerAudio?: ServerAudioBucket | null;
+}): string {
+  const { activeEmbeddedTrack, activeServerAudio } = params;
+  if (activeEmbeddedTrack) {
+    const lang = (activeEmbeddedTrack.language || activeEmbeddedTrack.label || '').trim().toLowerCase();
+    if (/^pt[-_]?br|portugu[eê]s.*br|brazil/i.test(lang)) return 'PT-BR';
+    if (/^pt\b|portugu[eê]s/i.test(lang)) return 'PT';
+    if (/^ja\b|^jpn\b|japon[eê]s|japanese/i.test(lang)) return 'JP';
+    if (/^en\b|^eng\b|ingl[eê]s|english/i.test(lang)) return 'EN';
+    if (/^es\b|^spa\b|espanhol|spanish/i.test(lang)) return 'ES';
+    if (activeEmbeddedTrack.language && activeEmbeddedTrack.language.length <= 5) {
+      return activeEmbeddedTrack.language.toUpperCase();
+    }
+  }
+  if (activeServerAudio === 'DUB') return 'DUB';
+  if (activeServerAudio === 'LEG') return 'LEG';
+  if (activeServerAudio === 'MULTI') return 'MULTI';
+  return 'Áudio';
+}
+
+export interface AlternateAudioNextEpisode {
+  audio: 'DUB' | 'LEG';
+  episode: AnimeEpisodeLink;
+}
+
+export interface AudioAwareSeriesNavigation {
+  episodes: AnimeEpisodeLink[];
+  activeTrackAudio: 'DUB' | 'LEG' | null;
+  matchedCurrentUrl: string;
+  prevUrl?: string;
+  nextUrl?: string;
+  alternateAudioNext?: AlternateAudioNextEpisode;
+}
+
+function findMatchingEpisodeInList(
+  episodes: readonly AnimeEpisodeLink[],
+  params: {
+    episodeUrl: string;
+    seasonNumber?: number;
+    episodeNumber?: number | null;
+  }
+): AnimeEpisodeLink | undefined {
+  const byUrl = episodes.find((ep) => isSameEpisodeUrl(ep.url, params.episodeUrl));
+  if (byUrl) return byUrl;
+  if (typeof params.episodeNumber !== 'number' || !Number.isFinite(params.episodeNumber)) {
+    return undefined;
+  }
+  const targetSeason = typeof params.seasonNumber === 'number' ? params.seasonNumber : 1;
+  return (
+    episodes.find(
+      (ep) =>
+        ep.episodeNumber === params.episodeNumber &&
+        (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === targetSeason
+    ) || episodes.find((ep) => ep.episodeNumber === params.episodeNumber)
+  );
+}
+
+/**
+ * Resolves the active episode list and prev/next navigation respecting the audio track
+ * currently playing inside the player (so switching from DUB -> LEG mid-episode keeps
+ * Prev/Next aligned with LEG), and detects when the current audio track has ended but
+ * the next episode is already playable in the alternate audio track (e.g. end of DUB,
+ * next episode available in LEG) without ever triggering silent cross-audio autoplay.
+ */
+export function resolveAudioAwareSeriesNavigation(params: {
+  audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
+  fallbackEpisodes: AnimeEpisodeLink[];
+  currentEpisodeUrl: string;
+  currentSeasonNumber?: number;
+  currentEpisodeNumber?: number | null;
+  activeAudio?: ServerAudioBucket | null;
+}): AudioAwareSeriesNavigation {
+  const {
+    audioTracks,
+    fallbackEpisodes,
+    currentEpisodeUrl,
+    currentSeasonNumber,
+    currentEpisodeNumber,
+    activeAudio,
+  } = params;
+
+  const dubEpisodes = audioTracks?.DUB?.episodes || [];
+  const legEpisodes = audioTracks?.LEG?.episodes || [];
+
+  const urlOwnerAudio: 'DUB' | 'LEG' | null = dubEpisodes.some((ep) =>
+    isSameEpisodeUrl(ep.url, currentEpisodeUrl)
+  )
+    ? 'DUB'
+    : legEpisodes.some((ep) => isSameEpisodeUrl(ep.url, currentEpisodeUrl))
+      ? 'LEG'
+      : null;
+
+  const desiredAudio: 'DUB' | 'LEG' | null =
+    activeAudio === 'DUB' || activeAudio === 'LEG' ? activeAudio : urlOwnerAudio;
+
+  let episodes = fallbackEpisodes;
+  let activeTrackAudio: 'DUB' | 'LEG' | null = urlOwnerAudio;
+
+  if (desiredAudio === 'DUB' && dubEpisodes.length > 0) {
+    episodes = dubEpisodes;
+    activeTrackAudio = 'DUB';
+  } else if (desiredAudio === 'LEG' && legEpisodes.length > 0) {
+    episodes = legEpisodes;
+    activeTrackAudio = 'LEG';
+  }
+
+  const matchedCurrent = findMatchingEpisodeInList(episodes, {
+    episodeUrl: currentEpisodeUrl,
+    seasonNumber: currentSeasonNumber,
+    episodeNumber: currentEpisodeNumber,
+  });
+  const matchedCurrentUrl = matchedCurrent?.url || currentEpisodeUrl;
+  const adjacent = resolveSeriesPrevNext(episodes, matchedCurrentUrl);
+
+  let alternateAudioNext: AlternateAudioNextEpisode | undefined;
+
+  if (!adjacent.nextUrl && activeTrackAudio) {
+    const otherAudio: 'DUB' | 'LEG' = activeTrackAudio === 'DUB' ? 'LEG' : 'DUB';
+    const otherEpisodes = otherAudio === 'DUB' ? dubEpisodes : legEpisodes;
+    if (otherEpisodes.length > 0) {
+      const currentInOther = findMatchingEpisodeInList(otherEpisodes, {
+        episodeUrl: currentEpisodeUrl,
+        seasonNumber: matchedCurrent?.seasonNumber ?? currentSeasonNumber,
+        episodeNumber: matchedCurrent?.episodeNumber ?? currentEpisodeNumber,
+      });
+
+      if (currentInOther) {
+        const otherAdjacent = resolveSeriesPrevNext(otherEpisodes, currentInOther.url);
+        if (otherAdjacent.nextUrl) {
+          const nextEp = otherEpisodes.find((ep) =>
+            isSameEpisodeUrl(ep.url, otherAdjacent.nextUrl!)
+          );
+          if (nextEp && isEpisodeAvailableOnServer(nextEp)) {
+            alternateAudioNext = { audio: otherAudio, episode: nextEp };
+          }
+        }
+      } else if (typeof (matchedCurrent?.episodeNumber ?? currentEpisodeNumber) === 'number') {
+        const curNum = (matchedCurrent?.episodeNumber ?? currentEpisodeNumber) as number;
+        const curSeason = matchedCurrent?.seasonNumber ?? currentSeasonNumber ?? 1;
+        const nextCandidate = otherEpisodes.find(
+          (ep) =>
+            isEpisodeAvailableOnServer(ep) &&
+            ep.episodeNumber === curNum + 1 &&
+            (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === curSeason
+        );
+        if (nextCandidate) {
+          alternateAudioNext = { audio: otherAudio, episode: nextCandidate };
+        }
+      }
+    }
+  }
+
+  return {
+    episodes,
+    activeTrackAudio,
+    matchedCurrentUrl,
+    prevUrl: adjacent.prevUrl,
+    nextUrl: adjacent.nextUrl,
+    alternateAudioNext,
+  };
+}

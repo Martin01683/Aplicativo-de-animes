@@ -18,7 +18,11 @@ import {
   shouldAutoSelectCompletedOfflineOption,
   type OfflineDownloadRecord,
 } from './offlineDownloads.ts';
-import { buildServerAria2Args } from './serverDownloadEngines.ts';
+import {
+  buildServerAria2Args,
+  buildServerYtDlpDownloadArgs,
+  parseYtDlpJsonOutput,
+} from './serverDownloadEngines.ts';
 import {
   ARIA2_REPO_URL,
   buildAria2MaxSpeedArgs,
@@ -626,5 +630,137 @@ describe('offline video download engine helpers', () => {
     const details = buildOfflineEpisodeDetails(record);
     assert.equal(details.episodeLabel, 'EP 22');
     assert.equal(details.title, 'EP 22 — Caçador Kelt e Sacerdotisa Maebel');
+  });
+
+  it('parses yt-dlp JSON output safely, sorts streams, preserves subtitle metadata, and builds hardened download args', () => {
+    const sampleStdout = `WARNING: ignored prefix\n${JSON.stringify({
+      http_headers: { Referer: 'https://player.example.com/embed/1' },
+      formats: [
+        {
+          url: 'https://cdn.example.com/audio-only.m4a',
+          height: 0,
+          ext: 'm4a',
+          vcodec: 'none',
+          acodec: 'mp4a',
+        },
+        {
+          url: 'https://cdn.example.com/video-only-1080.mp4',
+          height: 1080,
+          ext: 'mp4',
+          vcodec: 'avc1',
+          acodec: 'none',
+        },
+        {
+          url: 'https://cdn.example.com/720.mp4',
+          height: 720,
+          ext: 'mp4',
+          vcodec: 'avc1',
+          acodec: 'mp4a',
+        },
+        {
+          url: 'https://cdn.example.com/1080.m3u8',
+          height: 1080,
+          ext: 'mp4',
+          protocol: 'm3u8_native',
+          vcodec: 'avc1',
+          acodec: 'mp4a',
+        },
+        {
+          url: 'http://127.0.0.1/private.mp4',
+          height: 2160,
+          ext: 'mp4',
+          vcodec: 'avc1',
+          acodec: 'mp4a',
+        },
+      ],
+      subtitles: {
+        'pt-BR': [
+          { url: 'https://cdn.example.com/pt.srt', ext: 'srt', name: 'Português' },
+          { url: 'https://cdn.example.com/pt.vtt', ext: 'vtt', name: 'Português (BR)' },
+        ],
+        en: [{ url: 'https://cdn.example.com/en.ass', ext: 'ass', name: 'English' }],
+      },
+    })}`;
+
+    const parsed = parseYtDlpJsonOutput(sampleStdout, 'https://fallback.example.com/');
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.referer, 'https://player.example.com/embed/1');
+    assert.deepEqual(
+      parsed.streams.map((s) => `${s.height}:${s.format}:${s.url}`),
+      [
+        '1080:hls:https://cdn.example.com/1080.m3u8',
+        '720:mp4:https://cdn.example.com/720.mp4',
+      ]
+    );
+    assert.equal(parsed.subtitles.length, 2);
+    assert.equal(parsed.subtitles[0]?.url, 'https://cdn.example.com/pt.vtt');
+    assert.equal(parsed.subtitles[0]?.language, 'pt-BR');
+    assert.equal(parsed.subtitles[0]?.format, 'vtt');
+    assert.equal(parsed.subtitles[0]?.isDefault, true);
+    assert.equal(parsed.subtitles[1]?.format, 'ass');
+
+    // Non-HLS attaches aria2c and always puts '--' before external URL
+    const mp4Args = buildServerYtDlpDownloadArgs({
+      url: 'https://cdn.example.com/ep1.mp4',
+      outPath: '/tmp/video.mp4',
+      referer: 'https://topanimes.net/',
+      aria2Bin: '/usr/bin/aria2c',
+    });
+    assert.ok(mp4Args.includes('--downloader'));
+    assert.ok(mp4Args.includes('/usr/bin/aria2c'));
+    assert.equal(mp4Args[mp4Args.length - 2], '--');
+    assert.equal(mp4Args[mp4Args.length - 1], 'https://cdn.example.com/ep1.mp4');
+
+    // HLS uses yt-dlp native concurrent fragments (not aria2c) and rejects unsafe referer
+    const hlsArgs = buildServerYtDlpDownloadArgs({
+      url: 'https://cdn.example.com/master.m3u8',
+      outPath: '/tmp/video.mp4',
+      referer: 'http://127.0.0.1:8080/internal',
+      aria2Bin: '/usr/bin/aria2c',
+    });
+    assert.ok(!hlsArgs.includes('--downloader'));
+    assert.ok(!hlsArgs.includes('--referer'));
+    assert.ok(hlsArgs.includes('--concurrent-fragments'));
+    assert.equal(hlsArgs[hlsArgs.length - 2], '--');
+  });
+
+  it('wires yt-dlp fallback, download multi-server failover, player failover, and aria2c APK update acceleration', () => {
+    const serverTs = readRepoFile('server.ts');
+    assert.match(serverTs, /handleResolveEmbedWithYtDlpFallback/);
+    assert.match(serverTs, /resolveEmbedWithServerYtDlp/);
+
+    const prefetch = readRepoFile('src/lib/prefetchCache.ts');
+    assert.match(prefetch, /registerYtDlpEmbedFallbackResolver/);
+
+    const offlineTs = readRepoFile('src/lib/offlineDownloads.ts');
+    assert.match(offlineTs, /runMultiServerDownload/);
+    assert.match(offlineTs, /registerYtDlpEmbedFallbackResolver/);
+
+    const workspace = readRepoFile('src/components/EpisodeWorkspace.tsx');
+    assert.match(workspace, /pickNextLateArrivingServer/);
+
+    const offlineJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/OfflineDownloadsPlugin.java'
+    );
+    assert.match(offlineJava, /downloadWithYtDlpFallback/);
+
+    const resolverJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TopAnimesEpisodeResolver.java'
+    );
+    assert.match(resolverJava, /resolveEmbedWithFallback/);
+
+    const vlcJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'
+    );
+    assert.match(vlcJava, /TopAnimesEpisodeResolver\.resolveEmbedWithFallback/);
+
+    const localProxy = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/LocalProxyPlugin.java'
+    );
+    assert.match(localProxy, /resolveGitHubApkTarget/);
+    assert.match(localProxy, /downloadApkWithAria2/);
+    assert.match(localProxy, /downloadApkBestEngine/);
+    assert.match(localProxy, /isAllowedGitHubCdnUrl/);
+    assert.match(localProxy, /downloadApkWithResume/);
   });
 });

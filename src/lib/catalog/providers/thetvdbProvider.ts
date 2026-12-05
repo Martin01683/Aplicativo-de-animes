@@ -3030,17 +3030,6 @@ export async function enrichServerDetailsWithTheTvdb(
     ? Array.from(new Set([...(serverDetails.enrichmentSources || []), 'thetvdb' as const]))
     : serverDetails.enrichmentSources;
 
-  const requestedSeasonNumber: number | undefined =
-    resolvedKind === 'movie'
-      ? undefined
-      : primaryTitleInfo.isOvaOrSpecial
-        ? 0
-        : primaryTitleInfo.seasonNumber !== null ||
-            primaryTitleInfo.isFinalSeason ||
-            (unifiedSeasons && unifiedSeasons.primarySeasonNumber > 1)
-          ? (unifiedSeasons?.primarySeasonNumber ?? primaryTitleInfo.seasonNumber ?? undefined)
-          : undefined;
-
   return {
     ...serverDetails,
     title: resolvedTitle,
@@ -3122,7 +3111,6 @@ export async function enrichServerDetailsWithTheTvdb(
     genresSource: useTvdbGenres ? 'thetvdb' : currentGenresSource,
     episodes: finalMergedEpisodes,
     ...(audioTracks ? { audioTracks } : {}),
-    ...(typeof requestedSeasonNumber === 'number' ? { requestedSeasonNumber } : {}),
     ...(resolvedScheduleNotices.length > 0 ? { scheduleNotices: resolvedScheduleNotices } : {}),
   };
 }

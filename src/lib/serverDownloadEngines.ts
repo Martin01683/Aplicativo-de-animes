@@ -34,7 +34,7 @@ export interface ServerFastDownloadResult {
   filePath: string;
   sizeBytes: number;
   contentType: string;
-  engine: 'aria2c' | 'node-parallel' | 'node-stream';
+  engine: 'aria2c' | 'node-parallel' | 'node-stream' | 'yt-dlp' | 'yt-dlp+aria2c';
   cleanup: () => void;
 }
 
@@ -266,6 +266,14 @@ async function runNodeParallelRangeDownload(
   }
   const finalUrl = probeRes.url || url;
   const contentType = probeRes.headers.get('content-type') || 'video/mp4';
+  if (/mpegurl|m3u8/i.test(contentType) || /\.m3u8(?:$|\?)/i.test(finalUrl)) {
+    try {
+      await probeRes.body?.cancel();
+    } catch {
+      // ignore
+    }
+    throw new Error('Stream HLS (.m3u8) requer extração de segmentos.');
+  }
   const contentRange = probeRes.headers.get('content-range') || '';
   const rangeTotalMatch = contentRange.match(/^bytes\s+\d+-\d+\/(\d+)$/i);
   const totalBytes = rangeTotalMatch
@@ -380,6 +388,139 @@ async function runNodeParallelRangeDownload(
   return { sizeBytes: written, contentType, engine: 'node-stream' };
 }
 
+export function buildServerYtDlpDownloadArgs(options: {
+  url: string;
+  outPath: string;
+  referer?: string;
+  aria2Bin?: string | null;
+}): string[] {
+  const isHls = /\.m3u8(?:$|\?)/i.test(options.url);
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--no-part',
+    '--retries',
+    '4',
+    '--fragment-retries',
+    '4',
+    '--concurrent-fragments',
+    String(SERVER_ARIA2_MAX_CONCURRENT_SEGMENTS),
+    '--socket-timeout',
+    '20',
+    '--user-agent',
+    DEFAULT_BROWSER_UA,
+    '-f',
+    'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+    '--merge-output-format',
+    'mp4',
+    '-o',
+    options.outPath,
+  ];
+  if (options.referer && isSafeExternalHttpUrl(options.referer)) {
+    args.push('--referer', options.referer);
+  }
+  if (!isHls && options.aria2Bin) {
+    args.push(
+      '--downloader',
+      options.aria2Bin,
+      '--downloader-args',
+      `aria2c:-x ${SERVER_ARIA2_MAX_CONNECTIONS_PER_SERVER} -s ${SERVER_ARIA2_MAX_SPLITS} -k ${SERVER_ARIA2_MIN_SPLIT_SIZE} --file-allocation=none`
+    );
+  }
+  args.push('--', options.url);
+  return args;
+}
+
+async function runServerYtDlpDownload(
+  ytdlpBin: string,
+  aria2Bin: string | null,
+  url: string,
+  referer: string,
+  tmpDir: string,
+  outFileName: string,
+  signal?: AbortSignal
+): Promise<{ filePath: string; sizeBytes: number; engine: 'yt-dlp' | 'yt-dlp+aria2c' }> {
+  const outPath = path.join(tmpDir, outFileName);
+  const isHls = /\.m3u8(?:$|\?)/i.test(url);
+  const useAria2 = !isHls && Boolean(aria2Bin);
+  const args = buildServerYtDlpDownloadArgs({
+    url,
+    outPath,
+    referer,
+    aria2Bin: useAria2 ? aria2Bin : null,
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(ytdlpBin, args, {
+      cwd: tmpDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    let errBuf = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (errBuf.length < 1000) errBuf += chunk.toString('utf8');
+    });
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error('Download cancelado.'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`yt-dlp retornou código ${code}: ${errBuf.trim()}`));
+      }
+    });
+  });
+
+  // yt-dlp may output video.mp4 or video.mp4.mkv if ffmpeg remuxing was unavailable
+  let resolvedPath = outPath;
+  let stat = await fsp.stat(resolvedPath).catch(() => null);
+  if (!stat || !stat.isFile() || stat.size <= 0) {
+    const entries = await fsp.readdir(tmpDir);
+    const candidate = entries.find((f) => /\.(?:mp4|mkv|webm|ts)$/i.test(f));
+    if (candidate) {
+      const candidatePath = path.resolve(tmpDir, candidate);
+      if (candidatePath.startsWith(path.resolve(tmpDir) + path.sep)) {
+        const cStat = await fsp.stat(candidatePath).catch(() => null);
+        if (cStat && cStat.isFile() && cStat.size > 0) {
+          resolvedPath = candidatePath;
+          stat = cStat;
+        }
+      }
+    }
+  }
+  if (!stat || !stat.isFile() || stat.size <= 0) {
+    throw new Error('yt-dlp finalizou sem gravar arquivo de vídeo válido.');
+  }
+  return {
+    filePath: resolvedPath,
+    sizeBytes: stat.size,
+    engine: useAria2 ? 'yt-dlp+aria2c' : 'yt-dlp',
+  };
+}
+
 export async function downloadWithServerAria2OrParallel(options: {
   url: string;
   referer?: string;
@@ -393,9 +534,34 @@ export async function downloadWithServerAria2OrParallel(options: {
   };
 
   try {
-    const { aria2 } = await detectHostBinaries();
+    const { aria2, ytdlp } = await detectHostBinaries();
     const outFileName = 'video.mp4';
     const outPath = path.join(tmpDir, outFileName);
+    const looksLikeHls = /\.m3u8(?:$|\?)/i.test(options.url);
+
+    // For HLS (.m3u8) streams, aria2c/Range would only download the text playlist;
+    // route directly to yt-dlp when installed so Web/Desktop gets a real MP4 file.
+    if (looksLikeHls) {
+      if (!ytdlp?.binary) {
+        throw new Error('Stream HLS (.m3u8) requer yt-dlp instalado no servidor.');
+      }
+      const ytRes = await runServerYtDlpDownload(
+        ytdlp.binary,
+        aria2?.binary || null,
+        options.url,
+        referer,
+        tmpDir,
+        outFileName,
+        options.signal
+      );
+      return {
+        filePath: ytRes.filePath,
+        sizeBytes: ytRes.sizeBytes,
+        contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
+        engine: ytRes.engine,
+        cleanup,
+      };
+    }
 
     if (aria2?.binary) {
       try {
@@ -422,35 +588,196 @@ export async function downloadWithServerAria2OrParallel(options: {
       }
     }
 
-    const fallback = await runNodeParallelRangeDownload(
-      options.url,
-      referer,
-      outPath,
-      options.signal
-    );
-    return {
-      filePath: outPath,
-      sizeBytes: fallback.sizeBytes,
-      contentType: fallback.contentType,
-      engine: fallback.engine,
-      cleanup,
-    };
+    try {
+      const fallback = await runNodeParallelRangeDownload(
+        options.url,
+        referer,
+        outPath,
+        options.signal
+      );
+      return {
+        filePath: outPath,
+        sizeBytes: fallback.sizeBytes,
+        contentType: fallback.contentType,
+        engine: fallback.engine,
+        cleanup,
+      };
+    } catch (directErr) {
+      if (options.signal?.aborted) throw directErr;
+      if (ytdlp?.binary) {
+        await fsp.rm(outPath, { force: true }).catch(() => {});
+        const ytRes = await runServerYtDlpDownload(
+          ytdlp.binary,
+          aria2?.binary || null,
+          options.url,
+          referer,
+          tmpDir,
+          outFileName,
+          options.signal
+        );
+        return {
+          filePath: ytRes.filePath,
+          sizeBytes: ytRes.sizeBytes,
+          contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
+          engine: ytRes.engine,
+          cleanup,
+        };
+      }
+      throw directErr;
+    }
   } catch (err) {
     cleanup();
     throw err;
   }
 }
 
-export async function resolveEmbedWithServerYtDlp(
-  embedUrl: string,
-  referer = 'https://topanimes.net/'
-): Promise<{
+export interface ParsedYtDlpResult {
   ok: boolean;
   streams: StreamQuality[];
   subtitles: SubtitleTrack[];
   referer: string;
   errorMessage?: string;
-}> {
+}
+
+export function parseYtDlpJsonOutput(
+  stdout: string,
+  fallbackReferer = 'https://topanimes.net/'
+): ParsedYtDlpResult {
+  const idx = stdout.indexOf('{');
+  if (idx < 0) {
+    return {
+      ok: false,
+      streams: [],
+      subtitles: [],
+      referer: fallbackReferer,
+      errorMessage: 'yt-dlp sem resposta JSON.',
+    };
+  }
+
+  let parsed: {
+    url?: string;
+    height?: number;
+    ext?: string;
+    http_headers?: Record<string, string>;
+    formats?: Array<{
+      url?: string;
+      height?: number;
+      ext?: string;
+      protocol?: string;
+      vcodec?: string;
+      acodec?: string;
+      format_note?: string;
+    }>;
+    subtitles?: Record<string, Array<{ url?: string; ext?: string; name?: string }>>;
+    automatic_captions?: Record<string, Array<{ url?: string; ext?: string; name?: string }>>;
+  };
+
+  try {
+    parsed = JSON.parse(stdout.slice(idx));
+  } catch {
+    return {
+      ok: false,
+      streams: [],
+      subtitles: [],
+      referer: fallbackReferer,
+      errorMessage: 'JSON inválido retornado pelo yt-dlp.',
+    };
+  }
+
+  const resolvedReferer =
+    parsed.http_headers?.Referer && isSafeExternalHttpUrl(parsed.http_headers.Referer)
+      ? parsed.http_headers.Referer
+      : fallbackReferer;
+
+  const seen = new Set<string>();
+  const streams: StreamQuality[] = [];
+
+  for (const f of parsed.formats || []) {
+    const fUrl = (f.url || '').trim();
+    if (!isSafeExternalHttpUrl(fUrl) || seen.has(fUrl)) continue;
+    if (f.vcodec === 'none') continue;
+    const isHls = /m3u8/i.test(f.protocol || '') || /\.m3u8(?:$|\?)/i.test(fUrl);
+    if (!isHls && f.acodec === 'none') continue;
+    seen.add(fUrl);
+    const height = Number(f.height || 0);
+    streams.push({
+      label: height > 0 ? `${height}p` : f.format_note || (isHls ? 'HLS' : 'MP4'),
+      height,
+      url: fUrl,
+      format: isHls ? 'hls' : f.ext === 'mp4' ? 'mp4' : 'unknown',
+    });
+  }
+
+  if (parsed.url && isSafeExternalHttpUrl(parsed.url) && !seen.has(parsed.url)) {
+    const isHls = /\.m3u8(?:$|\?)/i.test(parsed.url);
+    const height = Number(parsed.height || 0);
+    streams.push({
+      label: height > 0 ? `${height}p` : isHls ? 'HLS' : 'MP4',
+      height,
+      url: parsed.url,
+      format: isHls ? 'hls' : parsed.ext === 'mp4' || !parsed.ext ? 'mp4' : 'unknown',
+    });
+  }
+
+  streams.sort((a, b) => {
+    const diff = (b.height || 0) - (a.height || 0);
+    if (diff !== 0) return diff;
+    return (a.format === 'mp4' ? 0 : 1) - (b.format === 'mp4' ? 0 : 1);
+  });
+
+  const subtitles: SubtitleTrack[] = [];
+  const subtitleSource =
+    parsed.subtitles && Object.keys(parsed.subtitles).length > 0
+      ? parsed.subtitles
+      : parsed.automatic_captions || {};
+  const seenSubUrls = new Set<string>();
+  for (const [lang, entries] of Object.entries(subtitleSource)) {
+    const orderedEntries = [...(entries || [])].sort((a, b) => {
+      const rank = (ext?: string) => {
+        const lower = (ext || '').toLowerCase();
+        if (lower === 'vtt') return 0;
+        if (lower === 'ass') return 1;
+        if (lower === 'srt') return 2;
+        return 3;
+      };
+      return rank(a.ext) - rank(b.ext);
+    });
+    const hit = orderedEntries.find(
+      (e) =>
+        e.url &&
+        isSafeExternalHttpUrl(e.url) &&
+        ['vtt', 'srt', 'ass'].includes((e.ext || '').toLowerCase()) &&
+        !seenSubUrls.has(e.url)
+    );
+    if (hit?.url) {
+      seenSubUrls.add(hit.url);
+      subtitles.push({
+        label: hit.name || lang,
+        url: hit.url,
+        isDefault: /^pt(?:[-_]|$)/i.test(lang),
+        language: lang,
+        format: (hit.ext || 'vtt').toLowerCase(),
+      });
+    }
+  }
+
+  if (!streams.length) {
+    return {
+      ok: false,
+      streams: [],
+      subtitles,
+      referer: resolvedReferer,
+      errorMessage: 'yt-dlp não encontrou stream reproduzível.',
+    };
+  }
+
+  return { ok: true, streams, subtitles, referer: resolvedReferer };
+}
+
+export async function resolveEmbedWithServerYtDlp(
+  embedUrl: string,
+  referer = 'https://topanimes.net/'
+): Promise<ParsedYtDlpResult> {
   if (!isSafeExternalHttpUrl(embedUrl)) {
     return { ok: false, streams: [], subtitles: [], referer, errorMessage: 'URL de embed inválida.' };
   }
@@ -479,99 +806,14 @@ export async function resolveEmbedWithServerYtDlp(
     if (referer && isSafeExternalHttpUrl(referer)) {
       args.push('--referer', referer);
     }
-    args.push(embedUrl);
+    args.push('--', embedUrl);
 
     const { stdout } = await execFileAsync(ytdlp.binary, args, {
       timeout: 25_000,
       maxBuffer: 8 * 1024 * 1024,
       windowsHide: true,
     });
-    const idx = stdout.indexOf('{');
-    if (idx < 0) {
-      return { ok: false, streams: [], subtitles: [], referer, errorMessage: 'yt-dlp sem resposta JSON.' };
-    }
-    const parsed = JSON.parse(stdout.slice(idx)) as {
-      url?: string;
-      height?: number;
-      http_headers?: Record<string, string>;
-      formats?: Array<{
-        url?: string;
-        height?: number;
-        ext?: string;
-        protocol?: string;
-        vcodec?: string;
-        acodec?: string;
-        format_note?: string;
-      }>;
-      subtitles?: Record<string, Array<{ url?: string; ext?: string; name?: string }>>;
-    };
-
-    const resolvedReferer =
-      parsed.http_headers?.Referer && isSafeExternalHttpUrl(parsed.http_headers.Referer)
-        ? parsed.http_headers.Referer
-        : referer;
-
-    const seen = new Set<string>();
-    const streams: StreamQuality[] = [];
-
-    for (const f of parsed.formats || []) {
-      const fUrl = (f.url || '').trim();
-      if (!isSafeExternalHttpUrl(fUrl) || seen.has(fUrl)) continue;
-      if (f.vcodec === 'none') continue;
-      const isHls =
-        /m3u8/i.test(f.protocol || '') || /\.m3u8(?:$|\?)/i.test(fUrl);
-      if (!isHls && f.acodec === 'none') continue;
-      seen.add(fUrl);
-      const height = Number(f.height || 0);
-      streams.push({
-        label: height > 0 ? `${height}p` : f.format_note || (isHls ? 'HLS' : 'MP4'),
-        height,
-        url: fUrl,
-        format: isHls ? 'hls' : f.ext === 'mp4' ? 'mp4' : 'unknown',
-      });
-    }
-
-    if (parsed.url && isSafeExternalHttpUrl(parsed.url) && !seen.has(parsed.url)) {
-      const isHls = /\.m3u8(?:$|\?)/i.test(parsed.url);
-      const height = Number(parsed.height || 0);
-      streams.push({
-        label: height > 0 ? `${height}p` : isHls ? 'HLS' : 'MP4',
-        height,
-        url: parsed.url,
-        format: isHls ? 'hls' : 'mp4',
-      });
-    }
-
-    streams.sort((a, b) => (b.height || 0) - (a.height || 0));
-
-    const subtitles: SubtitleTrack[] = [];
-    for (const [lang, entries] of Object.entries(parsed.subtitles || {})) {
-      const hit = (entries || []).find(
-        (e) =>
-          e.url &&
-          isSafeExternalHttpUrl(e.url) &&
-          ['vtt', 'srt', 'ass'].includes((e.ext || '').toLowerCase())
-      );
-      if (hit?.url) {
-        subtitles.push({
-          label: hit.name || lang,
-          url: hit.url,
-          isDefault: /^pt/i.test(lang),
-        });
-      }
-    }
-
-    if (!streams.length) {
-      return {
-        ok: false,
-        streams: [],
-        subtitles,
-        referer: resolvedReferer,
-        errorMessage: 'yt-dlp não encontrou stream reproduzível.',
-      };
-    }
-
-    return { ok: true, streams, subtitles, referer: resolvedReferer };
+    return parseYtDlpJsonOutput(stdout, referer);
   } catch (err) {
     return {
       ok: false,

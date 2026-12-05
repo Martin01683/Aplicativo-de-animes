@@ -79,6 +79,11 @@ import {
 } from './catalog/anilistRateLimit.ts';
 import type { SnapshotAssetReader } from './catalog/serverCatalog.ts';
 import {
+  inferEpisodeAudioFromMetadata,
+  mergeEpisodeServerOptionsAndReports,
+  orderOptionsByAudioPreference,
+} from './episodeServers.ts';
+import {
   extractEpisodeNumber,
   normalizeTopAnimesUrl,
   pickLatestAnimeEpisode,
@@ -1104,10 +1109,11 @@ async function resolveCanonicalEpisodeDetails(
     episodeNumber: parsed.episodeNumber,
     year: details.year,
     externalIds: details.externalIds,
-    audioPreference,
+    audioPreference: 'ALL',
   };
 
   const aggregated = await aggregateEpisodeServers(fetchHttp, lookupQuery);
+  const orderedOptions = orderOptionsByAudioPreference(aggregated.options, audioPreference);
 
   const isMovie = parsed.mediaType === 'movie';
   const epLabel = isMovie
@@ -1165,7 +1171,7 @@ async function resolveCanonicalEpisodeDetails(
           )
         : undefined),
     nextUrl: nextEp && nextEp.availableOnServer !== false ? nextEp.url : undefined,
-    options: aggregated.options,
+    options: orderedOptions,
     sourceReports: aggregated.reports,
     isMovie,
     sourceMode: 'live',
@@ -2591,11 +2597,19 @@ export async function dispatchAnisyncApiRequest(
             void prefetchHinataSoulAdScript(fetchHttp);
 
             const { episode: parsed } = parsedFull;
+            const primaryAudio = inferEpisodeAudioFromMetadata({
+              url: target,
+              title: parsed.title,
+              seriesTitle: parsed.seriesTitle,
+              seriesUrl: parsed.seriesUrl,
+            });
             const primaryOptions: PlayerOption[] = parsed.options.map((o) => ({
               ...o,
               sourceId: HINATASOUL_BUILTIN_SOURCE.id,
               sourceName: HINATASOUL_BUILTIN_SOURCE.name,
               sourceKind: HINATASOUL_BUILTIN_SOURCE.kind,
+              audioType: o.audioType || primaryAudio,
+              matchedPageUrl: o.matchedPageUrl || target,
             }));
             const primaryReport: EpisodeSourceReportSummary = {
               sourceId: HINATASOUL_BUILTIN_SOURCE.id,
@@ -2665,11 +2679,17 @@ export async function dispatchAnisyncApiRequest(
                     mediaType: parsed.mediaType || 'anime',
                     seasonNumber: parsed.seasonNumber ?? 1,
                     episodeNumber: parsed.episodeNumber || 1,
-                    audioPreference: audioPref,
-                  },
-                  { excludeSourceIds: [HINATASOUL_BUILTIN_SOURCE.id] }
+                    audioPreference: 'ALL',
+                  }
                 ).catch(() => ({ options: [], reports: [] }))
               : { options: [], reports: [] };
+
+            const mergedServers = mergeEpisodeServerOptionsAndReports(
+              primaryOptions,
+              [primaryReport],
+              extra.options,
+              extra.reports
+            );
 
             return {
               ...tvdbEnrichedBase,
@@ -2695,8 +2715,8 @@ export async function dispatchAnisyncApiRequest(
                 : crossAliases.alternativeTitles.length
                   ? crossAliases.alternativeTitles
                   : undefined,
-              options: [...primaryOptions, ...extra.options],
-              sourceReports: [primaryReport, ...extra.reports],
+              options: mergedServers.options,
+              sourceReports: mergedServers.sourceReports,
               sourceMode: 'live' as const,
             };
           },
@@ -2741,6 +2761,13 @@ export async function dispatchAnisyncApiRequest(
           const inferredSeason =
             parsed.seasonNumber || extractHinataSoulSeasonNumber(parsed.seriesTitle || parsed.title);
 
+          const primaryAudio = inferEpisodeAudioFromMetadata({
+            url: liveTarget,
+            title: parsed.title,
+            seriesTitle: parsed.seriesTitle,
+            seriesUrl: parsed.seriesUrl,
+          });
+
           if (deferCrossSources) {
             const hydrated = await hydrateDooPlayEpisodeOptions(
               fetchHttp,
@@ -2753,6 +2780,8 @@ export async function dispatchAnisyncApiRequest(
               sourceId: TOPANIMES_BUILTIN_SOURCE.id,
               sourceName: TOPANIMES_BUILTIN_SOURCE.name,
               sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
+              audioType: o.audioType || primaryAudio,
+              matchedPageUrl: o.matchedPageUrl || liveTarget,
             }));
             const primaryReport: EpisodeSourceReportSummary = {
               sourceId: TOPANIMES_BUILTIN_SOURCE.id,
@@ -2826,11 +2855,17 @@ export async function dispatchAnisyncApiRequest(
                     mediaType: parsed.isMovie ? 'movie' : 'anime',
                     seasonNumber: inferredSeason,
                     episodeNumber: inferredEpNum,
-                    audioPreference: audioPref,
-                  },
-                  { excludeSourceIds: [TOPANIMES_BUILTIN_SOURCE.id] }
+                    audioPreference: 'ALL',
+                  }
                 ).catch(() => ({ options: [], reports: [] }))
               : { options: [], reports: [] };
+
+            const mergedServers = mergeEpisodeServerOptionsAndReports(
+              primaryOptions,
+              [primaryReport],
+              extra.options,
+              extra.reports
+            );
 
             return {
               ...tvdbEnrichedBase,
@@ -2858,8 +2893,8 @@ export async function dispatchAnisyncApiRequest(
                   : undefined,
               episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
               seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
-              options: [...primaryOptions, ...extra.options],
-              sourceReports: [primaryReport, ...extra.reports],
+              options: mergedServers.options,
+              sourceReports: mergedServers.sourceReports,
               sourceMode: 'live' as const,
             };
           }
@@ -2896,9 +2931,8 @@ export async function dispatchAnisyncApiRequest(
                       mediaType: parsed.isMovie ? 'movie' : 'anime',
                       seasonNumber: inferredSeason,
                       episodeNumber: inferredEpNum,
-                      audioPreference: audioPref,
-                    },
-                    { excludeSourceIds: [TOPANIMES_BUILTIN_SOURCE.id] }
+                      audioPreference: 'ALL',
+                    }
                   ).catch(() => ({ options: [], reports: [] }));
                   return { ...extraRes, crossAliases };
                 })()
@@ -2921,6 +2955,8 @@ export async function dispatchAnisyncApiRequest(
             sourceId: TOPANIMES_BUILTIN_SOURCE.id,
             sourceName: TOPANIMES_BUILTIN_SOURCE.name,
             sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
+            audioType: o.audioType || primaryAudio,
+            matchedPageUrl: o.matchedPageUrl || liveTarget,
           }));
           const primaryReport: EpisodeSourceReportSummary = {
             sourceId: TOPANIMES_BUILTIN_SOURCE.id,
@@ -2932,6 +2968,13 @@ export async function dispatchAnisyncApiRequest(
             matchedUrl: target,
             durationMs: Date.now() - startedAt,
           };
+
+          const mergedServers = mergeEpisodeServerOptionsAndReports(
+            primaryOptions,
+            [primaryReport],
+            extraWithAliases.options,
+            extraWithAliases.reports
+          );
 
           return {
             ...tvdbEnrichedBase,
@@ -2959,8 +3002,8 @@ export async function dispatchAnisyncApiRequest(
                 : undefined,
             episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
             seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
-            options: [...primaryOptions, ...extraWithAliases.options],
-            sourceReports: [primaryReport, ...extraWithAliases.reports],
+            options: mergedServers.options,
+            sourceReports: mergedServers.sourceReports,
             sourceMode: 'live' as const,
           };
         },

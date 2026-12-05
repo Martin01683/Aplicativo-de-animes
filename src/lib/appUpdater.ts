@@ -628,6 +628,8 @@ export interface ApkDownloadProgressState {
   percent: number;
   stage: ApkDownloadStage;
   message?: string;
+  speedBytesPerSec?: number;
+  engine?: string;
 }
 
 export function isCancelledApkProgressEvent(

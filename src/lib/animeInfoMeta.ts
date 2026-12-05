@@ -876,6 +876,10 @@ export function resolveEpisodeAudioBadges(params: {
   seriesUrl?: string;
   options?: readonly { audioType?: AudioType; label?: string }[];
 }): HeroAudioBadge[] {
+  if (params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG') {
+    return [params.selectedOptionAudio];
+  }
+
   if (params.matchedEpisodeAudio === 'DUB' || params.matchedEpisodeAudio === 'LEG') {
     return [params.matchedEpisodeAudio];
   }
@@ -887,10 +891,6 @@ export function resolveEpisodeAudioBadges(params: {
     inferAudioFromText(params.seriesUrl);
   if (fromTitleOrUrl) {
     return [fromTitleOrUrl];
-  }
-
-  if (params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG') {
-    return [params.selectedOptionAudio];
   }
 
   if (params.seriesAudioType === 'DUB' || params.seriesAudioType === 'LEG') {
