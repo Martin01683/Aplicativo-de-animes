@@ -4,6 +4,7 @@ import {
   getResolvedBestQuality,
   isGenuineEpisodeEnd,
   pickBestFailoverServer,
+  pickNextLateArrivingServer,
   scoreStreamQuality,
   shouldAutoAdvanceEpisode,
 } from './serverFailover';
@@ -244,3 +245,74 @@ test('shouldAutoAdvanceEpisode blocks unstarted, loading, premature EOF, mismatc
     false
   );
 });
+
+test('pickNextLateArrivingServer recovers when deferred cross-provider servers arrive after initial failure', () => {
+  const opt1: PlayerOption = { ...makeOpt('1', 'Servidor 1 (Dublado)', 'blogger'), audioType: 'DUB' };
+  const opt2: PlayerOption = { ...makeOpt('2', 'HinataSoul (Legendado)', 'hinatasoul'), audioType: 'LEG' };
+  const opt3: PlayerOption = { ...makeOpt('3', 'KojimaCDN (Dublado)', 'kojima'), audioType: 'DUB' };
+  const opt4: PlayerOption = { ...makeOpt('4', 'Direct (Dublado)', 'direct'), audioType: 'DUB' };
+  const inferAudio = (opt: PlayerOption) =>
+    opt.audioType === 'DUB' || opt.audioType === 'LEG' ? opt.audioType : 'OTHER';
+
+  // Already resolved OK and not failed -> do not disrupt playback
+  assert.equal(
+    pickNextLateArrivingServer({
+      options: [opt1, opt2, opt3],
+      failedServerNumes: new Set(),
+      currentSelectedNume: '1',
+      currentResolvedOk: true,
+      preferredAudio: 'DUB',
+      inferAudio,
+    }),
+    null
+  );
+
+  // Selected server is still pending initial resolution (not failed yet) -> must NOT ping-pong
+  assert.equal(
+    pickNextLateArrivingServer({
+      options: [opt1, opt2, opt3],
+      failedServerNumes: new Set(),
+      currentSelectedNume: '1',
+      currentResolvedOk: false,
+      preferredAudio: 'DUB',
+      inferAudio,
+    }),
+    null
+  );
+
+  // Initial resolution failed (currentResolvedOk: false) -> pick same-audio server with highest provider score
+  const pickedAfterInitFail = pickNextLateArrivingServer({
+    options: [opt1, opt2, opt3, opt4],
+    failedServerNumes: new Set(['1']),
+    currentSelectedNume: '1',
+    currentResolvedOk: false,
+    preferredAudio: 'DUB',
+    inferAudio,
+  });
+  assert.equal(pickedAfterInitFail?.nume, '4');
+
+  // If all DUB servers failed, falls back to available LEG cross-provider server
+  const pickedCrossAudio = pickNextLateArrivingServer({
+    options: [opt1, opt2, opt3, opt4],
+    failedServerNumes: new Set(['1', '3', '4']),
+    currentSelectedNume: '4',
+    currentResolvedOk: true,
+    preferredAudio: 'DUB',
+    inferAudio,
+  });
+  assert.equal(pickedCrossAudio?.nume, '2');
+
+  // When every server failed -> null
+  assert.equal(
+    pickNextLateArrivingServer({
+      options: [opt1, opt2],
+      failedServerNumes: new Set(['1', '2']),
+      currentSelectedNume: '2',
+      currentResolvedOk: false,
+      preferredAudio: 'DUB',
+      inferAudio,
+    }),
+    null
+  );
+});
+

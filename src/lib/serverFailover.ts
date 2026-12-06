@@ -3,6 +3,7 @@ import type { PlayerOption, ResolvedEmbed, StreamQuality } from './types';
 
 const PROVIDER_TIEBREAKER: Record<PlayerOption['providerKind'], number> = {
   direct: 8,
+  torrent: 7,
   hinatasoul: 6,
   kojima: 5,
   zuplay: 4,
@@ -87,6 +88,64 @@ export function pickBestFailoverServer(
     qualityLabel: winner.qualityLabel,
     qualityScore: winner.qualityScore,
   };
+}
+
+/**
+ * Picks the best newly arrived untried server when cross-provider options finish
+ * loading after the initial server failed resolution or playback.
+ */
+export function pickNextLateArrivingServer(params: {
+  options: readonly PlayerOption[];
+  failedServerNumes?: ReadonlySet<string> | null;
+  currentSelectedNume?: string | null;
+  currentResolvedOk: boolean;
+  preferredAudio?: 'DUB' | 'LEG' | 'MULTI' | 'OTHER';
+  inferAudio?: (opt: PlayerOption) => 'DUB' | 'LEG' | 'MULTI' | 'OTHER';
+}): PlayerOption | null {
+  const {
+    options,
+    failedServerNumes,
+    currentSelectedNume,
+    currentResolvedOk,
+    preferredAudio,
+    inferAudio,
+  } = params;
+
+  const currentFailed = Boolean(currentSelectedNume && failedServerNumes?.has(currentSelectedNume));
+  if (currentSelectedNume && !currentFailed) {
+    return null;
+  }
+  if (currentResolvedOk && !currentFailed) {
+    return null;
+  }
+
+  const untried = options.filter(
+    (opt) => opt.nume !== currentSelectedNume && !failedServerNumes?.has(opt.nume)
+  );
+  if (!untried.length) return null;
+
+  const ranked = untried
+    .map((option, orderIndex) => {
+      const optAudio = inferAudio ? inferAudio(option) : 'OTHER';
+      const sameAudio =
+        (preferredAudio === 'DUB' || preferredAudio === 'LEG' || preferredAudio === 'MULTI') &&
+        (optAudio === preferredAudio || optAudio === 'MULTI')
+          ? 1
+          : 0;
+      return {
+        option,
+        orderIndex,
+        sameAudio,
+        providerScore: PROVIDER_TIEBREAKER[option.providerKind] ?? 0,
+      };
+    })
+    .sort((a, b) => {
+      if (b.sameAudio !== a.sameAudio) return b.sameAudio - a.sameAudio;
+      if (b.providerScore !== a.providerScore) return b.providerScore - a.providerScore;
+      return a.orderIndex - b.orderIndex;
+    });
+
+  return ranked[0]?.option ?? null;
 }
 
 /**

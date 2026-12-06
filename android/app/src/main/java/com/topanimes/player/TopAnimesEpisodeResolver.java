@@ -318,6 +318,61 @@ public final class TopAnimesEpisodeResolver {
         );
     }
 
+    public static ResolvedEmbedData resolveEmbedWithFallback(
+        android.content.Context ctx,
+        String rawEmbedUrl,
+        String fallbackReferer
+    ) {
+        ResolvedEmbedData primary = resolveEmbed(rawEmbedUrl);
+        if (primary != null && primary.ok && !primary.streams.isEmpty()) {
+            return primary;
+        }
+        if (ctx == null || rawEmbedUrl == null || !isSafeHttpUrl(rawEmbedUrl.trim())) {
+            return primary;
+        }
+        if (!DownloadEngineManager.isPythonRuntimeAvailable(ctx)) {
+            return primary;
+        }
+        try {
+            String ref = (fallbackReferer != null && isSafeHttpUrl(fallbackReferer))
+                ? fallbackReferer
+                : (primary != null && isSafeHttpUrl(primary.referer) ? primary.referer : TOPANIMES_ORIGIN + "/");
+            DownloadEngineManager.YtDlpExtractedMedia media =
+                DownloadEngineManager.extractStreamsWithYtDlp(ctx, rawEmbedUrl.trim(), ref);
+            if (media != null && media.ok && !media.streams.isEmpty()) {
+                List<StreamCandidate> ytStreams = new ArrayList<>();
+                for (DownloadEngineManager.ExtractedStream s : media.streams) {
+                    if (s != null && isSafeHttpUrl(s.url)) {
+                        ytStreams.add(new StreamCandidate(s.label, s.height, s.url, s.format));
+                    }
+                }
+                if (!ytStreams.isEmpty()) {
+                    List<SubtitleCandidate> ytSubs = new ArrayList<>();
+                    for (DownloadEngineManager.ExtractedSubtitle sub : media.subtitles) {
+                        if (sub != null && isSafeHttpUrl(sub.url)) {
+                            ytSubs.add(new SubtitleCandidate(sub.label, sub.url, sub.isDefault));
+                        }
+                    }
+                    String providerName = (primary != null && primary.provider != null && !primary.provider.isEmpty())
+                        ? (primary.provider + " (yt-dlp)")
+                        : "yt-dlp";
+                    return new ResolvedEmbedData(
+                        true,
+                        providerName,
+                        isSafeHttpUrl(media.referer) ? media.referer : ref,
+                        false,
+                        ytStreams,
+                        ytSubs,
+                        ""
+                    );
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "yt-dlp embed fallback failed for " + rawEmbedUrl + ": " + e.getMessage());
+        }
+        return primary;
+    }
+
     public static ResolvedEmbedData resolveEmbed(String rawEmbedUrl) {
         if (isHinataSoulEmbedUrl(rawEmbedUrl)) {
             return resolveHinataSoulEmbed(rawEmbedUrl);

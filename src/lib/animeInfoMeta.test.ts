@@ -233,6 +233,63 @@ test('resolveEpisodeAudioBadges identifies Dublado or Legendado for episodes ope
     }),
     ['DUB']
   );
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      title: 'Sousou no Frieren - EP 1',
+      url: 'https://topanimes.org/episodio/sousou-no-frieren-episodio-1/',
+      matchedEpisodeAudio: 'LEG',
+      selectedOptionAudio: 'DUB',
+    }),
+    ['DUB']
+  );
+  // Dual-audio servers loaded (4 DUB + 3 LEG) with a DUB server active must show BOTH badges
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      title: 'EP 10 — Eu tenho uma coisa a dizer',
+      url: 'https://topanimes.org/episodio/anime-dublado-episodio-10/',
+      matchedEpisodeAudio: 'DUB',
+      selectedOptionAudio: 'DUB',
+      options: [
+        { nume: '1', label: 'KojimaCDN', audioType: 'DUB' },
+        { nume: '2', label: 'Zuplay', audioType: 'DUB' },
+        { nume: '3', label: 'KojimaCDN', audioType: 'LEG' },
+        { nume: '4', label: 'Ruplay', audioType: 'LEG' },
+      ],
+    }),
+    ['DUB', 'LEG']
+  );
+  // Unlabeled DUB servers from DUB page + labeled LEG cross-audio servers must also show BOTH badges
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      title: 'EP 10',
+      fallbackAudio: 'DUB',
+      selectedOptionAudio: 'DUB',
+      options: [
+        { nume: '1', label: 'Zuplay' },
+        { nume: '2', label: 'Ruplay', audioType: 'LEG' },
+      ],
+    }),
+    ['DUB', 'LEG']
+  );
+  // Multi-audio torrent server with PT-BR + Japanese tracks shows BOTH badges
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      title: 'Frieren - EP 28',
+      selectedOptionAudio: 'DUB',
+      options: [
+        {
+          nume: 't1',
+          label: 'SubsPlease',
+          isMultiAudio: true,
+          audioTracks: [
+            { label: 'Português', language: 'pt-BR' },
+            { label: 'Japonês', language: 'ja' },
+          ],
+        },
+      ],
+    }),
+    ['DUB', 'LEG']
+  );
 });
 
 test('isSynopsisTextOverflowing shows toggle only when synopsis actually exceeds clamped height', () => {

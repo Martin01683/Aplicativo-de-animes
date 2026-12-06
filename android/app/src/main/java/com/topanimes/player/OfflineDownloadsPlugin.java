@@ -966,7 +966,25 @@ public class OfflineDownloadsPlugin extends Plugin {
 
             DownloadOutcome outcome;
             if (likelyHls) {
-                outcome = downloadHlsStream(ctx, itemDir, req, task, progress);
+                try {
+                    outcome = downloadHlsStream(ctx, itemDir, req, task, progress);
+                } catch (CancellationException ce) {
+                    throw ce;
+                } catch (Exception hlsErr) {
+                    if (DownloadEngineManager.isPythonRuntimeAvailable(ctx) && !task.cancelled.get()) {
+                        Log.w(TAG, "HLS download failed, trying yt-dlp+aria2c fallback: " + hlsErr.getMessage());
+                        try {
+                            outcome = downloadWithYtDlpFallback(ctx, itemDir, req, task, progress);
+                        } catch (CancellationException ce) {
+                            throw ce;
+                        } catch (Exception ytErr) {
+                            Log.w(TAG, "yt-dlp HLS fallback failed: " + ytErr.getMessage());
+                            throw hlsErr;
+                        }
+                    } else {
+                        throw hlsErr;
+                    }
+                }
             } else {
                 outcome = downloadMp4OrAutoHls(ctx, itemDir, req, task, progress);
             }

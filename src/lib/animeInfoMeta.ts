@@ -866,54 +866,116 @@ function inferAudioFromText(text?: string): HeroAudioBadge | null {
   return null;
 }
 
+function inferAudioFromTrackLabel(text?: string): HeroAudioBadge | null {
+  if (!text) return null;
+  if (/\b(?:pt(?:-?br)?|por(?:tugu[eê]s)?|dub(?:lado)?|brazilian)\b/i.test(text)) return 'DUB';
+  if (
+    /\b(?:ja|jpn|japon[eê]s|japanese|orig(?:inal)?|leg(?:endado)?|sub(?:bed)?|eng(?:lish)?|ingl[eê]s)\b/i.test(
+      text
+    )
+  ) {
+    return 'LEG';
+  }
+  return null;
+}
+
 export function resolveEpisodeAudioBadges(params: {
   matchedEpisodeAudio?: AudioType;
   selectedOptionAudio?: AudioType;
   seriesAudioType?: AudioType;
+  fallbackAudio?: AudioType;
   title?: string;
   seriesTitle?: string;
   url?: string;
   seriesUrl?: string;
-  options?: readonly { audioType?: AudioType; label?: string }[];
+  options?: readonly {
+    nume?: string;
+    audioType?: AudioType;
+    label?: string;
+    matchedPageUrl?: string;
+    isMultiAudio?: boolean;
+    audioTracks?: readonly { label?: string; language?: string }[];
+  }[];
 }): HeroAudioBadge[] {
-  if (params.matchedEpisodeAudio === 'DUB' || params.matchedEpisodeAudio === 'LEG') {
-    return [params.matchedEpisodeAudio];
-  }
-
   const fromTitleOrUrl =
     inferAudioFromText(params.title) ||
     inferAudioFromText(params.url) ||
     inferAudioFromText(params.seriesTitle) ||
     inferAudioFromText(params.seriesUrl);
-  if (fromTitleOrUrl) {
-    return [fromTitleOrUrl];
-  }
 
-  if (params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG') {
-    return [params.selectedOptionAudio];
-  }
+  const singleFallback: HeroAudioBadge | null =
+    params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG'
+      ? params.selectedOptionAudio
+      : params.fallbackAudio === 'DUB' || params.fallbackAudio === 'LEG'
+        ? params.fallbackAudio
+        : params.matchedEpisodeAudio === 'DUB' || params.matchedEpisodeAudio === 'LEG'
+          ? params.matchedEpisodeAudio
+          : fromTitleOrUrl ||
+            (params.seriesAudioType === 'DUB' || params.seriesAudioType === 'LEG'
+              ? params.seriesAudioType
+              : null);
 
-  if (params.seriesAudioType === 'DUB' || params.seriesAudioType === 'LEG') {
-    return [params.seriesAudioType];
-  }
+  const rawOptions = params.options || [];
+  const remoteOptions = rawOptions.filter((o) => o.nume !== 'offline-local');
+  const optionsToInspect = remoteOptions.length > 0 ? remoteOptions : rawOptions;
 
-  if (params.options && params.options.length > 0) {
+  if (optionsToInspect.length > 0) {
     const found = new Set<HeroAudioBadge>();
-    for (const opt of params.options) {
+    let hasUnlabeledOption = false;
+
+    for (const opt of optionsToInspect) {
+      let optHasAudio = false;
+
       if (opt.audioType === 'DUB' || opt.audioType === 'LEG') {
         found.add(opt.audioType);
-      } else {
-        const inferred = inferAudioFromText(opt.label);
-        if (inferred) found.add(inferred);
+        optHasAudio = true;
+      }
+
+      if (Array.isArray(opt.audioTracks) && opt.audioTracks.length > 0) {
+        for (const track of opt.audioTracks) {
+          const trackAudio =
+            inferAudioFromTrackLabel(track.language) || inferAudioFromTrackLabel(track.label);
+          if (trackAudio) {
+            found.add(trackAudio);
+            optHasAudio = true;
+          }
+        }
+      } else if (opt.isMultiAudio) {
+        found.add('DUB');
+        found.add('LEG');
+        optHasAudio = true;
+      }
+
+      if (!optHasAudio) {
+        const inferred =
+          inferAudioFromText(opt.label) || inferAudioFromText(opt.matchedPageUrl);
+        if (inferred) {
+          found.add(inferred);
+          optHasAudio = true;
+        }
+      }
+
+      if (!optHasAudio) {
+        hasUnlabeledOption = true;
       }
     }
-    const ordered: HeroAudioBadge[] = [];
-    if (found.has('DUB')) ordered.push('DUB');
-    if (found.has('LEG')) ordered.push('LEG');
-    return ordered;
+
+    if (hasUnlabeledOption && singleFallback) {
+      found.add(singleFallback);
+    }
+    if (params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG') {
+      found.add(params.selectedOptionAudio);
+    }
+
+    if (found.size > 0) {
+      const ordered: HeroAudioBadge[] = [];
+      if (found.has('DUB')) ordered.push('DUB');
+      if (found.has('LEG')) ordered.push('LEG');
+      return ordered;
+    }
   }
 
-  return [];
+  return singleFallback ? [singleFallback] : [];
 }
 
 export function isSynopsisTextOverflowing(params: {

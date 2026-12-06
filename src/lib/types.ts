@@ -402,7 +402,6 @@ export interface AnimeDetails {
   episodes: AnimeEpisodeLink[];
   audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   relations?: CatalogMediaItem[];
-  requestedSeasonNumber?: number;
   scheduleNotices?: ScheduleNotice[];
 }
 
@@ -417,7 +416,26 @@ export type PlayerProviderKind =
   | 'abyss'
   | 'blogger'
   | 'direct'
+  | 'torrent'
   | 'other';
+
+export interface AudioTrackOption {
+  id: string;
+  label: string;
+  language?: string;
+  codec?: string;
+  channels?: string;
+  isDefault?: boolean;
+}
+
+export interface TorrentServerMeta {
+  seeders?: number;
+  leechers?: number;
+  sizeLabel?: string;
+  resolution?: string;
+  container?: string;
+  releaseGroup?: string;
+}
 
 export interface PlayerOption {
   nume: string;
@@ -428,6 +446,9 @@ export interface PlayerOption {
   sourceName?: string;
   sourceKind?: string;
   audioType?: AudioType;
+  isMultiAudio?: boolean;
+  audioTracks?: AudioTrackOption[];
+  torrentMeta?: TorrentServerMeta;
   matchedPageUrl?: string;
   directStreamUrl?: string;
   directFormat?: StreamFormat;
@@ -447,6 +468,9 @@ export interface SubtitleTrack {
   label: string;
   url: string;
   isDefault: boolean;
+  language?: string;
+  format?: string;
+  kind?: 'full' | 'signs' | 'sdh';
 }
 
 export interface ResolvedEmbed {
@@ -455,6 +479,7 @@ export interface ResolvedEmbed {
   status: 'resolved' | 'embed-only' | 'error';
   streams: StreamQuality[];
   subtitles: SubtitleTrack[];
+  audioTracks?: AudioTrackOption[];
   poster?: string;
   referer: string;
   preferDirect?: boolean;

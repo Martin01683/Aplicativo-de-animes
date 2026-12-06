@@ -16,13 +16,15 @@ import {
   Keyboard,
   Layers,
   Loader2,
+  Mic,
   RefreshCw,
   Server,
+  Subtitles,
   Trash2,
   Tv,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../lib/apiClient';
+import { apiFetch, getStreamProxyUrl } from '../lib/apiClient';
 import { formatBytes } from '../lib/appUpdater';
 import {
   resolveEffectiveEpisodeSeriesUrl,
@@ -44,13 +46,19 @@ import {
   isUncensoredEpisodeTitle,
   resolveLocalizedEpisodeDisplayTitle,
 } from '../lib/episodeAvailability';
+import {
+  groupEpisodeServersByAudio,
+  inferEpisodeAudioFromMetadata,
+  inferPlayerOptionAudioType,
+  resolveAudioAwareSeriesNavigation,
+  type ServerAudioBucket,
+} from '../lib/episodeServers';
 import { extractEpisodeNumber, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
 import {
   findUpcomingNextEpisode,
   isDesktopShortcutsEnabled,
   isSameEpisodeUrl,
   resolveSeriesEpisodesForEpisode,
-  resolveSeriesPrevNext,
   type NativeVlcPlayResult,
 } from '../lib/nativeVlcPlayer';
 import {
@@ -82,8 +90,15 @@ import {
   writeCachedEpisodeTitles,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
-import { pickBestFailoverServer } from '../lib/serverFailover';
+import { pickBestFailoverServer, pickNextLateArrivingServer } from '../lib/serverFailover';
 import { formatServerLabel } from '../lib/serverLabel';
+import {
+  enrichPlayerOptionWithResolvedMeta,
+  extractBestQualityFromResolvedEmbed,
+  getCachedServerQuality,
+  probeHlsMasterResolution,
+  setCachedServerQuality,
+} from '../lib/serverQuality';
 import {
   getEpisodeProgress,
   getEpisodeResumeSeconds,
@@ -96,6 +111,7 @@ import {
   type TvCastStateSnapshot,
 } from '../lib/tvCast';
 import type {
+  AnimeAudioTrackData,
   AnimeEpisodeLink,
   AnimeMediaTag,
   AnimeSynopsisResult,
@@ -247,6 +263,11 @@ export function EpisodeWorkspace({
 }: EpisodeWorkspaceProps) {
   const desktopShortcutsEnabled = isDesktopShortcutsEnabled();
   const [confirmDeleteOffline, setConfirmDeleteOffline] = useState(false);
+  const [serverAudioFilter, setServerAudioFilter] = useState<'ALL' | ServerAudioBucket>('ALL');
+
+  useEffect(() => {
+    setServerAudioFilter('ALL');
+  }, [episode.url]);
 
   const offlineReadyRecord = useMemo(
     () =>
@@ -268,15 +289,28 @@ export function EpisodeWorkspace({
     return () => window.clearTimeout(timer);
   }, [confirmDeleteOffline]);
 
+  const [serverQualityVersion, setServerQualityVersion] = useState(0);
+
   const playableOptions = useMemo(() => {
+    void serverQualityVersion;
     const remote = episode.options
       .filter((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME)
-      .map((o) => ({ ...o, label: formatServerLabel(o.label, `Servidor ${o.nume}`) }));
+      .map((o) => {
+        const formatted: PlayerOption = {
+          ...o,
+          label: formatServerLabel(o.label, `Servidor ${o.nume}`),
+        };
+        const cachedEmbed = !formatted.directStreamUrl
+          ? getCachedEmbed(formatted.embedUrl)
+          : undefined;
+        const probed = getCachedServerQuality(formatted.embedUrl || formatted.directStreamUrl);
+        return enrichPlayerOptionWithResolvedMeta(formatted, cachedEmbed, probed);
+      });
     if (offlineReadyRecord) {
       return [buildOfflinePlayerOption(offlineReadyRecord), ...remote];
     }
     return remote;
-  }, [episode.options, offlineReadyRecord]);
+  }, [episode.options, offlineReadyRecord, serverQualityVersion]);
 
   const [selectedOption, setSelectedOption] = useState<PlayerOption | null>(() =>
     pickInitialOption(playableOptions)
@@ -409,6 +443,13 @@ export function EpisodeWorkspace({
   }>(() => ({
     seriesKey: initialSeriesKey,
     episodes: initialSeriesEpisodes || [],
+  }));
+  const [seriesAudioTracksState, setSeriesAudioTracksState] = useState<{
+    seriesKey: string;
+    audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
+  }>(() => ({
+    seriesKey: initialSeriesKey,
+    audioTracks: undefined,
   }));
   const [seriesExternalIdsState, setSeriesExternalIdsState] = useState<{
     seriesKey: string;
@@ -551,6 +592,8 @@ export function EpisodeWorkspace({
     readyId: offlineReadyRecord?.id ?? null,
   });
 
+  const episodeFallbackAudioRef = useRef<'DUB' | 'LEG' | undefined>(undefined);
+
   // Reset selected server when switching episodes, while preserving playback when
   // background cross-server options arrive for the SAME episode.
   useEffect(() => {
@@ -591,16 +634,42 @@ export function EpisodeWorkspace({
       return pickInitialOption(playableOptions);
     });
 
-    if (failoverExhaustedMsg) {
-      const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
-      const failedSet = failedServersByEpisodeRef.current.get(epKey);
-      const freshOption = playableOptions.find((o) => !failedSet?.has(o.nume));
-      if (freshOption) {
+    const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
+    const failedSet = failedServersByEpisodeRef.current.get(epKey);
+    const currentServerFailed = Boolean(selectedOption && failedSet?.has(selectedOption.nume));
+    const currentResolvedOk = Boolean(
+      resolved?.status === 'resolved' && resolved.streams.length > 0 && !failoverExhaustedMsg
+    );
+
+    if ((!selectedOption || currentServerFailed) && (!loadingEmbed || Boolean(failoverExhaustedMsg))) {
+      const preferredAudio = selectedOption
+        ? inferPlayerOptionAudioType(selectedOption, episodeFallbackAudioRef.current)
+        : episodeFallbackAudioRef.current;
+
+      const freshOption = pickNextLateArrivingServer({
+        options: playableOptions,
+        failedServerNumes: failedSet,
+        currentSelectedNume: selectedOption?.nume,
+        currentResolvedOk,
+        preferredAudio,
+        inferAudio: (opt) => inferPlayerOptionAudioType(opt, episodeFallbackAudioRef.current),
+      });
+
+      if (freshOption && freshOption.nume !== selectedOption?.nume) {
         setFailoverExhaustedMsg('');
         setSelectedOption(freshOption);
       }
     }
-  }, [episode.url, failoverExhaustedMsg, offlineReadyRecord, playableOptions]);
+  }, [
+    episode.url,
+    failoverExhaustedMsg,
+    loadingEmbed,
+    offlineReadyRecord,
+    playableOptions,
+    resolved?.status,
+    resolved?.streams.length,
+    selectedOption,
+  ]);
 
   // Automatically select the downloaded version when a download finishes while the user
   // is on the episode profile page (without interrupting active local playback or TV cast).
@@ -723,6 +792,7 @@ export function EpisodeWorkspace({
     );
     if (hasEnrichedInitialEpisodes && initialSeriesEpisodes) {
       setSeriesEpisodesState({ seriesKey, episodes: initialSeriesEpisodes });
+      setSeriesAudioTracksState({ seriesKey, audioTracks: cachedDetails?.audioTracks });
       const cachedIds = seriesExternalIdsCacheRef.current.get(seriesKey);
       setSeriesExternalIdsState({
         seriesKey,
@@ -774,6 +844,7 @@ export function EpisodeWorkspace({
         cachedDetails.episodes;
       if (resolvedTrackEps.length > 0) {
         setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
+        setSeriesAudioTracksState({ seriesKey, audioTracks: cachedDetails.audioTracks });
         if (cachedDetails.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, cachedDetails.externalIds);
         }
@@ -832,6 +903,9 @@ export function EpisodeWorkspace({
     setSeriesEpisodesState((prev) =>
       prev.seriesKey === seriesKey ? prev : { seriesKey, episodes: initialSeriesEpisodes || [] }
     );
+    setSeriesAudioTracksState((prev) =>
+      prev.seriesKey === seriesKey ? prev : { seriesKey, audioTracks: undefined }
+    );
     setSeriesExternalIdsState((prev) =>
       prev.seriesKey === seriesKey
         ? prev
@@ -868,6 +942,7 @@ export function EpisodeWorkspace({
           const resolvedTrackEps =
             resolveSeriesEpisodesForEpisode(data, episode.url, seriesUrl) || data.episodes;
           setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
+          setSeriesAudioTracksState({ seriesKey, audioTracks: data.audioTracks });
         }
         if (data?.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, data.externalIds);
@@ -964,6 +1039,10 @@ export function EpisodeWorkspace({
         : initialSeriesEpisodes || [],
     [currentSeriesKey, initialSeriesEpisodes, seriesEpisodesState.episodes, seriesEpisodesState.seriesKey]
   );
+  const seriesAudioTracks =
+    seriesAudioTracksState.seriesKey === currentSeriesKey
+      ? seriesAudioTracksState.audioTracks
+      : undefined;
   const seriesExternalIds =
     seriesExternalIdsState.seriesKey === currentSeriesKey
       ? seriesExternalIdsState.ids
@@ -1509,17 +1588,44 @@ export function EpisodeWorkspace({
 
       if (!remaining.length) return null;
 
-      const settled = await Promise.all(
-        remaining.map(async ({ option, orderIndex }) => ({
+      const fallbackAudio = episodeFallbackAudioRef.current;
+      const currentAudio = selectedOption
+        ? inferPlayerOptionAudioType(selectedOption, fallbackAudio)
+        : fallbackAudio || 'OTHER';
+      const sameAudioRemaining =
+        currentAudio === 'DUB' || currentAudio === 'LEG'
+          ? remaining.filter(
+              (item) => inferPlayerOptionAudioType(item.option, fallbackAudio) === currentAudio
+            )
+          : [];
+
+      if (sameAudioRemaining.length > 0) {
+        const settledSameAudio = await Promise.all(
+          sameAudioRemaining.map(async ({ option, orderIndex }) => ({
+            option,
+            orderIndex,
+            resolved: await resolveEmbedCached(option),
+          }))
+        );
+        const sameAudioWinner = pickBestFailoverServer(settledSameAudio, failedSet);
+        if (sameAudioWinner) return sameAudioWinner;
+      }
+
+      const sameAudioNumes = new Set(sameAudioRemaining.map((item) => item.option.nume));
+      const fallbackRemaining = remaining.filter((item) => !sameAudioNumes.has(item.option.nume));
+      if (!fallbackRemaining.length) return null;
+
+      const settledFallback = await Promise.all(
+        fallbackRemaining.map(async ({ option, orderIndex }) => ({
           option,
           orderIndex,
           resolved: await resolveEmbedCached(option),
         }))
       );
 
-      return pickBestFailoverServer(settled, failedSet);
+      return pickBestFailoverServer(settledFallback, failedSet);
     },
-    [playableOptions, resolveEmbedCached]
+    [playableOptions, resolveEmbedCached, selectedOption]
   );
 
   // Resolve chosen server via backend (and auto-failover to best quality server if resolution fails)
@@ -1532,11 +1638,18 @@ export function EpisodeWorkspace({
     const targetOption = selectedOption;
 
     if (targetOption.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord) {
-      setResolvedState({
-        episodeUrl: targetEpisodeUrl,
-        embedUrl: targetOption.embedUrl,
-        data: buildOfflineResolvedEmbed(offlineReadyRecord),
-      });
+      setResolvedState((prev) =>
+        prev &&
+        isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
+        prev.embedUrl === targetOption.embedUrl &&
+        prev.data.status === 'resolved'
+          ? prev
+          : {
+              episodeUrl: targetEpisodeUrl,
+              embedUrl: targetOption.embedUrl,
+              data: buildOfflineResolvedEmbed(offlineReadyRecord),
+            }
+      );
       setLoadingEmbed(false);
       setFailoverExhaustedMsg('');
       return;
@@ -1546,11 +1659,18 @@ export function EpisodeWorkspace({
     if (!targetOption.directStreamUrl) {
       const preCached = getCachedEmbed(targetOption.embedUrl);
       if (preCached && preCached.status === 'resolved' && preCached.streams.length > 0) {
-        setResolvedState({
-          episodeUrl: targetEpisodeUrl,
-          embedUrl: targetOption.embedUrl,
-          data: preCached,
-        });
+        setResolvedState((prev) =>
+          prev &&
+          isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
+          prev.embedUrl === targetOption.embedUrl &&
+          prev.data === preCached
+            ? prev
+            : {
+                episodeUrl: targetEpisodeUrl,
+                embedUrl: targetOption.embedUrl,
+                data: preCached,
+              }
+        );
         setLoadingEmbed(false);
         setFailoverExhaustedMsg('');
         return;
@@ -1583,6 +1703,7 @@ export function EpisodeWorkspace({
       if (cancelled || !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
 
       if (winner) {
+        setFailoverExhaustedMsg('');
         setSelectedOption(winner.option);
         setResolvedState({
           episodeUrl: targetEpisodeUrl,
@@ -1600,6 +1721,10 @@ export function EpisodeWorkspace({
           embedUrl: targetOption.embedUrl,
           data,
         });
+        setFailoverExhaustedMsg(
+          data.errorMessage ||
+            'Nenhum servidor conseguiu carregar este episódio. Tente outro servidor ou clique em Rebuscar.'
+        );
       }
     };
 
@@ -1618,6 +1743,142 @@ export function EpisodeWorkspace({
     resolveEmbedCached,
     selectedOption,
   ]);
+
+  const recordServerQualityFromEmbed = useCallback(
+    async (embedUrl: string, data: ResolvedEmbed, signal?: AbortSignal) => {
+      if (!embedUrl || data.status !== 'resolved' || !data.streams.length) return;
+      const extracted = extractBestQualityFromResolvedEmbed(data);
+      const before = getCachedServerQuality(embedUrl);
+      const saved = setCachedServerQuality(embedUrl, {
+        qualityLabel: extracted.qualityLabel,
+        height: extracted.height,
+        subtitles: data.subtitles,
+        audioTracks: data.audioTracks,
+      });
+      if (
+        saved &&
+        (saved.qualityLabel !== before?.qualityLabel ||
+          saved.height !== before?.height ||
+          (saved.subtitles?.length || 0) !== (before?.subtitles?.length || 0))
+      ) {
+        setServerQualityVersion((v) => v + 1);
+      }
+
+      if (extracted.needsHlsManifestProbe && extracted.hlsUrl) {
+        const probedHeight = await probeHlsMasterResolution(
+          extracted.hlsUrl,
+          extracted.referer,
+          getStreamProxyUrl,
+          signal
+        );
+        if (signal?.aborted) return;
+        if (probedHeight > 0) {
+          const upgraded = setCachedServerQuality(embedUrl, {
+            qualityLabel: `${probedHeight}p`,
+            height: probedHeight,
+          });
+          if (upgraded && upgraded.height !== saved?.height) {
+            setServerQualityVersion((v) => v + 1);
+          }
+        }
+      }
+    },
+    []
+  );
+
+  // Sync currently active resolved embed metadata into the shared server quality cache
+  useEffect(() => {
+    if (!resolved || !selectedOption || selectedOption.nume === OFFLINE_LOCAL_SERVER_NUME) return;
+    const keyUrl = selectedOption.embedUrl || selectedOption.directStreamUrl;
+    if (!keyUrl) return;
+    const controller = new AbortController();
+    void recordServerQualityFromEmbed(keyUrl, resolved, controller.signal);
+    return () => controller.abort();
+  }, [recordServerQualityFromEmbed, resolved, selectedOption]);
+
+  // Gently probe non-active servers in the background (max 2 concurrent) after the
+  // active server has resolved so every server card shows its real resolution (1080p/720p/etc.)
+  // and switching servers becomes instant via embedCache.
+  useEffect(() => {
+    if (loadingEmbed || !resolved || resolved.status !== 'resolved') return;
+
+    const candidates = episode.options
+      .filter((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME)
+      .filter((o) => {
+        if (selectedOption && o.nume === selectedOption.nume) return false;
+        const keyUrl = o.embedUrl || o.directStreamUrl;
+        if (!keyUrl) return false;
+        const cachedQ = getCachedServerQuality(keyUrl);
+        if (cachedQ && cachedQ.height > 0) return false;
+        if (o.torrentMeta?.resolution || (o.qualityLabel && /\d{3,4}p/i.test(o.qualityLabel))) {
+          return false;
+        }
+        return true;
+      })
+      .slice(0, 12);
+
+    if (candidates.length === 0) return;
+
+    const controller = new AbortController();
+    const targetEpisodeUrl = episode.url;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (!controller.signal.aborted) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= candidates.length) return;
+        const opt = candidates[idx];
+        const keyUrl = opt.embedUrl || opt.directStreamUrl;
+        if (!keyUrl) continue;
+        try {
+          const data = await resolveEmbedCached(opt);
+          if (
+            controller.signal.aborted ||
+            !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)
+          ) {
+            return;
+          }
+          if (data.status === 'resolved' && data.streams.length > 0) {
+            await recordServerQualityFromEmbed(keyUrl, data, controller.signal);
+          }
+        } catch {
+          // Best-effort background quality probe; ignore individual failures
+        }
+      }
+    };
+
+    const concurrency = Math.min(2, candidates.length);
+    for (let i = 0; i < concurrency; i += 1) {
+      void worker();
+    }
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    episode.options,
+    episode.url,
+    loadingEmbed,
+    recordServerQualityFromEmbed,
+    resolveEmbedCached,
+    resolved,
+    selectedOption,
+  ]);
+
+  const handleDetectedServerQuality = useCallback(
+    (serverNume: string, qualityLabel: string, height: number) => {
+      const opt = episode.options.find((o) => o.nume === serverNume);
+      const keyUrl = opt?.embedUrl || opt?.directStreamUrl;
+      if (!keyUrl) return;
+      const before = getCachedServerQuality(keyUrl);
+      const saved = setCachedServerQuality(keyUrl, { qualityLabel, height });
+      if (saved && (saved.height !== before?.height || saved.qualityLabel !== before?.qualityLabel)) {
+        setServerQualityVersion((v) => v + 1);
+      }
+    },
+    [episode.options]
+  );
 
   const handleServerPlaybackFailed = useCallback(
     async (failedNume: string, resumeTimeSec: number) => {
@@ -1688,6 +1949,23 @@ export function EpisodeWorkspace({
         deleteCachedEmbed(opt.embedUrl);
       }
       setFailoverExhaustedMsg('');
+
+      // Preserve current playback timestamp & playing intent when switching servers/audio
+      // from either the panel below the player or inside the player menu.
+      if (!isCastingThisEpisode && selectedOption?.nume !== opt.nume) {
+        const helpers = playerCastHelpersRef.current;
+        const liveMs = helpers?.getCurrentTimeMs?.() || 0;
+        const liveSec = liveMs > 1000 ? liveMs / 1000 : 0;
+        const wasPlaying = Boolean(helpers?.isLocallyPlaying?.());
+        if (liveSec > 1 || wasPlaying) {
+          setResumeAfterFailover((prev) => ({
+            timeSec: liveSec,
+            autoStart: wasPlaying || liveSec > 1,
+            key: (prev?.key || 0) + 1,
+          }));
+        }
+      }
+
       setSelectedOption({ ...opt });
 
       if (isCastingThisEpisode && onSwitchTvCastServer) {
@@ -1695,7 +1973,7 @@ export function EpisodeWorkspace({
         void onSwitchTvCastServer(opt);
       }
     },
-    [episode.url, isCastingThisEpisode, onSwitchTvCastServer]
+    [episode.url, isCastingThisEpisode, onSwitchTvCastServer, selectedOption?.nume]
   );
 
   const handleRetryAllServers = useCallback(() => {
@@ -1709,35 +1987,104 @@ export function EpisodeWorkspace({
     }
   }, [episode.url, playableOptions]);
 
-  const adjacent = useMemo(
-    () => resolveSeriesPrevNext(localizedSeriesEpisodes, episode.url),
-    [localizedSeriesEpisodes, episode.url]
+  const episodeFallbackAudio = useMemo(() => {
+    if (matchedSeriesEpisode?.audioType === 'DUB' || matchedSeriesEpisode?.audioType === 'LEG') {
+      return matchedSeriesEpisode.audioType;
+    }
+    if (effectiveSeriesAudioType === 'DUB' || effectiveSeriesAudioType === 'LEG') {
+      return effectiveSeriesAudioType;
+    }
+    return inferEpisodeAudioFromMetadata({
+      url: episode.url,
+      title: episode.title,
+      seriesTitle: episode.seriesTitle,
+      seriesUrl: effectiveSeriesUrl,
+    });
+  }, [
+    effectiveSeriesAudioType,
+    effectiveSeriesUrl,
+    episode.seriesTitle,
+    episode.title,
+    episode.url,
+    matchedSeriesEpisode?.audioType,
+  ]);
+  episodeFallbackAudioRef.current = episodeFallbackAudio;
+
+  const selectedOptionEffectiveAudio = useMemo(() => {
+    if (!selectedOption) return undefined;
+    const inferred = inferPlayerOptionAudioType(selectedOption, episodeFallbackAudio);
+    return inferred === 'DUB' || inferred === 'LEG' ? inferred : undefined;
+  }, [episodeFallbackAudio, selectedOption]);
+
+  const audioAwareNav = useMemo(
+    () =>
+      resolveAudioAwareSeriesNavigation({
+        audioTracks: seriesAudioTracks,
+        fallbackEpisodes: localizedSeriesEpisodes,
+        currentEpisodeUrl: episode.url,
+        currentSeasonNumber: matchedSeriesEpisode?.seasonNumber ?? episode.seasonNumber,
+        currentEpisodeNumber:
+          matchedSeriesEpisode?.episodeNumber ??
+          episode.episodeNumber ??
+          extractEpisodeNumber(episode.episodeLabel || '') ??
+          extractEpisodeNumber(episode.title) ??
+          extractEpisodeNumber(episode.url),
+        activeAudio: selectedOptionEffectiveAudio,
+      }),
+    [
+      episode.episodeLabel,
+      episode.episodeNumber,
+      episode.seasonNumber,
+      episode.title,
+      episode.url,
+      localizedSeriesEpisodes,
+      matchedSeriesEpisode?.episodeNumber,
+      matchedSeriesEpisode?.seasonNumber,
+      selectedOptionEffectiveAudio,
+      seriesAudioTracks,
+    ]
+  );
+
+  const effectivePlayerSeriesEpisodes = useMemo(
+    () => applyLocalizedEpisodeTitles(audioAwareNav.episodes, hydratedSeriesTitlesById),
+    [audioAwareNav.episodes, hydratedSeriesTitlesById]
   );
 
   const upcomingNextEpisode = useMemo(
-    () => findUpcomingNextEpisode(localizedSeriesEpisodes, episode.url),
-    [localizedSeriesEpisodes, episode.url]
+    () => findUpcomingNextEpisode(effectivePlayerSeriesEpisodes, audioAwareNav.matchedCurrentUrl),
+    [audioAwareNav.matchedCurrentUrl, effectivePlayerSeriesEpisodes]
   );
 
   const isUrlMarkedUnavailable = useCallback(
     (targetUrl?: string) =>
       Boolean(
         targetUrl &&
-          seriesEpisodes.some(
+          effectivePlayerSeriesEpisodes.some(
             (ep) => isSameEpisodeUrl(ep.url, targetUrl) && !isEpisodeAvailableOnServer(ep)
           )
       ),
-    [seriesEpisodes]
+    [effectivePlayerSeriesEpisodes]
   );
 
-  const effectivePrevUrl =
-    (episode.prevUrl && !isUrlMarkedUnavailable(episode.prevUrl) ? episode.prevUrl : undefined) ||
-    adjacent.prevUrl;
-  const effectiveNextUrl =
-    (episode.nextUrl && !isUrlMarkedUnavailable(episode.nextUrl) ? episode.nextUrl : undefined) ||
-    adjacent.nextUrl;
+  const switchedAudioAwayFromPageUrl = Boolean(
+    audioAwareNav.activeTrackAudio &&
+      audioAwareNav.matchedCurrentUrl &&
+      !isSameEpisodeUrl(audioAwareNav.matchedCurrentUrl, episode.url)
+  );
 
-  const activeUpcomingNext = !effectiveNextUrl ? upcomingNextEpisode : undefined;
+  const effectivePrevUrl = switchedAudioAwayFromPageUrl
+    ? audioAwareNav.prevUrl
+    : (episode.prevUrl && !isUrlMarkedUnavailable(episode.prevUrl) ? episode.prevUrl : undefined) ||
+      audioAwareNav.prevUrl;
+
+  const effectiveNextUrl = switchedAudioAwayFromPageUrl
+    ? audioAwareNav.nextUrl
+    : (episode.nextUrl && !isUrlMarkedUnavailable(episode.nextUrl) ? episode.nextUrl : undefined) ||
+      audioAwareNav.nextUrl;
+
+  const alternateAudioNext = !effectiveNextUrl ? audioAwareNav.alternateAudioNext : undefined;
+  const activeUpcomingNext =
+    !effectiveNextUrl && !alternateAudioNext ? upcomingNextEpisode : undefined;
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [upcomingBannerTrigger, setUpcomingBannerTrigger] = useState(0);
@@ -1759,12 +2106,39 @@ export function EpisodeWorkspace({
     (opt) => opt.nume !== selectedOption?.nume && !currentFailedSet?.has(opt.nume)
   );
 
+  const leadServerAudio = useMemo(() => {
+    const firstOnline = playableOptions.find((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME);
+    if (firstOnline) {
+      const firstAudio = inferPlayerOptionAudioType(firstOnline, episodeFallbackAudio);
+      if (firstAudio === 'DUB' || firstAudio === 'LEG') return firstAudio;
+    }
+    return episodeFallbackAudio;
+  }, [episodeFallbackAudio, playableOptions]);
+
+  const groupedServers = useMemo(
+    () =>
+      groupEpisodeServersByAudio(playableOptions, {
+        fallbackAudio: episodeFallbackAudio,
+        activeOptionNume: selectedOption?.nume,
+        leadAudio: leadServerAudio,
+      }),
+    [episodeFallbackAudio, leadServerAudio, playableOptions, selectedOption?.nume]
+  );
+
+  const visibleAudioGroups = useMemo(() => {
+    if (!groupedServers.hasMultipleAudioBuckets || serverAudioFilter === 'ALL') {
+      return groupedServers.groups;
+    }
+    return groupedServers.groups.filter((g) => g.audio === serverAudioFilter);
+  }, [groupedServers.groups, groupedServers.hasMultipleAudioBuckets, serverAudioFilter]);
+
   const episodeAudioBadges = useMemo(
     () =>
       resolveEpisodeAudioBadges({
         matchedEpisodeAudio: matchedSeriesEpisode?.audioType,
-        selectedOptionAudio: selectedOption?.audioType,
+        selectedOptionAudio: selectedOptionEffectiveAudio,
         seriesAudioType: effectiveSeriesAudioType,
+        fallbackAudio: episodeFallbackAudio,
         title: episode.title,
         seriesTitle: episode.seriesTitle,
         url: episode.url,
@@ -1777,9 +2151,10 @@ export function EpisodeWorkspace({
       episode.seriesTitle,
       episode.title,
       episode.url,
+      episodeFallbackAudio,
       matchedSeriesEpisode?.audioType,
       playableOptions,
-      selectedOption?.audioType,
+      selectedOptionEffectiveAudio,
     ]
   );
 
@@ -1881,7 +2256,14 @@ export function EpisodeWorkspace({
 
   const buildAdjacentEpisodeSeed = useCallback(
     (targetUrl: string): MediaNavigationSeed => {
-      const matched = localizedSeriesEpisodes.find((ep) => isSameEpisodeUrl(ep.url, targetUrl));
+      const matched =
+        effectivePlayerSeriesEpisodes.find((ep) => isSameEpisodeUrl(ep.url, targetUrl)) ||
+        (alternateAudioNext && isSameEpisodeUrl(alternateAudioNext.episode.url, targetUrl)
+          ? alternateAudioNext.episode
+          : undefined) ||
+        seriesAudioTracks?.LEG?.episodes.find((ep) => isSameEpisodeUrl(ep.url, targetUrl)) ||
+        seriesAudioTracks?.DUB?.episodes.find((ep) => isSameEpisodeUrl(ep.url, targetUrl)) ||
+        localizedSeriesEpisodes.find((ep) => isSameEpisodeUrl(ep.url, targetUrl));
       return {
         title:
           matched?.title ||
@@ -1904,7 +2286,9 @@ export function EpisodeWorkspace({
       };
     },
     [
+      alternateAudioNext,
       effectiveEpisodePoster,
+      effectivePlayerSeriesEpisodes,
       effectiveSeriesGenres,
       effectiveSeriesPoster,
       effectiveSeriesUrl,
@@ -1915,6 +2299,8 @@ export function EpisodeWorkspace({
       episode.seriesTitle,
       episode.year,
       localizedSeriesEpisodes,
+      seriesAudioTracks?.DUB?.episodes,
+      seriesAudioTracks?.LEG?.episodes,
       seriesExternalIds,
     ]
   );
@@ -2041,7 +2427,32 @@ export function EpisodeWorkspace({
               <ChevronLeft className="h-4 w-4" />
               <span>Anterior</span>
             </button>
-            {activeUpcomingNext ? (() => {
+            {alternateAudioNext ? (
+              <button
+                type="button"
+                data-alt-audio-next-btn="true"
+                disabled={isTransitioning}
+                onClick={() =>
+                  onNavigateUrl(
+                    alternateAudioNext.episode.url,
+                    'episode',
+                    buildAdjacentEpisodeSeed(alternateAudioNext.episode.url)
+                  )
+                }
+                title={`Fim dos episódios ${
+                  alternateAudioNext.audio === 'LEG' ? 'dublados' : 'legendados'
+                } · Continuar em ${
+                  alternateAudioNext.audio === 'LEG' ? 'Legendado' : 'Dublado'
+                }`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/45 bg-sky-500/12 px-3 py-2 text-xs font-semibold text-sky-200 transition-colors hover:border-sky-300/70 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <span>
+                  {formatUpcomingEpisodeShortLabel(alternateAudioNext.episode)} ·{' '}
+                  {alternateAudioNext.audio === 'LEG' ? 'Legendado' : 'Dublado'}
+                </span>
+                <ChevronRight className="h-4 w-4 shrink-0" />
+              </button>
+            ) : activeUpcomingNext ? (() => {
               const nextDate = formatEpisodeReleaseDate(
                 activeUpcomingNext.date,
                 activeUpcomingNext.airingAt,
@@ -2144,20 +2555,23 @@ export function EpisodeWorkspace({
             seasonNumber={episode.seasonNumber}
             episodeNumber={episode.episodeNumber}
             isMovie={episode.isMovie}
-            seriesEpisodes={localizedSeriesEpisodes}
+            seriesEpisodes={effectivePlayerSeriesEpisodes}
             watchedUrls={watchedUrls}
             playerOptions={playableOptions}
             selectedServerNume={selectedOption?.nume}
+            fallbackAudio={episodeFallbackAudio}
             streams={hasResolvedStreams ? resolved.streams : []}
             referer={resolved?.referer || 'https://topanimes.net/'}
             preferDirect={resolved?.preferDirect}
             poster={effectiveEpisodePoster}
             subtitles={hasResolvedStreams ? resolved.subtitles : []}
+            audioTracks={hasResolvedStreams ? resolved.audioTracks : undefined}
             hasPrev={Boolean(effectivePrevUrl)}
             hasNext={Boolean(effectiveNextUrl)}
             prevUrl={effectivePrevUrl}
             nextUrl={effectiveNextUrl}
             upcomingNextEpisode={activeUpcomingNext}
+            alternateAudioNextEpisode={alternateAudioNext}
             upcomingBannerTrigger={upcomingBannerTrigger}
             loadingEpisode={isTransitioning}
             hasUntriedFallbackServers={hasUntriedFallbackServers}
@@ -2188,6 +2602,13 @@ export function EpisodeWorkspace({
                 buildAdjacentEpisodeSeed(effectiveNextUrl)
               )
             }
+            onSelectAlternateAudioNext={(alt) =>
+              onNavigateUrl(
+                alt.episode.url,
+                'episode',
+                buildAdjacentEpisodeSeed(alt.episode.url)
+              )
+            }
             onSelectEpisode={(epUrl) => {
               if (!isSameEpisodeUrl(epUrl, episode.url)) {
                 onNavigateUrl(epUrl, 'episode', buildAdjacentEpisodeSeed(epUrl));
@@ -2200,6 +2621,7 @@ export function EpisodeWorkspace({
             onChangeVideoScale={onChangeVideoScale}
             onPlaybackProgress={onPlaybackProgress}
             onServerPlaybackFailed={handleServerPlaybackFailed}
+            onDetectedServerQuality={handleDetectedServerQuality}
             onRetryEpisodePlayback={handleRetryAllServers}
             onNativeSessionSync={onNativeSessionSync}
             castState={castState}
@@ -2811,73 +3233,222 @@ export function EpisodeWorkspace({
             </div>
           </div>
 
-          {/* Aggregated Sources & Server Selector */}
-          <div className="pt-4">
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-400">
-              <span className="inline-flex flex-wrap items-center gap-2">
-                <Server className="h-3.5 w-3.5 text-[#f97316]" />
-                <span>Servidores dos Provedores ({playableOptions.length})</span>
-                {isCastingThisEpisode && (
-                  <span className="rounded-full border border-[#f97316]/40 bg-[#f97316]/12 px-2 py-0.5 text-[10px] font-semibold text-[#fb923c]">
-                    Troca direto na TV
+          {/* Aggregated Sources & Audio-Organized Server Selector */}
+          <div className="pt-4" data-episode-servers-section="true">
+            <div className="mb-2.5 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+              <div className="flex items-center justify-between gap-2 md:justify-start md:gap-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                    <Server className="h-4 w-4 shrink-0 text-[#f97316]" />
+                    <span>Servidores</span>
                   </span>
-                )}
-              </span>
-              {onRefreshSources && (
-                <button
-                  type="button"
-                  disabled={loadingEpisode}
-                  onClick={onRefreshSources}
-                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-[#f97316]/50 hover:text-white disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
-                  <span>Rebuscar</span>
-                </button>
-              )}
-            </div>
-
-            {/* Per-Source Resolution Reports */}
-            {((episode.sourceReports && episode.sourceReports.length > 0) ||
-              loadingExtraServers) && (
-              <div className="mb-3 flex flex-wrap gap-1.5">
-                {(episode.sourceReports || [])
-                  .filter((r) => r.status !== 'skipped')
-                  .map((rep) => (
+                  {isCastingThisEpisode && (
+                    <span className="text-xs font-medium text-[#fb923c]">· Troca na TV</span>
+                  )}
+                  {(episode.sourceReports || [])
+                    .filter((r) => r.status !== 'skipped')
+                    .map((rep) => (
+                      <span
+                        key={rep.sourceId}
+                        title={rep.errorMessage || rep.matchedTitle || rep.sourceName}
+                        className="hidden items-center gap-1.5 text-xs md:inline-flex"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            rep.status === 'found'
+                              ? 'bg-emerald-400'
+                              : rep.status === 'error'
+                                ? 'bg-rose-400'
+                                : 'bg-slate-600'
+                          }`}
+                        />
+                        <span
+                          className={
+                            rep.status === 'found'
+                              ? 'text-slate-300'
+                              : rep.status === 'error'
+                                ? 'text-rose-300'
+                                : 'text-slate-500'
+                          }
+                        >
+                          {rep.sourceName}
+                        </span>
+                        <span className="tabular-nums text-[11px] text-slate-500">
+                          {rep.status === 'found'
+                            ? `(${rep.optionsCount})`
+                            : rep.status === 'error'
+                              ? '(erro)'
+                              : '(0)'}
+                        </span>
+                      </span>
+                    ))}
+                  {loadingExtraServers && (
                     <span
-                      key={rep.sourceId}
-                      title={rep.errorMessage || rep.matchedTitle || rep.sourceName}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                        rep.status === 'found'
-                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                          : rep.status === 'error'
-                            ? 'border-red-500/35 bg-red-500/10 text-red-300'
-                            : 'border-white/10 bg-[#0d0f12] text-slate-400'
-                      }`}
+                      role="status"
+                      aria-live="polite"
+                      className="hidden items-center gap-1.5 text-xs text-[#fb923c] md:inline-flex"
                     >
-                      <span>{rep.sourceName}</span>
-                      <span className="font-mono text-[10px] opacity-80">
-                        {rep.status === 'found'
-                          ? `${rep.optionsCount} srv`
-                          : rep.status === 'error'
-                            ? 'erro'
-                            : '0'}
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      <span>
+                        {loadingExtraServerNames.length > 0
+                          ? `Buscando ${loadingExtraServerNames.join(', ')}...`
+                          : 'Verificando outros áudios...'}
                       </span>
                     </span>
-                  ))}
-                {loadingExtraServers && (
-                  <span
-                    role="status"
-                    aria-live="polite"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[#f97316]/35 bg-[#f97316]/10 px-2.5 py-0.5 text-[11px] font-medium text-[#fb923c]"
+                  )}
+                </div>
+
+                {/* Mobile Rebuscar stays on Row 1 aligned right */}
+                {onRefreshSources && (
+                  <button
+                    type="button"
+                    disabled={loadingEpisode}
+                    onClick={onRefreshSources}
+                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:hidden"
                   >
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    <span>
-                      {loadingExtraServerNames.length > 0
-                        ? `${loadingExtraServerNames.join(', ')} carregando...`
-                        : 'Carregando mais servidores...'}
-                    </span>
-                  </span>
+                    <RefreshCw className={`h-3.5 w-3.5 shrink-0 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
+                    <span>Rebuscar</span>
+                  </button>
                 )}
+              </div>
+
+              {/* Mobile quiet provider status line */}
+              {((episode.sourceReports && episode.sourceReports.length > 0) ||
+                loadingExtraServers) && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 md:hidden">
+                  {(episode.sourceReports || [])
+                    .filter((r) => r.status !== 'skipped')
+                    .map((rep) => (
+                      <span
+                        key={rep.sourceId}
+                        title={rep.errorMessage || rep.matchedTitle || rep.sourceName}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            rep.status === 'found'
+                              ? 'bg-emerald-400'
+                              : rep.status === 'error'
+                                ? 'bg-rose-400'
+                                : 'bg-slate-600'
+                          }`}
+                        />
+                        <span
+                          className={
+                            rep.status === 'found'
+                              ? 'text-slate-300'
+                              : rep.status === 'error'
+                                ? 'text-rose-300'
+                                : 'text-slate-500'
+                          }
+                        >
+                          {rep.sourceName}
+                        </span>
+                        <span className="tabular-nums text-[11px] text-slate-500">
+                          {rep.status === 'found'
+                            ? `(${rep.optionsCount})`
+                            : rep.status === 'error'
+                              ? '(erro)'
+                              : '(0)'}
+                        </span>
+                      </span>
+                    ))}
+                  {loadingExtraServers && (
+                    <span
+                      role="status"
+                      aria-live="polite"
+                      className="inline-flex items-center gap-1.5 text-[#fb923c]"
+                    >
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      <span>
+                        {loadingExtraServerNames.length > 0
+                          ? `Buscando ${loadingExtraServerNames.join(', ')}...`
+                          : 'Verificando outros áudios...'}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Right toolbar on desktop (and full-width audio filter on mobile) */}
+              <div className="flex items-center gap-2">
+                {groupedServers.hasMultipleAudioBuckets && (
+                  <div
+                    role="tablist"
+                    aria-label="Filtrar servidores por áudio"
+                    className="flex w-full flex-wrap gap-1 rounded-lg border border-white/10 bg-[#0b0d12] p-0.5 md:inline-flex md:w-auto"
+                  >
+                    {(
+                      [
+                        { id: 'ALL' as const, label: 'Todos', count: groupedServers.onlineTotalCount },
+                        ...groupedServers.groups.map((g) => ({
+                          id: g.audio,
+                          label: g.label,
+                          count: g.totalCount,
+                        })),
+                      ]
+                    ).map((tab) => {
+                      const selected = serverAudioFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          onClick={() => setServerAudioFilter(tab.id)}
+                          className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition-colors md:min-h-[32px] md:flex-none md:gap-1.5 md:px-2.5 ${
+                            selected
+                              ? 'bg-[#f97316] text-[#0b0d12]'
+                              : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                          }`}
+                        >
+                          <span>{tab.label}</span>
+                          <span
+                            className={`tabular-nums text-[11px] ${
+                              selected ? 'text-[#0b0d12]/80' : 'text-slate-500'
+                            }`}
+                          >
+                            {tab.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {onRefreshSources && (
+                  <button
+                    type="button"
+                    disabled={loadingEpisode}
+                    onClick={onRefreshSources}
+                    className="hidden min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:inline-flex"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 shrink-0 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
+                    <span>Rebuscar</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Offline Local Server Option (if episode is saved on device) */}
+            {groupedServers.offlineOption && (
+              <div className="mb-2.5">
+                <button
+                  type="button"
+                  disabled={Boolean(isCastingThisEpisode && switchingCastServerNume)}
+                  onClick={() => handleManualServerSelect(groupedServers.offlineOption!.option)}
+                  className={`inline-flex min-h-[42px] w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors sm:w-auto sm:text-sm ${
+                    groupedServers.offlineOption.isActive
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-white'
+                      : 'border-white/10 bg-[#0d1016] text-slate-200 hover:border-emerald-400/40 hover:text-white'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <HardDrive className="h-4 w-4 shrink-0 text-emerald-400" />
+                    <span>{groupedServers.offlineOption.display.serverName}</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-emerald-300">Offline</span>
+                </button>
               </div>
             )}
 
@@ -2886,42 +3457,152 @@ export function EpisodeWorkspace({
                 Nenhum servidor de vídeo encontrado nos provedores integrados para este título. Toque em Rebuscar para tentar novamente.
               </p>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {playableOptions.map((opt) => {
-                  const active = selectedOption?.nume === opt.nume;
-                  const switchingOnTv =
-                    isCastingThisEpisode && switchingCastServerNume === opt.nume;
+              <div className="divide-y divide-white/[0.07] overflow-hidden rounded-xl border border-white/[0.09] bg-[#0e1118]">
+                {visibleAudioGroups.map((group) => {
+                  const isDub = group.audio === 'DUB';
+                  const isLeg = group.audio === 'LEG';
+                  const singleProvider = group.providers.length === 1 ? group.providers[0] : null;
+                  const isFilteredSingleBucket =
+                    groupedServers.hasMultipleAudioBuckets && serverAudioFilter !== 'ALL';
                   return (
-                    <button
-                      key={opt.nume}
-                      type="button"
-                      disabled={Boolean(isCastingThisEpisode && switchingCastServerNume)}
-                      onClick={() => handleManualServerSelect(opt)}
-                      className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors disabled:opacity-60 sm:text-sm ${
-                        active
-                          ? 'border-[#f97316] bg-[#f97316]/15 text-white'
-                          : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-white/25 hover:text-white'
-                      }`}
+                    <div
+                      key={group.audio}
+                      data-server-audio-group={group.audio}
+                      className="p-3 sm:px-4 sm:py-3.5"
                     >
-                      {switchingOnTv && (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#fb923c]" />
+                      {!isFilteredSingleBucket && (
+                        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${
+                                isDub
+                                  ? 'bg-[#f97316]/15 text-[#fb923c]'
+                                  : isLeg
+                                    ? 'bg-sky-500/15 text-sky-400'
+                                    : 'bg-white/[0.07] text-slate-300'
+                              }`}
+                            >
+                              {isDub ? (
+                                <Mic className="h-3.5 w-3.5" />
+                              ) : isLeg ? (
+                                <Subtitles className="h-3.5 w-3.5" />
+                              ) : (
+                                <Server className="h-3.5 w-3.5" />
+                              )}
+                            </span>
+                            <h3 className="text-xs font-semibold tracking-wide text-white sm:text-sm">
+                              {group.label}
+                            </h3>
+                            {singleProvider && (
+                              <span className="text-xs text-slate-400">
+                                · {singleProvider.providerName}
+                              </span>
+                            )}
+                            <span className="text-xs text-slate-500 tabular-nums">
+                              ({group.totalCount})
+                            </span>
+                          </div>
+                          {group.hasActiveServer && visibleAudioGroups.length > 1 && (
+                            <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-[#fb923c] sm:text-xs">
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f97316] shadow-[0_0_8px_rgba(249,115,22,0.75)]" />
+                              <span>Ativo</span>
+                            </span>
+                          )}
+                        </div>
                       )}
-                      <span>{opt.label}</span>
-                    </button>
+
+                      <div className="space-y-2.5">
+                        {group.providers.map((provider) => {
+                          const showProviderRowLabel = !singleProvider || isFilteredSingleBucket;
+                          const isSingleOption = provider.options.length === 1;
+                          return (
+                            <div
+                              key={`${group.audio}-${provider.providerId}`}
+                              data-server-provider-group={provider.providerId}
+                              className={
+                                showProviderRowLabel
+                                  ? 'flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3'
+                                  : ''
+                              }
+                            >
+                              {showProviderRowLabel && (
+                                <span className="shrink-0 text-[11px] font-medium text-slate-400 sm:w-[88px] sm:pt-2.5 sm:text-xs">
+                                  {provider.providerName}
+                                </span>
+                              )}
+                              <div
+                                className={
+                                  isSingleOption
+                                    ? 'grid grid-cols-1 gap-2 sm:flex sm:flex-1 sm:flex-wrap'
+                                    : 'grid grid-cols-2 gap-2 sm:flex sm:flex-1 sm:flex-wrap'
+                                }
+                              >
+                                {provider.options.map(({ option: opt, display, isActive }) => {
+                                  const switchingOnTv =
+                                    isCastingThisEpisode && switchingCastServerNume === opt.nume;
+                                  return (
+                                    <button
+                                      key={opt.nume}
+                                      type="button"
+                                      data-server-option="true"
+                                      data-server-audio={group.audio}
+                                      data-server-provider={provider.providerId}
+                                      disabled={Boolean(
+                                        isCastingThisEpisode && switchingCastServerNume
+                                      )}
+                                      onClick={() => handleManualServerSelect(opt)}
+                                      className={`inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border px-3 py-2 text-center text-xs font-medium leading-snug whitespace-normal break-words transition-all disabled:opacity-60 sm:min-h-[38px] sm:justify-start sm:px-3.5 sm:text-left sm:text-sm ${
+                                        !isSingleOption ? 'last:odd:col-span-2' : ''
+                                      } ${
+                                        isActive
+                                          ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.35),0_4px_14px_-4px_rgba(249,115,22,0.3)]'
+                                          : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+                                      }`}
+                                    >
+                                      {switchingOnTv ? (
+                                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fb923c]" />
+                                      ) : isActive ? (
+                                        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#f97316] text-[#0b0d12]">
+                                          <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                        </span>
+                                      ) : null}
+                                      <span className="min-w-0">
+                                        <span className="block">{display.serverName}</span>
+                                        {display.metaParts.length > 0 && (
+                                          <span className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums">
+                                            {display.metaParts.join(' · ')}
+                                          </span>
+                                        )}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   );
                 })}
-                {loadingExtraServers && (
-                  <span
-                    aria-hidden="true"
-                    className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-dashed border-[#f97316]/35 bg-[#0d0f12]/70 px-3.5 py-2 text-xs font-medium text-slate-300 sm:text-sm"
+
+                {loadingExtraServers && !groupedServers.hasBothAudioTracks && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-center gap-2 px-3 py-2.5 text-xs font-medium text-slate-400 sm:px-4"
                   >
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
                     <span>
-                      {loadingExtraServerNames.length > 0
-                        ? `Buscando ${loadingExtraServerNames.join(', ')}...`
-                        : 'Buscando mais servidores...'}
+                      {groupedServers.legCount > 0 && groupedServers.dubCount === 0
+                        ? 'Verificando se há servidores Dublado e outros provedores...'
+                        : groupedServers.dubCount > 0 && groupedServers.legCount === 0
+                          ? 'Verificando se há servidores Legendado e outros provedores...'
+                          : loadingExtraServerNames.length > 0
+                            ? `Buscando servidores em ${loadingExtraServerNames.join(', ')}...`
+                            : 'Buscando servidores disponíveis...'}
                     </span>
-                  </span>
+                  </div>
                 )}
               </div>
             )}

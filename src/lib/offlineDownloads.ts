@@ -1,9 +1,16 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { getStreamProxyUrlAsync, isNativeAndroidApp } from './apiClient.ts';
+import {
+  isDownloadCancellationError,
+  isHlsStreamQuality,
+  runMultiServerDownload,
+} from './downloadFailover.ts';
 import { normalizeTopAnimesUrl } from './favoriteAlerts.ts';
 import {
+  deleteCachedEmbed,
   fetchEpisodeDetailsFast,
   getCachedEmbed,
+  registerYtDlpEmbedFallbackResolver,
   resolveEmbedCachedGlobal,
 } from './prefetchCache.ts';
 import type { EpisodeSourceConfig } from './sources/types.ts';
@@ -567,6 +574,12 @@ export async function resolveEmbedFallbackWithYtDlp(
   }
 }
 
+// Automatically wire embedded Android yt-dlp as a fallback for player & download embed resolution.
+// (On Web/Desktop, /api/resolve-embed on the Node server already runs server yt-dlp fallback.)
+registerYtDlpEmbedFallbackResolver((embedUrl, referer) =>
+  isNativeAndroidApp() ? resolveEmbedFallbackWithYtDlp(embedUrl, referer) : Promise.resolve(null)
+);
+
 // ── Configurable FIFO Download Queue (default: 1 active download at a time) ──
 
 export const MIN_CONCURRENT_DOWNLOADS = 1;
@@ -698,21 +711,43 @@ export class SerialDownloadQueue<T> {
 
 type OfflineDownloadsListener = () => void;
 
+interface NativeDownloadOutcome {
+  status: 'completed' | 'cancelled' | 'error';
+  errorMessage?: string;
+}
+
 const listeners = new Set<OfflineDownloadsListener>();
 const recordsById = new Map<string, OfflineDownloadRecord>();
 const webAbortControllers = new Map<string, AbortController>();
 const webObjectUrls = new Map<string, string[]>();
-const nativeCompletionResolvers = new Map<string, () => void>();
+const nativeCompletionResolvers = new Map<string, (outcome: NativeDownloadOutcome) => void>();
+const failoverManagedNativeIds = new Set<string>();
+const cancelledDownloadIds = new Set<string>();
+let cachedServerYtDlpSupport: { available: boolean; checkedAt: number } | null = null;
 let cachedSnapshot: OfflineDownloadRecord[] = [];
 let nativeListenerAttached = false;
 let hydratedOnce = false;
 
-function resolveNativeCompletionWaiter(id: string): void {
+function resolveNativeCompletionWaiter(
+  id: string,
+  outcome: NativeDownloadOutcome = { status: 'cancelled' }
+): void {
   const resolve = nativeCompletionResolvers.get(id);
   if (resolve) {
     nativeCompletionResolvers.delete(id);
-    resolve();
+    resolve(outcome);
   }
+}
+
+async function isServerYtDlpAvailableForWebHls(): Promise<boolean> {
+  if (isNativeAndroidApp()) return true;
+  if (cachedServerYtDlpSupport && Date.now() - cachedServerYtDlpSupport.checkedAt < 60_000) {
+    return cachedServerYtDlpSupport.available;
+  }
+  const info = await getDownloadEnginesInfo();
+  const available = Boolean(info?.ytdlpAvailable);
+  cachedServerYtDlpSupport = { available, checkedAt: Date.now() };
+  return available;
 }
 
 function syncQueuePositionsInRecords(): void {
@@ -1022,21 +1057,24 @@ async function attachNativeProgressListenerOnce(): Promise<void> {
           recordsById.delete(event.id);
           rebuildSnapshotAndNotify();
         }
-        resolveNativeCompletionWaiter(event.id);
+        resolveNativeCompletionWaiter(event.id, { status: 'cancelled' });
         return;
       }
       if (event.status === 'error') {
-        if (existing) {
+        const errMsg = event.errorMessage || 'Falha ao baixar episódio.';
+        // When the multi-server failover loop is actively orchestrating this download,
+        // let the loop decide whether to fail over to the next server before showing an error.
+        if (!failoverManagedNativeIds.has(event.id) && existing) {
           recordsById.set(event.id, {
             ...existing,
             status: 'error',
             queuePosition: undefined,
             progress: 0,
-            errorMessage: event.errorMessage || 'Falha ao baixar episódio.',
+            errorMessage: errMsg,
           });
           rebuildSnapshotAndNotify();
         }
-        resolveNativeCompletionWaiter(event.id);
+        resolveNativeCompletionWaiter(event.id, { status: 'error', errorMessage: errMsg });
         return;
       }
       if (event.status === 'completed') {
@@ -1061,7 +1099,7 @@ async function attachNativeProgressListenerOnce(): Promise<void> {
           });
         }
         rebuildSnapshotAndNotify();
-        resolveNativeCompletionWaiter(event.id);
+        resolveNativeCompletionWaiter(event.id, { status: 'completed' });
         return;
       }
       if (event.status === 'downloading' && existing) {
@@ -1203,193 +1241,27 @@ export async function ensureOfflinePlaybackSource(
   return record.playbackUrl ? record : null;
 }
 
-async function resolveStreamForDownload(
-  input: OfflineDownloadInput,
-  preferMp4: boolean
-): Promise<{
-  stream: StreamQuality;
-  referer: string;
-  subtitles: SubtitleTrack[];
-  serverLabel: string;
-  prevUrl?: string;
-  nextUrl?: string;
-  title?: string;
-  seriesTitle?: string;
-  seriesUrl?: string;
-  poster?: string;
-  seasonNumber?: number;
-  episodeNumber?: number;
-}> {
+async function resolveOptionForDownloadWithYtDlp(opt: PlayerOption): Promise<ResolvedEmbed | null> {
+  const cached = !opt.directStreamUrl ? getCachedEmbed(opt.embedUrl) : undefined;
+  let embed =
+    cached && cached.status === 'resolved' && cached.streams.length > 0
+      ? cached
+      : await resolveEmbedCachedGlobal(opt);
+
   if (
-    input.resolvedEmbed &&
-    input.resolvedEmbed.status === 'resolved' &&
-    input.resolvedEmbed.streams.length > 0
+    (embed.status !== 'resolved' || !embed.streams.length) &&
+    opt.embedUrl &&
+    /^https?:\/\//i.test(opt.embedUrl)
   ) {
-    const picked = pickBestOfflineStream(input.resolvedEmbed.streams, preferMp4);
-    if (picked && (!preferMp4 || picked.format !== 'hls')) {
-      return {
-        stream: picked,
-        referer: input.resolvedEmbed.referer || 'https://topanimes.net/',
-        subtitles: input.resolvedEmbed.subtitles || [],
-        serverLabel: input.serverLabel || input.resolvedEmbed.provider || 'Servidor atual',
-      };
-    }
-  }
-
-  let options: PlayerOption[] = (input.episodeOptions || []).filter(
-    (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
-  );
-  let resolvedDetails: EpisodeDetails | null = null;
-  let fetchedFullCrossSources = false;
-
-  if (!options.length) {
-    resolvedDetails = await fetchEpisodeDetailsFast(input.episodeUrl, {
-      sources: input.sources,
-      audioPreference: input.audioPreference,
-      deferCrossSources: false,
-    });
-    fetchedFullCrossSources = true;
-    options = (resolvedDetails.options || []).filter(
-      (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
+    const ytFallback = await resolveEmbedFallbackWithYtDlp(
+      opt.embedUrl,
+      opt.directReferer || 'https://topanimes.net/'
     );
-  }
-
-  if (!options.length) {
-    throw new Error('Nenhum servidor disponível para baixar este episódio.');
-  }
-
-  const rankOptions = (list: PlayerOption[]) =>
-    [...list].sort((a, b) => {
-      const score = (o: PlayerOption) => {
-        if (o.directStreamUrl) return 4;
-        if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) return 3;
-        if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) return 2;
-        return 1;
-      };
-      return score(b) - score(a);
-    });
-
-  type FallbackHlsCandidate = {
-    stream: StreamQuality;
-    referer: string;
-    subtitles: SubtitleTrack[];
-    serverLabel: string;
-  };
-  let fallbackHlsCandidate: FallbackHlsCandidate | null = null;
-
-  const triedOptionKeys = new Set<string>();
-  const tryCandidateBatch = async (batch: PlayerOption[]) => {
-    for (const opt of rankOptions(batch).slice(0, 8)) {
-      const optKey = `${opt.nume}::${opt.embedUrl || opt.directStreamUrl || ''}`;
-      if (triedOptionKeys.has(optKey)) continue;
-      triedOptionKeys.add(optKey);
-
-      const cached = !opt.directStreamUrl ? getCachedEmbed(opt.embedUrl) : undefined;
-      let embed =
-        cached && cached.status === 'resolved' && cached.streams.length > 0
-          ? cached
-          : await resolveEmbedCachedGlobal(opt);
-
-      if (
-        (embed.status !== 'resolved' || !embed.streams.length) &&
-        opt.embedUrl &&
-        /^https?:\/\//i.test(opt.embedUrl)
-      ) {
-        const ytFallback = await resolveEmbedFallbackWithYtDlp(
-          opt.embedUrl,
-          opt.directReferer || 'https://topanimes.net/'
-        );
-        if (ytFallback && ytFallback.streams.length > 0) {
-          embed = ytFallback;
-        }
-      }
-
-      if (embed.status !== 'resolved' || !embed.streams.length) continue;
-      const picked = pickBestOfflineStream(embed.streams, preferMp4);
-      if (!picked) continue;
-
-      const isHls = picked.format === 'hls' || /\.m3u8(?:$|\?)/i.test(picked.url);
-      if (preferMp4 && isHls) {
-        if (!fallbackHlsCandidate) {
-          fallbackHlsCandidate = {
-            stream: picked,
-            referer: embed.referer || 'https://topanimes.net/',
-            subtitles: embed.subtitles || [],
-            serverLabel: opt.label || embed.provider,
-          };
-        }
-        continue;
-      }
-
-      return {
-        stream: picked,
-        referer: embed.referer || 'https://topanimes.net/',
-        subtitles: embed.subtitles || [],
-        serverLabel: opt.label || embed.provider,
-        prevUrl: resolvedDetails?.prevUrl,
-        nextUrl: resolvedDetails?.nextUrl,
-        title: resolvedDetails?.title,
-        seriesTitle: resolvedDetails?.seriesTitle,
-        seriesUrl: resolvedDetails?.seriesUrl,
-        poster: resolvedDetails?.backdrop || resolvedDetails?.poster,
-        seasonNumber: resolvedDetails?.seasonNumber,
-        episodeNumber: resolvedDetails?.episodeNumber,
-      };
-    }
-    return null;
-  };
-
-  const firstHit = await tryCandidateBatch(options);
-  if (firstHit) return firstHit;
-
-  // If the caller only had partial provider options (e.g. deferred cross-provider servers were
-  // still loading when "Baixar" was tapped), fetch the complete cross-source server list before
-  // failing or settling for HLS.
-  if (!fetchedFullCrossSources) {
-    try {
-      const fullDetails = await fetchEpisodeDetailsFast(input.episodeUrl, {
-        sources: input.sources,
-        audioPreference: input.audioPreference,
-        deferCrossSources: false,
-        bypassCache: true,
-      });
-      resolvedDetails = fullDetails;
-      const fullOptions = (fullDetails.options || []).filter(
-        (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
-      );
-      if (fullOptions.length > 0) {
-        const crossHit = await tryCandidateBatch(fullOptions);
-        if (crossHit) return crossHit;
-      }
-    } catch {
-      // Fall through to HLS candidate or error below
+    if (ytFallback && ytFallback.streams.length > 0) {
+      embed = ytFallback;
     }
   }
-
-  const resolvedFallbackHls = fallbackHlsCandidate as FallbackHlsCandidate | null;
-  if (resolvedFallbackHls) {
-    if (preferMp4) {
-      throw new Error(
-        'Este episódio só tem servidor HLS (.m3u8). O download de HLS funciona no aplicativo Android.'
-      );
-    }
-    return {
-      stream: resolvedFallbackHls.stream,
-      referer: resolvedFallbackHls.referer,
-      subtitles: resolvedFallbackHls.subtitles,
-      serverLabel: resolvedFallbackHls.serverLabel,
-      prevUrl: resolvedDetails?.prevUrl,
-      nextUrl: resolvedDetails?.nextUrl,
-      title: resolvedDetails?.title,
-      seriesTitle: resolvedDetails?.seriesTitle,
-      seriesUrl: resolvedDetails?.seriesUrl,
-      poster: resolvedDetails?.backdrop || resolvedDetails?.poster,
-      seasonNumber: resolvedDetails?.seasonNumber,
-      episodeNumber: resolvedDetails?.episodeNumber,
-    };
-  }
-
-  throw new Error('Não foi possível encontrar um link de vídeo válido para download.');
+  return embed;
 }
 
 async function runWebOfflineDownload(
@@ -1402,20 +1274,29 @@ async function runWebOfflineDownload(
   webAbortControllers.set(record.id, controller);
 
   try {
+    const isHls = isHlsStreamQuality(stream);
     const fastUrl = `/api/download-engines/fast-download?url=${encodeURIComponent(
       stream.url
     )}&referer=${encodeURIComponent(referer || 'https://topanimes.net/')}`;
     let res: Response | null = null;
+    let fastErrorText = '';
     try {
       const fastRes = await fetch(fastUrl, { signal: controller.signal });
       if (fastRes.ok) {
         res = fastRes;
+      } else {
+        fastErrorText = (await fastRes.text().catch(() => '')).trim();
       }
     } catch (err) {
       if (controller.signal.aborted) throw err;
     }
 
     if (!res) {
+      if (isHls) {
+        throw new Error(
+          fastErrorText || 'Falha ao baixar stream HLS (.m3u8) pelo motor do servidor.'
+        );
+      }
       const fetchUrl = await getStreamProxyUrlAsync(stream.url, referer);
       res = await fetch(fetchUrl, { signal: controller.signal });
     }
@@ -1425,6 +1306,9 @@ async function runWebOfflineDownload(
     const contentLengthHeader = res.headers.get('content-length');
     const totalBytes = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) || 0 : 0;
     const contentType = res.headers.get('content-type') || 'video/mp4';
+    if (/text\/html|mpegurl|m3u8/i.test(contentType)) {
+      throw new Error('Servidor retornou resposta inválida em vez de vídeo.');
+    }
     const engineHeader = res.headers.get('x-anisync-download-engine') || undefined;
 
     const chunks: Uint8Array<ArrayBuffer>[] = [];
@@ -1536,6 +1420,7 @@ async function executeQueuedOfflineDownload(
   id: string,
   input: OfflineDownloadInput
 ): Promise<void> {
+  cancelledDownloadIds.delete(id);
   const existing = recordsById.get(id);
   if (!existing || existing.status === 'completed') {
     return;
@@ -1556,101 +1441,180 @@ async function executeQueuedOfflineDownload(
   recordsById.set(id, resolvingRec);
   rebuildSnapshotAndNotify();
 
+  const isCancelledNow = () => {
+    if (cancelledDownloadIds.has(id)) return true;
+    const cur = recordsById.get(id);
+    return !cur || cur.status === 'completed';
+  };
+
+  let fetchedDetails: EpisodeDetails | null = null;
+
   try {
-    // Resolve the stream URL JUST IN TIME right when this episode reaches the head
-    // of the FIFO queue, preventing token/URL expiration even for episode #50!
-    const resolved = await resolveStreamForDownload(input, !native);
-    const currentAfterResolve = recordsById.get(id);
-    if (!currentAfterResolve || currentAfterResolve.status !== 'resolving') {
-      // Cancelled while resolving
-      return;
-    }
-
-    const resolvedSeasonNumber =
-      input.seasonNumber ?? resolved.seasonNumber ?? currentAfterResolve.seasonNumber;
-    const resolvedEpisodeNumber = inferOfflineEpisodeNumber(
-      input.episodeNumber ?? resolved.episodeNumber ?? currentAfterResolve.episodeNumber,
-      input.episodeLabel || currentAfterResolve.episodeLabel,
-      currentAfterResolve.episodeUrl
+    const allowHlsFallback = native ? true : await isServerYtDlpAvailableForWebHls();
+    const initialOptions = (input.episodeOptions || []).filter(
+      (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
     );
-    const resolvedEpisodeLabel = formatOfflineEpisodeLabel({
-      isMovie: currentAfterResolve.isMovie,
-      episodeLabel: input.episodeLabel || currentAfterResolve.episodeLabel,
-      seasonNumber: resolvedSeasonNumber,
-      episodeNumber: resolvedEpisodeNumber,
-      episodeUrl: currentAfterResolve.episodeUrl,
-    });
-    const resolvedTitle = formatOfflineEpisodeTitleWithNumber({
-      title: input.title || resolved.title || currentAfterResolve.title,
-      isMovie: currentAfterResolve.isMovie,
-      episodeLabel: resolvedEpisodeLabel,
-      seasonNumber: resolvedSeasonNumber,
-      episodeNumber: resolvedEpisodeNumber,
-      episodeUrl: currentAfterResolve.episodeUrl,
-    });
-
-    const updated: OfflineDownloadRecord = {
-      ...currentAfterResolve,
-      title: resolvedTitle,
-      seriesTitle: input.seriesTitle || resolved.seriesTitle || currentAfterResolve.seriesTitle,
-      seriesUrl: input.seriesUrl || resolved.seriesUrl || currentAfterResolve.seriesUrl,
-      episodeLabel: resolvedEpisodeLabel,
-      poster: input.poster || resolved.poster || currentAfterResolve.poster,
-      prevUrl: input.prevUrl || resolved.prevUrl || currentAfterResolve.prevUrl,
-      nextUrl: input.nextUrl || resolved.nextUrl || currentAfterResolve.nextUrl,
-      seasonNumber: resolvedSeasonNumber,
-      episodeNumber: resolvedEpisodeNumber,
-      status: 'downloading',
-      queuePosition: undefined,
-      format: resolved.stream.format,
-      qualityLabel: resolved.stream.label,
-      serverLabel: resolved.serverLabel,
-    };
-    recordsById.set(id, updated);
-    rebuildSnapshotAndNotify();
 
     if (native) {
-      // Wait for native Android completion/error/cancel event before releasing the FIFO queue lock.
-      const nativeDone = new Promise<void>((resolve) => {
-        nativeCompletionResolvers.set(id, resolve);
-      });
-      try {
-        await OfflineDownloadsNative.startDownload({
-          id,
-          episodeUrl: updated.episodeUrl,
-          canonicalUrl: updated.canonicalUrl,
-          streamUrl: resolved.stream.url,
-          format: resolved.stream.format,
-          referer: resolved.referer,
-          title: updated.title,
-          seriesTitle: updated.seriesTitle,
-          seriesUrl: updated.seriesUrl || '',
-          episodeLabel: updated.episodeLabel || '',
-          poster: updated.poster || '',
-          qualityLabel: updated.qualityLabel || '',
-          serverLabel: updated.serverLabel || '',
-          isMovie: Boolean(updated.isMovie),
-          seasonNumber: updated.seasonNumber,
-          episodeNumber: updated.episodeNumber,
-          prevUrl: updated.prevUrl,
-          nextUrl: updated.nextUrl,
-          subtitles: resolved.subtitles,
-        });
-      } catch (startErr) {
-        resolveNativeCompletionWaiter(id);
-        throw startErr;
-      }
-      await nativeDone;
-      return;
+      failoverManagedNativeIds.add(id);
     }
 
-    await runWebOfflineDownload(updated, resolved.stream, resolved.referer, resolved.subtitles);
+    await runMultiServerDownload<EpisodeDetails, void>({
+      initialEmbed: input.resolvedEmbed,
+      initialServerLabel: input.serverLabel,
+      initialOptions,
+      audioPreference: input.audioPreference,
+      preferMp4: !native,
+      allowHlsFallback,
+      isCancelled: isCancelledNow,
+      resolveOption: resolveOptionForDownloadWithYtDlp,
+      fetchFullOptions: async () => {
+        const fullDetails = await fetchEpisodeDetailsFast(input.episodeUrl, {
+          sources: input.sources,
+          audioPreference: input.audioPreference,
+          deferCrossSources: false,
+          bypassCache: initialOptions.length > 0,
+        });
+        fetchedDetails = fullDetails;
+        const fullOptions = (fullDetails.options || []).filter(
+          (o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME
+        );
+        return { options: fullOptions, meta: fullDetails };
+      },
+      onCandidateFailed: ({ candidate }) => {
+        if (candidate.option?.embedUrl) {
+          deleteCachedEmbed(candidate.option.embedUrl);
+        }
+        const cur = recordsById.get(id);
+        if (cur && cur.status !== 'completed' && !isCancelledNow()) {
+          recordsById.set(id, {
+            ...cur,
+            status: 'resolving',
+            progress: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            completedSegments: undefined,
+            totalSegments: undefined,
+            speedBytesPerSec: undefined,
+            errorMessage: undefined,
+          });
+          rebuildSnapshotAndNotify();
+        }
+      },
+      attemptDownload: async (candidate) => {
+        const current = recordsById.get(id);
+        if (!current || isCancelledNow()) {
+          const abortErr = new Error('Download cancelado.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
+        const resolvedMeta = candidate.meta || fetchedDetails;
+        const resolvedSeasonNumber =
+          input.seasonNumber ?? resolvedMeta?.seasonNumber ?? current.seasonNumber;
+        const resolvedEpisodeNumber = inferOfflineEpisodeNumber(
+          input.episodeNumber ?? resolvedMeta?.episodeNumber ?? current.episodeNumber,
+          input.episodeLabel || current.episodeLabel,
+          current.episodeUrl
+        );
+        const resolvedEpisodeLabel = formatOfflineEpisodeLabel({
+          isMovie: current.isMovie,
+          episodeLabel: input.episodeLabel || current.episodeLabel,
+          seasonNumber: resolvedSeasonNumber,
+          episodeNumber: resolvedEpisodeNumber,
+          episodeUrl: current.episodeUrl,
+        });
+        const resolvedTitle = formatOfflineEpisodeTitleWithNumber({
+          title: input.title || resolvedMeta?.title || current.title,
+          isMovie: current.isMovie,
+          episodeLabel: resolvedEpisodeLabel,
+          seasonNumber: resolvedSeasonNumber,
+          episodeNumber: resolvedEpisodeNumber,
+          episodeUrl: current.episodeUrl,
+        });
+
+        const updated: OfflineDownloadRecord = {
+          ...current,
+          title: resolvedTitle,
+          seriesTitle: input.seriesTitle || resolvedMeta?.seriesTitle || current.seriesTitle,
+          seriesUrl: input.seriesUrl || resolvedMeta?.seriesUrl || current.seriesUrl,
+          episodeLabel: resolvedEpisodeLabel,
+          poster:
+            input.poster || resolvedMeta?.backdrop || resolvedMeta?.poster || current.poster,
+          prevUrl: input.prevUrl || resolvedMeta?.prevUrl || current.prevUrl,
+          nextUrl: input.nextUrl || resolvedMeta?.nextUrl || current.nextUrl,
+          seasonNumber: resolvedSeasonNumber,
+          episodeNumber: resolvedEpisodeNumber,
+          status: 'downloading',
+          queuePosition: undefined,
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          format: candidate.stream.format,
+          qualityLabel: candidate.stream.label,
+          serverLabel: candidate.serverLabel,
+          errorMessage: undefined,
+        };
+        recordsById.set(id, updated);
+        rebuildSnapshotAndNotify();
+
+        if (native) {
+          const nativeDone = new Promise<NativeDownloadOutcome>((resolve) => {
+            nativeCompletionResolvers.set(id, resolve);
+          });
+          try {
+            await OfflineDownloadsNative.startDownload({
+              id,
+              episodeUrl: updated.episodeUrl,
+              canonicalUrl: updated.canonicalUrl,
+              streamUrl: candidate.stream.url,
+              format: candidate.stream.format,
+              referer: candidate.referer,
+              title: updated.title,
+              seriesTitle: updated.seriesTitle,
+              seriesUrl: updated.seriesUrl || '',
+              episodeLabel: updated.episodeLabel || '',
+              poster: updated.poster || '',
+              qualityLabel: updated.qualityLabel || '',
+              serverLabel: updated.serverLabel || '',
+              isMovie: Boolean(updated.isMovie),
+              seasonNumber: updated.seasonNumber,
+              episodeNumber: updated.episodeNumber,
+              prevUrl: updated.prevUrl,
+              nextUrl: updated.nextUrl,
+              subtitles: candidate.subtitles,
+            });
+          } catch (startErr) {
+            resolveNativeCompletionWaiter(id, {
+              status: 'error',
+              errorMessage:
+                startErr instanceof Error ? startErr.message : 'Falha ao iniciar download.',
+            });
+            throw startErr;
+          }
+          const outcome = await nativeDone;
+          if (outcome.status === 'cancelled' || isCancelledNow()) {
+            const abortErr = new Error('Download cancelado.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          if (outcome.status === 'error') {
+            throw new Error(outcome.errorMessage || 'Falha ao baixar vídeo neste servidor.');
+          }
+          return;
+        }
+
+        await runWebOfflineDownload(
+          updated,
+          candidate.stream,
+          candidate.referer,
+          candidate.subtitles
+        );
+      },
+    });
   } catch (err) {
-    resolveNativeCompletionWaiter(id);
-    const isAbort =
-      err instanceof Error &&
-      (err.name === 'AbortError' || /cancelado|aborted/i.test(err.message));
-    if (isAbort) {
+    resolveNativeCompletionWaiter(id, { status: 'cancelled' });
+    if (isDownloadCancellationError(err) || cancelledDownloadIds.has(id)) {
       recordsById.delete(id);
       rebuildSnapshotAndNotify();
       return;
@@ -1668,6 +1632,9 @@ async function executeQueuedOfflineDownload(
     };
     recordsById.set(id, failed);
     rebuildSnapshotAndNotify();
+  } finally {
+    failoverManagedNativeIds.delete(id);
+    cancelledDownloadIds.delete(id);
   }
 }
 
@@ -1822,6 +1789,7 @@ export function clearOfflineDownloadQueue(): number {
 export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
   const rec = recordsById.get(idOrEpisodeUrl) || getOfflineDownloadByUrl(idOrEpisodeUrl);
   const id = rec?.id || buildOfflineDownloadId(idOrEpisodeUrl);
+  cancelledDownloadIds.add(id);
 
   // If this episode is only waiting in the FIFO queue, remove it without disturbing the active download.
   if (offlineDownloadQueue.removePending(id)) {
@@ -1847,12 +1815,13 @@ export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
   }
   recordsById.delete(id);
   rebuildSnapshotAndNotify();
-  resolveNativeCompletionWaiter(id);
+  resolveNativeCompletionWaiter(id, { status: 'cancelled' });
 }
 
 export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
   const rec = recordsById.get(idOrEpisodeUrl) || getOfflineDownloadByUrl(idOrEpisodeUrl);
   const id = rec?.id || buildOfflineDownloadId(idOrEpisodeUrl);
+  cancelledDownloadIds.add(id);
 
   offlineDownloadQueue.removePending(id);
 
@@ -1875,7 +1844,7 @@ export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
 
   recordsById.delete(id);
   rebuildSnapshotAndNotify();
-  resolveNativeCompletionWaiter(id);
+  resolveNativeCompletionWaiter(id, { status: 'cancelled' });
 }
 
 export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): Promise<number> {
@@ -1892,6 +1861,7 @@ export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): P
   if (uniqueIds.size === 0) return 0;
 
   for (const id of uniqueIds) {
+    cancelledDownloadIds.add(id);
     offlineDownloadQueue.removePending(id);
     const webCtrl = webAbortControllers.get(id);
     if (webCtrl) {
@@ -1911,7 +1881,7 @@ export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): P
     }
 
     recordsById.delete(id);
-    resolveNativeCompletionWaiter(id);
+    resolveNativeCompletionWaiter(id, { status: 'cancelled' });
   }
 
   rebuildSnapshotAndNotify();
@@ -1920,6 +1890,9 @@ export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): P
 
 export async function deleteAllOfflineDownloads(): Promise<void> {
   offlineDownloadQueue.clearPending();
+  for (const id of Array.from(recordsById.keys())) {
+    cancelledDownloadIds.add(id);
+  }
   for (const ctrl of webAbortControllers.values()) {
     ctrl.abort();
   }
@@ -1928,7 +1901,7 @@ export async function deleteAllOfflineDownloads(): Promise<void> {
     revokeWebObjectUrls(id);
   }
   for (const id of Array.from(nativeCompletionResolvers.keys())) {
-    resolveNativeCompletionWaiter(id);
+    resolveNativeCompletionWaiter(id, { status: 'cancelled' });
   }
   if (isNativeAndroidApp()) {
     try {

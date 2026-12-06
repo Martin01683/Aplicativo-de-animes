@@ -58,7 +58,6 @@ export interface MediaNavigationSeed {
   nextUrl?: string;
   seasonNumber?: number;
   episodeNumber?: number;
-  initialSeasonNumber?: number;
   isMovie?: boolean;
   tvdbEpisodeId?: number;
 }
@@ -736,6 +735,19 @@ export function clearCachedEmbeds(): void {
   embedInFlight.clear();
 }
 
+export type YtDlpEmbedFallbackResolver = (
+  embedUrl: string,
+  referer?: string
+) => Promise<ResolvedEmbed | null>;
+
+let ytDlpEmbedFallbackResolver: YtDlpEmbedFallbackResolver | null = null;
+
+export function registerYtDlpEmbedFallbackResolver(
+  resolver: YtDlpEmbedFallbackResolver | null
+): void {
+  ytDlpEmbedFallbackResolver = resolver;
+}
+
 export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<ResolvedEmbed> {
   if (opt.directStreamUrl && isSafeExternalHttpUrl(opt.directStreamUrl)) {
     const format =
@@ -778,7 +790,29 @@ export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<Resol
   const req = (async (): Promise<ResolvedEmbed> => {
     try {
       const res = await apiFetch(`/api/resolve-embed?url=${encodeURIComponent(opt.embedUrl)}`);
-      const data = (await res.json()) as ResolvedEmbed;
+      let data = (await res.json()) as ResolvedEmbed;
+
+      // When the fast custom scraper fails or returns embed-only, try the registered yt-dlp
+      // extractor fallback (on Android this bridges to the embedded yt-dlp runtime; on Web the
+      // server /api/resolve-embed route already runs yt-dlp automatically).
+      if (
+        (data.status !== 'resolved' || !Array.isArray(data.streams) || data.streams.length === 0) &&
+        ytDlpEmbedFallbackResolver &&
+        isSafeExternalHttpUrl(opt.embedUrl)
+      ) {
+        try {
+          const ytData = await ytDlpEmbedFallbackResolver(
+            opt.embedUrl,
+            data.referer || opt.directReferer || 'https://topanimes.net/'
+          );
+          if (ytData && ytData.status === 'resolved' && ytData.streams.length > 0) {
+            data = ytData;
+          }
+        } catch {
+          // Preserve original error payload
+        }
+      }
+
       const entry = createEmbedCacheEntry(data);
       if (entry) {
         if (embedCache.size >= MAX_EMBED_CACHE) {
@@ -791,6 +825,23 @@ export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<Resol
       }
       return data;
     } catch {
+      if (ytDlpEmbedFallbackResolver && isSafeExternalHttpUrl(opt.embedUrl)) {
+        try {
+          const ytData = await ytDlpEmbedFallbackResolver(
+            opt.embedUrl,
+            opt.directReferer || 'https://topanimes.net/'
+          );
+          if (ytData && ytData.status === 'resolved' && ytData.streams.length > 0) {
+            const entry = createEmbedCacheEntry(ytData);
+            if (entry) {
+              embedCache.set(cacheKey, entry);
+            }
+            return ytData;
+          }
+        } catch {
+          // Fall through to error return
+        }
+      }
       return {
         embedUrl: opt.embedUrl,
         provider: opt.label,

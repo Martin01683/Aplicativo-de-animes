@@ -917,7 +917,6 @@ describe('serverTvCast Node Wi-Fi discovery & protocol codecs', () => {
     assert.match(modalTsx, /data-cast-video-scale-selector="true"/);
 
     assert.match(appTsx, /castBarHiddenInBackground/);
-    assert.match(appTsx, /inferRequestedSeasonNumberFromTitle/);
 
     const vlcJava = readRepoFile('android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java');
     assert.match(vlcJava, /mergeExternalServerOptions\(/);

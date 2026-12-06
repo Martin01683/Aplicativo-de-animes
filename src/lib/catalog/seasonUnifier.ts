@@ -428,22 +428,6 @@ export function extractSeasonAndPartInfo(
 }
 
 /**
- * Infers the specific season (or 0 for OVAs/Specials) directly targeted by a clicked card's
- * title/URL so AnimeDetailView can jump straight to that season/OVA/special filter tab.
- * Returns undefined for generic base series titles (which open on "Todas").
- */
-export function inferRequestedSeasonNumberFromTitle(
-  rawTitle?: string,
-  rawUrl?: string
-): number | undefined {
-  if (!rawTitle && !rawUrl) return undefined;
-  const info = extractSeasonAndPartInfo(rawTitle || '', rawUrl);
-  if (info.isOvaOrSpecial) return 0;
-  if (info.seasonNumber !== null && info.seasonNumber >= 1) return info.seasonNumber;
-  return undefined;
-}
-
-/**
  * Strips season/arc suffix from an anime title when multiple seasons have been unified onto a single page,
  * preserving the "Dublado" tag if the opened title was explicitly marked Dublado.
  */
