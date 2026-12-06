@@ -81,7 +81,9 @@ import {
   clearCachedEmbeds,
   deleteCachedEmbed,
   fetchAnimeDetailsFull,
+  fetchAnimeDetailsQuick,
   getCachedAnimeDetailsFull,
+  getCachedAnimeDetailsQuick,
   getCachedEmbed,
   getCachedEpisodeSynopsis,
   readCachedEpisodeTitles,
@@ -143,6 +145,7 @@ interface EpisodeWorkspaceProps {
   initialSeriesMediaTags?: AnimeMediaTag[];
   initialSeriesKind?: MediaKind;
   initialSeriesAudioType?: AudioType;
+  initialSeriesAudioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   loadingEpisode?: boolean;
   loadingExtraServers?: boolean;
   loadingExtraServerNames?: string[];
@@ -231,6 +234,7 @@ export function EpisodeWorkspace({
   initialSeriesMediaTags,
   initialSeriesKind,
   initialSeriesAudioType,
+  initialSeriesAudioTracks,
   loadingEpisode = false,
   loadingExtraServers = false,
   loadingExtraServerNames = [],
@@ -449,7 +453,9 @@ export function EpisodeWorkspace({
     audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   }>(() => ({
     seriesKey: initialSeriesKey,
-    audioTracks: undefined,
+    audioTracks:
+      initialSeriesAudioTracks ||
+      (effectiveSeriesUrl ? getCachedAnimeDetailsQuick(effectiveSeriesUrl)?.audioTracks : undefined),
   }));
   const [seriesExternalIdsState, setSeriesExternalIdsState] = useState<{
     seriesKey: string;
@@ -792,7 +798,10 @@ export function EpisodeWorkspace({
     );
     if (hasEnrichedInitialEpisodes && initialSeriesEpisodes) {
       setSeriesEpisodesState({ seriesKey, episodes: initialSeriesEpisodes });
-      setSeriesAudioTracksState({ seriesKey, audioTracks: cachedDetails?.audioTracks });
+      setSeriesAudioTracksState({
+        seriesKey,
+        audioTracks: initialSeriesAudioTracks || cachedDetails?.audioTracks,
+      });
       const cachedIds = seriesExternalIdsCacheRef.current.get(seriesKey);
       setSeriesExternalIdsState({
         seriesKey,
@@ -844,7 +853,10 @@ export function EpisodeWorkspace({
         cachedDetails.episodes;
       if (resolvedTrackEps.length > 0) {
         setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
-        setSeriesAudioTracksState({ seriesKey, audioTracks: cachedDetails.audioTracks });
+        setSeriesAudioTracksState({
+          seriesKey,
+          audioTracks: cachedDetails.audioTracks || initialSeriesAudioTracks,
+        });
         if (cachedDetails.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, cachedDetails.externalIds);
         }
@@ -898,13 +910,24 @@ export function EpisodeWorkspace({
       }
     }
 
+    const quickCached = getCachedAnimeDetailsQuick(seriesUrl);
+    const seededAudioTracks = initialSeriesAudioTracks || quickCached?.audioTracks;
+    const seededEpisodes =
+      initialSeriesEpisodes && initialSeriesEpisodes.length > 0
+        ? initialSeriesEpisodes
+        : quickCached?.episodes || [];
+
     // Clear stale series state immediately when switching to a different anime so episodes/IDs
     // from a previous anime (e.g. Frieren) can never match the new anime (e.g. Demons' Crest)!
     setSeriesEpisodesState((prev) =>
-      prev.seriesKey === seriesKey ? prev : { seriesKey, episodes: initialSeriesEpisodes || [] }
+      prev.seriesKey === seriesKey && prev.episodes.length > 0
+        ? prev
+        : { seriesKey, episodes: seededEpisodes }
     );
     setSeriesAudioTracksState((prev) =>
-      prev.seriesKey === seriesKey ? prev : { seriesKey, audioTracks: undefined }
+      prev.seriesKey === seriesKey && prev.audioTracks
+        ? prev
+        : { seriesKey, audioTracks: seededAudioTracks }
     );
     setSeriesExternalIdsState((prev) =>
       prev.seriesKey === seriesKey
@@ -928,6 +951,48 @@ export function EpisodeWorkspace({
     );
 
     let cancelled = false;
+    let fullResolved = false;
+
+    // Fast-path stage=quick fetch in parallel for direct episode opens (non-anisync URLs) so
+    // audioTracks / episode lists hydrate as fast as the anime profile page without waiting on TVDB/AniList.
+    if (!seededAudioTracks && !/^anisync:\/\//i.test(seriesUrl)) {
+      fetchAnimeDetailsQuick(seriesUrl)
+        .then((quickData) => {
+          if (cancelled || fullResolved || !quickData) return;
+          if (quickData.audioTracks) {
+            setSeriesAudioTracksState({ seriesKey, audioTracks: quickData.audioTracks });
+          }
+          if (Array.isArray(quickData.episodes) && quickData.episodes.length > 0) {
+            const resolvedQuickEps =
+              resolveSeriesEpisodesForEpisode(quickData, episode.url, seriesUrl) ||
+              quickData.episodes;
+            setSeriesEpisodesState((prev) =>
+              prev.seriesKey === seriesKey && prev.episodes.length > 0
+                ? prev
+                : { seriesKey, episodes: resolvedQuickEps }
+            );
+          }
+          if (quickData.kind || quickData.audioType) {
+            setSeriesMetaState((prev) =>
+              prev.seriesKey === seriesKey && (prev.kind || prev.audioType)
+                ? prev
+                : {
+                    seriesKey,
+                    kind: prev.seriesKey === seriesKey ? prev.kind || quickData.kind : quickData.kind,
+                    audioType:
+                      prev.seriesKey === seriesKey
+                        ? prev.audioType ?? quickData.audioType ?? null
+                        : quickData.audioType ?? null,
+                    seriesTitle: prev.seriesKey === seriesKey ? prev.seriesTitle : undefined,
+                  }
+            );
+          }
+        })
+        .catch(() => {
+          // Full fetch below remains the primary source of truth
+        });
+    }
+
     fetchAnimeDetailsFull(seriesUrl, {
       hints: {
         title: episode.seriesTitle,
@@ -937,12 +1002,16 @@ export function EpisodeWorkspace({
       },
     })
       .then((data) => {
+        fullResolved = true;
         if (cancelled) return;
         if (data && Array.isArray(data.episodes)) {
           const resolvedTrackEps =
             resolveSeriesEpisodesForEpisode(data, episode.url, seriesUrl) || data.episodes;
           setSeriesEpisodesState({ seriesKey, episodes: resolvedTrackEps });
-          setSeriesAudioTracksState({ seriesKey, audioTracks: data.audioTracks });
+          setSeriesAudioTracksState({
+            seriesKey,
+            audioTracks: data.audioTracks || initialSeriesAudioTracks,
+          });
         }
         if (data?.externalIds) {
           seriesExternalIdsCacheRef.current.set(seriesKey, data.externalIds);
@@ -1020,6 +1089,7 @@ export function EpisodeWorkspace({
     episode.url,
     episode.year,
     initialSeriesArtwork,
+    initialSeriesAudioTracks,
     initialSeriesAudioType,
     initialSeriesEpisodes,
     initialSeriesExternalIds,
@@ -1041,8 +1111,8 @@ export function EpisodeWorkspace({
   );
   const seriesAudioTracks =
     seriesAudioTracksState.seriesKey === currentSeriesKey
-      ? seriesAudioTracksState.audioTracks
-      : undefined;
+      ? seriesAudioTracksState.audioTracks || initialSeriesAudioTracks
+      : initialSeriesAudioTracks;
   const seriesExternalIds =
     seriesExternalIdsState.seriesKey === currentSeriesKey
       ? seriesExternalIdsState.ids
@@ -2143,18 +2213,32 @@ export function EpisodeWorkspace({
         seriesTitle: episode.seriesTitle,
         url: episode.url,
         seriesUrl: effectiveSeriesUrl,
+        seasonNumber: matchedSeriesEpisode?.seasonNumber ?? episode.seasonNumber,
+        episodeNumber:
+          matchedSeriesEpisode?.episodeNumber ??
+          episode.episodeNumber ??
+          extractEpisodeNumber(episode.episodeLabel || '') ??
+          extractEpisodeNumber(episode.title) ??
+          extractEpisodeNumber(episode.url),
+        seriesAudioTracks,
         options: playableOptions,
       }),
     [
       effectiveSeriesAudioType,
       effectiveSeriesUrl,
+      episode.episodeLabel,
+      episode.episodeNumber,
+      episode.seasonNumber,
       episode.seriesTitle,
       episode.title,
       episode.url,
       episodeFallbackAudio,
       matchedSeriesEpisode?.audioType,
+      matchedSeriesEpisode?.episodeNumber,
+      matchedSeriesEpisode?.seasonNumber,
       playableOptions,
       selectedOptionEffectiveAudio,
+      seriesAudioTracks,
     ]
   );
 
@@ -3446,6 +3530,14 @@ export function EpisodeWorkspace({
                   <span className="inline-flex items-center gap-2">
                     <HardDrive className="h-4 w-4 shrink-0 text-emerald-400" />
                     <span>{groupedServers.offlineOption.display.serverName}</span>
+                    {groupedServers.offlineOption.display.qualityLabel && (
+                      <span
+                        data-server-quality-badge={groupedServers.offlineOption.display.qualityLabel}
+                        className="inline-flex shrink-0 items-center rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-200 ring-1 ring-inset ring-emerald-400/25 tabular-nums"
+                      >
+                        {groupedServers.offlineOption.display.qualityLabel}
+                      </span>
+                    )}
                   </span>
                   <span className="text-[11px] font-semibold text-emerald-300">Offline</span>
                 </button>
@@ -3567,7 +3659,21 @@ export function EpisodeWorkspace({
                                         </span>
                                       ) : null}
                                       <span className="min-w-0">
-                                        <span className="block">{display.serverName}</span>
+                                        <span className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 sm:justify-start">
+                                          <span className="break-words">{display.serverName}</span>
+                                          {display.qualityLabel && !display.isTorrent && (
+                                            <span
+                                              data-server-quality-badge={display.qualityLabel}
+                                              className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums ${
+                                                isActive
+                                                  ? 'bg-[#f97316]/20 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/35'
+                                                  : 'bg-white/[0.07] text-slate-300 ring-1 ring-inset ring-white/[0.08]'
+                                              }`}
+                                            >
+                                              {display.qualityLabel}
+                                            </span>
+                                          )}
+                                        </span>
                                         {display.metaParts.length > 0 && (
                                           <span className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums">
                                             {display.metaParts.join(' · ')}

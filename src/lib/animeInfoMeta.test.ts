@@ -467,6 +467,117 @@ test('resolveEffectiveEpisodeSeriesUrl falls back to canonical TVDB or AniList U
   );
 });
 
+test('resolveEpisodeAudioBadges resolves both DUB and LEG immediately from seriesAudioTracks before extra servers finish loading', () => {
+  const seriesAudioTracks = {
+    DUB: {
+      audioType: 'DUB' as const,
+      sourceUrl: 'https://topanimes.org/animes/solo-leveling-dublado/',
+      playableCount: 10,
+      episodes: [
+        {
+          title: 'Episódio 10',
+          url: 'https://topanimes.org/episodio/solo-leveling-dublado-episodio-10/',
+          numberLabel: 'EP 10',
+          seasonNumber: 1,
+          episodeNumber: 10,
+          availableOnServer: true,
+        },
+      ],
+    },
+    LEG: {
+      audioType: 'LEG' as const,
+      sourceUrl: 'https://topanimes.org/animes/solo-leveling/',
+      playableCount: 12,
+      episodes: [
+        {
+          title: 'Episódio 10',
+          url: 'https://topanimes.org/episodio/solo-leveling-episodio-10/',
+          numberLabel: 'EP 10',
+          seasonNumber: 1,
+          episodeNumber: 10,
+          availableOnServer: true,
+        },
+        {
+          title: 'Episódio 12',
+          url: 'https://topanimes.org/episodio/solo-leveling-episodio-12/',
+          numberLabel: 'EP 12',
+          seasonNumber: 1,
+          episodeNumber: 12,
+          availableOnServer: true,
+        },
+      ],
+    },
+  };
+
+  // Even while only DUB servers (or no servers yet) are loaded, EP 10 immediately shows both DUB and LEG
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      url: 'https://topanimes.org/episodio/solo-leveling-dublado-episodio-10/',
+      title: 'Solo Leveling — Episódio 10',
+      seasonNumber: 1,
+      episodeNumber: 10,
+      seriesAudioTracks,
+      options: [{ nume: '1', label: 'KojimaCDN', audioType: 'DUB' }],
+    }),
+    ['DUB', 'LEG']
+  );
+
+  // Even with empty options array, seriesAudioTracks resolves both tracks immediately
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      url: 'https://topanimes.org/episodio/solo-leveling-episodio-10/',
+      title: 'Solo Leveling — Episódio 10',
+      seasonNumber: 1,
+      episodeNumber: 10,
+      seriesAudioTracks,
+      options: [],
+    }),
+    ['DUB', 'LEG']
+  );
+
+  // EP 12 is only playable in LEG (not in DUB), so DUB badge must NOT falsely appear
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      url: 'https://topanimes.org/episodio/solo-leveling-episodio-12/',
+      title: 'Solo Leveling — Episódio 12',
+      seasonNumber: 1,
+      episodeNumber: 12,
+      seriesAudioTracks,
+      options: [{ nume: '1', label: 'KojimaCDN', audioType: 'LEG' }],
+    }),
+    ['LEG']
+  );
+
+  // An episode marked availableOnServer: false in DUB must not trigger DUB badge
+  assert.deepEqual(
+    resolveEpisodeAudioBadges({
+      url: 'https://topanimes.org/episodio/solo-leveling-episodio-12/',
+      title: 'Solo Leveling — Episódio 12',
+      seasonNumber: 1,
+      episodeNumber: 12,
+      seriesAudioTracks: {
+        DUB: {
+          ...seriesAudioTracks.DUB,
+          episodes: [
+            ...seriesAudioTracks.DUB.episodes,
+            {
+              title: 'Episódio 12',
+              url: 'https://topanimes.org/episodio/solo-leveling-dublado-episodio-12/',
+              numberLabel: 'EP 12',
+              seasonNumber: 1,
+              episodeNumber: 12,
+              availableOnServer: false,
+            },
+          ],
+        },
+        LEG: seriesAudioTracks.LEG,
+      },
+      options: [{ nume: '1', label: 'KojimaCDN', audioType: 'LEG' }],
+    }),
+    ['LEG']
+  );
+});
+
 
 
 

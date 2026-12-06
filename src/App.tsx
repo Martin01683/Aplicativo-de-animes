@@ -5759,6 +5759,9 @@ export default function App() {
                       initialSeriesAudioType={
                         matchesLoadedAnime ? animeDetails?.audioType : undefined
                       }
+                      initialSeriesAudioTracks={
+                        matchesLoadedAnime ? animeDetails?.audioTracks : undefined
+                      }
                   loadingEpisode={loadingDetail}
                   loadingExtraServers={Boolean(
                     loadingExtraServers &&

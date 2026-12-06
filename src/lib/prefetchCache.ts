@@ -545,16 +545,31 @@ export function getCachedAnimeDetailsFull(url: string): AnimeDetails | undefined
   return animeDetailsFullCache.get(normalizeMediaCacheKey(url));
 }
 
+function indexAnimeDetailsFullAliases(
+  primaryKey: string,
+  details: AnimeDetails,
+  ttlMs: number
+): void {
+  const aliasUrls = [
+    details.url,
+    details.audioTracks?.DUB?.sourceUrl,
+    details.audioTracks?.LEG?.sourceUrl,
+  ];
+  for (const aliasUrl of aliasUrls) {
+    if (!aliasUrl) continue;
+    const aliasKey = normalizeMediaCacheKey(aliasUrl);
+    if (aliasKey && aliasKey !== primaryKey) {
+      animeDetailsFullCache.set(aliasKey, details, ttlMs);
+    }
+  }
+}
+
 export function setCachedAnimeDetailsFull(url: string, details: AnimeDetails): void {
   const key = normalizeMediaCacheKey(url);
   if (!key) return;
   const adaptiveTtlMs = computeAdaptiveMediaCacheTtlMs(details);
   animeDetailsFullCache.set(key, details, adaptiveTtlMs);
-  // Also index by canonical details.url if redirected/normalized differently
-  const canonKey = normalizeMediaCacheKey(details.url);
-  if (canonKey && canonKey !== key) {
-    animeDetailsFullCache.set(canonKey, details, adaptiveTtlMs);
-  }
+  indexAnimeDetailsFullAliases(key, details, adaptiveTtlMs);
 }
 
 export function getCachedAnimeDetailsQuick(url: string): AnimeDetails | undefined {
@@ -656,10 +671,7 @@ export async function fetchAnimeDetailsFull(
       const res = await apiFetch(`/api/media?${params.toString()}`);
       const data = (await res.json()) as AnimeDetails & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar detalhes do título');
-      const canonKey = normalizeMediaCacheKey(data.url);
-      if (canonKey && canonKey !== key) {
-        animeDetailsFullCache.set(canonKey, data, computeAdaptiveMediaCacheTtlMs(data));
-      }
+      indexAnimeDetailsFullAliases(key, data, computeAdaptiveMediaCacheTtlMs(data));
       return data;
     },
     {

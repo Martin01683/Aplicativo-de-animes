@@ -101,6 +101,65 @@ test('formatCleanServerOptionDisplay strips redundant provider and audio tags cl
   assert.equal(hinataPrimary.audioType, 'LEG');
 });
 
+test('formatCleanServerOptionDisplay exposes concrete qualityLabel while omitting Auto, HLS, and duplicates in serverName', () => {
+  const kojima1080 = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '1',
+      label: 'TopAnimes [DUB] · KojimaCDN',
+      embedUrl: 'https://topanimes.org/antivirus2/yes/?id=1',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+      audioType: 'DUB',
+      qualityLabel: '1080p',
+    })
+  );
+  assert.equal(kojima1080.serverName, 'KojimaCDN');
+  assert.equal(kojima1080.qualityLabel, '1080p');
+
+  const autoOpt = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '2',
+      label: 'Zuplay',
+      embedUrl: 'https://topanimes.org/antivirus2/yes/?id=2',
+      qualityLabel: 'Auto',
+    })
+  );
+  assert.equal(autoOpt.qualityLabel, undefined);
+
+  const hlsOnlyOpt = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '3',
+      label: 'Ruplay',
+      embedUrl: 'https://topanimes.org/antivirus2/yes/?id=3',
+      qualityLabel: 'HLS',
+    })
+  );
+  assert.equal(hlsOnlyOpt.qualityLabel, undefined);
+
+  const duplicateInName = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '4',
+      label: 'Player Direto (720p)',
+      embedUrl: 'https://www.hinatasoul.com/videos/4',
+      providerKind: 'hinatasoul',
+      qualityLabel: '720p',
+    })
+  );
+  assert.equal(duplicateInName.qualityLabel, undefined);
+
+  const hinataWithConcrete1080 = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '5',
+      label: 'Hinata Soul [LEG] · Full HD / HD / SD',
+      embedUrl: 'https://www.hinatasoul.com/videos/5',
+      providerKind: 'hinatasoul',
+      qualityLabel: '1080p',
+    })
+  );
+  assert.equal(hinataWithConcrete1080.serverName, 'Full HD / HD / SD');
+  assert.equal(hinataWithConcrete1080.qualityLabel, '1080p');
+});
+
 test('mergeEpisodeServerOptionsAndReports deduplicates mirror domains and updates per-source counts accurately', () => {
   const baseOptions: PlayerOption[] = [
     makeOpt({

@@ -1,6 +1,12 @@
 import { buildMediaUri } from './catalog/idCodec';
-import { formatEpisodeReleaseDate } from './episodeAvailability';
-import type { AnimeDetails, AudioType, ExternalMediaIds, MediaKind } from './types';
+import { formatEpisodeReleaseDate, isEpisodeAvailableOnServer } from './episodeAvailability';
+import type {
+  AnimeAudioTrackData,
+  AnimeDetails,
+  AudioType,
+  ExternalMediaIds,
+  MediaKind,
+} from './types';
 
 const LANGUAGE_PT_BR_MAP: Record<string, string> = {
   ja: 'Japonês',
@@ -879,6 +885,27 @@ function inferAudioFromTrackLabel(text?: string): HeroAudioBadge | null {
   return null;
 }
 
+function normalizeComparableTrackUrl(url?: string): string {
+  if (!url) return '';
+  return url
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\/(?:www\.)?/, '')
+    .replace(/^topanimes\.(?:net|com|tv|cc)\//, 'topanimes.org/')
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '');
+}
+
+function extractTrackEpisodeNumber(text?: string): number | null {
+  if (!text) return null;
+  const match =
+    text.match(/(?:epis[oó]dio|ep\.?)\s*[-#:]?\s*(\d{1,4})\b/i) ||
+    text.match(/(?:^|\/|-)(\d{1,4})(?:\/?$)/);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
 export function resolveEpisodeAudioBadges(params: {
   matchedEpisodeAudio?: AudioType;
   selectedOptionAudio?: AudioType;
@@ -888,6 +915,9 @@ export function resolveEpisodeAudioBadges(params: {
   seriesTitle?: string;
   url?: string;
   seriesUrl?: string;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  seriesAudioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   options?: readonly {
     nume?: string;
     audioType?: AudioType;
@@ -915,12 +945,58 @@ export function resolveEpisodeAudioBadges(params: {
               ? params.seriesAudioType
               : null);
 
+  const found = new Set<HeroAudioBadge>();
+
+  if (params.seriesAudioTracks) {
+    const normTargetUrl = normalizeComparableTrackUrl(params.url);
+    const targetEpNum =
+      typeof params.episodeNumber === 'number' && Number.isFinite(params.episodeNumber)
+        ? params.episodeNumber
+        : extractTrackEpisodeNumber(params.title) ?? extractTrackEpisodeNumber(params.url);
+    const targetSeasonNum =
+      typeof params.seasonNumber === 'number' && Number.isFinite(params.seasonNumber)
+        ? params.seasonNumber
+        : null;
+
+    for (const trackAudio of ['DUB', 'LEG'] as const) {
+      const track = params.seriesAudioTracks[trackAudio];
+      if (!track || !Array.isArray(track.episodes) || track.episodes.length === 0) continue;
+
+      const hasPlayableMatch = track.episodes.some((ep) => {
+        if (!isEpisodeAvailableOnServer(ep)) return false;
+        if (normTargetUrl && normalizeComparableTrackUrl(ep.url) === normTargetUrl) {
+          return true;
+        }
+        if (targetEpNum !== null) {
+          const epNum =
+            typeof ep.episodeNumber === 'number' && Number.isFinite(ep.episodeNumber)
+              ? ep.episodeNumber
+              : extractTrackEpisodeNumber(ep.numberLabel || ep.title || ep.url);
+          if (epNum !== targetEpNum) return false;
+          if (
+            targetSeasonNum !== null &&
+            typeof ep.seasonNumber === 'number' &&
+            Number.isFinite(ep.seasonNumber) &&
+            ep.seasonNumber !== targetSeasonNum
+          ) {
+            return false;
+          }
+          return true;
+        }
+        return false;
+      });
+
+      if (hasPlayableMatch) {
+        found.add(trackAudio);
+      }
+    }
+  }
+
   const rawOptions = params.options || [];
   const remoteOptions = rawOptions.filter((o) => o.nume !== 'offline-local');
   const optionsToInspect = remoteOptions.length > 0 ? remoteOptions : rawOptions;
 
   if (optionsToInspect.length > 0) {
-    const found = new Set<HeroAudioBadge>();
     let hasUnlabeledOption = false;
 
     for (const opt of optionsToInspect) {
@@ -963,16 +1039,16 @@ export function resolveEpisodeAudioBadges(params: {
     if (hasUnlabeledOption && singleFallback) {
       found.add(singleFallback);
     }
+  }
+
+  if (found.size > 0) {
     if (params.selectedOptionAudio === 'DUB' || params.selectedOptionAudio === 'LEG') {
       found.add(params.selectedOptionAudio);
     }
-
-    if (found.size > 0) {
-      const ordered: HeroAudioBadge[] = [];
-      if (found.has('DUB')) ordered.push('DUB');
-      if (found.has('LEG')) ordered.push('LEG');
-      return ordered;
-    }
+    const ordered: HeroAudioBadge[] = [];
+    if (found.has('DUB')) ordered.push('DUB');
+    if (found.has('LEG')) ordered.push('LEG');
+    return ordered;
   }
 
   return singleFallback ? [singleFallback] : [];

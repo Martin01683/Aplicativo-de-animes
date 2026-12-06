@@ -17,6 +17,7 @@ export interface CleanServerDisplay {
   providerId: string;
   providerName: string;
   audioType: ServerAudioBucket;
+  qualityLabel?: string;
   isOffline: boolean;
   isMultiAudio: boolean;
   isTorrent: boolean;
@@ -366,6 +367,24 @@ function buildServerMetaParts(
   return parts;
 }
 
+function resolveServerButtonQualityLabel(
+  rawQuality: string | undefined,
+  serverName: string
+): string | undefined {
+  const value = (rawQuality || '').trim();
+  if (!value) return undefined;
+  if (
+    !isConcreteQualityLabel(value) ||
+    /^(?:hls(?:\s*auto)?|mp4|mkv|webm|original|direto|default|desconhecid[ao]|unknown)$/i.test(value)
+  ) {
+    return undefined;
+  }
+  if (serverName.toLowerCase().includes(value.toLowerCase())) {
+    return undefined;
+  }
+  return value;
+}
+
 /**
  * Strips redundant provider names and [DUB]/[LEG]/[MULTI] prefixes from server button labels
  * so every button displays a concise, readable name that never truncates on mobile or desktop.
@@ -388,11 +407,17 @@ export function formatCleanServerOptionDisplay(
   const metaParts = buildServerMetaParts(opt, isMultiAudio, audioLanguages);
 
   if (isOffline) {
+    const offlineName = 'Salvo no dispositivo';
+    const qualityLabel = resolveServerButtonQualityLabel(
+      opt.torrentMeta?.resolution || opt.qualityLabel,
+      offlineName
+    );
     return {
-      serverName: 'Salvo no dispositivo',
+      serverName: offlineName,
       providerId,
       providerName,
       audioType,
+      ...(qualityLabel ? { qualityLabel } : {}),
       isOffline: true,
       isMultiAudio,
       isTorrent: false,
@@ -434,11 +459,17 @@ export function formatCleanServerOptionDisplay(
     }
   }
 
+  const qualityLabel = resolveServerButtonQualityLabel(
+    opt.torrentMeta?.resolution || opt.qualityLabel,
+    clean
+  );
+
   return {
     serverName: clean,
     providerId,
     providerName,
     audioType,
+    ...(qualityLabel ? { qualityLabel } : {}),
     isOffline: false,
     isMultiAudio,
     isTorrent,
