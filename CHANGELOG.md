@@ -2,7 +2,12 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.55] — 2026-12-07
+## [v1.0.56] — 2026-12-07
+
+### Correções
+- Reconciliação de armazenamento offline, correção de download nativo, unificação de cards e ajustes de UX (`ed2fbe4`)
+
+## [v1.0.55] — 2026-12-06
 
 ### Novidades
 - Metadados de downloads com seletor prévio, nova busca dedicada, tags flutuantes e melhorias no player/TV Cast (`f426632`)
