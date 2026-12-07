@@ -8,6 +8,7 @@ import type { HttpFetcher } from '../../httpTypes.ts';
 import type {
   AudioType,
   CalendarDaySection,
+  CalendarDubLanguage,
   CatalogMediaItem,
   LiveChartScheduleMode,
   ScheduleNotice,
@@ -17,6 +18,7 @@ import type {
 import { translateScheduleNoticeToPtBr } from '../../translation.ts';
 import { isSafeExternalHttpUrl } from '../../urlSafety.ts';
 import { buildLiveChartScheduleUri, scoreTitleSimilarity } from '../idCodec.ts';
+import { liveChartRequestLimiter } from '../livechartRateLimit.ts';
 
 const LIVECHART_ORIGIN = 'https://www.livechart.me';
 const LIVECHART_SCHEDULE_URL = `${LIVECHART_ORIGIN}/schedule?layout=compact_grid`;
@@ -191,9 +193,29 @@ export function parseLiveChartReleaseLabel(raw: string): ParsedLiveChartReleaseL
   };
 }
 
-function getLiveChartPreferenceCookie(mode: LiveChartScheduleMode): string {
+/** LiveChart's "Preferred languages" (cookie `pl`), in order. */
+const DEFAULT_LIVECHART_LANGUAGES = ['pt-br', 'pt', 'en-us'];
+const LIVECHART_LANGUAGE_CODE: Record<Exclude<CalendarDubLanguage, 'any'>, string> = {
+  'pt-br': 'pt-br',
+  en: 'en-us',
+  'es-419': 'es-419',
+};
+
+/**
+ * LiveChart.me preference cookie. `ps` is "Preferred release schedules" (sbm: best match,
+ * subtitles preferred; abm: best match, audio preferred; er: earliest release). In dub mode the
+ * chosen dub language goes first, so LiveChart picks the dub in that language when there is one.
+ */
+function getLiveChartPreferenceCookie(
+  mode: LiveChartScheduleMode,
+  dubLanguage: CalendarDubLanguage = 'any'
+): string {
   const ps = mode === 'dub' ? 'abm' : mode === 'jp' ? 'er' : 'sbm';
-  const globalVal = encodeURIComponent(`ps=${ps}&pl=pt-br.pt.en-us&ptl=rom`);
+  const first = mode === 'dub' && dubLanguage !== 'any' ? LIVECHART_LANGUAGE_CODE[dubLanguage] : null;
+  const languages = first
+    ? [first, ...DEFAULT_LIVECHART_LANGUAGES.filter((code) => code !== first)]
+    : DEFAULT_LIVECHART_LANGUAGES;
+  const globalVal = encodeURIComponent(`ps=${ps}&pl=${languages.join('.')}&ptl=rom`);
   return `lc.uset.global=${globalVal}`;
 }
 
@@ -258,6 +280,8 @@ function extractCompactGridEntries($: cheerio.CheerioAPI): Array<{
     const relState = $c.find('.lc-compact-anime-card__release-state').first();
     const relRaw = cleanText(relState.find('div').first().text());
     const parsedRel = parseLiveChartReleaseLabel(relRaw);
+    const scheduleIdRaw = cleanText(relState.attr('href')).match(/\/anime\/\d+\/schedules\/(\d+)/)?.[1];
+    const scheduleId = scheduleIdRaw ? Number.parseInt(scheduleIdRaw, 10) : undefined;
 
     const tsAttr =
       relState.find('time[data-timestamp]').first().attr('data-timestamp') ||
@@ -295,6 +319,7 @@ function extractCompactGridEntries($: cheerio.CheerioAPI): Array<{
     const uri = buildLiveChartScheduleUri(livechartId, title, engTitle || undefined);
     const scheduleMeta: ScheduleReleaseInfo = {
       livechartId,
+      ...(scheduleId && scheduleId > 0 ? { scheduleId } : {}),
       releaseLabel: parsedRel.releaseLabel,
       hasDub: parsedRel.hasDub,
       hasSub: parsedRel.hasSub,
@@ -436,18 +461,39 @@ function extractTimetableEntries($: cheerio.CheerioAPI): Array<{
   return entries;
 }
 
+interface LiveChartScheduleEntry {
+  fallbackDateIso?: string;
+  item: CatalogMediaItem;
+}
+
+interface LiveChartScheduleGrouping {
+  mode?: LiveChartScheduleMode;
+  /** Local timezone offset in minutes relative to UTC (e.g. -180 for BRT / UTC-3). */
+  tzOffsetMinutes?: number;
+  nowMs?: number;
+}
+
+/** Schedule cards of a LiveChart.me /schedule page (Compact Grid, else Timetable layout). */
+function extractLiveChartScheduleEntries(html: string): LiveChartScheduleEntry[] {
+  const $ = cheerio.load(html);
+  const entries = extractCompactGridEntries($);
+  return entries.length > 0 ? entries : extractTimetableEntries($);
+}
+
 /**
  * Parses LiveChart.me /schedule HTML (both Compact Grid and Timetable layouts)
  * and groups entries cleanly by local day sorted chronologically by airing time.
  */
 export function parseLiveChartScheduleHtml(
   html: string,
-  options: {
-    mode?: LiveChartScheduleMode;
-    /** Local timezone offset in minutes relative to UTC (e.g. -180 for BRT / UTC-3). */
-    tzOffsetMinutes?: number;
-    nowMs?: number;
-  } = {}
+  options: LiveChartScheduleGrouping = {}
+): WeeklyCalendarResponse {
+  return groupLiveChartEntriesByDay(extractLiveChartScheduleEntries(html), options);
+}
+
+function groupLiveChartEntriesByDay(
+  rawEntries: LiveChartScheduleEntry[],
+  options: LiveChartScheduleGrouping
 ): WeeklyCalendarResponse {
   const mode = options.mode || 'streams';
   const tzOffsetMin = Number.isFinite(options.tzOffsetMinutes)
@@ -455,12 +501,6 @@ export function parseLiveChartScheduleHtml(
     : -180;
   const nowMs = options.nowMs ?? Date.now();
   const tzShiftMs = tzOffsetMin * 60 * 1000;
-
-  const $ = cheerio.load(html);
-  let rawEntries = extractCompactGridEntries($);
-  if (rawEntries.length === 0) {
-    rawEntries = extractTimetableEntries($);
-  }
 
   const todayShifted = new Date(nowMs + tzShiftMs);
   const todayIso = `${todayShifted.getUTCFullYear()}-${String(
@@ -533,6 +573,206 @@ export function parseLiveChartScheduleHtml(
   };
 }
 
+/**
+ * Audio languages of each release schedule listed on a LiveChart.me `/anime/<id>/schedules`
+ * page, keyed by schedule id (lower-case codes such as "ja", "en", "pt-br", "es-419").
+ *
+ * The weekly grid only says "Dub" without a language; this page is where the language is.
+ * Crunchyroll lists one schedule per dub language, while Netflix, Prime Video, Disney+ and
+ * YouTube put every audio track on one schedule.
+ */
+export function parseLiveChartReleaseScheduleAudio(html: string): Map<number, string[]> {
+  const audioBySchedule = new Map<number, string[]>();
+  if (!html || !html.includes('auralTracklist')) return audioBySchedule;
+  const $ = cheerio.load(html);
+  $('[data-controller="release-schedule"]').each((_, el) => {
+    const $s = $(el);
+    const idRaw =
+      cleanText($s.find('a[href*="/schedules/"]').first().attr('href')).match(/\/schedules\/(\d+)/)?.[1] ||
+      cleanText($s.find('[data-release-schedule-follow-button-id]').first().attr('data-release-schedule-follow-button-id'));
+    const scheduleId = Number.parseInt(idRaw || '', 10);
+    if (!Number.isFinite(scheduleId) || scheduleId <= 0) return;
+
+    let codes: string[] = [];
+    try {
+      const tracks: unknown = JSON.parse(
+        $s.find('[data-release-schedule-info-target="auralTracklist"]').first().attr('data-tracklist-data') || '{}'
+      );
+      if (tracks && typeof tracks === 'object' && !Array.isArray(tracks)) {
+        codes = Object.keys(tracks)
+          .map((code) => code.trim().toLowerCase())
+          .filter(Boolean);
+      }
+    } catch {
+      codes = [];
+    }
+    audioBySchedule.set(scheduleId, codes);
+  });
+  return audioBySchedule;
+}
+
+/** Whether a release's audio tracks include a dub in the chosen language. */
+export function dubLanguageMatches(
+  audioCodes: readonly string[],
+  lang: CalendarDubLanguage
+): boolean {
+  if (lang === 'any') return true;
+  return audioCodes.some((raw) => {
+    const code = raw.toLowerCase();
+    if (lang === 'pt-br') return code === 'pt-br' || code === 'pt';
+    if (lang === 'en') return code === 'en' || code.startsWith('en-');
+    // Every Spanish dub but Spain's: es-419, es-mx and LiveChart's unspecified "es".
+    return code === 'es' || (code.startsWith('es-') && code !== 'es-es');
+  });
+}
+
+// A release schedule's audio languages hardly ever change, and LiveChart allows only ~15
+// requests per 10 s, so checked pages are kept for a week, on the device too (localStorage:
+// the Android app's WebView). A schedule added since is fetched again through `needScheduleIds`.
+const LIVECHART_SCHEDULE_AUDIO_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_LIVECHART_SCHEDULE_AUDIO_CACHE = 300;
+const LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY = 'anisync:livechart_schedule_audio:v1';
+const liveChartScheduleAudioCache = new Map<
+  number,
+  { audio: Map<number, string[]>; expiresAt: number }
+>();
+const inFlightLiveChartScheduleAudio = new Map<number, Promise<Map<number, string[]> | null>>();
+let liveChartScheduleAudioRestored = false;
+
+/** Per anime: [animeId, expiresAt, [scheduleId, audio codes][]]. */
+type StoredScheduleAudio = Array<[number, number, Array<[number, string[]]>]>;
+
+function scheduleAudioStorage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage !== null ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Brings back, once per app start, the pages an earlier start kept. */
+function restoreLiveChartScheduleAudio(): void {
+  if (liveChartScheduleAudioRestored) return;
+  liveChartScheduleAudioRestored = true;
+  try {
+    const raw = scheduleAudioStorage()?.getItem(LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY);
+    if (!raw) return;
+    const stored = JSON.parse(raw) as StoredScheduleAudio;
+    if (!Array.isArray(stored)) return;
+    const now = Date.now();
+    for (const entry of stored) {
+      if (!Array.isArray(entry)) continue;
+      const [animeId, expiresAt, schedules] = entry;
+      if (typeof animeId !== 'number' || typeof expiresAt !== 'number' || expiresAt <= now) continue;
+      if (!Array.isArray(schedules) || liveChartScheduleAudioCache.has(animeId)) continue;
+      const audio = new Map<number, string[]>();
+      for (const schedule of schedules) {
+        if (Array.isArray(schedule) && typeof schedule[0] === 'number' && Array.isArray(schedule[1])) {
+          audio.set(
+            schedule[0],
+            schedule[1].filter((code): code is string => typeof code === 'string')
+          );
+        }
+      }
+      if (audio.size > 0) liveChartScheduleAudioCache.set(animeId, { audio, expiresAt });
+    }
+  } catch {
+    // A damaged copy is ignored: those pages are fetched again.
+  }
+}
+
+function persistLiveChartScheduleAudio(): void {
+  try {
+    const stored: StoredScheduleAudio = [...liveChartScheduleAudioCache.entries()].map(
+      ([animeId, { audio, expiresAt }]) => [animeId, expiresAt, [...audio.entries()]]
+    );
+    scheduleAudioStorage()?.setItem(LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY, JSON.stringify(stored));
+  } catch {
+    // Storage full or unavailable: the copy in memory still works.
+  }
+}
+
+export function clearLiveChartScheduleAudioCache(): void {
+  liveChartScheduleAudioCache.clear();
+  inFlightLiveChartScheduleAudio.clear();
+  try {
+    scheduleAudioStorage()?.removeItem(LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY);
+  } catch {
+    // Nothing kept on this device.
+  }
+}
+
+/**
+ * Fetches (and keeps for 7 days) the audio languages of an anime's release schedules. Fetches
+ * again when the kept page lacks one of `needScheduleIds` (a schedule added since). Resolves to
+ * `null` when the page cannot be read; failures are not kept.
+ */
+export async function fetchLiveChartReleaseScheduleAudio(
+  fetchHttp: HttpFetcher,
+  livechartId: number,
+  options: { useCache?: boolean; timeoutMs?: number; needScheduleIds?: readonly number[] } = {}
+): Promise<Map<number, string[]> | null> {
+  if (!Number.isFinite(livechartId) || livechartId <= 0) return null;
+  const id = Math.floor(livechartId);
+  const useCache = options.useCache !== false;
+
+  if (useCache) {
+    restoreLiveChartScheduleAudio();
+    const hit = liveChartScheduleAudioCache.get(id);
+    if (
+      hit &&
+      hit.expiresAt > Date.now() &&
+      (options.needScheduleIds ?? []).every((scheduleId) => hit.audio.has(scheduleId))
+    ) {
+      return hit.audio;
+    }
+    const pending = inFlightLiveChartScheduleAudio.get(id);
+    if (pending) return pending;
+  }
+
+  const run = (async (): Promise<Map<number, string[]> | null> => {
+    try {
+      // A background check: LiveChart pages someone is waiting for go first.
+      const res = await liveChartRequestLimiter.run(
+        () =>
+          fetchHttp(`${LIVECHART_ORIGIN}/anime/${id}/schedules`, {
+            referer: `${LIVECHART_ORIGIN}/`,
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            timeoutMs: options.timeoutMs ?? 6000,
+          }),
+        'low'
+      );
+      if (!res.ok || !res.body) return null;
+      const audio = parseLiveChartReleaseScheduleAudio(res.body);
+      if (audio.size === 0) return null;
+      if (useCache) {
+        liveChartScheduleAudioCache.delete(id);
+        if (liveChartScheduleAudioCache.size >= MAX_LIVECHART_SCHEDULE_AUDIO_CACHE) {
+          const oldest = liveChartScheduleAudioCache.keys().next().value;
+          if (oldest !== undefined) liveChartScheduleAudioCache.delete(oldest);
+        }
+        liveChartScheduleAudioCache.set(id, {
+          audio,
+          expiresAt: Date.now() + LIVECHART_SCHEDULE_AUDIO_TTL_MS,
+        });
+        persistLiveChartScheduleAudio();
+      }
+      return audio;
+    } catch {
+      return null;
+    }
+  })();
+
+  if (useCache) inFlightLiveChartScheduleAudio.set(id, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightLiveChartScheduleAudio.get(id) === run) {
+      inFlightLiveChartScheduleAudio.delete(id);
+    }
+  }
+}
+
 const LIVECHART_HINT_CACHE_TTL_MS = 15 * 60 * 1000;
 let cachedLiveChartScheduleItems: { items: CatalogMediaItem[]; expiresAt: number } | null = null;
 const inFlightLiveChartScheduleByFetcher = new WeakMap<HttpFetcher, Promise<CatalogMediaItem[]>>();
@@ -552,31 +792,164 @@ function rememberLiveChartItems(response: WeeklyCalendarResponse): void {
   }
 }
 
+async function fetchLiveChartScheduleEntries(
+  fetchHttp: HttpFetcher,
+  mode: LiveChartScheduleMode,
+  dubLanguage: CalendarDubLanguage
+): Promise<LiveChartScheduleEntry[]> {
+  const res = await liveChartRequestLimiter.run(() =>
+    fetchHttp(LIVECHART_SCHEDULE_URL, {
+      referer: `${LIVECHART_ORIGIN}/`,
+      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      headers: { Cookie: getLiveChartPreferenceCookie(mode, dubLanguage) },
+      timeoutMs: 12000,
+    })
+  );
+  if (!res.ok) {
+    throw new Error(`LiveChart.me retornou HTTP ${res.status}.`);
+  }
+  return extractLiveChartScheduleEntries(res.body);
+}
+
+async function forEachWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
+/** How many anime schedules pages are fetched at once while checking dub languages. */
+const DUB_LANGUAGE_LOOKUP_CONCURRENCY = 4;
+
+/**
+ * Per anime, a dub check one calendar load already settled: `null` when its schedules page
+ * failed, or a fresh page that does not list a schedule its cards name. Asking LiveChart again
+ * seconds later would only repeat the answer, so the rest of the load uses it.
+ */
+type SettledDubChecks = Map<number, Map<number, string[]> | null>;
+
+/**
+ * Keeps "Dub" only on cards whose release has audio in `dubLanguage`, looked up on each
+ * anime's schedules page, once per anime. A card that cannot be checked loses its DUB: never
+ * invent a dub.
+ */
+async function confirmDubLanguage(
+  fetchHttp: HttpFetcher,
+  entries: readonly LiveChartScheduleEntry[],
+  dubLanguage: CalendarDubLanguage,
+  useCache: boolean,
+  settled: SettledDubChecks
+): Promise<void> {
+  if (dubLanguage === 'any') return;
+  const dubCardsByAnime = new Map<number, CatalogMediaItem[]>();
+  for (const { item } of entries) {
+    const meta = item.scheduleMeta;
+    if (!meta?.hasDub) continue;
+    const cards = dubCardsByAnime.get(meta.livechartId) || [];
+    cards.push(item);
+    dubCardsByAnime.set(meta.livechartId, cards);
+  }
+
+  await forEachWithConcurrency(
+    [...dubCardsByAnime.entries()],
+    DUB_LANGUAGE_LOOKUP_CONCURRENCY,
+    async ([livechartId, cards]) => {
+      const scheduleIds = [...new Set(cards.map((item) => item.scheduleMeta?.scheduleId))].filter(
+        (scheduleId): scheduleId is number => scheduleId !== undefined
+      );
+      let audio = settled.get(livechartId);
+      if (audio === undefined && scheduleIds.length > 0) {
+        const read = await fetchLiveChartReleaseScheduleAudio(fetchHttp, livechartId, {
+          useCache,
+          needScheduleIds: scheduleIds,
+        });
+        // A kept page only comes back with every schedule asked for: one missing means a fresh
+        // page that does not list it.
+        if (!read || scheduleIds.some((scheduleId) => !read.has(scheduleId))) {
+          settled.set(livechartId, read);
+        }
+        audio = read;
+      }
+      for (const item of cards) {
+        const scheduleId = item.scheduleMeta?.scheduleId;
+        const codes = scheduleId !== undefined ? audio?.get(scheduleId) : undefined;
+        if (!codes || !dubLanguageMatches(codes, dubLanguage)) {
+          item.scheduleMeta!.hasDub = false;
+          if (item.audioType === 'DUB') item.audioType = item.scheduleMeta!.hasSub ? 'LEG' : null;
+        }
+      }
+    }
+  );
+}
+
+function liveChartIdOf(entry: LiveChartScheduleEntry): number | undefined {
+  return entry.item.scheduleMeta?.livechartId;
+}
+
+/**
+ * Weekly LiveChart.me schedule. With a `dubLanguage` other than 'any', DUB tags only mark
+ * dubs in that language, and the dub mode shows, per anime, its dub cards in that language
+ * when it has any this week and its Streaming cards otherwise.
+ */
 export async function fetchLiveChartWeeklySchedule(
   fetchHttp: HttpFetcher,
   options: {
     mode?: LiveChartScheduleMode;
     tzOffsetMinutes?: number;
+    /** Default 'any': DUB as LiveChart labels it, without checking the language. */
+    dubLanguage?: CalendarDubLanguage;
+    useCache?: boolean;
+    nowMs?: number;
   } = {}
 ): Promise<WeeklyCalendarResponse> {
   const mode = options.mode || 'streams';
-  const cookie = getLiveChartPreferenceCookie(mode);
+  const dubLanguage = options.dubLanguage || 'any';
+  const useCache = options.useCache !== false;
 
-  const res = await fetchHttp(LIVECHART_SCHEDULE_URL, {
-    referer: `${LIVECHART_ORIGIN}/`,
-    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    headers: { Cookie: cookie },
-    timeoutMs: 12000,
-  });
-
-  if (!res.ok) {
-    throw new Error(`LiveChart.me retornou HTTP ${res.status}.`);
+  // Dub checks this load settled; a failed page leaves DUB off, and the calendar says so.
+  const settled: SettledDubChecks = new Map();
+  let streamsGridFailed = false;
+  let entries: LiveChartScheduleEntry[];
+  if (mode === 'dub' && dubLanguage !== 'any') {
+    const [dubEntries, streamEntries] = await Promise.all([
+      fetchLiveChartScheduleEntries(fetchHttp, 'dub', dubLanguage),
+      fetchLiveChartScheduleEntries(fetchHttp, 'streams', dubLanguage).catch(() => null),
+    ]);
+    await confirmDubLanguage(fetchHttp, dubEntries, dubLanguage, useCache, settled);
+    if (streamEntries) {
+      const dubbedAnime = new Set(
+        dubEntries.filter((e) => e.item.scheduleMeta?.hasDub).map(liveChartIdOf)
+      );
+      const otherAnime = streamEntries.filter((e) => !dubbedAnime.has(liveChartIdOf(e)));
+      await confirmDubLanguage(fetchHttp, otherAnime, dubLanguage, useCache, settled);
+      entries = [...dubEntries.filter((e) => dubbedAnime.has(liveChartIdOf(e))), ...otherAnime];
+    } else {
+      streamsGridFailed = true;
+      entries = dubEntries;
+    }
+  } else {
+    entries = await fetchLiveChartScheduleEntries(fetchHttp, mode, dubLanguage);
+    await confirmDubLanguage(fetchHttp, entries, dubLanguage, useCache, settled);
   }
+  const pageFailed = [...settled.values()].some((audio) => audio === null);
 
-  const parsed = parseLiveChartScheduleHtml(res.body, {
-    mode,
-    tzOffsetMinutes: options.tzOffsetMinutes,
-  });
+  const parsed: WeeklyCalendarResponse = {
+    ...groupLiveChartEntriesByDay(entries, {
+      mode,
+      tzOffsetMinutes: options.tzOffsetMinutes,
+      nowMs: options.nowMs,
+    }),
+    ...(dubLanguage !== 'any' ? { dubLanguage } : {}),
+    ...(pageFailed || streamsGridFailed ? { dubCheckIncomplete: true } : {}),
+  };
   if (mode === 'streams') {
     rememberLiveChartItems(parsed);
   }
@@ -793,11 +1166,13 @@ export async function fetchLiveChartAnimeSchedulingNotices(
   const run = (async (): Promise<ScheduleNotice[]> => {
     try {
       const animePageUrl = `${LIVECHART_ORIGIN}/anime/${id}`;
-      const res = await fetchHttp(animePageUrl, {
-        referer: `${LIVECHART_ORIGIN}/`,
-        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        timeoutMs,
-      });
+      const res = await liveChartRequestLimiter.run(() =>
+        fetchHttp(animePageUrl, {
+          referer: `${LIVECHART_ORIGIN}/`,
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          timeoutMs,
+        })
+      );
       if (!res.ok || !res.body) return [];
 
       const rawNotes = parseLiveChartSchedulingNotesHtml(res.body, animePageUrl);

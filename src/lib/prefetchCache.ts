@@ -15,6 +15,7 @@ import type {
   AnimeSynopsisResult,
   AudioType,
   CalendarDaySection,
+  CalendarDubLanguage,
   CatalogArchiveCategory,
   CatalogFilters,
   CatalogMediaItem,
@@ -79,7 +80,15 @@ export interface PersistedSwrSnapshot {
     totalPages: number;
     fetchedAtMs: number;
   };
-  calendar?: Record<string, { days: CalendarDaySection[]; fetchedAtMs: number }>;
+  calendar?: Record<
+    string,
+    {
+      days: CalendarDaySection[];
+      fetchedAtMs: number;
+      /** Dub language its DUB tags follow; missing on snapshots saved before the setting (any). */
+      dubLanguage?: CalendarDubLanguage;
+    }
+  >;
   archive?: Partial<Record<CatalogArchiveCategory, PersistedArchiveSnapshot>>;
   featuredAnimes?: CatalogMediaItem[];
   sliderMovies?: SliderMovieItem[];
@@ -191,6 +200,8 @@ const EPISODE_DETAILS_TTL_MS = 5 * 60 * 1000;
 const SYNOPSIS_TTL_MS = 30 * 60 * 1000;
 const EPISODE_TITLE_TTL_MS = 30 * 60 * 1000;
 const CALENDAR_TTL_MS = 5 * 60 * 1000;
+/** A calendar whose dub check failed (`dubCheckIncomplete`) is asked for again sooner. */
+const INCOMPLETE_CALENDAR_TTL_MS = 60 * 1000;
 const ARCHIVE_TTL_MS = 5 * 60 * 1000;
 const GLOSSARY_TTL_MS = 10 * 60 * 1000;
 const RELEASES_TTL_MS = 2 * 60 * 1000;
@@ -353,16 +364,33 @@ export function persistSwrReleases(
   scheduleSwrSnapshotFlush();
 }
 
-export function persistSwrCalendar(mode: LiveChartScheduleMode, days: CalendarDaySection[]): void {
+export function persistSwrCalendar(
+  mode: LiveChartScheduleMode,
+  days: CalendarDaySection[],
+  dubLanguage: CalendarDubLanguage = 'any'
+): void {
   if (!days.length) return;
   const snap = ensureSwrSnapshot();
   const now = Date.now();
   snap.savedAt = now;
   snap.calendar = {
     ...(snap.calendar || {}),
-    [mode]: { days, fetchedAtMs: now },
+    [mode]: { days, fetchedAtMs: now, dubLanguage },
   };
   scheduleSwrSnapshotFlush();
+}
+
+/**
+ * The saved calendar of a schedule mode, only when its DUB tags follow `dubLanguage`
+ * (a snapshot saved before the setting existed counts as 'any').
+ */
+export function readSwrCalendarSnapshot(
+  mode: LiveChartScheduleMode,
+  dubLanguage: CalendarDubLanguage
+): { days: CalendarDaySection[]; fetchedAtMs: number } | null {
+  const snap = loadPersistedSwrSnapshot()?.calendar?.[mode];
+  if (!snap || (snap.dubLanguage ?? 'any') !== dubLanguage) return null;
+  return snap;
 }
 
 export function persistSwrArchive(
@@ -951,26 +979,31 @@ export function writeCachedEpisodeTitles(
 export async function fetchCalendarCached(
   mode: LiveChartScheduleMode,
   tzOffsetMinutes: number,
-  options: { refresh?: boolean } = {}
+  options: { refresh?: boolean; dubLanguage?: CalendarDubLanguage } = {}
 ): Promise<WeeklyCalendarResponse> {
-  const key = `${mode}:${tzOffsetMinutes}`;
+  const dubLanguage = options.dubLanguage ?? 'pt-br';
+  const key = `${mode}:${tzOffsetMinutes}:${dubLanguage}`;
   return calendarCache.getOrLoad(
     key,
     async () => {
       const params = new URLSearchParams({
         mode,
         tz: String(tzOffsetMinutes),
+        dubLang: dubLanguage,
       });
       if (options.refresh) params.set('refresh', '1');
       const res = await apiFetch(`/api/calendar?${params.toString()}`);
       const data = (await res.json()) as WeeklyCalendarResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar calendário no LiveChart.me.');
       if (Array.isArray(data.days) && data.days.length > 0) {
-        persistSwrCalendar(mode, data.days);
+        persistSwrCalendar(mode, data.days, dubLanguage);
       }
       return data;
     },
-    { forceRefresh: options.refresh }
+    {
+      forceRefresh: options.refresh,
+      getTtlMs: (cal) => (cal.dubCheckIncomplete ? INCOMPLETE_CALENDAR_TTL_MS : CALENDAR_TTL_MS),
+    }
   );
 }
 
@@ -1553,14 +1586,15 @@ export function prefetchEpisodeTarget(
 
 export function prefetchCalendarTarget(
   mode: LiveChartScheduleMode,
+  dubLanguage: CalendarDubLanguage,
   options: { intentTriggered?: boolean } = {}
 ): void {
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
-  const key = `${mode}:${tzOffsetMinutes}`;
+  const key = `${mode}:${tzOffsetMinutes}:${dubLanguage}`;
   if (calendarCache.has(key)) return;
   scheduleBackgroundPrefetch(
     `calendar:${key}`,
-    () => fetchCalendarCached(mode, tzOffsetMinutes),
+    () => fetchCalendarCached(mode, tzOffsetMinutes, { dubLanguage }),
     options
   );
 }

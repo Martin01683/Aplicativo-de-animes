@@ -3934,6 +3934,7 @@ export function EpisodeWorkspace({
               resolvedEmbed:
                 selection.useResolvedEmbed && hasResolvedStreams ? resolved : null,
               initialOption: targetOpt,
+              autoServer: selection.serverChoice === 'auto',
               serverLabel: targetOpt?.label || extracted.serverLabel,
               audioType: extracted.isMultiAudio
                 ? undefined

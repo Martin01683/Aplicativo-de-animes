@@ -2,6 +2,7 @@ import type { HttpFetcher } from '../httpTypes.ts';
 import type {
   AniListDiscoverFilters,
   AnimeDetails,
+  CalendarDubLanguage,
   CatalogArchiveCategory,
   CatalogMediaItem,
   CatalogPreferences,
@@ -107,6 +108,9 @@ export async function getAggregatedWeeklyCalendar(
     mode?: LiveChartScheduleMode;
     tzOffsetMinutes?: number;
     catalogPrefs?: CatalogPreferences;
+    /** Dub language DUB tags follow (LiveChart only). Default 'any'. */
+    dubLanguage?: CalendarDubLanguage;
+    useCache?: boolean;
   } = {}
 ): Promise<WeeklyCalendarResponse> {
   const mode = options.mode || 'streams';
@@ -128,6 +132,8 @@ export async function getAggregatedWeeklyCalendar(
         const res = await fetchLiveChartWeeklySchedule(fetchHttp, {
           mode,
           tzOffsetMinutes: options.tzOffsetMinutes,
+          dubLanguage: options.dubLanguage,
+          useCache: options.useCache,
         });
         if (res.days.length > 0 || sourceId === order[order.length - 1]) {
           return res;

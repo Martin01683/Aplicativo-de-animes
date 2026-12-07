@@ -823,7 +823,9 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
     assert.match(detailTsx, /data-audio-track-tab=\{audioKey\}/);
     assert.match(detailTsx, /resolveAnimeHeroAudioBadges\(anime\)/);
     assert.match(detailTsx, /data-hero-audio-badge=\{audioBadge\}/);
-    assert.match(detailTsx, /sem dublagem/i);
+    // Episodes still missing in the Dublado tab show the regular "Indisponível" badge: no
+    // "no dub" label or subtitled fallback that reads as if the dub will never come
+    assert.doesNotMatch(detailTsx, /Sem dublagem|Só Legendado|Assistir Legendado/i);
     assert.match(detailTsx, /primaryLatestEpisode/);
 
     const appTsx = readRepoFile('src/App.tsx');

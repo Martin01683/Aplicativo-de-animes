@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import {
   DOWNLOAD_OFFLINE_LOCAL_NUME,
   isDownloadCancellationError,
@@ -7,6 +7,7 @@ import {
   rankDownloadServerOptions,
   runMultiServerDownload,
 } from './downloadFailover.ts';
+import { clearServerQualityCache, setCachedServerQuality } from './serverQuality.ts';
 import type { PlayerOption, ResolvedEmbed } from './types.ts';
 
 function makeOption(
@@ -358,5 +359,227 @@ describe('multi-server offline download failover', () => {
       /Dublado/i
     );
     assert.deepEqual(tried, []);
+  });
+});
+
+describe('automatic download server choice uses the quality measured by the player', () => {
+  afterEach(() => {
+    clearServerQualityCache();
+  });
+
+  const measure = (nume: string, height: number) =>
+    setCachedServerQuality(`https://embed.example.com/${nume}`, { height });
+
+  const mp4 = (url: string, height: number): ResolvedEmbed['streams'][number] => ({
+    label: `${height}p`,
+    height,
+    url,
+    format: 'mp4',
+  });
+
+  it('tries the highest measured resolution first for "Melhor disponível", before unmeasured servers', () => {
+    const options = [
+      makeOption('direct', 'Direto', 'direct', { directStreamUrl: 'https://cdn.example.com/direct.mp4' }),
+      makeOption('hinata', 'HinataSoul', 'hinatasoul'),
+      makeOption('kojima', 'KojimaCDN', 'kojima'),
+      makeOption('zuplay', 'Zuplay', 'zuplay'),
+    ];
+    measure('kojima', 1080);
+    measure('hinata', 720);
+
+    const ranked = rankDownloadServerOptions(options, 'ALL', false, null, null);
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['kojima', 'hinata', 'direct', 'zuplay']
+    );
+  });
+
+  it('moves servers that just failed to load to the end of the queue', () => {
+    const options = [
+      makeOption('broken', 'HinataSoul', 'hinatasoul'),
+      makeOption('playerjs', 'PlayerJS', 'playerjs'),
+      makeOption('kojima', 'KojimaCDN', 'kojima'),
+    ];
+    setCachedServerQuality('https://embed.example.com/broken', {
+      unavailable: true,
+      unavailableReason: 'HTTP 500',
+    });
+
+    const ranked = rankDownloadServerOptions(options, 'ALL');
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['playerjs', 'kojima', 'broken']
+    );
+  });
+
+  it('with a quality cap, tries the exact match first, then the closest lower one, then higher ones', () => {
+    const options = [
+      makeOption('fhd', 'Srv 1080', 'kojima'),
+      makeOption('sd', 'Srv 480', 'kojima'),
+      makeOption('hd', 'Srv 720', 'kojima'),
+      makeOption('unmeasured', 'Srv ?', 'kojima'),
+    ];
+    measure('fhd', 1080);
+    measure('sd', 480);
+    measure('hd', 720);
+
+    const ranked = rankDownloadServerOptions(options, 'ALL', false, null, 720);
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['hd', 'sd', 'fhd', 'unmeasured']
+    );
+  });
+
+  it('keeps a server the user picked first even when another one measured better', () => {
+    const picked = makeOption('picked', 'Srv 720', 'kojima');
+    const options = [makeOption('best', 'Srv 1080', 'hinatasoul'), picked];
+    measure('best', 1080);
+    measure('picked', 720);
+
+    const ranked = rankDownloadServerOptions(options, 'ALL', false, picked, null);
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['picked', 'best']
+    );
+  });
+
+  it('in automatic mode, skips the server open in the player when another one measured better', async () => {
+    const playerOption = makeOption('player', 'Srv 720', 'hinatasoul');
+    const betterOption = makeOption('better', 'Srv 1080', 'kojima');
+    measure('player', 720);
+    measure('better', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [mp4('https://cdn.example.com/player-720.mp4', 720)]),
+      initialOption: playerOption,
+      initialOptions: [playerOption, betterOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        return makeEmbed(opt.nume, [mp4(`https://cdn.example.com/${opt.nume}-1080.mp4`, 1080)]);
+      },
+      attemptDownload: async (candidate) => candidate.stream.url,
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/better-1080.mp4');
+    assert.deepEqual(resolved, ['better']);
+  });
+
+  it('in automatic mode, falls back to the player server links without resolving it again', async () => {
+    const playerOption = makeOption('player', 'Srv 720', 'hinatasoul');
+    const betterOption = makeOption('better', 'Srv 1080', 'kojima');
+    measure('player', 720);
+    measure('better', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [mp4('https://cdn.example.com/player-720.mp4', 720)]),
+      initialOption: playerOption,
+      initialOptions: [playerOption, betterOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        return makeEmbed(opt.nume, [mp4(`https://dead.example.com/${opt.nume}.mp4`, 1080)]);
+      },
+      attemptDownload: async (candidate) => {
+        if (candidate.stream.url.includes('dead.example.com')) {
+          throw new Error('HTTP 403 Forbidden');
+        }
+        return candidate.stream.url;
+      },
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/player-720.mp4');
+    assert.deepEqual(resolved, ['better']);
+  });
+
+  it('in automatic mode, still tries the player server links when it is missing from the server list', async () => {
+    const playerOption = makeOption('player', 'Srv 720', 'hinatasoul');
+    const betterOption = makeOption('better', 'Srv 1080', 'kojima');
+    measure('player', 720);
+    measure('better', 1080);
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [mp4('https://cdn.example.com/player-720.mp4', 720)]),
+      initialOption: playerOption,
+      initialOptions: [betterOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) =>
+        makeEmbed(opt.nume, [mp4(`https://dead.example.com/${opt.nume}.mp4`, 1080)]),
+      attemptDownload: async (candidate) => {
+        if (candidate.stream.url.includes('dead.example.com')) {
+          throw new Error('HTTP 403 Forbidden');
+        }
+        return candidate.stream.url;
+      },
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/player-720.mp4');
+  });
+
+  it('in automatic mode, reuses the player server when nothing measured better', async () => {
+    const playerOption = makeOption('player', 'Srv 1080', 'kojima');
+    const otherOption = makeOption('other', 'Srv 1080', 'hinatasoul');
+    measure('player', 1080);
+    measure('other', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [mp4('https://cdn.example.com/player-1080.mp4', 1080)]),
+      initialOption: playerOption,
+      initialOptions: [playerOption, otherOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        return makeEmbed(opt.nume, [mp4(`https://cdn.example.com/${opt.nume}.mp4`, 720)]);
+      },
+      attemptDownload: async (candidate) => candidate.stream.url,
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/player-1080.mp4');
+    assert.deepEqual(resolved, []);
+  });
+
+  it('downloads first from the server the user picked, even if another one measured better', async () => {
+    const pickedOption = makeOption('picked', 'Srv 720', 'hinatasoul');
+    const betterOption = makeOption('better', 'Srv 1080', 'kojima');
+    measure('picked', 720);
+    measure('better', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('picked', [mp4('https://cdn.example.com/picked-720.mp4', 720)]),
+      initialOption: pickedOption,
+      initialOptions: [pickedOption, betterOption],
+      autoServer: false,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        return makeEmbed(opt.nume, [mp4(`https://cdn.example.com/${opt.nume}-1080.mp4`, 1080)]);
+      },
+      attemptDownload: async (candidate) => candidate.stream.url,
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/picked-720.mp4');
+    assert.deepEqual(resolved, []);
   });
 });

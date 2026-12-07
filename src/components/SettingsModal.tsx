@@ -74,6 +74,7 @@ import {
 } from '../lib/settings';
 import type { EpisodeSourceConfig, SourceTestResult } from '../lib/sources/types';
 import type { NavSection } from './Header';
+import { KeepInPlace } from './KeepInPlace';
 import { MetadataPrioritiesPanel } from './MetadataPrioritiesPanel';
 
 interface SettingsModalProps {
@@ -89,9 +90,7 @@ interface SettingsModalProps {
   // News & episode checking
   favoritesCount: number;
   mutedFavoritesCount: number;
-  checkingEpisodes: boolean;
   notificationPermission: NotificationPermissionStatus;
-  onCheckEpisodesNow: () => void;
   onRequestPushNotifications: () => void;
   onSendTestNotification: () => void;
   onUnmuteAllFavorites: () => void;
@@ -177,9 +176,7 @@ export function SettingsModal({
   onResetSettings,
   favoritesCount,
   mutedFavoritesCount,
-  checkingEpisodes,
   notificationPermission,
-  onCheckEpisodesNow,
   onRequestPushNotifications,
   onSendTestNotification,
   onUnmuteAllFavorites,
@@ -1295,7 +1292,8 @@ export function SettingsModal({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {/* No "Verificar novos episódios" here: the Central de Notificações has it. */}
+          <div className="flex">
             <button
               type="button"
               onClick={onSendTestNotification}
@@ -1303,20 +1301,6 @@ export function SettingsModal({
             >
               <Send className="h-3.5 w-3.5 text-[#f97316]" />
               <span>Enviar notificação de teste</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={checkingEpisodes}
-              onClick={onCheckEpisodesNow}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c] disabled:opacity-50"
-            >
-              {checkingEpisodes ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              <span>{checkingEpisodes ? 'Verificando...' : 'Verificar novos episódios'}</span>
             </button>
           </div>
         </div>
@@ -1762,7 +1746,12 @@ export function SettingsModal({
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    {/* The progress card above appears, grows and goes away while the
+                        APK downloads: keep these buttons still under the finger. */}
+                    <KeepInPlace
+                      watch={JSON.stringify([downloadingAppUpdate, apkDownloadProgress])}
+                      className="flex flex-wrap items-center gap-2"
+                    >
                       {latestRelease.apkAsset && (
                         <button
                           type="button"
@@ -1796,7 +1785,7 @@ export function SettingsModal({
                         <span>Ver release no GitHub</span>
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>
-                    </div>
+                    </KeepInPlace>
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400">

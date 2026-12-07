@@ -43,6 +43,7 @@ import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import type {
   AudioType,
   CalendarDaySection,
+  CalendarDubLanguage,
   CalendarLayout,
   CatalogArchiveCategory,
   CatalogFilters,
@@ -121,6 +122,7 @@ interface CatalogViewProps {
   selectedCalendarDay: string;
   calendarScheduleMode: LiveChartScheduleMode;
   calendarLayout: CalendarLayout;
+  calendarDubLanguage: CalendarDubLanguage;
   loadingWeeklyCalendar: boolean;
   calendarError: string;
   favorites: CatalogMediaItem[];
@@ -140,6 +142,7 @@ interface CatalogViewProps {
   onSelectCalendarDay: (dayId: string) => void;
   onChangeCalendarScheduleMode: (mode: LiveChartScheduleMode) => void;
   onChangeCalendarLayout: (layout: CalendarLayout) => void;
+  onChangeCalendarDubLanguage: (dubLanguage: CalendarDubLanguage) => void;
   onRefreshCalendar: () => void;
   onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
@@ -221,6 +224,7 @@ export function CatalogView({
   selectedCalendarDay,
   calendarScheduleMode,
   calendarLayout,
+  calendarDubLanguage,
   loadingWeeklyCalendar,
   calendarError,
   favorites,
@@ -240,6 +244,7 @@ export function CatalogView({
   onSelectCalendarDay,
   onChangeCalendarScheduleMode,
   onChangeCalendarLayout,
+  onChangeCalendarDubLanguage,
   onRefreshCalendar,
   onOpenItem,
   onPrefetchItem,
@@ -750,6 +755,8 @@ export function CatalogView({
           onSelectDay={onSelectCalendarDay}
           onChangeScheduleMode={onChangeCalendarScheduleMode}
           onChangeLayout={onChangeCalendarLayout}
+          dubLanguage={calendarDubLanguage}
+          onChangeDubLanguage={onChangeCalendarDubLanguage}
           onPrefetchScheduleMode={onPrefetchCalendarMode}
           onRefresh={onRefreshCalendar}
           onOpenItem={onOpenItem}

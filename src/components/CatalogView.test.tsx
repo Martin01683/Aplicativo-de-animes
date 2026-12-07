@@ -95,6 +95,7 @@ function renderCatalogView(overrides: Partial<Parameters<typeof CatalogView>[0]>
       selectedCalendarDay=""
       calendarScheduleMode="streams"
       calendarLayout="grid"
+      calendarDubLanguage="pt-br"
       loadingWeeklyCalendar={false}
       calendarError=""
       favorites={[]}
@@ -113,6 +114,7 @@ function renderCatalogView(overrides: Partial<Parameters<typeof CatalogView>[0]>
       onSelectCalendarDay={vi.fn()}
       onChangeCalendarScheduleMode={vi.fn()}
       onChangeCalendarLayout={vi.fn()}
+      onChangeCalendarDubLanguage={vi.fn()}
       onRefreshCalendar={vi.fn()}
       onOpenItem={vi.fn()}
       onToggleFavorite={vi.fn()}

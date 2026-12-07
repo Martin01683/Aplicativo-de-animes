@@ -5,6 +5,7 @@ import { AnimeDetailView } from './AnimeDetailView';
 import { LibraryListsView } from './LibraryListsView';
 import { SettingsModal } from './SettingsModal';
 import { DEFAULT_APP_SETTINGS } from '../lib/settings';
+import { canonicalEpisodeProgressKey } from '../lib/playbackProgress';
 import type { AnimeDetails, AnimeEpisodeLink, WatchHistoryEntry } from '../lib/types';
 
 beforeEach(() => {
@@ -463,6 +464,126 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(container.querySelector('[data-media-tags-loading="true"]')).toBeNull();
     expect(container.querySelector('[data-episodes-loading="true"]')).toBeNull();
   });
+
+  it('keeps "Parou em" on one line by wrapping the episode actions below the meta row instead of squeezing it', () => {
+    const ep = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 10,
+      url: 'https://topanimes.net/episodio/meta-row-ep-10/',
+    });
+    const anime: AnimeDetails = {
+      title: 'Meta Row',
+      url: 'https://topanimes.net/animes/meta-row/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: 'Sinopse.',
+      genres: ['Ação'],
+      episodes: [ep],
+    };
+
+    render(
+      <AnimeDetailView
+        anime={anime}
+        isFavorite={false}
+        watchedUrls={new Set()}
+        progressMap={{
+          [canonicalEpisodeProgressKey(ep.url)]: {
+            url: ep.url,
+            positionSec: 17,
+            durationSec: 1440,
+            completed: false,
+            updatedAt: new Date().toISOString(),
+          },
+        }}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    const meta = screen.getByText('Parou em 0:17').parentElement as HTMLElement;
+    const row = meta.parentElement as HTMLElement;
+    const actions = row.lastElementChild as HTMLElement;
+    // The row wraps, so wide actions (Salvo + LEG + lixeira) drop to their own line
+    expect(row.className).toMatch(/\bflex-wrap\b/);
+    // The meta column is never narrower than its widest item, and items never break inside
+    expect(meta.className).toMatch(/\bmin-w-min\b/);
+    expect(meta.className).toMatch(/\bwhitespace-nowrap\b/);
+    expect(meta.className).not.toMatch(/\bmin-w-0\b/);
+    // Wrapped actions stay right-aligned
+    expect(actions.className).toMatch(/\bml-auto\b/);
+  });
+
+  it('shows "Indisponível" for episodes still missing in the Dublado tab, without a subtitled fallback', () => {
+    const airedSec = Math.floor(Date.now() / 1000) - 7 * 86400;
+    const legEp1 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 1,
+      url: 'https://topanimes.net/episodio/frieren-ep-1/',
+      audioType: 'LEG',
+    });
+    const legEp2 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 2,
+      url: 'https://topanimes.net/episodio/frieren-ep-2/',
+      audioType: 'LEG',
+    });
+    const dubEp1 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 1,
+      url: 'https://topanimes.net/episodio/frieren-dublado-ep-1/',
+      audioType: 'DUB',
+    });
+    const dubEp2 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 2,
+      url: 'https://topanimes.net/episodio/frieren-dublado-ep-2/',
+      audioType: 'DUB',
+      availableOnServer: false,
+      airingAt: airedSec,
+    });
+    const anime: AnimeDetails = {
+      title: 'Frieren',
+      url: 'https://topanimes.net/animes/frieren/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'DUB',
+      synopsis: 'Sinopse.',
+      genres: ['Fantasia'],
+      episodes: [dubEp1, dubEp2],
+      audioTracks: {
+        LEG: { audioType: 'LEG', episodes: [legEp1, legEp2], playableCount: 2 },
+        DUB: { audioType: 'DUB', episodes: [dubEp1, dubEp2], playableCount: 1 },
+      },
+    };
+
+    const { container } = render(
+      <AnimeDetailView
+        anime={anime}
+        isFavorite={false}
+        watchedUrls={new Set()}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    const unavailableRows = container.querySelectorAll<HTMLElement>(
+      '[data-episode-unavailable="true"]'
+    );
+    expect(unavailableRows).toHaveLength(1);
+    const row = unavailableRows[0];
+    expect(within(row).getByText('Indisponível')).toBeInTheDocument();
+    expect(screen.queryByText('Só Legendado')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Assistir Legendado/i })).toBeNull();
+    // Already out in Legendado, so it can still be marked as watched from the Dublado tab
+    expect(within(row).getByRole('button', { name: /Marcar EP 2 como visto/i })).toBeInTheDocument();
+  });
 });
 
 describe('SettingsModal system section and LibraryListsView history pagination / multi-line subtitles', () => {
@@ -482,9 +603,7 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         onResetSettings={onResetSettings}
         favoritesCount={3}
         mutedFavoritesCount={0}
-        checkingEpisodes={false}
         notificationPermission="granted"
-        onCheckEpisodesNow={vi.fn()}
         onRequestPushNotifications={vi.fn()}
         onSendTestNotification={vi.fn()}
         onUnmuteAllFavorites={vi.fn()}
@@ -532,6 +651,52 @@ describe('SettingsModal system section and LibraryListsView history pagination /
     expect(onResetSettings).toHaveBeenCalledTimes(1);
   });
 
+  it('has no "Verificar novos episódios" button in Settings -> Notificações (the Central de Notificações already has one)', () => {
+    render(
+      <SettingsModal
+        open={true}
+        focusSection="notifications"
+        openToCategory={true}
+        onClose={vi.fn()}
+        settings={DEFAULT_APP_SETTINGS}
+        settingsMeta={{ lastEpisodeCheckAt: null, lastAppUpdateCheckAt: null }}
+        onUpdateSettings={vi.fn()}
+        onResetSettings={vi.fn()}
+        favoritesCount={3}
+        mutedFavoritesCount={0}
+        notificationPermission="granted"
+        onRequestPushNotifications={vi.fn()}
+        onSendTestNotification={vi.fn()}
+        onUnmuteAllFavorites={vi.fn()}
+        buildInfo={{
+          version: '1.0.46',
+          commitSha: 'eeba88a',
+          builtAt: '2026-12-01T00:00:00Z',
+          repository: 'Martin01683/Aplicativo-de-animes',
+        }}
+        isNativeAndroid={false}
+        appUpdateResult={null}
+        checkingAppUpdate={false}
+        appUpdateError=""
+        downloadingAppUpdate={false}
+        apkDownloadProgress={null}
+        swUpdateAvailable={false}
+        onCheckAppUpdateNow={vi.fn()}
+        onDownloadAppUpdate={vi.fn()}
+        onCancelAppUpdate={vi.fn()}
+        onDismissApkProgress={vi.fn()}
+        onApplySwUpdate={vi.fn()}
+        onExportBackup={vi.fn()}
+        onImportBackup={vi.fn()}
+      />
+    );
+
+    const panel = document.querySelector('[data-settings-panel="notifications"]') as HTMLElement;
+    expect(panel).toBeTruthy();
+    expect(within(panel).getByRole('button', { name: /Enviar notificação de teste/i })).toBeInTheDocument();
+    expect(within(panel).queryByRole('button', { name: /Verificar novos episódios/i })).toBeNull();
+  });
+
   it('shows the X close button in the mobile Settings header on the top-level categories screen', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
@@ -548,9 +713,7 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         onResetSettings={vi.fn()}
         favoritesCount={0}
         mutedFavoritesCount={0}
-        checkingEpisodes={false}
         notificationPermission="default"
-        onCheckEpisodesNow={vi.fn()}
         onRequestPushNotifications={vi.fn()}
         onSendTestNotification={vi.fn()}
         onUnmuteAllFavorites={vi.fn()}

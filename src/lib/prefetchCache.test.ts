@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { describe, it } from 'vitest';
+import { describe, it, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import {
   buildOptimisticAnimeDetails,
@@ -11,6 +11,7 @@ import {
   clearPersistedSwrSnapshot,
   clearPrefetchCaches,
   doesParentAnimeMatchEpisode,
+  fetchCalendarCached,
   fetchSearchPageCached,
   getCachedAnimeSynopsis,
   getCachedEpisodeSynopsis,
@@ -22,6 +23,7 @@ import {
   persistSwrHome,
   persistSwrReleases,
   readCachedEpisodeTitles,
+  readSwrCalendarSnapshot,
   scheduleBackgroundPrefetch,
   setCachedAnimeSynopsis,
   setCachedEpisodeSynopsis,
@@ -489,6 +491,100 @@ describe('prefetchCache SWR persistence, queue, optimistic shells & shared cache
         (globalThis as { window?: unknown }).window = prevWindow;
       }
       clearPrefetchCaches('catalog');
+    }
+  });
+});
+
+describe('calendar per dub language', () => {
+  it('keeps one calendar per dub language and sends dubLang to /api/calendar', async () => {
+    clearPrefetchCaches('all');
+    const requestedUrls: string[] = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const dubLanguage = new URL(url, 'http://localhost').searchParams.get('dubLang');
+      return new Response(
+        JSON.stringify({ days: [], sourceMode: 'live', scheduleMode: 'streams', fetchedAt: '', dubLanguage }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      const ptbr = await fetchCalendarCached('streams', -180, { dubLanguage: 'pt-br' });
+      const en = await fetchCalendarCached('streams', -180, { dubLanguage: 'en' });
+      const ptbrAgain = await fetchCalendarCached('streams', -180, { dubLanguage: 'pt-br' });
+
+      assert.equal(ptbr.dubLanguage, 'pt-br');
+      assert.equal(en.dubLanguage, 'en');
+      assert.equal(ptbrAgain.dubLanguage, 'pt-br');
+      assert.equal(requestedUrls.length, 2, 'the second PT-BR load comes from the cache');
+      assert.match(requestedUrls[0], /dubLang=pt-br/);
+      assert.match(requestedUrls[1], /dubLang=en/);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+    }
+  });
+
+  it('keeps a calendar whose dub check failed for one minute instead of five', async () => {
+    clearPrefetchCaches('all');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const requestedUrls: string[] = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const incomplete = url.includes('mode=dub');
+      return new Response(
+        JSON.stringify({ days: [], sourceMode: 'live', fetchedAt: '', ...(incomplete ? { dubCheckIncomplete: true } : {}) }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      await fetchCalendarCached('dub', -180, { dubLanguage: 'pt-br' });
+      await fetchCalendarCached('streams', -180, { dubLanguage: 'pt-br' });
+      await fetchCalendarCached('dub', -180, { dubLanguage: 'pt-br' });
+      assert.equal(requestedUrls.length, 2, 'both calendars are kept for now');
+
+      vi.setSystemTime(Date.now() + 61_000);
+      await fetchCalendarCached('dub', -180, { dubLanguage: 'pt-br' });
+      await fetchCalendarCached('streams', -180, { dubLanguage: 'pt-br' });
+      assert.equal(requestedUrls.length, 3, 'a minute later only the incomplete one is asked again');
+      assert.match(requestedUrls[2], /mode=dub/);
+    } finally {
+      vi.useRealTimers();
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+    }
+  });
+
+  it('saves the dub language with the calendar and gives the saved days back only for that language', () => {
+    clearPersistedSwrSnapshot();
+    const days = [{ id: 'hoje', label: 'Hoje', isToday: true, items: [] }];
+    try {
+      persistSwrCalendar('dub', days, 'en');
+      assert.equal(readSwrCalendarSnapshot('dub', 'en')?.days[0].id, 'hoje');
+      assert.equal(readSwrCalendarSnapshot('dub', 'pt-br'), null);
+      assert.equal(readSwrCalendarSnapshot('streams', 'en'), null);
+
+      // Saved before the setting existed: its DUB tags counted any language.
+      persistSwrCalendar('streams', days);
+      assert.equal(readSwrCalendarSnapshot('streams', 'pt-br'), null);
+      assert.equal(readSwrCalendarSnapshot('streams', 'any')?.days[0].id, 'hoje');
+    } finally {
+      clearPersistedSwrSnapshot();
     }
   });
 });

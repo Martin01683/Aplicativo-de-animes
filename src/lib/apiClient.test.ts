@@ -5,6 +5,7 @@ import {
   dispatchAnisyncApiRequest,
 } from './anisyncApiRouter';
 import { routeNativeApiRequest } from './apiClient';
+import { liveChartRequestLimiter } from './catalog/livechartRateLimit';
 
 test('routeNativeApiRequest validates /api/media, /api/anime, /api/episode and /api/resolve-embed', async () => {
   const animeBad = await routeNativeApiRequest('/api/anime?url=https://example.com/foo', undefined);
@@ -248,7 +249,7 @@ test('routeNativeApiRequest serves /api/calendar weekly schedule from LiveChart.
   const brtToday = new Date(Date.now() + tzShiftMs);
   brtToday.setUTCHours(12, 0, 0, 0);
   const todayNoonSec = Math.floor((brtToday.getTime() - tzShiftMs) / 1000);
-  const res = await routeNativeApiRequest('/api/calendar?mode=streams&tz=-180', undefined, {
+  const res = await routeNativeApiRequest('/api/calendar?mode=streams&tz=-180&dubLang=any', undefined, {
     fetchPage: async (targetUrl) => {
       assert.ok(targetUrl.includes('livechart.me/schedule'));
       return {
@@ -302,6 +303,109 @@ test('routeNativeApiRequest serves /api/calendar weekly schedule from LiveChart.
       )
     )
   );
+});
+
+/** A LiveChart weekly grid card for a release an hour from now. */
+const liveChartGridCard = (animeId: number, title: string, scheduleId: number, label: string) => `
+    <article class="lc-compact-anime-card" data-anime-item-id="${animeId}"
+      data-anime-item-romanized-native-title="${title}">
+      <a href="/anime/${animeId}/schedules/${scheduleId}" class="lc-compact-anime-card__release-state">
+        <div><strong>EP11</strong> · ${label}</div>
+        <time data-timestamp="${Math.floor(Date.now() / 1000) + 3600}"></time>
+      </a>
+    </article>`;
+
+/** One release schedule and its audio languages, as LiveChart's /anime/<id>/schedules lists it. */
+const liveChartReleaseSchedule = (animeId: number, scheduleId: number, audio: string[]) => `
+    <article data-controller="release-schedule">
+      <a href="/anime/${animeId}/schedules/${scheduleId}"></a>
+      <span data-release-schedule-info-target="auralTracklist"
+        data-tracklist-data="${JSON.stringify(Object.fromEntries(audio.map((c) => [c, [[c], [c]]]))).replace(/"/g, '&quot;')}"></span>
+    </article>`;
+
+test('/api/calendar keeps DUB only for PT-BR dubs by default, for English with dubLang=en, and caches each language apart', async () => {
+  clearAnisyncRouterCaches();
+  liveChartRequestLimiter.reset();
+  const pages: Record<string, string> = {
+    'https://www.livechart.me/anime/13571/schedules': liveChartReleaseSchedule(13571, 30001, ['ja', 'pt-br']),
+    'https://www.livechart.me/anime/10860/schedules': liveChartReleaseSchedule(10860, 20220, ['en', 'ja']),
+  };
+  const fetchHttp = async (url: string) => {
+    const body = url.startsWith('https://www.livechart.me/schedule?')
+      ? `<div data-controller="schedule-day">${liveChartGridCard(13571, 'Ranma1/2 3rd Season', 30001, 'Dub, Sub - Netflix')}${liveChartGridCard(10860, 'Chiikawa', 20220, 'Streaming: Dub, Sub - YT')}</div>`
+      : pages[url];
+    return body
+      ? { status: 200, ok: true, finalUrl: url, body }
+      : { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+  const calendar = async (query: string) => {
+    const res = await dispatchAnisyncApiRequest(`/api/calendar?${query}`, { method: 'GET' }, {
+      fetchHttp,
+      serviceName: 'test',
+      useCache: true,
+    });
+    assert.equal(res.status, 200);
+    const body = res.body as {
+      dubLanguage?: string;
+      days: Array<{ items: Array<{ title: string; scheduleMeta?: { hasDub: boolean } }> }>;
+    };
+    const hasDub = (title: string) =>
+      body.days.flatMap((d) => d.items).find((item) => item.title === title)?.scheduleMeta?.hasDub;
+    return { dubLanguage: body.dubLanguage, ranma: hasDub('Ranma1/2 3rd Season'), chiikawa: hasDub('Chiikawa') };
+  };
+
+  try {
+    assert.deepEqual(await calendar('mode=streams&tz=-180'), { dubLanguage: 'pt-br', ranma: true, chiikawa: false });
+    assert.deepEqual(await calendar('mode=streams&tz=-180&dubLang=en'), { dubLanguage: 'en', ranma: false, chiikawa: true });
+    assert.deepEqual(await calendar('mode=streams&tz=-180&dubLang=any'), { dubLanguage: undefined, ranma: true, chiikawa: true });
+    // Unknown values fall back to the PT-BR default.
+    assert.deepEqual(await calendar('mode=streams&tz=-180&dubLang=xx'), { dubLanguage: 'pt-br', ranma: true, chiikawa: false });
+  } finally {
+    clearAnisyncRouterCaches();
+  }
+});
+
+test('/api/calendar asks LiveChart again next time when a dub could not be checked', async () => {
+  clearAnisyncRouterCaches();
+  liveChartRequestLimiter.reset();
+  let schedulesPageUp = false;
+  let gridRequests = 0;
+  const fetchHttp = async (url: string) => {
+    if (url.startsWith('https://www.livechart.me/schedule?')) {
+      gridRequests += 1;
+      const body = `<div data-controller="schedule-day">${liveChartGridCard(13571, 'Ranma1/2 3rd Season', 30001, 'Dub, Sub - Netflix')}</div>`;
+      return { status: 200, ok: true, finalUrl: url, body };
+    }
+    return schedulesPageUp
+      ? { status: 200, ok: true, finalUrl: url, body: liveChartReleaseSchedule(13571, 30001, ['ja', 'pt-br']) }
+      : { status: 500, ok: false, finalUrl: url, body: '' };
+  };
+  const calendar = async () => {
+    const res = await dispatchAnisyncApiRequest('/api/calendar?mode=streams&tz=-180', { method: 'GET' }, {
+      fetchHttp,
+      serviceName: 'test',
+      useCache: true,
+    });
+    const body = res.body as {
+      dubCheckIncomplete?: boolean;
+      days: Array<{ items: Array<{ scheduleMeta?: { hasDub: boolean } }> }>;
+    };
+    return {
+      ranmaDub: body.days.flatMap((d) => d.items)[0]?.scheduleMeta?.hasDub,
+      incomplete: body.dubCheckIncomplete,
+    };
+  };
+
+  try {
+    assert.deepEqual(await calendar(), { ranmaDub: false, incomplete: true });
+    schedulesPageUp = true;
+    assert.deepEqual(await calendar(), { ranmaDub: true, incomplete: undefined });
+    assert.equal(gridRequests, 2, 'the incomplete calendar was not kept');
+    await calendar();
+    assert.equal(gridRequests, 2, 'the complete calendar is kept');
+  } finally {
+    clearAnisyncRouterCaches();
+  }
 });
 
 test('routeNativeApiRequest hydrates TopAnimes /api/episode via doo_player_ajax fallback', async () => {

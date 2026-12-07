@@ -36,6 +36,8 @@ export interface DownloadOptionsSelection {
   qualityPreset: DownloadQualityPreset;
   selectedOption: PlayerOption | null;
   useResolvedEmbed: boolean;
+  /** "auto" when the server was left on Automático, "manual" when the user picked one. */
+  serverChoice: 'auto' | 'manual';
 }
 
 export interface DownloadOptionsModalProps {
@@ -348,6 +350,7 @@ export function DownloadOptionsModal({
       qualityPreset: presetToSave,
       selectedOption: chosenOptionObj,
       useResolvedEmbed: matchesResolvedPlayerOption,
+      serverChoice: selectedServerNume === 'auto' ? 'auto' : 'manual',
     });
   };
 

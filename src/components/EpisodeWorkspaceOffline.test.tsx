@@ -191,6 +191,7 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
         strictAudioPreference: true,
         maxQualityHeight: 720,
         resolvedEmbed: null,
+        autoServer: true,
       })
     );
   });

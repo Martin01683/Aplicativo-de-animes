@@ -107,6 +107,8 @@ export interface OfflineDownloadInput {
   nextUrl?: string;
   resolvedEmbed?: ResolvedEmbed | null;
   initialOption?: PlayerOption | null;
+  /** Server left on Automático: `initialOption` is the player's server, not a user pick. */
+  autoServer?: boolean;
   serverLabel?: string;
   audioType?: AudioType;
   isMultiAudio?: boolean;
@@ -1858,6 +1860,7 @@ async function executeQueuedOfflineDownload(
       initialOption: input.initialOption,
       initialServerLabel: input.serverLabel || input.initialOption?.label,
       initialOptions,
+      autoServer: input.autoServer,
       audioPreference: input.audioPreference,
       strictAudioPreference: input.strictAudioPreference,
       maxQualityHeight: input.maxQualityHeight,

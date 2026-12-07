@@ -2,6 +2,8 @@ export type AudioType = 'DUB' | 'LEG' | null;
 export type MediaKind = 'episode' | 'anime' | 'series' | 'movie';
 export type CatalogSourceId = 'thetvdb' | 'livechart' | 'anilist' | 'server';
 export type LiveChartScheduleMode = 'streams' | 'dub' | 'jp';
+/** Which dub language the calendar's DUB tag and "Com Dub" filter mean ('any' = any language). */
+export type CalendarDubLanguage = 'pt-br' | 'en' | 'es-419' | 'any';
 export type CalendarLayout = 'grid' | 'timeline';
 
 export type AniListSortOption =
@@ -146,6 +148,8 @@ export interface ScheduleNotice {
 
 export interface ScheduleReleaseInfo {
   livechartId: number;
+  /** LiveChart release schedule the card shows (`/anime/<livechartId>/schedules/<scheduleId>`). */
+  scheduleId?: number;
   releaseLabel: string;
   hasDub: boolean;
   hasSub: boolean;
@@ -215,6 +219,13 @@ export interface WeeklyCalendarResponse {
   days: CalendarDaySection[];
   sourceMode: 'live' | 'snapshot';
   scheduleMode?: LiveChartScheduleMode;
+  /** Dub language the DUB tags were checked against (absent: not checked, any language). */
+  dubLanguage?: CalendarDubLanguage;
+  /**
+   * A LiveChart page this calendar needed failed to load, so some DUB tags (or, in Dublados,
+   * Streaming cards) are missing: worth asking again soon rather than keeping it.
+   */
+  dubCheckIncomplete?: boolean;
   fetchedAt: string;
   catalogSources?: CatalogSourceId[];
 }

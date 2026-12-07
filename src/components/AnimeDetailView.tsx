@@ -495,16 +495,16 @@ export function AnimeDetailView({
     return stripped.length >= 2 ? stripped : anime.title;
   }, [anime.title, hasBothAudioTracks]);
 
-  const legPlayableByKey = useMemo(() => {
-    const map = new Map<string, AnimeEpisodeLink>();
-    if (!legTrack) return map;
+  const legPlayableKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (!legTrack) return keys;
     for (const ep of legTrack.episodes) {
       if (isEpisodeAvailableOnServer(ep) && ep.episodeNumber !== null) {
         const sNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
-        map.set(`${sNum}:${ep.episodeNumber}`, ep);
+        keys.add(`${sNum}:${ep.episodeNumber}`);
       }
     }
-    return map;
+    return keys;
   }, [legTrack]);
 
   const hasScheduledEpisodes = useMemo(
@@ -531,7 +531,7 @@ export function AnimeDetailView({
         hasBothAudioTracks &&
         activeAudioTab === 'DUB' &&
         ep.episodeNumber !== null &&
-        legPlayableByKey.has(
+        legPlayableKeys.has(
           `${typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1}:${ep.episodeNumber}`
         )
       ) {
@@ -539,7 +539,7 @@ export function AnimeDetailView({
       }
       return false;
     },
-    [activeAudioTab, hasBothAudioTracks, legPlayableByKey, nowMs]
+    [activeAudioTab, hasBothAudioTracks, legPlayableKeys, nowMs]
   );
 
   const markableEpisodes = useMemo(
@@ -2472,28 +2472,12 @@ export function AnimeDetailView({
                       if (!available) {
                         const isCheckingProviders = loadingStage === 'quick';
                         const countdown = formatEpisodeCountdown(ep.airingAt, nowMs, ep.date);
-                        const legFallbackEpisode =
-                          !isCheckingProviders &&
-                          hasBothAudioTracks &&
-                          activeAudioTab === 'DUB' &&
-                          ep.episodeNumber !== null
-                            ? legPlayableByKey.get(
-                                `${typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1}:${ep.episodeNumber}`
-                              )
-                            : undefined;
-                        const isMissingDubOnly = Boolean(legFallbackEpisode);
-                        const badgeLabel = isCheckingProviders
-                          ? 'Verificando...'
-                          : isMissingDubOnly
-                            ? 'Só Legendado'
-                            : countdown.label;
+                        const badgeLabel = isCheckingProviders ? 'Verificando...' : countdown.label;
                         const badgeTitle = isCheckingProviders
                           ? 'Verificando disponibilidade deste episódio nos provedores...'
-                          : isMissingDubOnly
-                            ? 'Ainda sem dublagem; já disponível em Legendado.'
-                            : countdown.state === 'pending'
-                              ? 'Episódio já exibido, mas ainda não publicado nos provedores.'
-                              : undefined;
+                          : countdown.state === 'pending'
+                            ? 'Episódio já exibido, mas ainda não publicado nos provedores.'
+                            : undefined;
                         const canMarkWatched = isMarkableEpisode(ep);
                         const watched = canMarkWatched && isWatchedEpisode(ep);
 
@@ -2543,21 +2527,17 @@ export function AnimeDetailView({
                                     className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-bold leading-tight tabular-nums shadow-sm shadow-black/60 backdrop-blur-md ${
                                       isCheckingProviders
                                         ? 'border-white/15 bg-[#0d0f12]/90 text-slate-400'
-                                        : isMissingDubOnly
-                                          ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
-                                          : countdown.state === 'now'
-                                            ? 'border-emerald-400/80 bg-[#052e22]/92 text-emerald-100'
-                                            : countdown.state === 'future'
-                                              ? 'border-[#f97316]/85 bg-[#1b0e05]/92 text-[#ffedd5]'
-                                              : countdown.state === 'pending'
-                                                ? 'border-white/20 bg-[#0d0f12]/92 text-slate-300'
-                                                : 'border-white/20 bg-[#0d0f12]/90 text-slate-300'
+                                        : countdown.state === 'now'
+                                          ? 'border-emerald-400/80 bg-[#052e22]/92 text-emerald-100'
+                                          : countdown.state === 'future'
+                                            ? 'border-[#f97316]/85 bg-[#1b0e05]/92 text-[#ffedd5]'
+                                            : countdown.state === 'pending'
+                                              ? 'border-white/20 bg-[#0d0f12]/92 text-slate-300'
+                                              : 'border-white/20 bg-[#0d0f12]/90 text-slate-300'
                                     }`}
                                   >
                                     {isCheckingProviders ? (
                                       <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#f97316]" />
-                                    ) : isMissingDubOnly ? (
-                                      <Play className="h-3 w-3 shrink-0 fill-current text-sky-300" />
                                     ) : countdown.state === 'pending' ? (
                                       <CloudOff className="h-3 w-3 shrink-0 text-slate-400" />
                                     ) : (
@@ -2645,52 +2625,29 @@ export function AnimeDetailView({
                                     )}
                                   </div>
 
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {legFallbackEpisode && legTrack && (
-                                      <button
-                                        type="button"
-                                        data-episode-watch-leg-btn="true"
-                                        onClick={() =>
-                                          onOpenEpisode(
-                                            legFallbackEpisode.url,
-                                            buildSeedFromAnimeEpisode(
-                                              anime,
-                                              legFallbackEpisode,
-                                              legTrack.episodes
-                                            )
-                                          )
-                                        }
-                                        className="inline-flex min-h-[30px] shrink-0 items-center gap-1.5 rounded-md border border-sky-400/45 bg-sky-500/12 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition-colors hover:border-sky-300/70 hover:bg-sky-500/20 sm:text-xs"
-                                      >
-                                        <Play className="h-3 w-3 shrink-0 fill-current" />
-                                        <span>Assistir Legendado</span>
-                                      </button>
-                                    )}
-
-                                    {canMarkWatched && (
-                                      <button
-                                        type="button"
-                                        data-episode-unavailable-watch-btn="true"
-                                        onClick={() =>
-                                          onToggleEpisodesWatched([withDisplayTitle(ep)], !watched)
-                                        }
-                                        aria-pressed={watched}
-                                        aria-label={
-                                          watched
-                                            ? `Desmarcar ${epBadge} como visto`
-                                            : `Marcar ${epBadge} como visto`
-                                        }
-                                        className={`inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors sm:px-2.5 sm:py-1 sm:text-xs ${
-                                          watched
-                                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
-                                            : 'border-white/12 bg-[#0d0f12] text-slate-400 hover:border-emerald-500/50 hover:text-white'
-                                        }`}
-                                      >
-                                        <Check className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-                                        <span>Visto</span>
-                                      </button>
-                                    )}
-                                  </div>
+                                  {canMarkWatched && (
+                                    <button
+                                      type="button"
+                                      data-episode-unavailable-watch-btn="true"
+                                      onClick={() =>
+                                        onToggleEpisodesWatched([withDisplayTitle(ep)], !watched)
+                                      }
+                                      aria-pressed={watched}
+                                      aria-label={
+                                        watched
+                                          ? `Desmarcar ${epBadge} como visto`
+                                          : `Marcar ${epBadge} como visto`
+                                      }
+                                      className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors sm:px-2.5 sm:py-1 sm:text-xs ${
+                                        watched
+                                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
+                                          : 'border-white/12 bg-[#0d0f12] text-slate-400 hover:border-emerald-500/50 hover:text-white'
+                                      }`}
+                                    >
+                                      <Check className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+                                      <span>Visto</span>
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -2863,8 +2820,10 @@ export function AnimeDetailView({
                                 </div>
                               )}
 
-                              <div className="mt-1.5 flex items-center justify-between gap-2">
-                                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-slate-500 sm:text-xs">
+                              {/* Meta never shrinks below its widest item ("Parou em 0:17"); when the
+                                  actions don't fit beside it, they wrap to their own line instead. */}
+                              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                                <div className="flex min-w-min flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 whitespace-nowrap text-[11px] tabular-nums text-slate-500 sm:text-xs">
                                   {formattedDate && <span>{formattedDate}</span>}
                                   {ep.durationMinutes && <span>{ep.durationMinutes} min</span>}
                                   {ep.rating && (
@@ -2877,7 +2836,7 @@ export function AnimeDetailView({
                                   )}
                                 </div>
 
-                                <div className="flex shrink-0 items-center gap-1.5">
+                                <div className="ml-auto flex shrink-0 items-center gap-1.5">
                                   {onStartOfflineDownload && (() => {
                                     const dlStatus = epOffline?.status;
                                     const isQueued = dlStatus === 'queued';

@@ -18,6 +18,7 @@ import { isItemFavorited } from '../lib/favoriteAlerts';
 import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import type {
   CalendarDaySection,
+  CalendarDubLanguage,
   CalendarLayout,
   CatalogMediaItem,
   LiveChartScheduleMode,
@@ -42,9 +43,27 @@ interface LiveChartCalendarProps {
   onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onToggleFavorite: (item: CatalogMediaItem) => void;
+  /** Dub language the DUB tags and "Com Dub" follow (the data is checked by the API). */
+  dubLanguage?: CalendarDubLanguage;
+  onChangeDubLanguage?: (dubLanguage: CalendarDubLanguage) => void;
 }
 
 type AudioTrackFilter = 'ALL' | 'DUB' | 'SUB' | 'JP';
+
+/** How long a load that checks dub languages runs before the calendar explains the wait. */
+const SLOW_DUB_CHECK_NOTE_MS = 3000;
+
+const DUB_LANGUAGE_OPTIONS: Array<{
+  id: CalendarDubLanguage;
+  label: string;
+  /** How "Com Dub" names this language ("dublagem em ..."). */
+  inText: string;
+}> = [
+  { id: 'pt-br', label: 'PT-BR', inText: 'PT-BR' },
+  { id: 'en', label: 'Inglês', inText: 'inglês' },
+  { id: 'es-419', label: 'Espanhol', inText: 'espanhol (América Latina)' },
+  { id: 'any', label: 'Qualquer', inText: 'qualquer idioma' },
+];
 
 function getServiceBadgeStyle(serviceName: string | undefined): {
   badge: string;
@@ -205,6 +224,8 @@ export function LiveChartCalendar({
   onOpenItem,
   onPrefetchItem,
   onToggleFavorite,
+  dubLanguage = 'pt-br',
+  onChangeDubLanguage,
 }: LiveChartCalendarProps) {
   const [localLayout, setLocalLayout] = useState<CalendarLayout>(controlledLayout ?? 'grid');
   const layout: CalendarLayout = controlledLayout ?? localLayout;
@@ -267,6 +288,20 @@ export function LiveChartCalendar({
     () => days.some((day) => day.items.some((item) => item.catalogSource === 'anilist')),
     [days]
   );
+
+  // Checking each dub's language can take about half a minute the first time in a week
+  // (LiveChart allows ~15 requests per 10 s): past a few seconds, say so instead of only spinning.
+  const checksDubLanguage = !isAniListCalendar && dubLanguage !== 'any';
+  const [slowDubCheck, setSlowDubCheck] = useState(false);
+  useEffect(() => {
+    if (!loading || !checksDubLanguage) return;
+    const timer = window.setTimeout(() => setSlowDubCheck(true), SLOW_DUB_CHECK_NOTE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setSlowDubCheck(false);
+    };
+  }, [loading, checksDubLanguage]);
+  const showSlowDubCheckNote = slowDubCheck && loading && checksDubLanguage;
 
   const activeModeMeta =
     MODE_OPTIONS.find((m) => m.id === scheduleMode) ?? MODE_OPTIONS[0];
@@ -704,10 +739,16 @@ export function LiveChartCalendar({
     );
   };
 
+  const dubLanguageMeta =
+    DUB_LANGUAGE_OPTIONS.find((opt) => opt.id === dubLanguage) ?? DUB_LANGUAGE_OPTIONS[0];
+  // A dub language other than the PT-BR default counts like a non-default "Horário exibido".
+  const showsDubLanguage = !isAniListCalendar && dubLanguage !== 'pt-br';
+
   const activeDrawerFilterCount =
     (audioFilter !== 'ALL' ? 1 : 0) +
     (serviceFilter !== 'ALL' ? 1 : 0) +
-    (!isAniListCalendar && scheduleMode !== 'streams' ? 1 : 0);
+    (!isAniListCalendar && scheduleMode !== 'streams' ? 1 : 0) +
+    (showsDubLanguage ? 1 : 0);
 
   const audioFilterLabels: Record<AudioTrackFilter, string> = {
     ALL: 'Todos',
@@ -984,6 +1025,7 @@ export function LiveChartCalendar({
                       Horário: {activeModeMeta.label}
                     </span>
                   )}
+                  {showsDubLanguage && <span>Dub: {dubLanguageMeta.label}</span>}
                   {audioFilter !== 'ALL' && (
                     <span>{audioFilterLabels[audioFilter]}</span>
                   )}
@@ -1098,7 +1140,9 @@ export function LiveChartCalendar({
                         id: 'DUB',
                         label: 'Com Dub',
                         title:
-                          'Filtrar apenas animes com versão dublada nesta grade (não altera os horários)',
+                          isAniListCalendar || dubLanguage === 'any'
+                            ? 'Filtrar apenas animes com versão dublada nesta grade (não altera os horários)'
+                            : `Filtrar apenas animes com dublagem em ${dubLanguageMeta.inText} nesta grade (não altera os horários)`,
                       },
                       {
                         id: 'SUB',
@@ -1158,6 +1202,47 @@ export function LiveChartCalendar({
               )}
             </div>
 
+            {/* Dub language: which dubs the DUB tags and "Com Dub" count (LiveChart data only) */}
+            {!isAniListCalendar && (
+              <div
+                role="group"
+                aria-label="Idioma da dublagem"
+                data-calendar-dub-language-group="true"
+                className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2"
+              >
+                <span className="whitespace-nowrap text-[11px] font-semibold text-slate-400">
+                  Idioma da dublagem:
+                </span>
+                <div className="grid grid-cols-4 gap-1.5 sm:flex sm:flex-wrap sm:items-center">
+                  {DUB_LANGUAGE_OPTIONS.map((opt) => {
+                    const isSelected = dubLanguage === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={
+                          opt.id === 'any'
+                            ? 'Marcar DUB em dublagem de qualquer idioma'
+                            : `Marcar DUB só em dublagem em ${opt.inText}`
+                        }
+                        aria-pressed={isSelected}
+                        onClick={() => {
+                          if (!isSelected) onChangeDubLanguage?.(opt.id);
+                        }}
+                        className={`inline-flex min-h-[38px] items-center justify-center whitespace-nowrap rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors sm:min-h-[32px] sm:px-2.5 sm:py-1 ${
+                          isSelected
+                            ? 'border-[#f97316] bg-[#f97316]/15 text-white'
+                            : 'border-white/10 bg-[#0d0f12] text-slate-400 hover:border-white/20 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Streaming Service Filter Row: wrapped rows on all viewports so all buttons are visible without horizontal scrolling */}
             {allServices.length > 1 && (
               <div
@@ -1211,6 +1296,20 @@ export function LiveChartCalendar({
           </div>
         </div>
       </div>
+
+      {showSlowDubCheckNote && (
+        <p
+          role="status"
+          data-calendar-slow-dub-check="true"
+          className="flex items-start gap-2 rounded-xl border border-white/10 bg-[#151921] px-3.5 py-2.5 text-xs leading-snug text-slate-300"
+        >
+          <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
+          <span>
+            Conferindo o idioma das dublagens no LiveChart… Na primeira vez da semana isso pode
+            levar cerca de meio minuto.
+          </span>
+        </p>
+      )}
 
       {/* Calendar Content */}
       {loading && days.length === 0 ? (

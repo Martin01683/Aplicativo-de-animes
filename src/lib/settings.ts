@@ -17,6 +17,7 @@ import {
   type MetadataPriorityOverrides,
 } from './catalog/metadataPriorities.ts';
 import type {
+  CalendarDubLanguage,
   CalendarLayout,
   LiveChartScheduleMode,
 } from './types.ts';
@@ -55,6 +56,8 @@ export interface AppSettings {
   defaultAudioFilter: DefaultAudioFilter;
   calendarScheduleMode: LiveChartScheduleMode;
   calendarLayout: CalendarLayout;
+  /** Language the calendar's DUB tag, "Com Dub" filter and "Dublados" times follow. */
+  calendarDubLanguage: CalendarDubLanguage;
   skipIntroSeconds: SkipIntroSeconds;
   autoPlayNextEpisode: boolean;
   videoScale: VideoScaleMode;
@@ -90,6 +93,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultAudioFilter: 'ALL',
   calendarScheduleMode: 'streams',
   calendarLayout: 'grid',
+  calendarDubLanguage: 'pt-br',
   skipIntroSeconds: 85,
   autoPlayNextEpisode: false,
   videoScale: DEFAULT_VIDEO_SCALE,
@@ -138,6 +142,8 @@ const VALID_SECTIONS = new Set<NavSection>(['releases', 'calendar', 'catalog', '
 const VALID_AUDIO_FILTERS = new Set<DefaultAudioFilter>(['ALL', 'DUB', 'LEG']);
 const VALID_SCHEDULE_MODES = new Set<LiveChartScheduleMode>(['streams', 'dub', 'jp']);
 const VALID_CALENDAR_LAYOUTS = new Set<CalendarLayout>(['grid', 'timeline']);
+export const CALENDAR_DUB_LANGUAGES: readonly CalendarDubLanguage[] = ['pt-br', 'en', 'es-419', 'any'];
+const VALID_CALENDAR_DUB_LANGUAGES = new Set<CalendarDubLanguage>(CALENDAR_DUB_LANGUAGES);
 const VALID_SKIP_SECONDS = new Set<number>([30, 60, 85, 90]);
 
 function sanitizeHour(raw: unknown, fallback: number): number {
@@ -211,6 +217,12 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
     ? (input.calendarLayout as CalendarLayout)
     : DEFAULT_APP_SETTINGS.calendarLayout;
 
+  const calendarDubLanguage = VALID_CALENDAR_DUB_LANGUAGES.has(
+    input.calendarDubLanguage as CalendarDubLanguage
+  )
+    ? (input.calendarDubLanguage as CalendarDubLanguage)
+    : DEFAULT_APP_SETTINGS.calendarDubLanguage;
+
   const skipIntroSeconds = VALID_SKIP_SECONDS.has(Number(input.skipIntroSeconds))
     ? (Number(input.skipIntroSeconds) as SkipIntroSeconds)
     : DEFAULT_APP_SETTINGS.skipIntroSeconds;
@@ -257,6 +269,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
     defaultAudioFilter,
     calendarScheduleMode,
     calendarLayout,
+    calendarDubLanguage,
     skipIntroSeconds,
     autoPlayNextEpisode:
       typeof input.autoPlayNextEpisode === 'boolean'

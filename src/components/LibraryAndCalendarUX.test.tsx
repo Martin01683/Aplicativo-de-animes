@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { LibraryListsView } from './LibraryListsView';
 import { LiveChartCalendar } from './LiveChartCalendar';
@@ -796,5 +796,162 @@ describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => 
 
     await user.selectOptions(daySelect, 'all');
     expect(onSelectDay).toHaveBeenCalledWith('all');
+  });
+
+  it('lets the user pick the dub language DUB follows, with PT-BR selected by default', async () => {
+    const user = userEvent.setup();
+    const onChangeDubLanguage = vi.fn();
+    render(
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onChangeDubLanguage={onChangeDubLanguage}
+      />
+    );
+
+    const group = screen.getByRole('group', { name: 'Idioma da dublagem' });
+    expect(within(group).getByText('Idioma da dublagem:')).toBeInTheDocument();
+    expect(within(group).getAllByRole('button').map((b) => b.textContent)).toEqual([
+      'PT-BR',
+      'Inglês',
+      'Espanhol',
+      'Qualquer',
+    ]);
+    expect(within(group).getByRole('button', { name: 'PT-BR' })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(group).getByRole('button', { name: 'Inglês' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: /Com Dub/ })).toHaveAttribute(
+      'title',
+      'Filtrar apenas animes com dublagem em PT-BR nesta grade (não altera os horários)'
+    );
+
+    await user.click(within(group).getByRole('button', { name: 'Inglês' }));
+    expect(onChangeDubLanguage).toHaveBeenCalledWith('en');
+  });
+
+  it('shows a dub language other than PT-BR in the collapsed mobile Filtros summary', () => {
+    render(
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        dubLanguage="en"
+        onChangeDubLanguage={vi.fn()}
+      />
+    );
+
+    const group = screen.getByRole('group', { name: 'Idioma da dublagem' });
+    expect(within(group).getByRole('button', { name: 'Inglês' })).toHaveAttribute('aria-pressed', 'true');
+    const toggleBtn = document.querySelector('[data-calendar-mobile-filters-toggle="true"]');
+    expect(toggleBtn?.textContent).toMatch(/1/);
+    const summary = document.querySelector('[data-calendar-mobile-active-summary="true"]');
+    expect(summary?.textContent).toMatch(/Dub: Inglês/);
+  });
+
+  it('has no Idioma da dublagem on the AniList calendar (no dub data there)', () => {
+    const anilistDays: CalendarDaySection[] = [
+      {
+        id: '2026-12-01',
+        label: 'Hoje · Terça',
+        dateIso: '2026-12-01',
+        dateLabel: '1 dez',
+        isToday: true,
+        items: [
+          {
+            id: 'anilist-1',
+            title: 'Sousou no Frieren',
+            url: 'anisync://anime/anilist/154587',
+            kind: 'anime',
+            poster: '',
+            audioType: 'LEG',
+            episodeLabel: 'EP 12',
+            airingAt: Math.floor(Date.now() / 1000) + 3600,
+            catalogSource: 'anilist',
+          },
+        ],
+      },
+    ];
+    render(
+      <LiveChartCalendar
+        days={anilistDays}
+        selectedDayId="2026-12-01"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onChangeDubLanguage={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByRole('group', { name: 'Idioma da dublagem' })).not.toBeInTheDocument();
+  });
+
+  describe('slow dub language check', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const calendar = ({ loading, dubLanguage = 'pt-br' }: { loading: boolean; dubLanguage?: 'pt-br' | 'any' }) => (
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="dub"
+        loading={loading}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        dubLanguage={dubLanguage}
+        onChangeDubLanguage={vi.fn()}
+      />
+    );
+
+    it('explains a dub language check that takes more than 3 s, and drops the note when it ends', () => {
+      vi.useFakeTimers();
+      const { rerender } = render(calendar({ loading: true }));
+      act(() => {
+        vi.advanceTimersByTime(2900);
+      });
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Conferindo o idioma das dublagens no LiveChart… Na primeira vez da semana isso pode levar cerca de meio minuto.'
+      );
+
+      rerender(calendar({ loading: false }));
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    });
+
+    it('has no such note with "Qualquer", which checks no language', () => {
+      vi.useFakeTimers();
+      render(calendar({ loading: true, dubLanguage: 'any' }));
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    });
   });
 });

@@ -92,6 +92,8 @@ describe('DownloadOptionsModal', () => {
         maxQualityHeight: 720,
         selectedOption: legOption1,
         useResolvedEmbed: true,
+        // Left on Automático: the player's server is only a starting point for the download
+        serverChoice: 'auto',
       })
     );
   });
@@ -154,6 +156,7 @@ describe('DownloadOptionsModal', () => {
         audioPreference: 'LEG',
         selectedOption: legOption2,
         useResolvedEmbed: false,
+        serverChoice: 'manual',
       })
     );
   });

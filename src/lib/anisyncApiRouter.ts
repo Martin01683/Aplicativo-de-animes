@@ -67,7 +67,10 @@ import {
   resolveLocalizedEpisodeMetadataByIds,
   type PreloadedTvdbProfile,
 } from './catalog/providers/thetvdbProvider.ts';
-import { fetchLiveChartAnimeSchedulingNotices } from './catalog/providers/livechartProvider.ts';
+import {
+  clearLiveChartScheduleAudioCache,
+  fetchLiveChartAnimeSchedulingNotices,
+} from './catalog/providers/livechartProvider.ts';
 import {
   enrichDetailsWithMyAnimeListFallback,
   enrichDetailsWithMyAnimeListRating,
@@ -137,6 +140,7 @@ import type {
   AniListStatus,
   AnimeDetails,
   AnimeMediaTag,
+  CalendarDubLanguage,
   CatalogArchiveCategory,
   CatalogPreferences,
   DiscoverAudioFilter,
@@ -301,6 +305,7 @@ export function clearAnisyncRouterCaches(): void {
   searchSuggestCache.clear();
   searchPageCache.clear();
   calendarCache.clear();
+  clearLiveChartScheduleAudioCache();
   mediaDetailsCache.clear();
   tvdbPreloadCache.clear();
   rawServerDetailsCache.clear();
@@ -358,6 +363,7 @@ const VALID_CATEGORIES = new Set<CatalogArchiveCategory>([
 ]);
 
 const VALID_SCHEDULE_MODES = new Set<LiveChartScheduleMode>(['streams', 'dub', 'jp']);
+const VALID_DUB_LANGUAGES = new Set<CalendarDubLanguage>(['pt-br', 'en', 'es-419', 'any']);
 
 function isAllowedServerSiteUrl(rawUrl: string): boolean {
   return isSupportedServerSiteUrl(rawUrl);
@@ -1362,6 +1368,9 @@ export async function dispatchAnisyncApiRequest(
     const tzOffsetMinutes =
       Number.isFinite(parsedTz) && parsedTz >= -720 && parsedTz <= 840 ? parsedTz : -180;
     const forceRefresh = url.searchParams.get('refresh') === '1';
+    // Which dub language DUB means; PT-BR unless the app says otherwise.
+    const rawDubLang = (url.searchParams.get('dubLang') || '').toLowerCase() as CalendarDubLanguage;
+    const dubLanguage: CalendarDubLanguage = VALID_DUB_LANGUAGES.has(rawDubLang) ? rawDubLang : 'pt-br';
 
     try {
       const weeklyOrder = resolveEffectiveFieldOrder('weeklyCalendar', catalogPrefs);
@@ -1376,7 +1385,7 @@ export async function dispatchAnisyncApiRequest(
           },
         };
       }
-      const ck = `${mode}:${tzOffsetMinutes}:${weeklyOrder.join(',')}`;
+      const ck = `${mode}:${tzOffsetMinutes}:${dubLanguage}:${weeklyOrder.join(',')}`;
       const calendar = await calendarCache.getOrLoad(
         ck,
         () =>
@@ -1384,8 +1393,11 @@ export async function dispatchAnisyncApiRequest(
             mode,
             tzOffsetMinutes,
             catalogPrefs,
+            dubLanguage,
+            useCache,
           }),
-        { useCache, forceRefresh }
+        // A calendar missing DUB tags because a LiveChart page failed is rebuilt next time.
+        { useCache, forceRefresh, shouldCache: (cal) => !cal.dubCheckIncomplete }
       );
       return { status: 200, body: calendar };
     } catch (err) {

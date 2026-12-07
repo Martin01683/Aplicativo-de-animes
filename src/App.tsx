@@ -187,6 +187,7 @@ import {
   type AppRouteFrame,
 } from './lib/navigationHistory';
 import { isActivePageLoading } from './lib/pageLoadingState';
+import { latestOnly } from './lib/latestOnly';
 import {
   buildOptimisticEpisodeDetails,
   canBackgroundPrefetch,
@@ -216,6 +217,7 @@ import {
   prefetchEpisodeTarget,
   prefetchReleasesPageTarget,
   preloadAllRouteChunks,
+  readSwrCalendarSnapshot,
   preloadRouteChunk,
   registerRouteChunkPreloaders,
   resolveEmbedCachedGlobal,
@@ -306,6 +308,7 @@ import type {
   AnimeDetails,
   AudioType,
   CalendarDaySection,
+  CalendarDubLanguage,
   CalendarLayout,
   CatalogArchiveCategory,
   CatalogFilters,
@@ -537,15 +540,15 @@ export default function App() {
   });
 
   const [weeklyCalendarDays, setWeeklyCalendarDays] = useState<CalendarDaySection[]>(() => {
-    const mode = loadAppSettings().calendarScheduleMode;
-    return initialSwr?.calendar?.[mode]?.days ?? [];
+    const { calendarScheduleMode, calendarDubLanguage } = loadAppSettings();
+    return readSwrCalendarSnapshot(calendarScheduleMode, calendarDubLanguage)?.days ?? [];
   });
   const [selectedCalendarDay, setSelectedCalendarDay] = useState('hoje');
   const [loadingWeeklyCalendar, setLoadingWeeklyCalendar] = useState(false);
   const [calendarError, setCalendarError] = useState('');
   const [weeklyCalendarInitialized, setWeeklyCalendarInitialized] = useState(() => {
-    const mode = loadAppSettings().calendarScheduleMode;
-    const snap = initialSwr?.calendar?.[mode];
+    const { calendarScheduleMode, calendarDubLanguage } = loadAppSettings();
+    const snap = readSwrCalendarSnapshot(calendarScheduleMode, calendarDubLanguage);
     return Boolean(snap && snap.days.length > 0 && isSwrDataFresh(snap.fetchedAtMs));
   });
 
@@ -1738,6 +1741,11 @@ export default function App() {
     void fetchCatalog();
   }, [fetchCatalog]);
 
+  // Only the newest calendar load fills the grid: switching mode or dub language during a slow
+  // load (Dublados checks each dub's language on LiveChart) must not bring the old one back.
+  // The startup warm-up loads in the background, so it never replaces a load asked for since.
+  const [loadLatestWeeklyCalendar] = useState(() => latestOnly(fetchCalendarCached));
+
   // Idle background warmup: preload detail/player JS chunks + warm Calendar & Catalog archives silently
   useEffect(() => {
     if (!isOnline) return;
@@ -1748,9 +1756,14 @@ export default function App() {
       if (!canBackgroundPrefetch()) return;
 
       const mode = settingsRef.current.calendarScheduleMode;
+      const dubLanguage = settingsRef.current.calendarDubLanguage;
       const tzOffsetMinutes = -new Date().getTimezoneOffset();
-      scheduleBackgroundPrefetch(`warmup-calendar:${mode}:${tzOffsetMinutes}`, async () => {
-        const data = await fetchCalendarCached(mode, tzOffsetMinutes);
+      scheduleBackgroundPrefetch(`warmup-calendar:${mode}:${tzOffsetMinutes}:${dubLanguage}`, async () => {
+        const result = await loadLatestWeeklyCalendar.background(mode, tzOffsetMinutes, {
+          dubLanguage,
+        });
+        if (result.stale) return;
+        const data = result.value;
         if (!cancelled && Array.isArray(data.days) && data.days.length > 0) {
           setWeeklyCalendarDays(data.days);
           setSelectedCalendarDay((current) =>
@@ -1806,7 +1819,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [isOnline]);
+  }, [isOnline, loadLatestWeeklyCalendar]);
 
   // Dynamic episode/news check interval + foreground/reconnect catch-up
   useEffect(() => {
@@ -2086,15 +2099,30 @@ export default function App() {
   );
 
   const fetchWeeklyCalendar = useCallback(
-    async (options: { mode?: LiveChartScheduleMode; refresh?: boolean } = {}) => {
+    async (
+      options: {
+        mode?: LiveChartScheduleMode;
+        refresh?: boolean;
+        dubLanguage?: CalendarDubLanguage;
+      } = {}
+    ) => {
       const effectiveMode = options.mode ?? settingsRef.current.calendarScheduleMode;
+      const dubLanguage = options.dubLanguage ?? settingsRef.current.calendarDubLanguage;
       const tzOffsetMinutes = -new Date().getTimezoneOffset();
       setLoadingWeeklyCalendar(true);
       setCalendarError('');
+      let replaced = false;
       try {
-        const data = await fetchCalendarCached(effectiveMode, tzOffsetMinutes, {
+        const result = await loadLatestWeeklyCalendar(effectiveMode, tzOffsetMinutes, {
           refresh: options.refresh,
+          dubLanguage,
         });
+        // A newer load started meanwhile: that one fills the grid and ends the loading state.
+        if (result.stale) {
+          replaced = true;
+          return;
+        }
+        const data = result.value;
         if (Array.isArray(data.days) && data.days.length > 0) {
           setWeeklyCalendarDays(data.days);
           setSelectedCalendarDay((current) =>
@@ -2108,11 +2136,13 @@ export default function App() {
           err instanceof Error ? err.message : 'Não foi possível carregar o calendário do LiveChart.me.'
         );
       } finally {
-        setLoadingWeeklyCalendar(false);
-        setWeeklyCalendarInitialized(true);
+        if (!replaced) {
+          setLoadingWeeklyCalendar(false);
+          setWeeklyCalendarInitialized(true);
+        }
       }
     },
-    []
+    [loadLatestWeeklyCalendar]
   );
 
   useEffect(() => {
@@ -2196,6 +2226,14 @@ export default function App() {
     (mode: LiveChartScheduleMode) => {
       updateSettings({ calendarScheduleMode: mode });
       void fetchWeeklyCalendar({ mode });
+    },
+    [fetchWeeklyCalendar, updateSettings]
+  );
+
+  const handleChangeCalendarDubLanguage = useCallback(
+    (dubLanguage: CalendarDubLanguage) => {
+      updateSettings({ calendarDubLanguage: dubLanguage });
+      void fetchWeeklyCalendar({ dubLanguage });
     },
     [fetchWeeklyCalendar, updateSettings]
   );
@@ -3446,13 +3484,17 @@ export default function App() {
   }, []);
 
   const handlePrefetchCalendarMode = useCallback((mode: LiveChartScheduleMode) => {
-    prefetchCalendarTarget(mode, { intentTriggered: true });
+    prefetchCalendarTarget(mode, settingsRef.current.calendarDubLanguage, { intentTriggered: true });
   }, []);
 
   const handlePrefetchSection = useCallback(
     (section: NavSection) => {
       if (section === 'calendar') {
-        prefetchCalendarTarget(settingsRef.current.calendarScheduleMode, { intentTriggered: true });
+        prefetchCalendarTarget(
+          settingsRef.current.calendarScheduleMode,
+          settingsRef.current.calendarDubLanguage,
+          { intentTriggered: true }
+        );
       } else if (section === 'catalog') {
         prefetchArchiveCategoryTarget(archiveCategory, 1, { intentTriggered: true });
       } else if (section === 'releases') {
@@ -5858,6 +5900,7 @@ export default function App() {
             selectedCalendarDay={selectedCalendarDay}
             calendarScheduleMode={settings.calendarScheduleMode}
             calendarLayout={settings.calendarLayout}
+            calendarDubLanguage={settings.calendarDubLanguage}
             loadingWeeklyCalendar={loadingWeeklyCalendar}
             calendarError={calendarError}
             favorites={favorites}
@@ -5877,6 +5920,7 @@ export default function App() {
             onSelectCalendarDay={setSelectedCalendarDay}
             onChangeCalendarScheduleMode={handleChangeCalendarScheduleMode}
             onChangeCalendarLayout={handleChangeCalendarLayout}
+            onChangeCalendarDubLanguage={handleChangeCalendarDubLanguage}
             onRefreshCalendar={() => void fetchWeeklyCalendar({ refresh: true })}
             onOpenItem={openMediaUrl}
             onPrefetchItem={handlePrefetchItem}
@@ -6355,12 +6399,7 @@ export default function App() {
             onResetSettings={resetSettings}
             favoritesCount={favorites.length}
             mutedFavoritesCount={mutedFavoriteUrls.length}
-            checkingEpisodes={checkingAlerts}
             notificationPermission={notificationPermission}
-            onCheckEpisodesNow={() => {
-              void fetchCatalog();
-              void checkFavoriteUpdates({ manual: true });
-            }}
             onRequestPushNotifications={() => void handleRequestPushNotifications()}
             onSendTestNotification={() => void handleSendTestNotification()}
             onUnmuteAllFavorites={handleUnmuteAllFavorites}

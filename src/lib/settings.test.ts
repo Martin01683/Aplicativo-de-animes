@@ -57,6 +57,7 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
     defaultSection: 'library',
     defaultAudioFilter: 'DUB',
     calendarLayout: 'timeline',
+    calendarDubLanguage: 'en',
     skipIntroSeconds: 90,
     autoPlayNextEpisode: true,
     videoScale: 'fill',
@@ -79,6 +80,10 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
   assert.equal(result.defaultAudioFilter, 'DUB');
   assert.equal(result.calendarLayout, 'timeline');
   assert.equal(sanitizeAppSettings({ calendarLayout: 'invalid' }).calendarLayout, 'grid');
+  assert.equal(result.calendarDubLanguage, 'en');
+  assert.equal(DEFAULT_APP_SETTINGS.calendarDubLanguage, 'pt-br');
+  assert.equal(sanitizeAppSettings({ calendarDubLanguage: 'jp' }).calendarDubLanguage, 'pt-br');
+  assert.equal(sanitizeAppSettings({}).calendarDubLanguage, 'pt-br');
   assert.equal(result.skipIntroSeconds, 90);
   assert.equal(result.autoPlayNextEpisode, true);
   assert.equal(result.videoScale, 'fill');

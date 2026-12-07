@@ -1,0 +1,217 @@
+import { cleanup, render } from '@testing-library/react';
+import type { ComponentProps } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ApkDownloadProgressEvent } from '../lib/apiClient';
+import type { AppUpdateCheckResult } from '../lib/appUpdater';
+import { DEFAULT_APP_SETTINGS } from '../lib/settings';
+import { SettingsModal } from './SettingsModal';
+
+const TOTAL_BYTES = 126_150_000;
+
+const appUpdateResult: AppUpdateCheckResult = {
+  checkedAt: '2026-12-07T03:00:00Z',
+  hasUpdate: false,
+  reason: 'up-to-date',
+  currentBuild: {
+    version: '1.0.56',
+    commitSha: 'ed2fbe4',
+    builtAt: '2026-12-06T23:36:00Z',
+    repository: 'Martin01683/Aplicativo-de-animes',
+  },
+  latestRelease: {
+    id: 1,
+    tagName: 'v1.0.56',
+    releaseName: 'v1.0.56',
+    htmlUrl: 'https://github.com/Martin01683/Aplicativo-de-animes/releases/tag/v1.0.56',
+    publishedAt: '2026-12-06T23:36:00Z',
+    updatedAt: '2026-12-06T23:36:00Z',
+    commitSha: 'ed2fbe4457ccf99a3c89334632a8b4238925875e',
+    notes: 'Instalação: baixe Anisync.apk e instale por cima da versão anterior.',
+    apkAsset: {
+      name: 'Anisync.apk',
+      sizeBytes: TOTAL_BYTES,
+      downloadUrl: 'https://example.invalid/Anisync.apk',
+      updatedAt: '2026-12-06T23:36:00Z',
+    },
+  },
+};
+
+const downloadingAt0: ApkDownloadProgressEvent = {
+  stage: 'downloading',
+  percent: 0,
+  downloadedBytes: 0,
+  totalBytes: TOTAL_BYTES,
+};
+const downloadingWithBytes: ApkDownloadProgressEvent = {
+  stage: 'downloading',
+  percent: 12,
+  downloadedBytes: 15_000_000,
+  totalBytes: TOTAL_BYTES,
+  speedBytesPerSec: 4_200_000,
+  engine: 'aria2c',
+};
+
+type ModalProps = ComponentProps<typeof SettingsModal>;
+
+function modalProps(overrides: Partial<ModalProps> = {}): ModalProps {
+  const noop = vi.fn();
+  return {
+    open: true,
+    focusSection: 'updates',
+    openToCategory: true,
+    onClose: noop,
+    settings: DEFAULT_APP_SETTINGS,
+    settingsMeta: { lastEpisodeCheckAt: null, lastAppUpdateCheckAt: appUpdateResult.checkedAt },
+    onUpdateSettings: noop,
+    onResetSettings: noop,
+    favoritesCount: 0,
+    mutedFavoritesCount: 0,
+    notificationPermission: 'denied',
+    onRequestPushNotifications: noop,
+    onSendTestNotification: noop,
+    onUnmuteAllFavorites: noop,
+    buildInfo: appUpdateResult.currentBuild,
+    isNativeAndroid: true,
+    appUpdateResult,
+    checkingAppUpdate: false,
+    appUpdateError: '',
+    downloadingAppUpdate: false,
+    apkDownloadProgress: null,
+    swUpdateAvailable: false,
+    onCheckAppUpdateNow: noop,
+    onDownloadAppUpdate: noop,
+    onCancelAppUpdate: noop,
+    onDismissApkProgress: noop,
+    onApplySwUpdate: noop,
+    onExportBackup: noop,
+    onImportBackup: noop,
+    ...overrides,
+  };
+}
+
+/**
+ * happy-dom has no layout, so this fakes the one thing that matters here: where
+ * the row with "Baixar Anisync.apk" sits on screen. The page is scrolled by
+ * `scrollTop`; the row starts `rowOffset` px down the page, below the download
+ * progress card, which takes 88px (113px once the speed/bytes line shows).
+ * While "Verificando GitHub..." shows, the content above is 40px taller (a
+ * stand-in for a layout change that has nothing to do with the download).
+ */
+function fakeLayout(initial: { scrollTop: number; rowOffset: number }) {
+  const layout = { ...initial };
+  const scroller = (document.scrollingElement ?? document.documentElement) as HTMLElement;
+  Object.defineProperty(scroller, 'scrollTop', {
+    configurable: true,
+    get: () => layout.scrollTop,
+    set: (value: number) => {
+      layout.scrollTop = value;
+    },
+  });
+
+  const progressCardHeight = () => {
+    const text = document.body.textContent || '';
+    if (!/Baixando atualização|Verificando integridade|Abrindo instalador|Atualização concluída/.test(text)) {
+      return 0;
+    }
+    return /MB\/s/.test(text) ? 113 : 88;
+  };
+  const unrelatedExtraHeight = () =>
+    /Verificando GitHub\.\.\./.test(document.body.textContent || '') ? 40 : 0;
+
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement
+  ) {
+    const holdsDownloadButton = Array.from(this.querySelectorAll('button')).some((b) =>
+      /Baixar Anisync\.apk/.test(b.textContent || '')
+    );
+    const isButtonsRow = holdsDownloadButton && !this.querySelector('[data-release-changelog]');
+    const top = isButtonsRow
+      ? layout.rowOffset + unrelatedExtraHeight() + progressCardHeight() - layout.scrollTop
+      : 0;
+    const height = isButtonsRow ? 88 : 0;
+    return {
+      x: 0,
+      y: top,
+      top,
+      left: 0,
+      right: 393,
+      bottom: top + height,
+      width: 393,
+      height,
+      toJSON: () => ({}),
+    } as DOMRect;
+  });
+
+  return layout;
+}
+
+describe('SettingsModal app update buttons while the APK downloads', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    Reflect.deleteProperty(document.scrollingElement ?? document.documentElement, 'scrollTop');
+  });
+
+  it('keeps "Baixar Anisync.apk" / "Ver release no GitHub" still on screen as the progress card appears, grows and goes away', () => {
+    // Row on screen at 1244 - 544 = 700px, inside the 768px-high viewport.
+    const layout = fakeLayout({ scrollTop: 544, rowOffset: 1244 });
+    const { rerender } = render(<SettingsModal {...modalProps()} />);
+
+    rerender(
+      <SettingsModal
+        {...modalProps({ downloadingAppUpdate: true, apkDownloadProgress: downloadingAt0 })}
+      />
+    );
+    expect(layout.scrollTop).toBe(544 + 88);
+
+    rerender(
+      <SettingsModal
+        {...modalProps({ downloadingAppUpdate: true, apkDownloadProgress: downloadingWithBytes })}
+      />
+    );
+    expect(layout.scrollTop).toBe(544 + 113);
+
+    rerender(<SettingsModal {...modalProps()} />);
+    expect(layout.scrollTop).toBe(544);
+  });
+
+  it('does not scroll when the buttons are out of view (the user scrolled up to read something else)', () => {
+    // Row on screen at 1244 - 244 = 1000px, below the 768px-high viewport.
+    const layout = fakeLayout({ scrollTop: 244, rowOffset: 1244 });
+    const { rerender } = render(<SettingsModal {...modalProps()} />);
+
+    rerender(
+      <SettingsModal
+        {...modalProps({ downloadingAppUpdate: true, apkDownloadProgress: downloadingAt0 })}
+      />
+    );
+    expect(layout.scrollTop).toBe(244);
+  });
+
+  it('does not scroll on re-renders that leave the download progress as it was', () => {
+    // Row on screen at 1156 + 88 (progress card) - 544 = 700px.
+    const layout = fakeLayout({ scrollTop: 544, rowOffset: 1156 });
+    const { rerender } = render(
+      <SettingsModal
+        {...modalProps({ downloadingAppUpdate: true, apkDownloadProgress: downloadingAt0 })}
+      />
+    );
+
+    // Content above the buttons changes height for a reason unrelated to the
+    // download, in the same re-render.
+    rerender(
+      <SettingsModal
+        {...modalProps({
+          downloadingAppUpdate: true,
+          apkDownloadProgress: downloadingAt0,
+          checkingAppUpdate: true,
+        })}
+      />
+    );
+    expect(layout.scrollTop).toBe(544);
+  });
+});
