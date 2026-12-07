@@ -1,28 +1,34 @@
 import type { HttpFetchResult } from '../httpTypes.ts';
 
 /**
- * LiveChart.me sits behind Cloudflare, which answers HTTP 429 ("Just a moment...", no
- * Retry-After) for up to 10 s once an address goes past 15 requests in its count. That count
- * is approximate: the requests of the current 10 s window, plus those of the previous window
- * weighted by how much of it still overlaps the last 10 s. So a burst keeps counting for up to
- * 20 s. Every LiveChart request of the app goes through one limiter per process, so the
- * calendar's per-anime dub checks never get the weekly grid itself blocked.
+ * LiveChart.me sits behind two rate limiters:
+ * 1. Cloudflare's sliding-window approximation (~15 requests / 10 s, up to 10 s block with
+ *    "Just a moment..." and no Retry-After), where a burst keeps counting for up to 20 s.
+ * 2. Origin nginx `limit_req` leaky-bucket burst limit (~10-11 requests in a sub-second burst,
+ *    returning "429 Too Many Requests / nginx").
+ * Every LiveChart request of the app goes through one limiter per process so neither layer
+ * blocks the weekly grid or dub checks.
  */
 export type LiveChartRequestPriority = 'high' | 'low';
 
 export interface LiveChartRequestLimiterOptions {
-  /** Highest count allowed, this request included (default 14: one under Cloudflare's 15). */
+  /** Highest Cloudflare 10 s count allowed, this request included (default 14: one under 15). */
   limit?: number;
   /** Cloudflare's window, in ms (default 10 000). */
   periodMs?: number;
+  /**
+   * Highest leaky-bucket burst allowed before pacing at `limit / periodMs` (default 8: safely
+   * below LiveChart origin nginx's ~10-request burst ceiling).
+   */
+  burstLimit?: number;
   /** How long every request waits after an HTTP 429 (default 10 000: LiveChart's block). */
   blockedPauseMs?: number;
 }
 
 export interface LiveChartRequestLimiter {
   /**
-   * Starts `request` once Cloudflare's count, however its windows fall, stays within the
-   * limit; waiting 'high' requests (pages someone is looking at) go before 'low' ones
+   * Starts `request` once both Cloudflare's sliding count and nginx's leaky-bucket burst stay
+   * within limits; waiting 'high' requests (pages someone is looking at) go before 'low' ones
    * (background checks). After an HTTP 429 every request waits `blockedPauseMs`, and the
    * blocked one is tried once more.
    */
@@ -64,6 +70,27 @@ function worstCloudflareCount(starts: readonly number[], t: number, periodMs: nu
   return worst;
 }
 
+/**
+ * Leaky-bucket level right after one more request enters at `t`, draining continuously at
+ * `drainRatePerMs` requests/ms (matching nginx `limit_req` burst behavior).
+ */
+function leakyBucketLevel(starts: readonly number[], t: number, drainRatePerMs: number): number {
+  let level = 0;
+  let lastT = 0;
+  for (const at of starts) {
+    if (at > t) break;
+    if (level > 0) {
+      level = Math.max(0, level - (at - lastT) * drainRatePerMs);
+    }
+    level += 1;
+    lastT = at;
+  }
+  if (level > 0) {
+    level = Math.max(0, level - (t - lastT) * drainRatePerMs);
+  }
+  return level + 1;
+}
+
 interface Waiter {
   high: boolean;
   start: () => void;
@@ -77,6 +104,8 @@ export function createLiveChartRequestLimiter(
 ): LiveChartRequestLimiter {
   const limit = Math.max(1, options.limit ?? 14);
   const periodMs = Math.max(1, options.periodMs ?? 10_000);
+  const burstLimit = Math.max(1, Math.min(limit, options.burstLimit ?? 8));
+  const drainRatePerMs = limit / periodMs;
   const blockedPauseMs = Math.max(0, options.blockedPauseMs ?? 10_000);
   const lookAheadStepMs = Math.max(1, Math.min(LOOK_AHEAD_STEP_MS, periodMs));
 
@@ -92,7 +121,9 @@ export function createLiveChartRequestLimiter(
     }, Math.max(1, ms));
   };
 
-  const fits = (t: number) => worstCloudflareCount(startedAt, t, periodMs) <= limit;
+  const fits = (t: number) =>
+    worstCloudflareCount(startedAt, t, periodMs) <= limit &&
+    leakyBucketLevel(startedAt, t, drainRatePerMs) <= burstLimit;
 
   function startWaiting(): void {
     if (timer !== null) return;

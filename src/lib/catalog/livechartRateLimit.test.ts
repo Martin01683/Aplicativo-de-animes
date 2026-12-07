@@ -54,21 +54,33 @@ describe('LiveChart request limiter', () => {
     return startedAt;
   }
 
-  it('starts 14 requests at once, and the 15th only once LiveChart counts the first ones less', async () => {
+  it("caps the initial burst at 8 requests to stay under LiveChart nginx's burst limit, while keeping the 15th past 10 s", async () => {
     const startedAt = await startTimes(15, 12_000);
-    expect(startedAt.slice(0, 14)).toEqual(Array(14).fill(0));
+    expect(startedAt.slice(0, 8)).toEqual(Array(8).fill(0));
+    expect(startedAt[8]).toBeGreaterThanOrEqual(700);
+    expect(startedAt[8]).toBeLessThanOrEqual(900);
     expect(startedAt[14]).toBeGreaterThan(10_000);
     expect(startedAt[14]).toBeLessThanOrEqual(11_000);
   });
 
-  it("keeps Cloudflare's count at 14 or less however its 10 s windows fall, and keeps going at ~1.4 requests/s", async () => {
+  it("keeps both Cloudflare's 10 s count <= 14 and nginx's burst bucket <= 8 across 40 requests at ~1.4 req/s", async () => {
     const startedAt = await startTimes(40, 60_000);
     expect(startedAt).toHaveLength(40);
     for (let offset = 0; offset < 10_000; offset += 100) {
       const worst = Math.max(...cloudflareCounts(startedAt, offset));
       expect(worst, `windows starting at +${offset} ms`).toBeLessThanOrEqual(14);
     }
-    // 14 at once, then about 1.4 a second once the first burst counts less.
+    // Simulated nginx leaky bucket draining at 1.4 req/s must stay <= 8 (under nginx's ~10 ceiling).
+    let bucket = 0;
+    let lastT = startedAt[0];
+    let peakBucket = 0;
+    for (const t of startedAt) {
+      bucket = Math.max(0, bucket - ((t - lastT) * 1.4) / 1000) + 1;
+      peakBucket = Math.max(peakBucket, bucket);
+      lastT = t;
+    }
+    expect(peakBucket).toBeLessThanOrEqual(8.001);
+    // 8 at once, then paced at ~1.4 a second.
     expect(startedAt[39]).toBeLessThanOrEqual(31_000);
   });
 
@@ -139,7 +151,7 @@ describe('LiveChart request limiter', () => {
   });
 
   it('never exceeds the limit even when a Cloudflare window starts right on a prior request timestamp', async () => {
-    const limiter = createLiveChartRequestLimiter({ limit: 14, periodMs: 10_000 });
+    const limiter = createLiveChartRequestLimiter({ limit: 14, periodMs: 10_000, burstLimit: 14 });
     const t0 = Date.now();
     const startedAt: number[] = [];
     const fire = () =>

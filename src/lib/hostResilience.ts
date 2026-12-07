@@ -50,9 +50,9 @@ export class HostFailureTracker {
   }
 }
 
-/** Hosts that manage their own dedicated 429 endpoint failover/circuit-breakers. */
+/** Hosts that manage their own dedicated 429 endpoint failover/circuit-breakers/rate-limiters. */
 const DEDICATED_RATE_LIMIT_HOST_RE =
-  /(?:^|\.)(?:deepl\.com|translate\.googleapis\.com|clients5\.google\.com)$/i;
+  /(?:^|\.)(?:deepl\.com|translate\.googleapis\.com|clients5\.google\.com|livechart\.me)$/i;
 
 /** Statuses that describe a momentary server-side condition rather than a settled answer. */
 export function isTransientHttpStatus(status: number): boolean {
