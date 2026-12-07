@@ -18,6 +18,7 @@ import {
   isGoogleEndpointResting,
   parseGoogleDictBatchResponse,
   resetGoogleTranslateState,
+  translateEnglishBatchToPtBr,
   translateEnglishToPtBr,
   translateTitlesBatchToPtBr,
 } from './googleTranslate.ts';
@@ -187,6 +188,196 @@ describe('App resilience, backup, changelog, and updater enhancements', () => {
     const lc429 = await liveChartResilient('https://www.livechart.me/anime/12611/schedules');
     assert.equal(lc429.status, 429);
     assert.equal(liveChartAttempts, 1, 'livechart.me 429 must be delegated to liveChartRequestLimiter');
+
+    // 6. Google 503 /sorry/ anti-abuse responses must not be blindly retried inside hostResilience
+    let googleSorryAttempts = 0;
+    const googleSorryResilient = createResilientHttpFetcher(
+      async (url) => {
+        googleSorryAttempts += 1;
+        return {
+          status: 503,
+          ok: false,
+          finalUrl: 'https://www.google.com/sorry/index?continue=...',
+          body: 'Our systems have detected unusual traffic from your computer network.',
+        };
+      },
+      {
+        tracker: new HostFailureTracker(60_000, () => clock),
+        maxAttempts: 2,
+        initialDelayMs: 200,
+        sleep: async () => {},
+        random: () => 0,
+        now: () => clock,
+      }
+    );
+    const google503 = await googleSorryResilient('https://translate.googleapis.com/translate_a/single?client=gtx&q=hello');
+    assert.equal(google503.status, 503);
+    assert.equal(googleSorryAttempts, 1, 'Google 503 /sorry/ anti-abuse block must not be retried by hostResilience');
+  });
+
+  it('batches multi-overview English translations via clients5 POST, falls back to gtx batch, and respects Retry-After + /sorry/ blocks', async () => {
+    clearTitleTranslationCache();
+    resetGoogleTranslateState();
+
+    // 1. Multi-overview batch uses 1 positional clients5 POST (preserving multi-paragraph breaks)
+    const dictCalls: Array<{ url: string; body?: string }> = [];
+    const gtxCalls: string[] = [];
+    const batchFetcher: HttpFetcher = async (url, options) => {
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        dictCalls.push({ url, body: options?.body });
+        const queries = new URLSearchParams(options?.body || '').getAll('q');
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify(queries.map((q) => `PT:${q}`)),
+        };
+      }
+      if (url.startsWith(GOOGLE_TRANSLATE_ENDPOINT)) {
+        gtxCalls.push(url);
+        const q = new URL(url).searchParams.get('q') || '';
+        const translated = q.split('\n').map((line) => `GTX:${line}`).join('\n');
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify([[[translated, q]], null, 'en']),
+        };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+
+    const overviews = [
+      'Paragraph one.\n\nParagraph two.',
+      'Second episode summary.',
+      'Third episode summary.',
+    ];
+    const batchOut = await translateEnglishBatchToPtBr(batchFetcher, overviews);
+    assert.deepEqual(batchOut, [
+      'PT:Paragraph one.\n\nParagraph two.',
+      'PT:Second episode summary.',
+      'PT:Third episode summary.',
+    ]);
+    assert.equal(dictCalls.length, 1, 'should translate all 3 overviews in 1 positional POST');
+    assert.equal(gtxCalls.length, 0);
+
+    // 2. When dict returns 429 with Retry-After: 600, dict rests for >= 600s and single-line batch falls back to 1 gtx GET
+    resetGoogleTranslateState();
+    let gtxBatchCount = 0;
+    const dict429Fetcher: HttpFetcher = async (url) => {
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        return { status: 429, ok: false, finalUrl: url, body: 'Too Many Requests', retryAfter: '600' };
+      }
+      if (url.startsWith(GOOGLE_TRANSLATE_ENDPOINT)) {
+        gtxBatchCount += 1;
+        const q = new URL(url).searchParams.get('q') || '';
+        const translated = q.split('\n').map((line) => `GTX:${line}`).join('\n');
+        return { status: 200, ok: true, finalUrl: url, body: JSON.stringify([[[translated, q]], null, 'en']) };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+    const nowBefore = Date.now();
+    const fallbackOut = await translateEnglishBatchToPtBr(dict429Fetcher, ['Line one.', 'Line two.']);
+    assert.deepEqual(fallbackOut, ['GTX:Line one.', 'GTX:Line two.']);
+    assert.equal(gtxBatchCount, 1, 'single-line overviews should pack into 1 gtx batch GET when dict is resting');
+    assert.equal(isGoogleEndpointResting('dict', nowBefore + 500_000), true, 'Retry-After: 600 must extend cooldown past 300s');
+    assert.equal(isGoogleEndpointResting('dict', nowBefore + 650_000), false);
+
+    // 3. Google 503 /sorry/ unusual-traffic page marks gtx resting and fails over to dict
+    resetGoogleTranslateState();
+    const sorryFetcher: HttpFetcher = async (url, options) => {
+      if (url.startsWith(GOOGLE_TRANSLATE_ENDPOINT)) {
+        return {
+          status: 503,
+          ok: false,
+          finalUrl: 'https://www.google.com/sorry/index?continue=https://translate.googleapis.com',
+          body: '<html>Our systems have detected unusual traffic from your computer network.</html>',
+        };
+      }
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        const queries = new URLSearchParams(options?.body || '').getAll('q');
+        return { status: 200, ok: true, finalUrl: url, body: JSON.stringify(queries.map((q) => `DICT:${q}`)) };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+    const viaSorryFailover = await translateEnglishToPtBr(sorryFetcher, 'Unusual traffic test.');
+    assert.equal(viaSorryFailover, 'DICT:Unusual traffic test.');
+    assert.equal(isGoogleEndpointResting('gtx'), true, '503 /sorry/ must mark gtx resting');
+
+    // 4. While gtx is resting, a 500 error on dict batch must NOT fan out N individual dict requests
+    let dict500Calls = 0;
+    const dict500Fetcher: HttpFetcher = async (url) => {
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        dict500Calls += 1;
+        return { status: 500, ok: false, finalUrl: url, body: 'Server Error' };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+    const dictFailedBatch = await translateEnglishBatchToPtBr(dict500Fetcher, ['One.', 'Two.', 'Three.']);
+    assert.deepEqual(dictFailedBatch, [null, null, null]);
+    assert.equal(dict500Calls, 1, 'must not fan out individual dict calls when dict batch already returned 500');
+    resetGoogleTranslateState();
+  });
+
+  it('prevents non-alignment fan-out storms in title batches and caps concurrent requests per Google endpoint', async () => {
+    clearTitleTranslationCache();
+    resetGoogleTranslateState();
+
+    // 1. When gtx returns 500 (not an alignment mismatch) and dict returns 429, do NOT fan out 6 individual requests to gtx
+    let gtxErrorCalls = 0;
+    let dictErrorCalls = 0;
+    const failingFetcher: HttpFetcher = async (url) => {
+      if (url.startsWith(GOOGLE_TRANSLATE_ENDPOINT)) {
+        gtxErrorCalls += 1;
+        return { status: 500, ok: false, finalUrl: url, body: 'Internal Server Error' };
+      }
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        dictErrorCalls += 1;
+        return { status: 429, ok: false, finalUrl: url, body: 'Too Many Requests' };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+    const failedTitles = await translateTitlesBatchToPtBr(
+      failingFetcher,
+      ['Title One', 'Title Two', 'Title Three', 'Title Four', 'Title Five', 'Title Six'],
+      { useCache: false }
+    );
+    assert.equal(failedTitles.size, 0);
+    assert.equal(gtxErrorCalls, 1, 'must not fan out 6 individual gtx requests after a 500 batch error');
+    assert.equal(dictErrorCalls, 1);
+
+    // 2. Concurrent burst on gtx is capped at <= 4 in-flight; queued calls abort gtx immediately once 429 hits
+    resetGoogleTranslateState();
+    let gtxInFlight = 0;
+    let gtxPeakInFlight = 0;
+    let gtxTotalCalls = 0;
+    let dictTotalCalls = 0;
+    const burstFetcher: HttpFetcher = async (url, options) => {
+      if (url.startsWith(GOOGLE_TRANSLATE_ENDPOINT)) {
+        gtxInFlight += 1;
+        gtxPeakInFlight = Math.max(gtxPeakInFlight, gtxInFlight);
+        gtxTotalCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        gtxInFlight -= 1;
+        return { status: 429, ok: false, finalUrl: url, body: 'Too Many Requests' };
+      }
+      if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+        dictTotalCalls += 1;
+        const queries = new URLSearchParams(options?.body || '').getAll('q');
+        return { status: 200, ok: true, finalUrl: url, body: JSON.stringify(queries.map((q) => `DICT:${q}`)) };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+
+    const burstInputs = Array.from({ length: 10 }, (_, i) => `Burst sentence number ${i + 1}.`);
+    const burstResults = await Promise.all(burstInputs.map((txt) => translateEnglishToPtBr(burstFetcher, txt)));
+    assert.equal(burstResults.filter(Boolean).length, 10);
+    assert.ok(gtxPeakInFlight <= 4, `expected peak gtx concurrency <= 4, got ${gtxPeakInFlight}`);
+    assert.ok(gtxTotalCalls <= 4, `queued calls must skip gtx after first 429 instead of sending ${gtxTotalCalls} requests`);
+    assert.equal(dictTotalCalls, 10);
+
+    clearTitleTranslationCache();
+    resetGoogleTranslateState();
   });
 
   it('exports, parses, validates, merges, and replaces JSON user backups cleanly', () => {
