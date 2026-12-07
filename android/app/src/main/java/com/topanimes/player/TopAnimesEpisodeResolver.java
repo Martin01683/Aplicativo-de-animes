@@ -830,15 +830,18 @@ public final class TopAnimesEpisodeResolver {
             String nume = numeM.group(1).trim();
             if (nume.isEmpty() || "trailer".equalsIgnoreCase(nume)) continue;
 
-            String label = "Servidor " + nume;
+            String rawTitle = "";
             Matcher titleM = Pattern.compile("class=[\"'][^\"']*title[^\"']*[\"'][^>]*>([\\s\\S]*?)<", Pattern.CASE_INSENSITIVE).matcher(inner);
             if (titleM.find()) {
-                label = formatServerLabel(cleanHtmlText(titleM.group(1)), label);
+                rawTitle = cleanHtmlText(titleM.group(1));
             }
+            String fallbackLabel = "Servidor " + nume;
+            String initialLabel = formatServerLabel(rawTitle, fallbackLabel);
 
             String embedUrl = sourceMap.get(nume);
             if (embedUrl == null || embedUrl.isEmpty()) continue;
-            String kind = classifyProviderKind(label, embedUrl);
+            String kind = classifyProviderKind(initialLabel, embedUrl);
+            String label = formatServerLabel(rawTitle, fallbackLabel, kind);
             options.add(new ServerOption(nume, label, embedUrl, kind));
         }
 
@@ -855,9 +858,37 @@ public final class TopAnimesEpisodeResolver {
     }
 
     private static String formatServerLabel(String raw, String fallback) {
-        if (raw == null) return fallback;
-        String clean = raw.trim();
-        if (clean.isEmpty()) return fallback;
+        return formatServerLabel(raw, fallback, "");
+    }
+
+    private static String formatServerLabel(String raw, String fallback, String providerKind) {
+        String clean = raw == null ? "" : raw.trim().replaceAll("\\s+", " ");
+        if (clean.isEmpty()) {
+            return "abyss".equals(providerKind) ? "Aniplay" : fallback;
+        }
+        String lower = clean.toLowerCase(Locale.ROOT);
+        if (lower.matches("^ani(?:p(?:l(?:a(?:y)?)?)?)?$")) {
+            return "Aniplay";
+        }
+        if ("abyss".equals(providerKind)
+            && (lower.matches("^abyss(?:player|cdn)?$") || lower.matches("^servidor(?:\\s+\\d+|\\s+principal)?$"))) {
+            return "Aniplay";
+        }
+        if (lower.matches("^zup(?:l(?:a(?:y)?)?)?$")) {
+            return "Zuplay";
+        }
+        if (lower.matches("^rup(?:l(?:a(?:y)?)?)?$")) {
+            return "Ruplay";
+        }
+        if (lower.matches("^vidstream(?:i(?:n(?:g)?)?)?$")) {
+            return "Vidstreaming";
+        }
+        if (lower.matches("^kojima(?:\\s*cdn)?$")) {
+            return "KojimaCDN";
+        }
+        if (lower.matches("^oda(?:\\s*cdn)?$")) {
+            return "OdaCDN";
+        }
         return clean.substring(0, 1).toUpperCase(Locale.ROOT) + clean.substring(1);
     }
 

@@ -153,6 +153,7 @@ import {
   getOfflineDownloadsSnapshot,
   hydrateOfflineDownloads,
   isLocalOfflinePlaybackUrl,
+  isOfflineOrphanUrl,
   OFFLINE_LOCAL_SERVER_NUME,
   setOfflineDownloadConcurrency,
   startBatchEpisodeOfflineDownloads,
@@ -750,6 +751,7 @@ export default function App() {
   const offlineDownloadsByKey = useMemo(() => {
     const map = new Map<string, OfflineDownloadRecord>();
     for (const rec of offlineDownloads) {
+      if (rec.playable === false) continue;
       map.set(rec.canonicalUrl || canonicalOfflineEpisodeUrl(rec.episodeUrl), rec);
     }
     return map;
@@ -925,9 +927,36 @@ export default function App() {
 
     const unsubscribe = subscribeOfflineDownloads(sync);
     setOfflineDownloadConcurrency(settingsRef.current.maxConcurrentDownloads);
-    void hydrateOfflineDownloads();
-    return unsubscribe;
+    void hydrateOfflineDownloads({ force: true });
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void hydrateOfflineDownloads({ force: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [showToast]);
+
+  const handleRefreshOfflineDownloads = useCallback(
+    () => hydrateOfflineDownloads({ force: true }),
+    []
+  );
+
+  useEffect(() => {
+    if (
+      route.view === 'catalog' &&
+      !searchOpen &&
+      activeSection === 'library' &&
+      libraryTab === 'downloads'
+    ) {
+      void hydrateOfflineDownloads({ force: true });
+    }
+  }, [route.view, searchOpen, activeSection, libraryTab]);
 
   useEffect(() => {
     setOfflineDownloadConcurrency(settings.maxConcurrentDownloads);
@@ -2797,7 +2826,12 @@ export default function App() {
 
           // When online, silently enrich episode metadata/online servers in background
           // without interrupting or replacing the prioritized offline local playback.
-          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          // Skip online lookup for synthetic orphan-recovery URLs.
+          if (
+            !isOfflineOrphanUrl(url) &&
+            !readyOffline.isOrphan &&
+            (typeof navigator === 'undefined' || navigator.onLine !== false)
+          ) {
             void fetchEpisodeDetailsFast(url, {
               sources: settingsRef.current.episodeSources,
               audioPreference: settingsRef.current.defaultAudioFilter,
@@ -5877,6 +5911,7 @@ export default function App() {
               handleSelectSection('library');
             }}
             offlineDownloads={offlineDownloads}
+            onRefreshOfflineDownloads={handleRefreshOfflineDownloads}
             onOpenOfflineEpisode={(rec) => {
               void openMediaUrl(rec.episodeUrl, 'episode', {
                 title: rec.title,

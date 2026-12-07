@@ -260,7 +260,7 @@ test('selectVisiblePackedTagRows completes the last visible row instead of leavi
   assert.equal(expanded.hiddenCount, 0);
 });
 
-test('shouldBalanceTagRow fills dense multi-tag rows on mobile and desktop while refusing to stretch solo or sparse last rows', () => {
+test('shouldBalanceTagRow fills dense multi-tag and compact solo middle rows while refusing to over-stretch wide desktop solos or sparse last rows', () => {
   const makeTag = (name: string, rank = 80): AnimeMediaTag => ({
     name,
     label: name,
@@ -268,14 +268,26 @@ test('shouldBalanceTagRow fills dense multi-tag rows on mobile and desktop while
     isSpoiler: false,
   });
 
-  // Solo tag never balances on mobile or desktop
+  // Compact mobile solo middle row (e.g. "Elenco Principalmente Jovem 87%" = 200px in 340px)
+  // fills cleanly edge-to-edge so there is no mid-list hole between full-width rows
   assert.equal(
-    shouldBalanceTagRow([makeTag('Solo')], 320, {
+    shouldBalanceTagRow([makeTag('Solo')], 340, {
       isLastRow: false,
       measureChipWidthPx: () => 200,
     }),
+    true
+  );
+
+  // Sparse solo LAST row (e.g. "Metalinguagem 40%" = 125px in 340px) stays naturally left-aligned
+  assert.equal(
+    shouldBalanceTagRow([makeTag('SoloLast')], 340, {
+      isLastRow: true,
+      measureChipWidthPx: () => 125,
+    }),
     false
   );
+
+  // Narrow solo chip on a wide desktop container (220px in 960px) must NOT over-stretch
   assert.equal(
     shouldBalanceTagRow([makeTag('Solo')], 960, {
       isLastRow: false,

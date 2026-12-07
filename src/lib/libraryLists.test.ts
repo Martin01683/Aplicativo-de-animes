@@ -1547,5 +1547,59 @@ describe('libraryLists pure logic', () => {
     assert.equal(onlyPtBr.completedCount, 1);
     assert.equal(onlyPtBr.completedGroups[0]?.seasons[0]?.episodes[0]?.id, 'dl-leg');
   });
+
+  it('separates orphan storage files into orphanItems, includes them in totalStorageBytes, and supports filtering them', () => {
+    const grouped = groupOfflineDownloadsByAnime([
+      makeDownload({
+        id: 'dl-normal-1',
+        title: 'Episódio 1',
+        seriesTitle: 'Solo Leveling',
+        sizeBytes: 120_000_000,
+        savedAt: 2000,
+      }),
+      makeDownload({
+        id: 'dl_orphan_1',
+        title: 'dl_orphan_1',
+        seriesTitle: '',
+        seriesUrl: undefined,
+        episodeUrl: 'anisync://offline-orphan/dl_orphan_1',
+        canonicalUrl: 'anisync://offline-orphan/dl_orphan_1',
+        sizeBytes: 85_000_000,
+        isOrphan: true,
+        orphanReason: 'missing-meta',
+        playable: true,
+        mediaFile: 'video.mp4',
+        savedAt: 3000,
+      }),
+      makeDownload({
+        id: 'stray_partial.tmp',
+        title: 'stray_partial.tmp',
+        seriesTitle: '',
+        seriesUrl: undefined,
+        episodeUrl: 'anisync://offline-orphan/stray_partial.tmp',
+        canonicalUrl: 'anisync://offline-orphan/stray_partial.tmp',
+        sizeBytes: 30_000_000,
+        isOrphan: true,
+        orphanReason: 'unindexed-file',
+        playable: false,
+        savedAt: 1500,
+      }),
+    ]);
+
+    assert.equal(grouped.completedGroups.length, 1);
+    assert.equal(grouped.completedCount, 1);
+    assert.equal(grouped.orphanItems.length, 2);
+    assert.equal(grouped.orphanCount, 2);
+    assert.equal(grouped.totalCompletedBytes, 120_000_000);
+    assert.equal(grouped.totalOrphanBytes, 115_000_000);
+    assert.equal(grouped.totalStorageBytes, 235_000_000);
+    assert.equal(grouped.orphanItems[0]?.id, 'dl_orphan_1');
+
+    const filteredByOrphanId = filterOfflineDownloadsResult(grouped, 'stray_partial');
+    assert.equal(filteredByOrphanId.completedGroups.length, 0);
+    assert.equal(filteredByOrphanId.orphanItems.length, 1);
+    assert.equal(filteredByOrphanId.orphanItems[0]?.id, 'stray_partial.tmp');
+    assert.equal(filteredByOrphanId.totalStorageBytes, 30_000_000);
+  });
 });
 

@@ -115,14 +115,16 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
     window.localStorage.clear();
   });
 
-  it('shows audio badge and rich 2-line metadata on both the Salvo button and Salvo no dispositivo server card', () => {
+  it('consolidates saved metadata and 2-tap delete into the Salvo no dispositivo card without a redundant top button', async () => {
+    const user = userEvent.setup();
+    const onDeleteOfflineDownload = vi.fn();
     const { container } = render(
       <EpisodeWorkspace
         episode={sampleEpisode}
         isFavorite={false}
         offlineDownload={savedDubDownload}
         onStartOfflineDownload={vi.fn()}
-        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={onDeleteOfflineDownload}
         onToggleFavorite={vi.fn()}
         onBack={vi.fn()}
         onNavigateUrl={vi.fn()}
@@ -130,11 +132,8 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
       />
     );
 
-    const savedBtn = container.querySelector('[data-episode-download-btn="true"]');
-    expect(savedBtn).not.toBeNull();
-    expect(savedBtn?.querySelector('[data-episode-saved-audio="DUB"]')?.textContent).toBe('DUB');
-    expect(savedBtn?.getAttribute('title')).toContain('Dublado');
-    expect(savedBtn?.getAttribute('title')).toContain('TopAnimes · KojimaCDN');
+    // No redundant top "Salvo (...)" button when the offline server card is displayed
+    expect(container.querySelector('[data-episode-download-btn="true"]')).toBeNull();
 
     const offlineCard = container.querySelector('[data-offline-server-card="true"]');
     expect(offlineCard).not.toBeNull();
@@ -145,6 +144,18 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
       '183.4 MB · TopAnimes · KojimaCDN · MP4'
     );
     expect(container.querySelector('[data-playing-offline-badge="true"]')).toBeNull();
+
+    // Integrated 2-tap delete button sits directly on the offline card container
+    const deleteBtn = container.querySelector(
+      '[data-episode-download-delete-btn="true"]'
+    ) as HTMLButtonElement;
+    expect(deleteBtn).not.toBeNull();
+    await user.click(deleteBtn);
+    expect(onDeleteOfflineDownload).not.toHaveBeenCalled();
+    expect(deleteBtn.textContent).toContain('Apagar?');
+
+    await user.click(deleteBtn);
+    expect(onDeleteOfflineDownload).toHaveBeenCalledWith(savedDubDownload.id);
   });
 
   it('opens DownloadOptionsModal on Baixar and passes chosen audio and quality cap to onStartOfflineDownload', async () => {
@@ -182,5 +193,32 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
         resolvedEmbed: null,
       })
     );
+  });
+
+  it('shows loading indicators for genres, synopsis, tags, and servers while episode data is still loading', () => {
+    const emptyEpisode: EpisodeDetails = {
+      ...sampleEpisode,
+      options: [],
+      genres: [],
+      mediaTags: [],
+      synopsis: '',
+    };
+
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={emptyEpisode}
+        loadingEpisode={true}
+        isFavorite={false}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('[data-episode-genres-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-episode-synopsis-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-media-tags-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-servers-loading="true"]')).not.toBeNull();
   });
 });

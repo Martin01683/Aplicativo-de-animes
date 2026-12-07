@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
+  Loader2,
   SlidersHorizontal,
   Tag,
   X,
@@ -24,6 +25,7 @@ import type { AnimeMediaTag } from '../lib/types';
 
 interface MediaTagsSectionProps {
   tags?: readonly AnimeMediaTag[];
+  loading?: boolean;
   resetKey: string;
 }
 
@@ -55,7 +57,7 @@ function useIsDesktopViewport(): boolean {
   return isDesktop;
 }
 
-export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
+export function MediaTagsSection({ tags, loading = false, resetKey }: MediaTagsSectionProps) {
   const isDesktop = useIsDesktopViewport();
   const tagAreaRef = useRef<HTMLDivElement | null>(null);
   const [rowContainerWidth, setRowContainerWidth] = useState<number>(320);
@@ -231,7 +233,38 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
   }, [isDesktop, visibleRegularTags, spoilerTags, showSpoilers, fontRevision, rowContainerWidth]);
 
   if (regularTags.length === 0 && spoilerTags.length === 0) {
-    return null;
+    if (!loading) {
+      return null;
+    }
+    return (
+      <div
+        data-testid="media-tags-loading"
+        data-media-tags-loading="true"
+        role="status"
+        aria-live="polite"
+        aria-label="Carregando temas e tags"
+        className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0f12]/70"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-2.5 py-2 sm:px-4 sm:py-2.5">
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-100 sm:text-xs">
+            <Tag className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
+            <span>Temas e Tags</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#fb923c]" />
+            <span>Carregando tags...</span>
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1.5 p-2.5 sm:gap-2 sm:p-4">
+          {['w-20', 'w-28', 'w-24', 'w-32', 'w-16', 'w-28', 'w-24', 'w-20'].map((w, idx) => (
+            <div
+              key={idx}
+              className={`anisync-shimmer h-[34px] rounded-lg sm:h-[38px] ${w}`}
+            />
+          ))}
+        </div>
+      </div>
+    );
   }
 
   // Derive activeTag strictly from currently visible tags so collapsing, filtering, or hiding spoilers clears it automatically

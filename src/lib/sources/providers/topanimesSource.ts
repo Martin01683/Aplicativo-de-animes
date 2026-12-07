@@ -173,7 +173,7 @@ export async function hydrateDooPlayEpisodeOptions(
             const providerKind = classifyProviderKind(item.label, embedUrl);
             return {
               nume: item.nume,
-              label: formatServerLabel(item.label, `Servidor ${item.nume}`),
+              label: formatServerLabel(item.label, `Servidor ${item.nume}`, providerKind),
               embedUrl,
               providerKind,
             };

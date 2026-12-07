@@ -96,9 +96,13 @@ export interface OfflineDownloadAnimeGroup {
 export interface GroupedOfflineDownloadsResult {
   activeQueue: OfflineDownloadRecord[];
   completedGroups: OfflineDownloadAnimeGroup[];
+  orphanItems: OfflineDownloadRecord[];
   completedCount: number;
+  orphanCount: number;
   queuedCount: number;
   totalCompletedBytes: number;
+  totalOrphanBytes: number;
+  totalStorageBytes: number;
 }
 
 export function resolveSettingsCategory(
@@ -300,13 +304,21 @@ export function filterOfflineDownloadsResult(
 
   const matchesRecord = (rec: OfflineDownloadRecord): boolean => {
     const meta = resolveOfflineDownloadMeta(rec);
+    const orphanKeywords = rec.isOrphan
+      ? `orfao sem registro recuperado ${rec.orphanReason || ''} ${rec.mediaFile || ''} ${rec.id}`
+      : '';
     const hay = normalizeSearchFold(
-      `${rec.seriesTitle || ''} ${rec.title || ''} ${rec.episodeLabel || ''} ${rec.qualityLabel || ''} ${meta.searchText}`
+      `${rec.seriesTitle || ''} ${rec.title || ''} ${rec.episodeLabel || ''} ${rec.qualityLabel || ''} ${meta.searchText} ${orphanKeywords}`
     );
     return hay.includes(needle);
   };
 
   const activeQueue = model.activeQueue.filter(matchesRecord);
+  const orphanItems = model.orphanItems.filter(matchesRecord);
+  const totalOrphanBytes = orphanItems.reduce(
+    (acc, rec) => acc + (Number.isFinite(rec.sizeBytes) && rec.sizeBytes > 0 ? rec.sizeBytes : 0),
+    0
+  );
   const completedGroups: OfflineDownloadAnimeGroup[] = [];
   let completedCount = 0;
   let totalCompletedBytes = 0;
@@ -359,9 +371,13 @@ export function filterOfflineDownloadsResult(
   return {
     activeQueue,
     completedGroups,
+    orphanItems,
     completedCount,
+    orphanCount: orphanItems.length,
     queuedCount: activeQueue.filter((d) => d.status === 'queued').length,
     totalCompletedBytes,
+    totalOrphanBytes,
+    totalStorageBytes: totalCompletedBytes + totalOrphanBytes,
   };
 }
 
@@ -1523,14 +1539,32 @@ export function groupOfflineDownloadsByAnime(
 ): GroupedOfflineDownloadsResult {
   const activeQueue: OfflineDownloadRecord[] = [];
   const completedRecords: OfflineDownloadRecord[] = [];
+  const orphanItems: OfflineDownloadRecord[] = [];
 
   for (const rec of records) {
     if (rec.status === 'completed') {
-      completedRecords.push(rec);
+      if (rec.isOrphan) {
+        orphanItems.push(rec);
+      } else {
+        completedRecords.push(rec);
+      }
     } else {
       activeQueue.push(rec);
     }
   }
+
+  orphanItems.sort((a, b) => {
+    const timeDiff = (b.savedAt || 0) - (a.savedAt || 0);
+    if (timeDiff !== 0) return timeDiff;
+    const sizeDiff = (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    if (sizeDiff !== 0) return sizeDiff;
+    return (a.title || a.id).localeCompare(b.title || b.id, 'pt-BR', { sensitivity: 'base' });
+  });
+
+  const totalOrphanBytes = orphanItems.reduce(
+    (acc, rec) => acc + (Number.isFinite(rec.sizeBytes) && rec.sizeBytes > 0 ? rec.sizeBytes : 0),
+    0
+  );
 
   // Keep downloading/resolving before queued, then error
   const activeOrder: Record<OfflineDownloadRecord['status'], number> = {
@@ -1682,9 +1716,13 @@ export function groupOfflineDownloadsByAnime(
   return {
     activeQueue,
     completedGroups,
+    orphanItems,
     completedCount: completedRecords.length,
+    orphanCount: orphanItems.length,
     queuedCount: activeQueue.filter((d) => d.status === 'queued').length,
     totalCompletedBytes,
+    totalOrphanBytes,
+    totalStorageBytes: totalCompletedBytes + totalOrphanBytes,
   };
 }
 

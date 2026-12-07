@@ -272,6 +272,19 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(s1Badge?.textContent).not.toContain('(');
     expect(s2Badge).toHaveTextContent('0/12');
     expect(s2Badge?.textContent).not.toContain('(');
+
+    // Schedule disclaimer appears above the season selector dropdown
+    const disclaimer = container.querySelector('[data-schedule-disclaimer="true"]');
+    const seasonSelect = container.querySelector('[data-testid="anime-season-select"]');
+    expect(disclaimer).not.toBeNull();
+    expect(seasonSelect).not.toBeNull();
+    expect(
+      Boolean(
+        disclaimer &&
+          seasonSelect &&
+          disclaimer.compareDocumentPosition(seasonSelect) & Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true);
   });
 
   it('opens pre-download audio/quality selector on Baixar and displays audio badge on saved episode pills', async () => {
@@ -380,6 +393,75 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
         maxQualityHeight: 720,
       })
     );
+  });
+
+  it('shows clear loading indicators for genres, info panel, tags, and episodes during seed and quick stages', () => {
+    const bareAnime: AnimeDetails = {
+      title: 'Anime Carregando',
+      url: 'anisync://anime/tvdb/77777',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: null,
+      synopsis: '',
+      genres: [],
+      mediaTags: [],
+      episodes: [],
+    };
+
+    const { container, rerender } = render(
+      <AnimeDetailView
+        anime={bareAnime}
+        loadingStage="seed"
+        isFavorite={false}
+        watchedUrls={new Set()}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('[data-hero-genres-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-anime-synopsis-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-anime-info-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-media-tags-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-episodes-loading="true"]')).not.toBeNull();
+
+    // During quick stage with still-arriving tags/episodes, keep loading states instead of empty flashes
+    rerender(
+      <AnimeDetailView
+        anime={{ ...bareAnime, year: '2026' }}
+        loadingStage="quick"
+        isFavorite={false}
+        watchedUrls={new Set()}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+    expect(container.querySelector('[data-media-tags-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-episodes-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-anime-info-updating="true"]')).not.toBeNull();
+
+    // Once ready, all loading skeletons clear cleanly
+    rerender(
+      <AnimeDetailView
+        anime={bareAnime}
+        loadingStage="ready"
+        isFavorite={false}
+        watchedUrls={new Set()}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+    expect(container.querySelector('[data-hero-genres-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-anime-info-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-media-tags-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-episodes-loading="true"]')).toBeNull();
   });
 });
 

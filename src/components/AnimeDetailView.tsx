@@ -1332,6 +1332,18 @@ export function AnimeDetailView({
                     {genre}
                   </span>
                 ))}
+                {visibleGenres.length === 0 &&
+                  (loadingStage === 'seed' || loadingStage === 'quick') && (
+                    <span
+                      data-hero-genres-loading="true"
+                      aria-label="Carregando gêneros"
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      <span className="anisync-shimmer h-5 w-14 rounded-full" />
+                      <span className="anisync-shimmer h-5 w-20 rounded-full" />
+                      <span className="anisync-shimmer h-5 w-16 rounded-full" />
+                    </span>
+                  )}
               </div>
             </div>
 
@@ -1399,20 +1411,28 @@ export function AnimeDetailView({
             )}
 
             {/* Complete Anime Info Panel + External Sources */}
-            {(extraMetaItems.length > 0 || externalLinks.length > 0) && (
+            {extraMetaItems.length > 0 || externalLinks.length > 0 ? (
               <div
                 data-anime-info-panel="true"
                 className="overflow-hidden rounded-xl border border-white/8 bg-[#0d0f12]/60"
               >
-                <div className="flex items-center justify-between border-b border-white/8 px-3.5 py-2">
+                <div className="flex items-center justify-between gap-2 border-b border-white/8 px-3.5 py-2">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     Informações
                   </span>
-                  {extraMetaItems.length > 0 && (
+                  {loadingStage === 'seed' || loadingStage === 'quick' ? (
+                    <span
+                      data-anime-info-updating="true"
+                      className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-400"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+                      <span>Atualizando...</span>
+                    </span>
+                  ) : extraMetaItems.length > 0 ? (
                     <span className="text-[10px] font-medium tabular-nums text-slate-500">
                       {extraMetaItems.length} {extraMetaItems.length === 1 ? 'detalhe' : 'detalhes'}
                     </span>
-                  )}
+                  ) : null}
                 </div>
 
                 {extraMetaItems.length > 0 && (
@@ -1519,12 +1539,50 @@ export function AnimeDetailView({
                   </div>
                 )}
               </div>
-            )}
+            ) : (loadingStage === 'seed' || loadingStage === 'quick') ? (
+              <div
+                data-anime-info-loading="true"
+                role="status"
+                aria-live="polite"
+                aria-label="Carregando informações do anime"
+                className="overflow-hidden rounded-xl border border-white/8 bg-[#0d0f12]/60"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-white/8 px-3.5 py-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Informações
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-slate-400">
+                    <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+                    <span>Carregando detalhes...</span>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-3 px-3.5 py-3 sm:grid-cols-4">
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <div key={idx} className="space-y-1.5">
+                      <div className="anisync-shimmer h-2.5 w-14 rounded" />
+                      <div className="anisync-shimmer h-3.5 w-24 rounded" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
 
             {/* AniList Tags (spoiler tags hidden by default with reveal toggle) */}
-            {anime.mediaTags && anime.mediaTags.length > 0 && (
-              <MediaTagsSection tags={anime.mediaTags} resetKey={anime.url} />
-            )}
+            {(() => {
+              const isTagsLoading =
+                (loadingStage === 'seed' || loadingStage === 'quick') &&
+                (!anime.mediaTags || anime.mediaTags.length === 0);
+              if (!isTagsLoading && (!anime.mediaTags || anime.mediaTags.length === 0)) {
+                return null;
+              }
+              return (
+                <MediaTagsSection
+                  tags={anime.mediaTags}
+                  loading={isTagsLoading}
+                  resetKey={anime.url}
+                />
+              );
+            })()}
 
             {/* Action Buttons after Info Panel */}
             <div data-anime-actions="true" className="space-y-2.5 pt-0.5">
@@ -1841,6 +1899,21 @@ export function AnimeDetailView({
           </div>
         )}
 
+        {!isMovie && loadingStage !== 'quick' && unavailableCount > 0 && (
+          <div
+            role="note"
+            data-schedule-disclaimer="true"
+            className="mb-4 flex items-start gap-2.5 rounded-xl border border-[#f97316]/25 bg-[#f97316]/[0.07] px-3.5 py-2.5 text-xs leading-relaxed text-slate-300"
+          >
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#fb923c]" />
+            <p>
+              As datas e contagens regressivas indicam a{' '}
+              <strong className="font-semibold text-white">previsão de lançamento oficial</strong>, e
+              não o horário exato em que o episódio ficará disponível nos servidores.
+            </p>
+          </div>
+        )}
+
         {!isMovie && baseSeasonGroups.length > 1 && (
           <div className="mb-4">
             {/* Mobile Dropdown (< 640px) */}
@@ -1997,23 +2070,8 @@ export function AnimeDetailView({
           </div>
         )}
 
-        {!isMovie && loadingStage !== 'quick' && unavailableCount > 0 && (
-          <div
-            role="note"
-            data-schedule-disclaimer="true"
-            className="mb-4 flex items-start gap-2.5 rounded-xl border border-[#f97316]/25 bg-[#f97316]/[0.07] px-3.5 py-2.5 text-xs leading-relaxed text-slate-300"
-          >
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#fb923c]" />
-            <p>
-              As datas e contagens regressivas indicam a{' '}
-              <strong className="font-semibold text-white">previsão de lançamento oficial</strong>, e
-              não o horário exato em que o episódio ficará disponível nos servidores.
-            </p>
-          </div>
-        )}
-
         {activeEpisodes.length === 0 ? (
-          loadingStage === 'seed' ? (
+          loadingStage === 'seed' || loadingStage === 'quick' ? (
             <div
               data-episodes-loading="true"
               className="overflow-hidden rounded-xl border border-white/10 bg-[#151921] divide-y divide-white/8"

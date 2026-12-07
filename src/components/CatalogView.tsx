@@ -160,6 +160,7 @@ interface CatalogViewProps {
   onChangeLibraryTab: (tab: LibraryTabId) => void;
   onOpenLibraryTab: (tab: LibraryTabId) => void;
   offlineDownloads: OfflineDownloadRecord[];
+  onRefreshOfflineDownloads?: () => void | Promise<unknown>;
   onOpenOfflineEpisode: (record: OfflineDownloadRecord) => void;
   onCancelOfflineDownload: (idOrUrl: string) => void;
   onDeleteOfflineDownload: (idOrUrl: string) => void;
@@ -259,6 +260,7 @@ export function CatalogView({
   onChangeLibraryTab,
   onOpenLibraryTab,
   offlineDownloads,
+  onRefreshOfflineDownloads,
   onOpenOfflineEpisode,
   onCancelOfflineDownload,
   onDeleteOfflineDownload,
@@ -472,6 +474,7 @@ export function CatalogView({
       ...buildSeedFromCatalogItem(item),
       ...seedOverride,
     };
+    const episodeSubtitle = (progressMeta?.episodeLabel || item.episodeLabel || '').trim() || undefined;
     const metaParts: string[] = [];
     if (favMuted) {
       metaParts.push('Silenciado');
@@ -496,7 +499,6 @@ export function CatalogView({
     if (progressMeta?.dateLabel) {
       metaParts.push(progressMeta.dateLabel);
     }
-    if (item.episodeLabel) metaParts.push(item.episodeLabel);
     if (item.year) metaParts.push(item.year);
     if (item.quality) metaParts.push(item.quality);
     if (item.rating && Number.parseFloat(item.rating) > 0) metaParts.push(`★ ${item.rating}`);
@@ -570,26 +572,25 @@ export function CatalogView({
           </div>
           <div className="flex flex-1 flex-col justify-between p-3">
             <div className="min-w-0">
-              {progressMeta?.episodeLabel && (
-                <p
-                  data-history-episode-label
-                  title={progressMeta.episodeLabel}
-                  className="mb-1 truncate font-mono text-[11px] font-semibold tracking-wide text-[#fb923c]"
-                >
-                  {progressMeta.episodeLabel}
-                </p>
-              )}
               <h3
                 title={displayTitle}
-                className={`${
-                  historyMenu ? 'line-clamp-3 sm:line-clamp-2' : 'line-clamp-2'
-                } text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]`}
+                className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]"
               >
                 {displayTitle}
               </h3>
+              {episodeSubtitle && (
+                <p
+                  data-card-episode-label
+                  title={episodeSubtitle}
+                  className="mt-1 truncate text-xs font-medium text-[#fb923c]"
+                >
+                  {episodeSubtitle}
+                </p>
+              )}
             </div>
             {metaParts.length > 0 && (
               <p
+                data-card-meta-line
                 title={progressMeta?.dateTitle}
                 className="mt-1.5 truncate text-xs tabular-nums text-slate-400"
               >
@@ -767,6 +768,7 @@ export function CatalogView({
           progressMap={progressMap}
           watchedEpisodeKeys={watchedEpisodeKeys}
           offlineDownloads={offlineDownloads}
+          onRefreshOfflineDownloads={onRefreshOfflineDownloads}
           onOpenDownloadSettings={onOpenDownloadSettings}
           onOpenItem={onOpenItem}
           onPrefetchItem={onPrefetchItem}

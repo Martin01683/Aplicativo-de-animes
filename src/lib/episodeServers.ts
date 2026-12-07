@@ -2,6 +2,7 @@ import { isEpisodeAvailableOnServer } from './episodeAvailability.ts';
 import { formatOfflineBytes } from './offlineDownloadMeta.ts';
 import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads.ts';
 import { isSameEpisodeUrl, resolveSeriesPrevNext } from './nativeVlcPlayer.ts';
+import { formatServerLabel } from './serverLabel.ts';
 import type {
   AnimeAudioTrackData,
   AnimeEpisodeLink,
@@ -484,9 +485,13 @@ export function formatCleanServerOptionDisplay(
       clean = opt.torrentMeta.releaseGroup;
     } else if (providerId === 'hinatasoul') {
       clean = opt.qualityLabel ? `Player Direto (${opt.qualityLabel})` : 'Full HD / HD / SD';
+    } else if (opt.providerKind === 'abyss') {
+      clean = 'Aniplay';
     } else {
       clean = `Servidor ${opt.nume}`;
     }
+  } else {
+    clean = formatServerLabel(clean, clean, opt.providerKind);
   }
 
   const qualityLabel = opt.unavailable

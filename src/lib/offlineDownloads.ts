@@ -37,6 +37,12 @@ const WEB_IDB_VERSION = 1;
 
 export type OfflineDownloadStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'error';
 
+export type OfflineOrphanReason =
+  | 'missing-meta'
+  | 'incomplete-meta'
+  | 'unindexed-blob'
+  | 'unindexed-file';
+
 export interface OfflineSubtitleFile {
   label: string;
   url: string;
@@ -82,6 +88,9 @@ export interface OfflineDownloadRecord {
   subtitles: OfflineSubtitleFile[];
   savedAt: number;
   errorMessage?: string;
+  isOrphan?: boolean;
+  orphanReason?: OfflineOrphanReason;
+  playable?: boolean;
 }
 
 export interface OfflineDownloadInput {
@@ -221,6 +230,16 @@ interface WebStoredVideoBlob {
 
 const OfflineDownloadsNative =
   registerPlugin<OfflineDownloadsNativePlugin>('OfflineDownloads');
+
+export const OFFLINE_ORPHAN_URL_PREFIX = 'anisync://offline-orphan/';
+
+export function isOfflineOrphanUrl(url?: string | null): boolean {
+  return Boolean(url && url.trim().toLowerCase().startsWith(OFFLINE_ORPHAN_URL_PREFIX));
+}
+
+export function buildOfflineOrphanEpisodeUrl(id: string): string {
+  return `${OFFLINE_ORPHAN_URL_PREFIX}${String(id || '').trim()}`;
+}
 
 export function canonicalOfflineEpisodeUrl(rawUrl: string): string {
   const trimmed = (rawUrl || '').trim();
@@ -772,6 +791,7 @@ let cachedServerYtDlpSupport: { available: boolean; checkedAt: number } | null =
 let cachedSnapshot: OfflineDownloadRecord[] = [];
 let nativeListenerAttached = false;
 let hydratedOnce = false;
+let hydrateInFlight: Promise<OfflineDownloadRecord[]> | null = null;
 
 function resolveNativeCompletionWaiter(
   id: string,
@@ -898,6 +918,9 @@ function loadIndexFromLocalStorage(): void {
         mediaFile: rec.mediaFile,
         subtitles: Array.isArray(rec.subtitles) ? rec.subtitles : [],
         savedAt: typeof rec.savedAt === 'number' ? rec.savedAt : Date.now(),
+        ...(rec.isOrphan ? { isOrphan: true } : {}),
+        ...(rec.orphanReason ? { orphanReason: rec.orphanReason } : {}),
+        ...(typeof rec.playable === 'boolean' ? { playable: rec.playable } : {}),
       });
     }
     cachedSnapshot = Array.from(recordsById.values()).sort((a, b) => b.savedAt - a.savedAt);
@@ -933,7 +956,7 @@ export function getOfflineDownloadByUrl(episodeUrl: string): OfflineDownloadReco
 
 export function getCompletedOfflineDownload(episodeUrl: string): OfflineDownloadRecord | undefined {
   const hit = getOfflineDownloadByUrl(episodeUrl);
-  return hit && hit.status === 'completed' ? hit : undefined;
+  return hit && hit.status === 'completed' && hit.playable !== false ? hit : undefined;
 }
 
 // ── Web IndexedDB helpers ────────────────────────────────────────────────────
@@ -984,6 +1007,58 @@ async function getWebVideoBlob(id: string): Promise<WebStoredVideoBlob | null> {
     req.onerror = () => {
       db.close();
       reject(req.error || new Error('Erro ao ler vídeo offline.'));
+    };
+  });
+}
+
+export interface WebStoredBlobSummary {
+  id: string;
+  sizeBytes: number;
+  mimeType?: string;
+  subtitlesCount?: number;
+}
+
+export interface OfflineStorageReconcileResult {
+  nextRecords: Map<string, OfflineDownloadRecord>;
+  recoveredCount: number;
+  orphanCount: number;
+  removedGhostCount: number;
+  changed: boolean;
+}
+
+async function listAllWebVideoBlobs(): Promise<WebStoredBlobSummary[]> {
+  const db = await openWebBlobDb();
+  return new Promise((resolve, reject) => {
+    const entries: WebStoredBlobSummary[] = [];
+    const tx = db.transaction(WEB_IDB_STORE, 'readonly');
+    const req = tx.objectStore(WEB_IDB_STORE).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        const val = cursor.value as Partial<WebStoredVideoBlob> | undefined;
+        const id = String(val?.id || cursor.key || '').trim();
+        if (id) {
+          const blob = val?.videoBlob;
+          const sizeBytes =
+            blob && typeof blob.size === 'number' && Number.isFinite(blob.size) && blob.size > 0
+              ? blob.size
+              : 0;
+          entries.push({
+            id,
+            sizeBytes,
+            mimeType: val?.mimeType || blob?.type || undefined,
+            subtitlesCount: Array.isArray(val?.subtitles) ? val.subtitles.length : 0,
+          });
+        }
+        cursor.continue();
+        return;
+      }
+      db.close();
+      resolve(entries);
+    };
+    req.onerror = () => {
+      db.close();
+      reject(req.error || new Error('Erro ao listar vídeos offline.'));
     };
   });
 }
@@ -1063,12 +1138,25 @@ function attachWebBlobUrls(
   return { playbackUrl, subtitles };
 }
 
+function isValidOrphanReason(value: unknown): value is OfflineOrphanReason {
+  return (
+    value === 'missing-meta' ||
+    value === 'incomplete-meta' ||
+    value === 'unindexed-blob' ||
+    value === 'unindexed-file'
+  );
+}
+
 export function normalizeNativeOfflineRecord(
   raw: Partial<OfflineDownloadRecord>,
   existing?: OfflineDownloadRecord | null
 ): OfflineDownloadRecord | null {
-  if (!raw?.id || !raw?.episodeUrl) return null;
-  const sizeBytes = Number(raw.sizeBytes || 0);
+  const cleanId = typeof raw?.id === 'string' ? raw.id.trim() : '';
+  if (!cleanId) return null;
+  const rawEpisodeUrl = typeof raw.episodeUrl === 'string' ? raw.episodeUrl.trim() : '';
+  const isOrphan = Boolean(raw.isOrphan) || !rawEpisodeUrl;
+  const episodeUrl = rawEpisodeUrl || buildOfflineOrphanEpisodeUrl(cleanId);
+  const sizeBytes = Math.max(0, Number(raw.sizeBytes || 0));
   const rawAudioType =
     raw.audioType === 'DUB' || raw.audioType === 'LEG' ? raw.audioType : undefined;
   const rawAudioLanguages =
@@ -1076,45 +1164,249 @@ export function normalizeNativeOfflineRecord(
       ? raw.audioLanguages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : undefined;
   const rawIsMultiAudio = typeof raw.isMultiAudio === 'boolean' ? raw.isMultiAudio : undefined;
+  const playbackUrl =
+    (typeof raw.playbackUrl === 'string' && raw.playbackUrl.trim()) ||
+    (!isOrphan ? existing?.playbackUrl : undefined) ||
+    undefined;
+  const playable = typeof raw.playable === 'boolean' ? raw.playable : Boolean(playbackUrl);
+  const orphanReason: OfflineOrphanReason | undefined = isOrphan
+    ? isValidOrphanReason(raw.orphanReason)
+      ? raw.orphanReason
+      : 'missing-meta'
+    : undefined;
+  const fallbackTitle = isOrphan ? cleanId : existing?.title || 'Episódio salvo';
   return {
-    id: raw.id,
-    episodeUrl: raw.episodeUrl,
-    canonicalUrl: raw.canonicalUrl || canonicalOfflineEpisodeUrl(raw.episodeUrl),
-    title: raw.title || existing?.title || 'Episódio salvo',
-    seriesTitle: raw.seriesTitle || existing?.seriesTitle || '',
-    seriesUrl: raw.seriesUrl || existing?.seriesUrl || undefined,
-    episodeLabel: raw.episodeLabel || existing?.episodeLabel || undefined,
-    poster: raw.poster || existing?.poster || undefined,
+    id: cleanId,
+    episodeUrl,
+    canonicalUrl: raw.canonicalUrl || canonicalOfflineEpisodeUrl(episodeUrl),
+    title: (typeof raw.title === 'string' && raw.title.trim()) || fallbackTitle,
+    seriesTitle:
+      (typeof raw.seriesTitle === 'string' && raw.seriesTitle.trim()) ||
+      (!isOrphan ? existing?.seriesTitle || '' : ''),
+    seriesUrl: raw.seriesUrl || (!isOrphan ? existing?.seriesUrl : undefined) || undefined,
+    episodeLabel: raw.episodeLabel || (!isOrphan ? existing?.episodeLabel : undefined) || undefined,
+    poster: raw.poster || (!isOrphan ? existing?.poster : undefined) || undefined,
     isMovie: Boolean(raw.isMovie),
     seasonNumber:
       raw.seasonNumber && raw.seasonNumber > 0
         ? raw.seasonNumber
-        : existing?.seasonNumber,
+        : !isOrphan
+          ? existing?.seasonNumber
+          : undefined,
     episodeNumber:
       raw.episodeNumber && raw.episodeNumber > 0
         ? raw.episodeNumber
-        : existing?.episodeNumber,
-    prevUrl: raw.prevUrl || existing?.prevUrl || undefined,
-    nextUrl: raw.nextUrl || existing?.nextUrl || undefined,
+        : !isOrphan
+          ? existing?.episodeNumber
+          : undefined,
+    prevUrl: raw.prevUrl || (!isOrphan ? existing?.prevUrl : undefined) || undefined,
+    nextUrl: raw.nextUrl || (!isOrphan ? existing?.nextUrl : undefined) || undefined,
     status: 'completed',
     progress: 100,
     downloadedBytes: sizeBytes,
     totalBytes: sizeBytes,
     sizeBytes,
-    format: (raw.format as StreamFormat) || existing?.format || 'mp4',
-    qualityLabel: raw.qualityLabel || existing?.qualityLabel || undefined,
-    serverLabel: raw.serverLabel || existing?.serverLabel || undefined,
-    audioType: rawAudioType ?? existing?.audioType,
-    isMultiAudio: rawIsMultiAudio ?? existing?.isMultiAudio,
-    audioLanguages: rawAudioLanguages ?? existing?.audioLanguages,
-    sourceName: raw.sourceName || existing?.sourceName || undefined,
-    sourceId: raw.sourceId || existing?.sourceId || undefined,
-    engine: raw.engine || existing?.engine || undefined,
+    format: (raw.format as StreamFormat) || existing?.format || (playable ? 'mp4' : 'unknown'),
+    qualityLabel: raw.qualityLabel || (!isOrphan ? existing?.qualityLabel : undefined) || undefined,
+    serverLabel: raw.serverLabel || (!isOrphan ? existing?.serverLabel : undefined) || undefined,
+    audioType: rawAudioType ?? (!isOrphan ? existing?.audioType : undefined),
+    isMultiAudio: rawIsMultiAudio ?? (!isOrphan ? existing?.isMultiAudio : undefined),
+    audioLanguages: rawAudioLanguages ?? (!isOrphan ? existing?.audioLanguages : undefined),
+    sourceName: raw.sourceName || (!isOrphan ? existing?.sourceName : undefined) || undefined,
+    sourceId: raw.sourceId || (!isOrphan ? existing?.sourceId : undefined) || undefined,
+    engine: raw.engine || (!isOrphan ? existing?.engine : undefined) || undefined,
     storageKind: 'native',
-    playbackUrl: raw.playbackUrl || existing?.playbackUrl || undefined,
+    playbackUrl,
     mediaFile: raw.mediaFile || existing?.mediaFile || undefined,
     subtitles: Array.isArray(raw.subtitles) ? raw.subtitles : existing?.subtitles || [],
     savedAt: typeof raw.savedAt === 'number' && raw.savedAt > 0 ? raw.savedAt : Date.now(),
+    ...(isOrphan ? { isOrphan: true, orphanReason } : {}),
+    ...(isOrphan || playable === false ? { playable } : {}),
+  };
+}
+
+function areReconciledRecordsEquivalent(
+  a: OfflineDownloadRecord | undefined,
+  b: OfflineDownloadRecord | undefined
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.episodeUrl === b.episodeUrl &&
+    a.title === b.title &&
+    a.seriesTitle === b.seriesTitle &&
+    a.sizeBytes === b.sizeBytes &&
+    a.playbackUrl === b.playbackUrl &&
+    a.format === b.format &&
+    a.storageKind === b.storageKind &&
+    Boolean(a.isOrphan) === Boolean(b.isOrphan) &&
+    a.orphanReason === b.orphanReason &&
+    (a.playable !== false) === (b.playable !== false) &&
+    a.savedAt === b.savedAt &&
+    a.audioType === b.audioType &&
+    a.sourceName === b.sourceName &&
+    a.qualityLabel === b.qualityLabel
+  );
+}
+
+function didRecordMapChange(
+  prev: ReadonlyMap<string, OfflineDownloadRecord>,
+  next: ReadonlyMap<string, OfflineDownloadRecord>
+): boolean {
+  if (prev.size !== next.size) return true;
+  for (const [id, nextRec] of next.entries()) {
+    if (!areReconciledRecordsEquivalent(prev.get(id), nextRec)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function reconcileNativeRecordsWithStorage(
+  currentRecords: ReadonlyMap<string, OfflineDownloadRecord>,
+  nativeItems: ReadonlyArray<Partial<OfflineDownloadRecord>>
+): OfflineStorageReconcileResult {
+  const nextRecords = new Map<string, OfflineDownloadRecord>();
+
+  // Preserve active/in-flight/error entries and non-native completed records
+  for (const [id, rec] of currentRecords.entries()) {
+    if (rec.status !== 'completed' || rec.storageKind !== 'native') {
+      nextRecords.set(id, rec);
+    }
+  }
+
+  const seenNativeIds = new Set<string>();
+  let recoveredCount = 0;
+  let orphanCount = 0;
+
+  for (const raw of nativeItems) {
+    const rawId = typeof raw?.id === 'string' ? raw.id.trim() : '';
+    if (!rawId) continue;
+    const existingRec = currentRecords.get(rawId);
+    const normalized = normalizeNativeOfflineRecord(raw, existingRec);
+    if (!normalized) continue;
+
+    // Never overwrite an active in-flight download with a partial orphan scan
+    if (
+      existingRec &&
+      (existingRec.status === 'downloading' ||
+        existingRec.status === 'resolving' ||
+        existingRec.status === 'queued') &&
+      normalized.isOrphan
+    ) {
+      continue;
+    }
+
+    seenNativeIds.add(normalized.id);
+    if (!existingRec || existingRec.status !== 'completed') {
+      recoveredCount += 1;
+    }
+    if (normalized.isOrphan) {
+      orphanCount += 1;
+    }
+    nextRecords.set(normalized.id, normalized);
+  }
+
+  let removedGhostCount = 0;
+  for (const [id, rec] of currentRecords.entries()) {
+    if (rec.storageKind === 'native' && rec.status === 'completed' && !seenNativeIds.has(id)) {
+      removedGhostCount += 1;
+    }
+  }
+
+  return {
+    nextRecords,
+    recoveredCount,
+    orphanCount,
+    removedGhostCount,
+    changed: didRecordMapChange(currentRecords, nextRecords),
+  };
+}
+
+export function reconcileWebRecordsWithStorage(
+  currentRecords: ReadonlyMap<string, OfflineDownloadRecord>,
+  storedBlobs: ReadonlyArray<WebStoredBlobSummary>,
+  now = Date.now()
+): OfflineStorageReconcileResult {
+  const nextRecords = new Map<string, OfflineDownloadRecord>();
+
+  // Preserve active/in-flight/error entries and non-web completed records
+  for (const [id, rec] of currentRecords.entries()) {
+    if (rec.status !== 'completed' || rec.storageKind !== 'web-idb') {
+      nextRecords.set(id, rec);
+    }
+  }
+
+  const blobById = new Map<string, WebStoredBlobSummary>();
+  for (const blob of storedBlobs) {
+    const cleanId = typeof blob?.id === 'string' ? blob.id.trim() : '';
+    if (!cleanId) continue;
+    blobById.set(cleanId, { ...blob, id: cleanId });
+  }
+
+  let removedGhostCount = 0;
+  let orphanCount = 0;
+  let recoveredCount = 0;
+
+  // Verify existing completed web records against real IndexedDB entries
+  for (const [id, rec] of currentRecords.entries()) {
+    if (rec.storageKind !== 'web-idb' || rec.status !== 'completed') continue;
+    const blob = blobById.get(id);
+    if (!blob) {
+      removedGhostCount += 1;
+      continue;
+    }
+    const realSize = blob.sizeBytes > 0 ? blob.sizeBytes : rec.sizeBytes;
+    const isPlayable = realSize > 0;
+    const updated: OfflineDownloadRecord = {
+      ...rec,
+      downloadedBytes: realSize,
+      totalBytes: realSize,
+      sizeBytes: realSize,
+      ...(rec.isOrphan || !isPlayable ? { playable: isPlayable } : {}),
+    };
+    if (updated.isOrphan) {
+      orphanCount += 1;
+    }
+    nextRecords.set(id, updated);
+  }
+
+  // Surface any IndexedDB blob missing from recordsById/localStorage as a recoverable orphan
+  for (const blob of blobById.values()) {
+    if (nextRecords.has(blob.id)) continue;
+    const orphanUrl = buildOfflineOrphanEpisodeUrl(blob.id);
+    const isPlayable = blob.sizeBytes > 0;
+    const orphanRec: OfflineDownloadRecord = {
+      id: blob.id,
+      episodeUrl: orphanUrl,
+      canonicalUrl: canonicalOfflineEpisodeUrl(orphanUrl),
+      title: blob.id,
+      seriesTitle: '',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: blob.sizeBytes,
+      totalBytes: blob.sizeBytes,
+      sizeBytes: blob.sizeBytes,
+      format: 'mp4',
+      storageKind: 'web-idb',
+      subtitles: [],
+      savedAt: now,
+      isOrphan: true,
+      orphanReason: 'unindexed-blob',
+      playable: isPlayable,
+    };
+    nextRecords.set(blob.id, orphanRec);
+    recoveredCount += 1;
+    orphanCount += 1;
+  }
+
+  return {
+    nextRecords,
+    recoveredCount,
+    orphanCount,
+    removedGhostCount,
+    changed: didRecordMapChange(currentRecords, nextRecords),
   };
 }
 
@@ -1203,54 +1495,64 @@ async function attachNativeProgressListenerOnce(): Promise<void> {
   }
 }
 
-export async function hydrateOfflineDownloads(): Promise<OfflineDownloadRecord[]> {
-  if (isNativeAndroidApp()) {
-    await attachNativeProgressListenerOnce();
-    try {
-      const res = await OfflineDownloadsNative.listDownloads();
-      const nativeIds = new Set<string>();
-      for (const raw of res?.downloads || []) {
-        const existingRec = raw?.id ? recordsById.get(raw.id) : undefined;
-        const normalized = normalizeNativeOfflineRecord(raw, existingRec);
-        if (normalized) {
-          nativeIds.add(normalized.id);
-          recordsById.set(normalized.id, normalized);
-        }
-      }
-      for (const [id, rec] of Array.from(recordsById.entries())) {
-        if (rec.storageKind === 'native' && rec.status === 'completed' && !nativeIds.has(id)) {
-          recordsById.delete(id);
-        }
-      }
-      hydratedOnce = true;
-      rebuildSnapshotAndNotify();
-    } catch {
-      // Keep localStorage cache on transient startup issue
-    }
-    return cachedSnapshot;
+export async function hydrateOfflineDownloads(options?: {
+  force?: boolean;
+}): Promise<OfflineDownloadRecord[]> {
+  if (hydrateInFlight) {
+    return hydrateInFlight;
   }
 
-  // Web/Desktop: verify IndexedDB entries still exist
-  if (!hydratedOnce && typeof indexedDB !== 'undefined') {
-    hydratedOnce = true;
-    let changed = false;
-    for (const [id, rec] of Array.from(recordsById.entries())) {
-      if (rec.storageKind !== 'web-idb' || rec.status !== 'completed') continue;
+  const run = async (): Promise<OfflineDownloadRecord[]> => {
+    if (isNativeAndroidApp()) {
+      await attachNativeProgressListenerOnce();
       try {
-        const stored = await getWebVideoBlob(id);
-        if (!stored) {
-          recordsById.delete(id);
-          changed = true;
+        const res = await OfflineDownloadsNative.listDownloads();
+        const reconciled = reconcileNativeRecordsWithStorage(recordsById, res?.downloads || []);
+        if (reconciled.changed || !hydratedOnce) {
+          recordsById.clear();
+          for (const [id, rec] of reconciled.nextRecords.entries()) {
+            recordsById.set(id, rec);
+          }
+          hydratedOnce = true;
+          rebuildSnapshotAndNotify();
+        } else {
+          hydratedOnce = true;
         }
       } catch {
-        // ignore
+        // Keep localStorage cache on transient startup issue
+      }
+      return cachedSnapshot;
+    }
+
+    // Web/Desktop: always reconcile against real IndexedDB store on startup or forced refresh
+    if ((options?.force || !hydratedOnce) && typeof indexedDB !== 'undefined') {
+      try {
+        const storedBlobs = await listAllWebVideoBlobs();
+        const reconciled = reconcileWebRecordsWithStorage(recordsById, storedBlobs);
+        hydratedOnce = true;
+        if (reconciled.changed) {
+          for (const prevId of Array.from(recordsById.keys())) {
+            if (!reconciled.nextRecords.has(prevId)) {
+              revokeWebObjectUrls(prevId);
+            }
+          }
+          recordsById.clear();
+          for (const [id, rec] of reconciled.nextRecords.entries()) {
+            recordsById.set(id, rec);
+          }
+          rebuildSnapshotAndNotify();
+        }
+      } catch {
+        // Fallback: keep current cache if IndexedDB is temporarily unavailable
       }
     }
-    if (changed) {
-      rebuildSnapshotAndNotify();
-    }
-  }
-  return cachedSnapshot;
+    return cachedSnapshot;
+  };
+
+  hydrateInFlight = run().finally(() => {
+    hydrateInFlight = null;
+  });
+  return hydrateInFlight;
 }
 
 export async function ensureOfflinePlaybackSource(
@@ -1490,6 +1792,24 @@ async function runWebOfflineDownload(
   }
 }
 
+export function isOfflineDownloadCancelledState(params: {
+  explicitlyCancelled: boolean;
+  currentStatus?: OfflineDownloadStatus;
+}): boolean {
+  if (params.explicitlyCancelled) return true;
+  if (!params.currentStatus) return true;
+  return false;
+}
+
+export function shouldDeleteRecordAfterDownloadCatch(params: {
+  err: unknown;
+  explicitlyCancelled: boolean;
+  currentStatus?: OfflineDownloadStatus;
+}): boolean {
+  if (params.currentStatus === 'completed') return false;
+  return isDownloadCancellationError(params.err) || params.explicitlyCancelled;
+}
+
 async function executeQueuedOfflineDownload(
   id: string,
   input: OfflineDownloadInput
@@ -1515,11 +1835,11 @@ async function executeQueuedOfflineDownload(
   recordsById.set(id, resolvingRec);
   rebuildSnapshotAndNotify();
 
-  const isCancelledNow = () => {
-    if (cancelledDownloadIds.has(id)) return true;
-    const cur = recordsById.get(id);
-    return !cur || cur.status === 'completed';
-  };
+  const isCancelledNow = () =>
+    isOfflineDownloadCancelledState({
+      explicitlyCancelled: cancelledDownloadIds.has(id),
+      currentStatus: recordsById.get(id)?.status,
+    });
 
   let fetchedDetails: EpisodeDetails | null = null;
 
@@ -1702,6 +2022,9 @@ async function executeQueuedOfflineDownload(
             throw startErr;
           }
           const outcome = await nativeDone;
+          if (outcome.status === 'completed') {
+            return;
+          }
           if (outcome.status === 'cancelled' || isCancelledNow()) {
             const abortErr = new Error('Download cancelado.');
             abortErr.name = 'AbortError';
@@ -1723,7 +2046,17 @@ async function executeQueuedOfflineDownload(
     });
   } catch (err) {
     resolveNativeCompletionWaiter(id, { status: 'cancelled' });
-    if (isDownloadCancellationError(err) || cancelledDownloadIds.has(id)) {
+    const latest = recordsById.get(id);
+    if (latest?.status === 'completed') {
+      return;
+    }
+    if (
+      shouldDeleteRecordAfterDownloadCatch({
+        err,
+        explicitlyCancelled: cancelledDownloadIds.has(id),
+        currentStatus: latest?.status,
+      })
+    ) {
       recordsById.delete(id);
       rebuildSnapshotAndNotify();
       return;
@@ -1733,7 +2066,7 @@ async function executeQueuedOfflineDownload(
         ? err.message
         : 'Não foi possível baixar este episódio.';
     const failed: OfflineDownloadRecord = {
-      ...(recordsById.get(id) || resolvingRec),
+      ...(latest || resolvingRec),
       status: 'error',
       queuePosition: undefined,
       progress: 0,
@@ -1944,8 +2277,11 @@ export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
 }
 
 export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
-  const rec = recordsById.get(idOrEpisodeUrl) || getOfflineDownloadByUrl(idOrEpisodeUrl);
-  const id = rec?.id || buildOfflineDownloadId(idOrEpisodeUrl);
+  const trimmed = String(idOrEpisodeUrl || '').trim();
+  const rec = recordsById.get(trimmed) || getOfflineDownloadByUrl(trimmed);
+  const looksLikeUrl = /^(?:https?:\/\/|anisync:\/\/)/i.test(trimmed);
+  const id = rec?.id || (looksLikeUrl ? buildOfflineDownloadId(trimmed) : trimmed);
+  if (!id) return;
   cancelledDownloadIds.add(id);
 
   offlineDownloadQueue.removePending(id);
@@ -1975,9 +2311,11 @@ export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
 export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): Promise<number> {
   const uniqueIds = new Set<string>();
   for (const raw of idsOrEpisodeUrls) {
-    if (!raw) continue;
-    const rec = recordsById.get(raw) || getOfflineDownloadByUrl(raw);
-    const id = rec?.id || buildOfflineDownloadId(raw);
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const rec = recordsById.get(trimmed) || getOfflineDownloadByUrl(trimmed);
+    const looksLikeUrl = /^(?:https?:\/\/|anisync:\/\/)/i.test(trimmed);
+    const id = rec?.id || (looksLikeUrl ? buildOfflineDownloadId(trimmed) : trimmed);
     if (recordsById.has(id)) {
       uniqueIds.add(id);
     }

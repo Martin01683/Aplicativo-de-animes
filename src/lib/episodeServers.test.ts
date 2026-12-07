@@ -1006,6 +1006,57 @@ test('formatCleanServerOptionDisplay surfaces audioType and rich metaParts for o
   ]);
 });
 
+test('formatCleanServerOptionDisplay normalizes truncated TopAnimes server names like Ani / Anipla to Aniplay without touching distinct names', () => {
+  const aniTruncated = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: 'topanimes:LEG:4',
+      label: 'TopAnimes [LEG] · Ani',
+      embedUrl: 'https://abyssplayer.com/skVqonAp7',
+      providerKind: 'abyss',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+      audioType: 'LEG',
+    })
+  );
+  assert.equal(aniTruncated.serverName, 'Aniplay');
+
+  const aniplaTruncated = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '4',
+      label: 'Anipla',
+      embedUrl: 'https://abyssplayer.com/xyz',
+      providerKind: 'abyss',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+    })
+  );
+  assert.equal(aniplaTruncated.serverName, 'Aniplay');
+
+  const genericAbyss = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '4',
+      label: 'Servidor 4',
+      embedUrl: 'https://short.icu/abc',
+      providerKind: 'abyss',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+    })
+  );
+  assert.equal(genericAbyss.serverName, 'Aniplay');
+
+  const odaCdn = formatCleanServerOptionDisplay(
+    makeOpt({
+      nume: '2',
+      label: 'OdaCDN',
+      embedUrl: 'https://topanimes.org/antivirus/x',
+      providerKind: 'kojima',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+    })
+  );
+  assert.equal(odaCdn.serverName, 'OdaCDN');
+});
+
 
 
 

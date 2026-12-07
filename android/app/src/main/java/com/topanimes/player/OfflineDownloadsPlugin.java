@@ -720,7 +720,7 @@ public class OfflineDownloadsPlugin extends Plugin {
     @PluginMethod
     public void deleteDownload(PluginCall call) {
         String id = call.getString("id", "").trim();
-        if (!SAFE_ID_PATTERN.matcher(id).matches()) {
+        if (!isSafeStorageEntryName(id)) {
             JSObject ret = new JSObject();
             ret.put("deleted", false);
             call.resolve(ret);
@@ -735,8 +735,9 @@ public class OfflineDownloadsPlugin extends Plugin {
             if (appCtx != null) {
                 cancelDownloadNotification(appCtx, id);
                 File root = LocalProxyPlugin.getOfflineMediaRootDir(appCtx);
-                if (root != null) {
-                    deleteRecursively(new File(root, id));
+                File target = resolveSafeChild(root, id);
+                if (target != null) {
+                    deleteRecursively(target);
                 }
             }
             JSObject ret = new JSObject();
@@ -784,40 +785,72 @@ public class OfflineDownloadsPlugin extends Plugin {
                     File[] children = root.listFiles();
                     if (children != null) {
                         Arrays.sort(children, Comparator.comparingLong(File::lastModified).reversed());
-                        for (File itemDir : children) {
-                            if (!itemDir.isDirectory()) continue;
-                            File metaFile = new File(itemDir, "meta.json");
+                        for (File entry : children) {
+                            if (entry == null || !entry.exists()) continue;
+                            String entryName = entry.getName();
+                            if (!isSafeStorageEntryName(entryName)) continue;
+                            if (activeTasks.containsKey(entryName)) continue;
+
+                            if (entry.isFile()) {
+                                long fileBytes = entry.length();
+                                if (fileBytes <= 0L) continue;
+                                list.put(buildOrphanFileRecord(entry, fileBytes));
+                                totalBytes += fileBytes;
+                                continue;
+                            }
+                            if (!entry.isDirectory()) continue;
+
+                            File metaFile = new File(entry, "meta.json");
+                            JSONObject meta = metaFile.isFile() ? readJsonObject(metaFile) : null;
+                            String metaId = meta != null ? meta.optString("id", entryName) : entryName;
+                            if (activeTasks.containsKey(metaId)) continue;
+
+                            if (meta != null && "completed".equals(meta.optString("status", ""))) {
+                                String epUrl = meta.optString("episodeUrl", "").trim();
+                                String mediaFile = meta.optString("mediaFile", "").trim();
+                                File mediaTarget = !mediaFile.isEmpty() ? new File(entry, mediaFile) : null;
+                                if (!epUrl.isEmpty()
+                                    && mediaTarget != null
+                                    && mediaTarget.isFile()
+                                    && mediaTarget.length() > 0L) {
+                                    long realDiskBytes = computeDirSizeBytes(entry, "meta.json");
+                                    if (realDiskBytes <= 0L) {
+                                        realDiskBytes = meta.optLong("sizeBytes", 0L);
+                                    }
+                                    JSObject record = buildClientRecord(entry, meta, realDiskBytes);
+                                    if (record != null) {
+                                        totalBytes += realDiskBytes;
+                                        list.put(record);
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            long diskBytes = computeDirSizeBytes(entry, null);
+                            if (diskBytes <= 0L) {
+                                deleteRecursively(entry);
+                                continue;
+                            }
+                            String recoveredMedia = findRecoverableMediaFile(entry, meta);
+                            String reason;
                             if (!metaFile.isFile()) {
-                                if (!activeTasks.containsKey(itemDir.getName())) {
-                                    deleteRecursively(itemDir);
-                                }
-                                continue;
+                                reason = "missing-meta";
+                            } else if (meta == null
+                                || !"completed".equals(meta.optString("status", ""))
+                                || meta.optString("episodeUrl", "").trim().isEmpty()) {
+                                reason = "incomplete-meta";
+                            } else {
+                                reason = "unindexed-file";
                             }
-                            JSONObject meta = readJsonObject(metaFile);
-                            if (meta == null) {
-                                if (!activeTasks.containsKey(itemDir.getName())) {
-                                    deleteRecursively(itemDir);
-                                }
-                                continue;
-                            }
-                            String status = meta.optString("status", "");
-                            String id = meta.optString("id", itemDir.getName());
-                            if (!"completed".equals(status)) {
-                                if (!activeTasks.containsKey(id)) {
-                                    deleteRecursively(itemDir);
-                                }
-                                continue;
-                            }
-                            String mediaFile = meta.optString("mediaFile", "");
-                            if (mediaFile.isEmpty() || !new File(itemDir, mediaFile).isFile()) {
-                                deleteRecursively(itemDir);
-                                continue;
-                            }
-                            JSObject record = buildClientRecord(itemDir, meta);
-                            if (record != null) {
-                                totalBytes += meta.optLong("sizeBytes", 0L);
-                                list.put(record);
-                            }
+                            JSObject orphanRec = buildOrphanDirRecord(
+                                entry,
+                                meta,
+                                recoveredMedia,
+                                diskBytes,
+                                reason
+                            );
+                            totalBytes += diskBytes;
+                            list.put(orphanRec);
                         }
                     }
                 }
@@ -850,23 +883,42 @@ public class OfflineDownloadsPlugin extends Plugin {
 
             File matchedDir = null;
             JSONObject matchedMeta = null;
+            JSObject matchedRecord = null;
 
-            if (SAFE_ID_PATTERN.matcher(id).matches()) {
-                File candidateDir = new File(root, id);
+            File candidateDir = resolveSafeChild(root, id);
+            if (candidateDir != null && candidateDir.isDirectory()) {
                 File metaFile = new File(candidateDir, "meta.json");
-                if (metaFile.isFile()) {
-                    JSONObject meta = readJsonObject(metaFile);
-                    if (meta != null && "completed".equals(meta.optString("status", ""))) {
-                        String mf = meta.optString("mediaFile", "");
-                        if (!mf.isEmpty() && new File(candidateDir, mf).isFile()) {
-                            matchedDir = candidateDir;
-                            matchedMeta = meta;
+                JSONObject meta = metaFile.isFile() ? readJsonObject(metaFile) : null;
+                if (meta != null
+                    && "completed".equals(meta.optString("status", ""))
+                    && !meta.optString("episodeUrl", "").trim().isEmpty()) {
+                    String mf = meta.optString("mediaFile", "").trim();
+                    File mediaTarget = !mf.isEmpty() ? new File(candidateDir, mf) : null;
+                    if (mediaTarget != null && mediaTarget.isFile() && mediaTarget.length() > 0L) {
+                        matchedDir = candidateDir;
+                        matchedMeta = meta;
+                    }
+                }
+                if (matchedDir == null && !activeTasks.containsKey(candidateDir.getName())) {
+                    String recoveredMedia = findRecoverableMediaFile(candidateDir, meta);
+                    if (!recoveredMedia.isEmpty()) {
+                        long diskBytes = computeDirSizeBytes(candidateDir, null);
+                        String reason = !metaFile.isFile() ? "missing-meta" : "incomplete-meta";
+                        JSObject orphanRec = buildOrphanDirRecord(
+                            candidateDir,
+                            meta,
+                            recoveredMedia,
+                            diskBytes,
+                            reason
+                        );
+                        if (!orphanRec.optString("playbackUrl", "").isEmpty()) {
+                            matchedRecord = orphanRec;
                         }
                     }
                 }
             }
 
-            if (matchedDir == null && !episodeUrl.isEmpty()) {
+            if (matchedDir == null && matchedRecord == null && !episodeUrl.isEmpty()) {
                 String targetKey = canonicalEpisodeKey(episodeUrl);
                 File[] children = root.listFiles();
                 if (children != null) {
@@ -890,13 +942,18 @@ public class OfflineDownloadsPlugin extends Plugin {
             }
 
             if (matchedDir != null && matchedMeta != null) {
-                JSObject record = buildClientRecord(matchedDir, matchedMeta);
-                if (record != null) {
-                    ret.put("available", true);
-                    ret.put("playbackUrl", record.optString("playbackUrl", ""));
-                    ret.put("format", record.optString("format", "mp4"));
-                    ret.put("record", record);
+                long realDiskBytes = computeDirSizeBytes(matchedDir, "meta.json");
+                if (realDiskBytes <= 0L) {
+                    realDiskBytes = matchedMeta.optLong("sizeBytes", 0L);
                 }
+                matchedRecord = buildClientRecord(matchedDir, matchedMeta, realDiskBytes);
+            }
+
+            if (matchedRecord != null && !matchedRecord.optString("playbackUrl", "").isEmpty()) {
+                ret.put("available", true);
+                ret.put("playbackUrl", matchedRecord.optString("playbackUrl", ""));
+                ret.put("format", matchedRecord.optString("format", "mp4"));
+                ret.put("record", matchedRecord);
             }
             call.resolve(ret);
         });
@@ -2456,6 +2513,10 @@ public class OfflineDownloadsPlugin extends Plugin {
     }
 
     private static JSObject buildClientRecord(File itemDir, JSONObject meta) {
+        return buildClientRecord(itemDir, meta, -1L);
+    }
+
+    private static JSObject buildClientRecord(File itemDir, JSONObject meta, long overrideSizeBytes) {
         String id = meta.optString("id", itemDir.getName());
         String mediaFile = meta.optString("mediaFile", "");
         String playbackUrl = LocalProxyPlugin.buildOfflineMediaUrl(id, mediaFile);
@@ -2497,7 +2558,7 @@ public class OfflineDownloadsPlugin extends Plugin {
         if (meta.has("nextUrl")) rec.put("nextUrl", meta.optString("nextUrl", ""));
         rec.put("status", "completed");
         rec.put("progress", 100);
-        long sizeBytes = meta.optLong("sizeBytes", 0L);
+        long sizeBytes = overrideSizeBytes > 0L ? overrideSizeBytes : meta.optLong("sizeBytes", 0L);
         rec.put("downloadedBytes", sizeBytes);
         rec.put("totalBytes", sizeBytes);
         rec.put("sizeBytes", sizeBytes);
@@ -2505,6 +2566,7 @@ public class OfflineDownloadsPlugin extends Plugin {
         rec.put("mediaFile", mediaFile);
         rec.put("storageKind", "native");
         rec.put("playbackUrl", playbackUrl);
+        rec.put("playable", true);
         rec.put("savedAt", meta.optLong("savedAt", System.currentTimeMillis()));
 
         JSArray subsOut = new JSArray();
@@ -2523,6 +2585,222 @@ public class OfflineDownloadsPlugin extends Plugin {
                 subJs.put("url", subUrl);
                 subJs.put("isDefault", s.optBoolean("isDefault", i == 0));
                 subsOut.put(subJs);
+            }
+        }
+        rec.put("subtitles", subsOut);
+        return rec;
+    }
+
+    private static boolean isSafeStorageEntryName(String name) {
+        if (name == null) return false;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 128) return false;
+        if (".".equals(trimmed) || "..".equals(trimmed)) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '/' || c == '\\' || c == '\0') return false;
+        }
+        return true;
+    }
+
+    private static File resolveSafeChild(File root, String entryName) {
+        if (root == null || !isSafeStorageEntryName(entryName)) return null;
+        try {
+            File candidate = new File(root, entryName.trim());
+            String rootCanon = root.getCanonicalPath();
+            String targetCanon = candidate.getCanonicalPath();
+            if (!targetCanon.startsWith(rootCanon + File.separator)) {
+                return null;
+            }
+            return candidate;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String inferFormatFromFileName(String filename) {
+        if (filename == null || filename.isEmpty()) return "unknown";
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".m3u8")) return "hls";
+        if (lower.endsWith(".mp4")
+            || lower.endsWith(".mkv")
+            || lower.endsWith(".webm")
+            || lower.endsWith(".mov")) {
+            return "mp4";
+        }
+        return "unknown";
+    }
+
+    private static boolean hasHlsSegments(File itemDir) {
+        File[] files = itemDir.listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (!f.isFile() || f.length() <= 0L) continue;
+            String lower = f.getName().toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".ts")
+                || lower.endsWith(".m4s")
+                || lower.endsWith(".mp4")
+                || lower.startsWith("seg_")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String findRecoverableMediaFile(File itemDir, JSONObject meta) {
+        if (itemDir == null || !itemDir.isDirectory()) return "";
+        if (meta != null) {
+            String declared = meta.optString("mediaFile", "").trim();
+            if (!declared.isEmpty() && isSafeStorageEntryName(declared)) {
+                File f = new File(itemDir, declared);
+                if (f.isFile() && f.length() > 0L) {
+                    if (!declared.toLowerCase(Locale.ROOT).endsWith(".m3u8") || hasHlsSegments(itemDir)) {
+                        return declared;
+                    }
+                }
+            }
+        }
+        File videoMp4 = new File(itemDir, "video.mp4");
+        if (videoMp4.isFile() && videoMp4.length() > 0L) {
+            return "video.mp4";
+        }
+        File playlist = new File(itemDir, "playlist.m3u8");
+        if (playlist.isFile() && playlist.length() > 0L && hasHlsSegments(itemDir)) {
+            return "playlist.m3u8";
+        }
+        File[] files = itemDir.listFiles();
+        if (files == null) return "";
+        String bestName = "";
+        long bestSize = 0L;
+        for (File f : files) {
+            if (!f.isFile() || f.length() <= 0L) continue;
+            String name = f.getName();
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".aria2") || lower.endsWith(".part") || lower.endsWith(".tmp")) continue;
+            boolean isMedia = lower.endsWith(".mp4")
+                || lower.endsWith(".mkv")
+                || lower.endsWith(".webm")
+                || (lower.endsWith(".m3u8") && hasHlsSegments(itemDir));
+            if (isMedia && f.length() > bestSize) {
+                bestSize = f.length();
+                bestName = name;
+            }
+        }
+        return bestName;
+    }
+
+    private static JSObject buildOrphanFileRecord(File file, long diskBytes) {
+        String entryName = file.getName();
+        String orphanUrl = "anisync://offline-orphan/" + entryName;
+        long savedAt = file.lastModified() > 0L ? file.lastModified() : System.currentTimeMillis();
+        JSObject rec = new JSObject();
+        rec.put("id", entryName);
+        rec.put("episodeUrl", orphanUrl);
+        rec.put("canonicalUrl", canonicalEpisodeKey(orphanUrl));
+        rec.put("title", entryName);
+        rec.put("seriesTitle", "");
+        rec.put("status", "completed");
+        rec.put("progress", 100);
+        rec.put("downloadedBytes", diskBytes);
+        rec.put("totalBytes", diskBytes);
+        rec.put("sizeBytes", diskBytes);
+        rec.put("format", inferFormatFromFileName(entryName));
+        rec.put("mediaFile", entryName);
+        rec.put("storageKind", "native");
+        rec.put("playbackUrl", "");
+        rec.put("isOrphan", true);
+        rec.put("orphanReason", "unindexed-file");
+        rec.put("playable", false);
+        rec.put("savedAt", savedAt);
+        rec.put("subtitles", new JSArray());
+        return rec;
+    }
+
+    private static JSObject buildOrphanDirRecord(
+        File itemDir,
+        JSONObject meta,
+        String recoveredMedia,
+        long diskBytes,
+        String orphanReason
+    ) {
+        String dirName = itemDir.getName();
+        String playbackUrl = (recoveredMedia != null && !recoveredMedia.isEmpty())
+            ? LocalProxyPlugin.buildOfflineMediaUrl(dirName, recoveredMedia)
+            : "";
+        boolean playable = !playbackUrl.isEmpty();
+        String metaEpisodeUrl = meta != null ? meta.optString("episodeUrl", "").trim() : "";
+        String episodeUrl = (playable && !metaEpisodeUrl.isEmpty())
+            ? metaEpisodeUrl
+            : ("anisync://offline-orphan/" + dirName);
+        String metaTitle = meta != null ? meta.optString("title", "").trim() : "";
+        String metaSeries = meta != null ? meta.optString("seriesTitle", "").trim() : "";
+        String metaFormat = meta != null ? meta.optString("format", "").trim() : "";
+        String format = (recoveredMedia != null && !recoveredMedia.isEmpty())
+            ? inferFormatFromFileName(recoveredMedia)
+            : (!metaFormat.isEmpty() ? metaFormat : "unknown");
+        long savedAt = meta != null && meta.optLong("savedAt", 0L) > 0L
+            ? meta.optLong("savedAt", 0L)
+            : (itemDir.lastModified() > 0L ? itemDir.lastModified() : System.currentTimeMillis());
+
+        JSObject rec = new JSObject();
+        rec.put("id", dirName);
+        rec.put("episodeUrl", episodeUrl);
+        rec.put("canonicalUrl", canonicalEpisodeKey(episodeUrl));
+        rec.put("title", !metaTitle.isEmpty() ? metaTitle : dirName);
+        rec.put("seriesTitle", metaSeries);
+        if (meta != null) {
+            String seriesUrl = meta.optString("seriesUrl", "").trim();
+            if (!seriesUrl.isEmpty()) rec.put("seriesUrl", seriesUrl);
+            String episodeLabel = meta.optString("episodeLabel", "").trim();
+            if (!episodeLabel.isEmpty()) rec.put("episodeLabel", episodeLabel);
+            String poster = meta.optString("poster", "").trim();
+            if (!poster.isEmpty()) rec.put("poster", poster);
+            String qualityLabel = meta.optString("qualityLabel", "").trim();
+            if (!qualityLabel.isEmpty()) rec.put("qualityLabel", qualityLabel);
+            String serverLabel = meta.optString("serverLabel", "").trim();
+            if (!serverLabel.isEmpty()) rec.put("serverLabel", serverLabel);
+            String audioType = meta.optString("audioType", "").trim();
+            if (!audioType.isEmpty()) rec.put("audioType", audioType);
+            String sourceName = meta.optString("sourceName", "").trim();
+            if (!sourceName.isEmpty()) rec.put("sourceName", sourceName);
+            String sourceId = meta.optString("sourceId", "").trim();
+            if (!sourceId.isEmpty()) rec.put("sourceId", sourceId);
+        }
+        rec.put("status", "completed");
+        rec.put("progress", 100);
+        rec.put("downloadedBytes", diskBytes);
+        rec.put("totalBytes", diskBytes);
+        rec.put("sizeBytes", diskBytes);
+        rec.put("format", format);
+        if (recoveredMedia != null && !recoveredMedia.isEmpty()) {
+            rec.put("mediaFile", recoveredMedia);
+        }
+        rec.put("storageKind", "native");
+        rec.put("playbackUrl", playbackUrl);
+        rec.put("isOrphan", true);
+        rec.put("orphanReason", orphanReason);
+        rec.put("playable", playable);
+        rec.put("savedAt", savedAt);
+
+        JSArray subsOut = new JSArray();
+        if (playable) {
+            File[] files = itemDir.listFiles();
+            if (files != null) {
+                int idx = 0;
+                for (File f : files) {
+                    if (!f.isFile() || f.length() <= 0L) continue;
+                    String fn = f.getName();
+                    if (!fn.toLowerCase(Locale.ROOT).endsWith(".vtt")) continue;
+                    String subUrl = LocalProxyPlugin.buildOfflineMediaUrl(dirName, fn);
+                    if (subUrl.isEmpty()) continue;
+                    JSObject subJs = new JSObject();
+                    subJs.put("label", "Legenda " + (idx + 1));
+                    subJs.put("fileName", fn);
+                    subJs.put("url", subUrl);
+                    subJs.put("isDefault", idx == 0);
+                    subsOut.put(subJs);
+                    idx++;
+                }
             }
         }
         rec.put("subtitles", subsOut);

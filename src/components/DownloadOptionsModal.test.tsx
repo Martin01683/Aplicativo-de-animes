@@ -72,6 +72,12 @@ describe('DownloadOptionsModal', () => {
 
     expect(screen.getByRole('dialog')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Legendado/i }).getAttribute('aria-pressed')).toBe('true');
+    // Server must default to Automático even when selectedOption is active in the player
+    expect(
+      screen.getByRole('button', { name: /^Automático$/i }).getAttribute('aria-pressed')
+    ).toBe('true');
+    // Modal must portal directly into document.body so fixed mobile nav/header never cover it
+    expect(screen.getByRole('dialog').parentElement?.parentElement).toBe(document.body);
 
     await user.click(screen.getByRole('button', { name: /720p \(HD\)/i }));
     await user.click(screen.getByRole('button', { name: /Iniciar download/i }));

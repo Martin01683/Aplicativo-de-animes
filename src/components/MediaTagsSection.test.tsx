@@ -132,7 +132,7 @@ describe('MediaTagsSection', () => {
     expect(screen.getByTestId('toggle-more-tags')).toHaveTextContent('Ver mais 2 tags');
   });
 
-  it('balances multi-tag rows edge-to-edge with centered label+rank while never stretching solo-tag rows', () => {
+  it('balances multi-tag and compact solo middle rows edge-to-edge while keeping sparse final solo rows natural', () => {
     const tags: AnimeMediaTag[] = [
       { name: 'Magic', label: 'Magia', rank: 92, isSpoiler: false },
       { name: 'School', label: 'Escola', rank: 85, isSpoiler: false },
@@ -148,6 +148,12 @@ describe('MediaTagsSection', () => {
         rank: 61,
         isSpoiler: false,
       },
+      {
+        name: 'Meta',
+        label: 'Metalinguagem',
+        rank: 40,
+        isSpoiler: false,
+      },
     ];
 
     render(<MediaTagsSection tags={tags} resetKey="anime-balanced-rows" />);
@@ -161,13 +167,31 @@ describe('MediaTagsSection', () => {
       expect(btn.className).not.toContain('sm:flex-none');
     }
 
-    // Solo wide tags never stretch to 100% width
+    // Compact solo middle rows fill cleanly edge-to-edge so there is no mid-list hole
     const adultCastBtn = screen.getByRole('button', { name: /Elenco Principalmente Adulto/ });
     const unrequitedBtn = screen.getByRole('button', { name: /Amor Não Correspondido/ });
     for (const btn of [adultCastBtn, unrequitedBtn]) {
-      expect(btn.className).toContain('inline-flex');
-      expect(btn.className).toContain('flex-initial');
-      expect(btn.className).not.toContain('flex-auto');
+      expect(btn.className).toContain('flex-auto');
+      expect(btn.className).toContain('justify-center');
     }
+
+    // Sparse final solo row stays naturally left-aligned
+    const metaBtn = screen.getByRole('button', { name: /Metalinguagem/ });
+    expect(metaBtn.className).toContain('inline-flex');
+    expect(metaBtn.className).toContain('flex-initial');
+    expect(metaBtn.className).not.toContain('flex-auto');
+  });
+
+  it('renders a loading skeleton when loading is true and tags have not arrived yet, and nothing once finished empty', () => {
+    const { container, rerender } = render(
+      <MediaTagsSection tags={[]} loading={true} resetKey="anime-loading" />
+    );
+
+    expect(container.querySelector('[data-media-tags-loading="true"]')).not.toBeNull();
+    expect(screen.getByText(/Carregando tags/i)).toBeInTheDocument();
+
+    rerender(<MediaTagsSection tags={[]} loading={false} resetKey="anime-loading" />);
+    expect(container.querySelector('[data-media-tags-loading="true"]')).toBeNull();
+    expect(container.firstChild).toBeNull();
   });
 });

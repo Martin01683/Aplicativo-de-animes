@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Download,
@@ -201,22 +202,8 @@ export function DownloadOptionsModal({
     return audioChoices[0]?.id ?? 'ALL';
   }, [audioChoices, defaultAudio, fallbackAudio, onlineOptions.length, selectedOption]);
 
-  const initialServerNume = useMemo<string>(() => {
-    if (
-      selectedOption &&
-      selectedOption.nume !== OFFLINE_LOCAL_SERVER_NUME &&
-      initialAudio !== 'ALL'
-    ) {
-      const bucketOpts = optionsByAudio[initialAudio] || [];
-      if (bucketOpts.some((item) => item.option.nume === selectedOption.nume)) {
-        return selectedOption.nume;
-      }
-    }
-    return 'auto';
-  }, [initialAudio, optionsByAudio, selectedOption]);
-
   const [selectedAudio, setSelectedAudio] = useState<DownloadAudioChoice>(initialAudio);
-  const [selectedServerNume, setSelectedServerNume] = useState<string>(initialServerNume);
+  const [selectedServerNume, setSelectedServerNume] = useState<string>('auto');
   const [selectedPreset, setSelectedPreset] = useState<DownloadQualityPreset>(() =>
     loadSavedDownloadQualityPreset()
   );
@@ -227,7 +214,7 @@ export function DownloadOptionsModal({
     if (!open) return;
     const savedPreset = loadSavedDownloadQualityPreset();
     setSelectedAudio(initialAudio);
-    setSelectedServerNume(initialServerNume);
+    setSelectedServerNume('auto');
     setSelectedPreset(savedPreset);
     if (
       savedPreset !== 'best' &&
@@ -245,7 +232,7 @@ export function DownloadOptionsModal({
     } else {
       setSelectedStreamUrl(null);
     }
-  }, [open, initialAudio, initialServerNume, title, resolvedEmbed]);
+  }, [open, initialAudio, title, resolvedEmbed]);
 
   // Register Android back stack + Escape handler while open
   useEffect(() => {
@@ -320,16 +307,7 @@ export function DownloadOptionsModal({
   const handleSelectAudio = (nextAudio: DownloadAudioChoice) => {
     setSelectedAudio(nextAudio);
     setSelectedStreamUrl(null);
-    if (
-      selectedOption &&
-      selectedOption.nume !== OFFLINE_LOCAL_SERVER_NUME &&
-      nextAudio !== 'ALL' &&
-      (optionsByAudio[nextAudio] || []).some((item) => item.option.nume === selectedOption.nume)
-    ) {
-      setSelectedServerNume(selectedOption.nume);
-    } else {
-      setSelectedServerNume('auto');
-    }
+    setSelectedServerNume('auto');
   };
 
   const handleSelectServer = (nume: string) => {
@@ -403,7 +381,7 @@ export function DownloadOptionsModal({
         : `Baixar ${batchCount} episódios`
       : 'Iniciar download';
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-[130] flex items-end justify-center bg-black/75 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
       onMouseDown={(e) => {
@@ -415,10 +393,10 @@ export function DownloadOptionsModal({
         aria-modal="true"
         aria-labelledby="download-options-title"
         data-download-options-modal="true"
-        className="w-full max-w-md overflow-hidden rounded-t-2xl border border-white/12 bg-[#11151f] text-slate-100 shadow-2xl sm:rounded-2xl"
+        className="flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-white/12 bg-[#11151f] text-slate-100 shadow-2xl sm:max-h-[85vh] sm:rounded-2xl"
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] px-4 py-3.5 sm:px-5">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-white/[0.08] px-4 py-3.5 sm:px-5">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300">
@@ -445,7 +423,7 @@ export function DownloadOptionsModal({
           </button>
         </div>
 
-        <div className="max-h-[70vh] space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
           {/* Audio section */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -646,7 +624,7 @@ export function DownloadOptionsModal({
         </div>
 
         {/* Footer */}
-        <div className="space-y-3 border-t border-white/[0.08] bg-[#0d1018] px-4 py-3.5 sm:px-5">
+        <div className="shrink-0 space-y-3 border-t border-white/[0.08] bg-[#0d1018] px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-3.5">
           <p className="truncate text-[11px] text-slate-400" data-download-options-summary="true">
             {summaryParts.join(' · ')}
           </p>
@@ -672,4 +650,6 @@ export function DownloadOptionsModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

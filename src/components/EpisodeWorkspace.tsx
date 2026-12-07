@@ -26,7 +26,6 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, getStreamProxyUrl } from '../lib/apiClient';
-import { formatBytes } from '../lib/appUpdater';
 import {
   resolveEffectiveEpisodeSeriesUrl,
   resolveEpisodeAudioBadges,
@@ -2854,25 +2853,50 @@ export function EpisodeWorkspace({
                     Sem censura
                   </span>
                 )}
-                {visibleGenres.map((genre) => (
-                  <span
-                    key={genre}
-                    data-episode-genre={genre}
-                    className="rounded-full border border-white/10 bg-[#0d0f12]/70 px-2.5 py-0.5 text-[11px] font-medium text-slate-300 sm:text-xs"
-                  >
-                    {genre}
-                  </span>
-                ))}
+                {visibleGenres.length > 0
+                  ? visibleGenres.map((genre) => (
+                      <span
+                        key={genre}
+                        data-episode-genre={genre}
+                        className="rounded-full border border-white/10 bg-[#0d0f12]/70 px-2.5 py-0.5 text-[11px] font-medium text-slate-300 sm:text-xs"
+                      >
+                        {genre}
+                      </span>
+                    ))
+                  : (loadingEpisode || isSeriesMediaLoading) && (
+                      <span
+                        data-episode-genres-loading="true"
+                        aria-label="Carregando gêneros"
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <span className="anisync-shimmer h-5 w-14 rounded-full" />
+                        <span className="anisync-shimmer h-5 w-20 rounded-full" />
+                        <span className="anisync-shimmer h-5 w-16 rounded-full" />
+                      </span>
+                    )}
               </div>
             </div>
 
             {/* Episode Synopsis (TheTVDB PT-BR -> DeepL -> Google Translate -> EN fallback) */}
-            {scopedSynopsis.loading && !tvdbSynopsis ? (
+            {(scopedSynopsis.loading || isEpisodeSynopsisPending || loadingEpisode) &&
+            !tvdbSynopsis &&
+            !displaySynopsis ? (
               <div
                 data-episode-synopsis-loading="true"
+                role="status"
+                aria-live="polite"
                 className="space-y-2"
                 aria-label="Carregando sinopse do episódio"
               >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Sinopse
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                    <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+                    <span>Buscando sinopse...</span>
+                  </span>
+                </div>
                 <div className="anisync-shimmer h-3 w-2/3 rounded" />
                 <div className="anisync-shimmer h-3 w-full rounded" />
                 <div className="anisync-shimmer h-3 w-5/6 rounded" />
@@ -2900,12 +2924,24 @@ export function EpisodeWorkspace({
             ) : null}
 
             {/* AniList Tags (spoiler tags hidden by default with reveal toggle) */}
-            {effectiveSeriesMediaTags && effectiveSeriesMediaTags.length > 0 && (
-              <MediaTagsSection
-                tags={effectiveSeriesMediaTags}
-                resetKey={episode.url}
-              />
-            )}
+            {(() => {
+              const isTagsLoading =
+                (loadingEpisode || isSeriesMediaLoading) &&
+                (!effectiveSeriesMediaTags || effectiveSeriesMediaTags.length === 0);
+              if (
+                !isTagsLoading &&
+                (!effectiveSeriesMediaTags || effectiveSeriesMediaTags.length === 0)
+              ) {
+                return null;
+              }
+              return (
+                <MediaTagsSection
+                  tags={effectiveSeriesMediaTags}
+                  loading={isTagsLoading}
+                  resetKey={episode.url}
+                />
+              );
+            })()}
 
             {/* Unified Action Bar: Series navigation + Progress/Favorites (left) and Offline/TV Cast (right) */}
             <div
@@ -3068,13 +3104,21 @@ export function EpisodeWorkspace({
                 </div>
               </div>
 
-              {(onStartOfflineDownload || onOpenTvCast) && (
+              {(() => {
+                const hideTopSavedButton = Boolean(
+                  offlineDownload?.status === 'completed' && groupedServers.offlineOption
+                );
+                const showTopDownloadAction = Boolean(
+                  onStartOfflineDownload && !hideTopSavedButton
+                );
+                if (!showTopDownloadAction && !onOpenTvCast) return null;
+                return (
                 <div
                   className={`grid gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2 ${
-                    onStartOfflineDownload && onOpenTvCast ? 'grid-cols-2' : 'grid-cols-1'
+                    showTopDownloadAction && onOpenTvCast ? 'grid-cols-2' : 'grid-cols-1'
                   }`}
                 >
-                  {onStartOfflineDownload && (() => {
+                  {showTopDownloadAction && onStartOfflineDownload && (() => {
                     const dlStatus = offlineDownload?.status;
                     const isQueued = dlStatus === 'queued';
                     const isBusy = dlStatus === 'resolving' || dlStatus === 'downloading';
@@ -3126,13 +3170,6 @@ export function EpisodeWorkspace({
 
                     if (isSaved && offlineDownload) {
                       const savedMeta = resolveOfflineDownloadMeta(offlineDownload);
-                      const audioShort = savedMeta.audioShortLabel;
-                      const audioPillClass =
-                        audioShort === 'DUB'
-                          ? 'bg-[#f97316]/20 text-[#fdba74] ring-[#f97316]/35'
-                          : audioShort === 'LEG'
-                            ? 'bg-sky-500/20 text-sky-200 ring-sky-400/35'
-                            : 'bg-violet-500/20 text-violet-200 ring-violet-400/35';
                       return (
                         <div
                           data-episode-download-btn="true"
@@ -3141,20 +3178,7 @@ export function EpisodeWorkspace({
                         >
                           <span className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 px-2.5 sm:flex-none sm:px-3.5">
                             <HardDrive className="h-4 w-4 shrink-0 text-emerald-300" />
-                            <span className="truncate whitespace-nowrap">
-                              Salvo
-                              {offlineDownload.sizeBytes > 0
-                                ? ` (${formatBytes(offlineDownload.sizeBytes)})`
-                                : ''}
-                            </span>
-                            {audioShort && (
-                              <span
-                                data-episode-saved-audio={audioShort}
-                                className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-bold leading-none ring-1 ring-inset ${audioPillClass}`}
-                              >
-                                {audioShort}
-                              </span>
-                            )}
+                            <span className="whitespace-nowrap">Salvo</span>
                           </span>
                           {onDeleteOfflineDownload && (
                             <button
@@ -3326,7 +3350,8 @@ export function EpisodeWorkspace({
                     </button>
                   )}
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
 
@@ -3535,76 +3560,142 @@ export function EpisodeWorkspace({
                 offlineAudio === 'DUB' || offlineAudio === 'LEG' || offlineAudio === 'MULTI';
               const isDub = offlineAudio === 'DUB';
               const isLeg = offlineAudio === 'LEG';
+              const offlineTooltip = offlineDownload
+                ? resolveOfflineDownloadMeta(offlineDownload).tooltipText
+                : undefined;
               return (
                 <div className="mb-2.5">
-                  <button
-                    type="button"
-                    data-offline-server-card="true"
-                    disabled={Boolean(isCastingThisEpisode && switchingCastServerNume)}
-                    onClick={() => handleManualServerSelect(offlineOpt.option)}
-                    className={`flex min-h-[46px] w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors sm:w-auto sm:min-w-[320px] sm:text-sm ${
+                  <div
+                    className={`flex w-full items-stretch overflow-hidden rounded-xl border transition-colors sm:inline-flex sm:w-auto sm:min-w-[340px] ${
                       offlineOpt.isActive
                         ? 'border-emerald-400/60 bg-emerald-500/15 text-white'
-                        : 'border-white/10 bg-[#0d1016] text-slate-200 hover:border-emerald-400/40 hover:text-white'
+                        : 'border-white/10 bg-[#0d1016] text-slate-200 hover:border-emerald-400/40'
                     }`}
                   >
-                    <span className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <button
+                      type="button"
+                      data-offline-server-card="true"
+                      title={offlineTooltip}
+                      disabled={Boolean(isCastingThisEpisode && switchingCastServerNume)}
+                      onClick={() => handleManualServerSelect(offlineOpt.option)}
+                      className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2.5 text-left text-xs font-medium transition-colors hover:text-white disabled:opacity-60 sm:text-sm"
+                    >
                       <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                      <span className="min-w-0 flex-1">
-                        <span className="flex flex-wrap items-center gap-1.5">
-                          <span>{offlineOpt.display.serverName}</span>
-                          {showAudioBadge && (
-                            <span
-                              data-offline-audio-badge={offlineAudio}
-                              className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${
-                                isDub
-                                  ? 'bg-[#f97316]/15 text-[#fb923c] ring-[#f97316]/30'
-                                  : isLeg
-                                    ? 'bg-sky-500/15 text-sky-300 ring-sky-400/25'
-                                    : 'bg-violet-500/15 text-violet-300 ring-violet-400/30'
-                              }`}
-                            >
-                              {isDub ? (
-                                <Mic className="h-2.5 w-2.5 shrink-0" />
-                              ) : isLeg ? (
-                                <Subtitles className="h-2.5 w-2.5 shrink-0" />
-                              ) : (
-                                <Languages className="h-2.5 w-2.5 shrink-0" />
-                              )}
-                              <span>{isDub ? 'Dublado' : isLeg ? 'Legendado' : 'Multi-áudio'}</span>
-                            </span>
-                          )}
-                          {offlineOpt.display.qualityLabel && (
-                            <span
-                              data-server-quality-badge={offlineOpt.display.qualityLabel}
-                              className="inline-flex shrink-0 items-center rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-200 ring-1 ring-inset ring-emerald-400/25 tabular-nums"
-                            >
-                              {offlineOpt.display.qualityLabel}
-                            </span>
-                          )}
+                      <span className="min-w-0 flex-1 space-y-1">
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold">
+                            {offlineOpt.display.serverName}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                            {offlineOpt.isActive && (
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                            )}
+                            <span>Offline</span>
+                          </span>
                         </span>
+                        {(showAudioBadge || offlineOpt.display.qualityLabel) && (
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            {showAudioBadge && (
+                              <span
+                                data-offline-audio-badge={offlineAudio}
+                                className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${
+                                  isDub
+                                    ? 'bg-[#f97316]/15 text-[#fb923c] ring-[#f97316]/30'
+                                    : isLeg
+                                      ? 'bg-sky-500/15 text-sky-300 ring-sky-400/25'
+                                      : 'bg-violet-500/15 text-violet-300 ring-violet-400/30'
+                                }`}
+                              >
+                                {isDub ? (
+                                  <Mic className="h-2.5 w-2.5 shrink-0" />
+                                ) : isLeg ? (
+                                  <Subtitles className="h-2.5 w-2.5 shrink-0" />
+                                ) : (
+                                  <Languages className="h-2.5 w-2.5 shrink-0" />
+                                )}
+                                <span>
+                                  {isDub ? 'Dublado' : isLeg ? 'Legendado' : 'Multi-áudio'}
+                                </span>
+                              </span>
+                            )}
+                            {offlineOpt.display.qualityLabel && (
+                              <span
+                                data-server-quality-badge={offlineOpt.display.qualityLabel}
+                                className="inline-flex shrink-0 items-center rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-200 ring-1 ring-inset ring-emerald-400/25 tabular-nums"
+                              >
+                                {offlineOpt.display.qualityLabel}
+                              </span>
+                            )}
+                          </span>
+                        )}
                         {offlineOpt.display.metaParts.length > 0 && (
                           <span
                             data-offline-meta-line="true"
-                            className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums"
+                            className="block text-[11px] font-normal leading-snug text-slate-400 tabular-nums"
                           >
                             {offlineOpt.display.metaParts.join(' · ')}
                           </span>
                         )}
                       </span>
-                    </span>
-                    <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
-                      {offlineOpt.isActive && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-                      )}
-                      <span>Offline</span>
-                    </span>
-                  </button>
+                    </button>
+                    {onDeleteOfflineDownload && offlineDownload && (
+                      <button
+                        type="button"
+                        data-episode-download-delete-btn="true"
+                        onClick={() => {
+                          if (confirmDeleteOffline) {
+                            setConfirmDeleteOffline(false);
+                            void onDeleteOfflineDownload(offlineDownload.id);
+                          } else {
+                            setConfirmDeleteOffline(true);
+                          }
+                        }}
+                        aria-label={
+                          confirmDeleteOffline
+                            ? 'Confirmar exclusão do vídeo salvo'
+                            : 'Apagar vídeo salvo do celular'
+                        }
+                        title={
+                          confirmDeleteOffline
+                            ? 'Toque novamente para apagar do celular'
+                            : 'Apagar vídeo salvo'
+                        }
+                        className={`inline-flex shrink-0 items-center justify-center gap-1.5 border-l px-3 text-xs font-semibold transition-colors ${
+                          confirmDeleteOffline
+                            ? 'border-rose-500/45 bg-rose-500/25 text-rose-100 hover:bg-rose-500/35'
+                            : offlineOpt.isActive
+                              ? 'border-emerald-400/25 text-emerald-200/80 hover:bg-rose-500/20 hover:text-rose-200'
+                              : 'border-white/10 text-slate-400 hover:bg-rose-500/15 hover:text-rose-200'
+                        }`}
+                      >
+                        <Trash2 className="h-4 w-4 shrink-0" />
+                        {confirmDeleteOffline && <span>Apagar?</span>}
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })()}
 
-            {playableOptions.length === 0 && !loadingExtraServers ? (
+            {playableOptions.length === 0 && (loadingEpisode || loadingExtraServers) ? (
+              <div
+                data-servers-loading="true"
+                role="status"
+                aria-live="polite"
+                aria-label="Buscando servidores de vídeo"
+                className="space-y-3 rounded-xl border border-white/[0.09] bg-[#0e1118] p-3 sm:px-4 sm:py-3.5"
+              >
+                <div className="flex items-center gap-2 text-xs font-medium text-slate-400">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
+                  <span>Buscando servidores disponíveis...</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+                  <div className="anisync-shimmer h-10 rounded-lg sm:w-36" />
+                  <div className="anisync-shimmer h-10 rounded-lg sm:w-32" />
+                  <div className="anisync-shimmer col-span-2 h-10 rounded-lg sm:w-40" />
+                </div>
+              </div>
+            ) : playableOptions.length === 0 && !loadingExtraServers ? (
               <p className="text-sm text-amber-300/90">
                 Nenhum servidor de vídeo encontrado nos provedores integrados para este título. Toque em Rebuscar para tentar novamente.
               </p>

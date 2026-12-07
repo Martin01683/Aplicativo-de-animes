@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -14,6 +15,7 @@ import {
   Loader2,
   Mic,
   Play,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Subtitles,
@@ -73,6 +75,7 @@ interface LibraryListsViewProps {
   progressMap?: EpisodeProgressMap;
   watchedEpisodeKeys?: Set<string>;
   offlineDownloads: OfflineDownloadRecord[];
+  onRefreshOfflineDownloads?: () => void | Promise<unknown>;
   onOpenDownloadSettings: () => void;
   onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
@@ -100,6 +103,7 @@ export function LibraryListsView({
   progressMap,
   watchedEpisodeKeys,
   offlineDownloads,
+  onRefreshOfflineDownloads,
   onOpenDownloadSettings,
   onOpenItem,
   onPrefetchItem,
@@ -133,6 +137,7 @@ export function LibraryListsView({
   const [expandedAnimeKeys, setExpandedAnimeKeys] = useState<Record<string, boolean>>({});
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [historyVisibleLimit, setHistoryVisibleLimit] = useState<number>(48);
+  const [reconcilingStorage, setReconcilingStorage] = useState(false);
 
   const pendingSort = tabSorts.pending;
   const favoritesSort = tabSorts.favorites;
@@ -179,6 +184,28 @@ export function LibraryListsView({
     const timer = window.setTimeout(() => setConfirmKey(null), 4000);
     return () => window.clearTimeout(timer);
   }, [confirmKey]);
+
+  useEffect(() => {
+    if (activeTab !== 'downloads' || !onRefreshOfflineDownloads) return;
+    let cancelled = false;
+    setReconcilingStorage(true);
+    Promise.resolve(onRefreshOfflineDownloads()).finally(() => {
+      if (!cancelled) {
+        setReconcilingStorage(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, onRefreshOfflineDownloads]);
+
+  const handleManualStorageRefresh = () => {
+    if (!onRefreshOfflineDownloads || reconcilingStorage) return;
+    setReconcilingStorage(true);
+    Promise.resolve(onRefreshOfflineDownloads()).finally(() => {
+      setReconcilingStorage(false);
+    });
+  };
 
   const pendingModel = useMemo(
     () =>
@@ -353,7 +380,10 @@ export function LibraryListsView({
     {
       id: 'downloads',
       label: 'Downloads',
-      count: downloadsModel.completedCount + downloadsModel.activeQueue.length,
+      count:
+        downloadsModel.completedCount +
+        downloadsModel.orphanCount +
+        downloadsModel.activeQueue.length,
     },
   ];
 
@@ -381,11 +411,19 @@ export function LibraryListsView({
             {activeTab === 'history' &&
               `${history.length} ${history.length === 1 ? 'item recente' : 'itens recentes'}`}
             {activeTab === 'downloads' &&
-              (downloadsModel.completedCount > 0
-                ? `${downloadsModel.completedCount} ${
-                    downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'
-                  } · ${formatBytes(downloadsModel.totalCompletedBytes)}`
-                : 'Nenhum vídeo salvo offline')}
+              (downloadsModel.completedCount > 0 && downloadsModel.orphanCount > 0
+                ? `${downloadsModel.completedCount} ep. + ${downloadsModel.orphanCount} sem registro · ${formatBytes(downloadsModel.totalStorageBytes)}`
+                : downloadsModel.completedCount > 0
+                  ? `${downloadsModel.completedCount} ${
+                      downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'
+                    } · ${formatBytes(downloadsModel.totalStorageBytes)}`
+                  : downloadsModel.orphanCount > 0
+                    ? `${downloadsModel.orphanCount} ${
+                        downloadsModel.orphanCount === 1
+                          ? 'arquivo encontrado'
+                          : 'arquivos encontrados'
+                      } · ${formatBytes(downloadsModel.totalStorageBytes)}`
+                    : 'Nenhum vídeo salvo offline')}
           </span>
         </div>
 
@@ -916,7 +954,10 @@ export function LibraryListsView({
           </div>
 
           {/* Storage summary & top controls */}
-          <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div
+            data-downloads-storage-card="true"
+            className="flex flex-col gap-3 rounded-xl border border-white/10 bg-[#151921] p-4 sm:flex-row sm:items-center sm:justify-between"
+          >
             <div className="flex items-start gap-3">
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-emerald-400">
                 <HardDrive className="h-4.5 w-4.5" />
@@ -926,16 +967,32 @@ export function LibraryListsView({
                   Armazenamento offline
                 </p>
                 <p className="mt-0.5 text-xs tabular-nums text-slate-400">
-                  {downloadsModel.completedCount > 0 ? (
+                  {downloadsModel.completedCount > 0 || downloadsModel.orphanCount > 0 ? (
                     <>
-                      {downloadsModel.completedGroups.length}{' '}
-                      {downloadsModel.completedGroups.length === 1 ? 'anime' : 'animes'} ·{' '}
-                      {downloadsModel.completedCount}{' '}
-                      {downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'} ·{' '}
+                      {downloadsModel.completedCount > 0 && (
+                        <>
+                          {downloadsModel.completedGroups.length}{' '}
+                          {downloadsModel.completedGroups.length === 1 ? 'anime' : 'animes'} ·{' '}
+                          {downloadsModel.completedCount}{' '}
+                          {downloadsModel.completedCount === 1 ? 'episódio' : 'episódios'}
+                        </>
+                      )}
+                      {downloadsModel.completedCount > 0 && downloadsModel.orphanCount > 0 && ' · '}
+                      {downloadsModel.orphanCount > 0 && (
+                        <span className="text-amber-300">
+                          {downloadsModel.orphanCount}{' '}
+                          {downloadsModel.orphanCount === 1
+                            ? 'arquivo sem registro'
+                            : 'arquivos sem registro'}
+                        </span>
+                      )}
+                      {' · '}
                       <span className="font-mono font-medium text-emerald-300">
-                        {formatBytes(downloadsModel.totalCompletedBytes)}
+                        {formatBytes(downloadsModel.totalStorageBytes)}
                       </span>
                     </>
+                  ) : reconcilingStorage ? (
+                    'Verificando arquivos salvos no dispositivo...'
                   ) : (
                     'Nenhum episódio concluído salvo no dispositivo.'
                   )}
@@ -953,6 +1010,22 @@ export function LibraryListsView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {onRefreshOfflineDownloads && (
+                <button
+                  type="button"
+                  data-downloads-refresh-storage="true"
+                  disabled={reconcilingStorage}
+                  onClick={handleManualStorageRefresh}
+                  title="Verificar arquivos reais salvos no dispositivo"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-emerald-400 ${reconcilingStorage ? 'animate-spin' : ''}`}
+                  />
+                  <span>{reconcilingStorage ? 'Verificando...' : 'Verificar'}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onOpenDownloadSettings}
@@ -962,7 +1035,7 @@ export function LibraryListsView({
                 <span>Ajustes</span>
               </button>
 
-              {downloadsModel.completedCount > 0 && (
+              {(downloadsModel.completedCount > 0 || downloadsModel.orphanCount > 0) && (
                 <button
                   type="button"
                   data-downloads-delete-all="true"
@@ -1101,7 +1174,9 @@ export function LibraryListsView({
           )}
 
           {/* Grouped completed downloads by Anime -> Season -> Episodes */}
-          {downloadsModel.completedGroups.length === 0 && downloadsModel.activeQueue.length === 0 ? (
+          {downloadsModel.completedGroups.length === 0 &&
+          downloadsModel.orphanItems.length === 0 &&
+          downloadsModel.activeQueue.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
               <Download className="mx-auto mb-2.5 h-6 w-6 text-slate-500" />
               <p className="text-sm font-medium text-slate-200">
@@ -1112,6 +1187,7 @@ export function LibraryListsView({
               </p>
             </div>
           ) : filteredDownloadsModel.completedGroups.length === 0 &&
+            filteredDownloadsModel.orphanItems.length === 0 &&
             filteredDownloadsModel.activeQueue.length === 0 &&
             downloadsSearch.trim() ? (
             <div className="rounded-xl border border-white/10 bg-[#151921] p-8 text-center">
@@ -1127,8 +1203,10 @@ export function LibraryListsView({
                 <span>Limpar filtro</span>
               </button>
             </div>
-          ) : filteredDownloadsModel.completedGroups.length > 0 ? (
-            <div className="space-y-3">
+          ) : (
+            <div className="space-y-4">
+              {filteredDownloadsModel.completedGroups.length > 0 && (
+                <div className="space-y-3">
               {filteredDownloadsModel.completedGroups.map((group) => {
                 const isExpanded =
                   Boolean(downloadsSearch.trim()) || Boolean(expandedAnimeKeys[group.seriesKey]);
@@ -1374,8 +1452,149 @@ export function LibraryListsView({
                   </div>
                 );
               })}
+                </div>
+              )}
+
+              {/* Orphan / unindexed files physically found in device storage */}
+              {filteredDownloadsModel.orphanItems.length > 0 && (
+                <div
+                  data-orphan-downloads-section="true"
+                  className="space-y-3 rounded-xl border border-amber-500/30 bg-[#151921] p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2.5 border-b border-white/8 pb-3">
+                    <div className="flex items-start gap-2.5">
+                      <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/12 text-amber-300">
+                        <AlertTriangle className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h2 className="text-sm font-semibold text-white">
+                            Arquivos encontrados no dispositivo
+                          </h2>
+                          <span className="font-mono text-xs tabular-nums text-amber-300">
+                            · {filteredDownloadsModel.orphanItems.length}
+                            {filteredDownloadsModel.totalOrphanBytes > 0
+                              ? ` · ${formatBytes(filteredDownloadsModel.totalOrphanBytes)}`
+                              : ''}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
+                          Salvos no armazenamento sem registro completo na lista. Você pode assistir aos vídeos recuperáveis ou excluir para liberar espaço.
+                        </p>
+                      </div>
+                    </div>
+
+                    {filteredDownloadsModel.orphanItems.length > 1 && (
+                      <button
+                        type="button"
+                        data-delete-all-orphans="true"
+                        onClick={() => {
+                          if (confirmKey === 'orphans') {
+                            setConfirmKey(null);
+                            onDeleteOfflineDownloadsBatch(
+                              filteredDownloadsModel.orphanItems.map((o) => o.id),
+                              'Arquivos sem registro no dispositivo'
+                            );
+                          } else {
+                            setConfirmKey('orphans');
+                          }
+                        }}
+                        className={`inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          confirmKey === 'orphans'
+                            ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                            : 'border-white/12 bg-[#0d0f12] text-slate-300 hover:border-rose-500/45 hover:text-rose-200'
+                        }`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>
+                          {confirmKey === 'orphans'
+                            ? `Confirmar exclusão (${filteredDownloadsModel.orphanItems.length})?`
+                            : 'Excluir todos'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="divide-y divide-white/6 rounded-lg border border-white/8 bg-[#0d0f12]/70">
+                    {filteredDownloadsModel.orphanItems.map((item) => {
+                      const canPlay = item.playable !== false;
+                      const displayName =
+                        item.seriesTitle && item.title && item.title !== item.seriesTitle
+                          ? `${item.seriesTitle} · ${item.title}`
+                          : item.title || item.id;
+                      const showRawId = displayName !== item.id;
+                      const formatLabel =
+                        item.format === 'hls'
+                          ? 'HLS'
+                          : item.format === 'mp4'
+                            ? 'MP4'
+                            : null;
+                      const detailParts = [
+                        item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : 'Tamanho desconhecido',
+                        formatLabel,
+                        item.mediaFile && item.mediaFile !== displayName ? item.mediaFile : null,
+                        showRawId ? `ID: ${item.id}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+
+                      return (
+                        <div
+                          key={item.id}
+                          data-orphan-download-row={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 sm:flex-nowrap sm:gap-3"
+                        >
+                          <div className="min-w-[160px] flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="line-clamp-2 break-all text-xs font-medium text-white sm:truncate">
+                                {displayName}
+                              </p>
+                              <span
+                                className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${
+                                  canPlay
+                                    ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/30'
+                                    : 'bg-amber-500/15 text-amber-300 ring-amber-400/30'
+                                }`}
+                              >
+                                {canPlay ? 'Recuperável' : 'Não reproduzível'}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] leading-relaxed tabular-nums text-slate-400">
+                              {detailParts}
+                            </p>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {canPlay && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenOfflineEpisode(item)}
+                                aria-label={`Assistir ${displayName} offline`}
+                                className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                              >
+                                <Play className="h-3 w-3 fill-current" />
+                                <span>Assistir</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onDeleteOfflineDownload(item.id)}
+                              aria-label={`Excluir arquivo ${displayName}`}
+                              title="Excluir arquivo para liberar espaço"
+                              className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-[#151921] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-200"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Excluir</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-          ) : null}
+          )}
         </section>
       )}
     </div>

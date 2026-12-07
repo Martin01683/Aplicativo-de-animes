@@ -6,17 +6,23 @@ import { getStreamProxyUrl } from './apiClient.ts';
 import {
   buildOfflineDownloadId,
   buildOfflineEpisodeDetails,
+  buildOfflineOrphanEpisodeUrl,
   buildOfflinePlayerOption,
   buildOfflineResolvedEmbed,
   canonicalOfflineEpisodeUrl,
   computeTotalOfflineBytes,
   formatDownloadSpeed,
   isLocalOfflinePlaybackUrl,
+  isOfflineDownloadCancelledState,
+  isOfflineOrphanUrl,
   normalizeNativeOfflineRecord,
   OFFLINE_LOCAL_SERVER_NUME,
   pickBestOfflineStream,
+  reconcileNativeRecordsWithStorage,
+  reconcileWebRecordsWithStorage,
   SerialDownloadQueue,
   shouldAutoSelectCompletedOfflineOption,
+  shouldDeleteRecordAfterDownloadCatch,
   type OfflineDownloadRecord,
 } from './offlineDownloads.ts';
 import {
@@ -214,6 +220,58 @@ describe('offline video download engine helpers', () => {
     assert.equal(hydrated?.sourceName, 'TopAnimes');
     assert.equal(hydrated?.sourceId, 'topanimes');
     assert.equal(hydrated?.engine, 'aria2c');
+  });
+
+  it('never treats a freshly completed native Android download as cancelled or deletes its record from memory', () => {
+    // Regression: native progress listener sets status='completed' BEFORE resolving nativeDone;
+    // isCancelledNow must NOT treat status='completed' as cancelled, and catch must NEVER delete completed records.
+    assert.equal(
+      isOfflineDownloadCancelledState({
+        explicitlyCancelled: false,
+        currentStatus: 'completed',
+      }),
+      false
+    );
+    assert.equal(
+      isOfflineDownloadCancelledState({
+        explicitlyCancelled: true,
+        currentStatus: 'downloading',
+      }),
+      true
+    );
+    assert.equal(
+      isOfflineDownloadCancelledState({
+        explicitlyCancelled: false,
+        currentStatus: undefined,
+      }),
+      true
+    );
+
+    const abortErr = new Error('Download cancelado.');
+    abortErr.name = 'AbortError';
+    assert.equal(
+      shouldDeleteRecordAfterDownloadCatch({
+        err: abortErr,
+        explicitlyCancelled: false,
+        currentStatus: 'completed',
+      }),
+      false
+    );
+    assert.equal(
+      shouldDeleteRecordAfterDownloadCatch({
+        err: abortErr,
+        explicitlyCancelled: true,
+        currentStatus: 'downloading',
+      }),
+      true
+    );
+
+    // Static guard ensuring native completion returns before cancellation check in executeQueuedOfflineDownload
+    const src = readRepoFile('src/lib/offlineDownloads.ts');
+    assert.match(
+      src,
+      /const outcome = await nativeDone;\s*if \(outcome\.status === 'completed'\)\s*\{\s*return;\s*\}/
+    );
   });
 
   it('wires Android native offline plugin, loopback Range serving, VLC offline playback, and both UI entry points', () => {
@@ -826,5 +884,227 @@ describe('offline video download engine helpers', () => {
     assert.match(localProxy, /downloadApkBestEngine/);
     assert.match(localProxy, /isAllowedGitHubCdnUrl/);
     assert.match(localProxy, /downloadApkWithResume/);
+  });
+
+  it('reconciles native disk records against memory state: recovers missing entries, surfaces playable/non-playable orphans, prunes ghosts, and preserves active queue', () => {
+    const ghostRec: OfflineDownloadRecord = {
+      id: 'dl_ghost_missing',
+      episodeUrl: 'https://topanimes.net/episodio/ghost-1/',
+      canonicalUrl: 'https://topanimes.net/episodio/ghost-1',
+      title: 'EP 1 — Fantasma',
+      seriesTitle: 'Ghost Anime',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 120_000_000,
+      totalBytes: 120_000_000,
+      sizeBytes: 120_000_000,
+      format: 'mp4',
+      storageKind: 'native',
+      playbackUrl: 'http://127.0.0.1:45000/offline/dl_ghost_missing/video.mp4',
+      subtitles: [],
+      savedAt: 1000,
+    };
+    const activeRec: OfflineDownloadRecord = {
+      id: 'dl_active_1',
+      episodeUrl: 'https://topanimes.net/episodio/active-1/',
+      canonicalUrl: 'https://topanimes.net/episodio/active-1',
+      title: 'EP 2 — Baixando',
+      seriesTitle: 'Active Anime',
+      status: 'downloading',
+      progress: 45,
+      downloadedBytes: 45_000_000,
+      totalBytes: 100_000_000,
+      sizeBytes: 0,
+      format: 'mp4',
+      storageKind: 'native',
+      subtitles: [],
+      savedAt: 2000,
+    };
+    const existingIndexed: OfflineDownloadRecord = {
+      id: 'dl_existing_ok',
+      episodeUrl: 'https://topanimes.net/episodio/ok-1/',
+      canonicalUrl: 'https://topanimes.net/episodio/ok-1',
+      title: 'EP 1',
+      seriesTitle: 'Frieren',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 90_000_000,
+      totalBytes: 90_000_000,
+      sizeBytes: 90_000_000,
+      format: 'mp4',
+      audioType: 'DUB',
+      sourceName: 'TopAnimes',
+      storageKind: 'native',
+      playbackUrl: 'http://127.0.0.1:45000/offline/dl_existing_ok/video.mp4',
+      subtitles: [],
+      savedAt: 1500,
+    };
+
+    const current = new Map<string, OfflineDownloadRecord>([
+      [ghostRec.id, ghostRec],
+      [activeRec.id, activeRec],
+      [existingIndexed.id, existingIndexed],
+    ]);
+
+    const result = reconcileNativeRecordsWithStorage(current, [
+      // Existing record with updated real disk size and no audioType from older APK
+      {
+        id: 'dl_existing_ok',
+        episodeUrl: 'https://topanimes.net/episodio/ok-1/',
+        title: 'EP 1',
+        seriesTitle: 'Frieren',
+        sizeBytes: 105_000_000,
+        format: 'mp4',
+        playbackUrl: 'http://127.0.0.1:46000/offline/dl_existing_ok/video.mp4',
+        savedAt: 1500,
+      },
+      // Valid episode saved on disk that was missing from JS recordsById/localStorage
+      {
+        id: 'dl_romelia_10',
+        episodeUrl: 'https://topanimes.net/episodio/romelia-10/',
+        title: 'EP 10 — Arrogância e Vergonha',
+        seriesTitle: 'Romelia War Chronicle',
+        sizeBytes: 183_400_000,
+        format: 'mp4',
+        playbackUrl: 'http://127.0.0.1:46000/offline/dl_romelia_10/video.mp4',
+        savedAt: 3000,
+      },
+      // Playable orphan folder without meta.json
+      {
+        id: 'dl_orphan_playable',
+        sizeBytes: 75_000_000,
+        format: 'mp4',
+        mediaFile: 'video.mp4',
+        playbackUrl: 'http://127.0.0.1:46000/offline/dl_orphan_playable/video.mp4',
+        isOrphan: true,
+        orphanReason: 'missing-meta',
+        playable: true,
+        savedAt: 2500,
+      },
+      // Non-playable orphan stray/partial file occupying disk space
+      {
+        id: 'partial_leftover.tmp',
+        sizeBytes: 42_000_000,
+        format: 'unknown',
+        isOrphan: true,
+        orphanReason: 'unindexed-file',
+        playable: false,
+        savedAt: 2200,
+      },
+    ]);
+
+    assert.equal(result.changed, true);
+    assert.equal(result.removedGhostCount, 1);
+    assert.equal(result.nextRecords.has(ghostRec.id), false);
+    assert.equal(result.nextRecords.get(activeRec.id)?.status, 'downloading');
+
+    // Existing record preserves JS audioType & updates disk size/playbackUrl
+    const updatedOk = result.nextRecords.get('dl_existing_ok');
+    assert.equal(updatedOk?.sizeBytes, 105_000_000);
+    assert.equal(updatedOk?.audioType, 'DUB');
+    assert.equal(updatedOk?.playbackUrl, 'http://127.0.0.1:46000/offline/dl_existing_ok/video.mp4');
+
+    // Disk-recovered valid episode is back as normal non-orphan completed record
+    const recoveredRomelia = result.nextRecords.get('dl_romelia_10');
+    assert.ok(recoveredRomelia);
+    assert.equal(recoveredRomelia.isOrphan, undefined);
+    assert.equal(recoveredRomelia.seriesTitle, 'Romelia War Chronicle');
+    assert.equal(recoveredRomelia.sizeBytes, 183_400_000);
+
+    // Playable orphan gets synthetic orphan URL and playable=true
+    const playableOrphan = result.nextRecords.get('dl_orphan_playable');
+    assert.ok(playableOrphan);
+    assert.equal(playableOrphan.isOrphan, true);
+    assert.equal(playableOrphan.playable, true);
+    assert.equal(isOfflineOrphanUrl(playableOrphan.episodeUrl), true);
+    assert.equal(playableOrphan.episodeUrl, buildOfflineOrphanEpisodeUrl('dl_orphan_playable'));
+    assert.equal(playableOrphan.sizeBytes, 75_000_000);
+
+    // Non-playable orphan is preserved with playable=false so user can delete it
+    const nonPlayableOrphan = result.nextRecords.get('partial_leftover.tmp');
+    assert.ok(nonPlayableOrphan);
+    assert.equal(nonPlayableOrphan.isOrphan, true);
+    assert.equal(nonPlayableOrphan.playable, false);
+    assert.equal(nonPlayableOrphan.sizeBytes, 42_000_000);
+    assert.equal(result.orphanCount, 2);
+    assert.equal(result.recoveredCount, 3);
+  });
+
+  it('reconciles Web IndexedDB blobs against memory state: recovers unindexed blobs as playable orphans and removes ghosts', () => {
+    const ghostWeb: OfflineDownloadRecord = {
+      id: 'dl_web_ghost',
+      episodeUrl: 'https://topanimes.net/episodio/web-ghost/',
+      canonicalUrl: 'https://topanimes.net/episodio/web-ghost',
+      title: 'EP Ghost',
+      seriesTitle: 'Ghost Web',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 50_000_000,
+      totalBytes: 50_000_000,
+      sizeBytes: 50_000_000,
+      format: 'mp4',
+      storageKind: 'web-idb',
+      subtitles: [],
+      savedAt: 1000,
+    };
+    const validWeb: OfflineDownloadRecord = {
+      id: 'dl_web_ok',
+      episodeUrl: 'https://topanimes.net/episodio/web-ok/',
+      canonicalUrl: 'https://topanimes.net/episodio/web-ok',
+      title: 'EP 1',
+      seriesTitle: 'Valid Web',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 10_000_000,
+      totalBytes: 10_000_000,
+      sizeBytes: 10_000_000,
+      format: 'mp4',
+      storageKind: 'web-idb',
+      subtitles: [],
+      savedAt: 1100,
+    };
+
+    const current = new Map<string, OfflineDownloadRecord>([
+      [ghostWeb.id, ghostWeb],
+      [validWeb.id, validWeb],
+    ]);
+
+    const res = reconcileWebRecordsWithStorage(
+      current,
+      [
+        { id: 'dl_web_ok', sizeBytes: 64_000_000, mimeType: 'video/mp4' },
+        { id: 'dl_web_orphan_blob', sizeBytes: 98_500_000, mimeType: 'video/mp4' },
+      ],
+      5000
+    );
+
+    assert.equal(res.changed, true);
+    assert.equal(res.removedGhostCount, 1);
+    assert.equal(res.nextRecords.has('dl_web_ghost'), false);
+    assert.equal(res.nextRecords.get('dl_web_ok')?.sizeBytes, 64_000_000);
+
+    const orphan = res.nextRecords.get('dl_web_orphan_blob');
+    assert.ok(orphan);
+    assert.equal(orphan.isOrphan, true);
+    assert.equal(orphan.orphanReason, 'unindexed-blob');
+    assert.equal(orphan.playable, true);
+    assert.equal(orphan.sizeBytes, 98_500_000);
+    assert.equal(isOfflineOrphanUrl(orphan.episodeUrl), true);
+    assert.equal(res.orphanCount, 1);
+    assert.equal(res.recoveredCount, 1);
+  });
+
+  it('audits Android OfflineDownloadsPlugin to scan real storage entries (including orphans), compute real disk size, and delete safely', () => {
+    const offlineJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/OfflineDownloadsPlugin.java'
+    );
+    assert.match(offlineJava, /findRecoverableMediaFile/);
+    assert.match(offlineJava, /buildOrphanDirRecord/);
+    assert.match(offlineJava, /buildOrphanFileRecord/);
+    assert.match(offlineJava, /isSafeStorageEntryName/);
+    assert.match(offlineJava, /resolveSafeChild/);
+    assert.match(offlineJava, /"isOrphan"/);
+    assert.match(offlineJava, /"playable"/);
+    assert.match(offlineJava, /"orphanReason"/);
   });
 });

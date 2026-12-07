@@ -1124,10 +1124,12 @@ export function parseEpisodePageHtml(html: string, pageUrl: string): EpisodeDeta
     const li = $(el);
     const nume = cleanText(li.attr('data-nume'));
     if (!nume || nume === 'trailer') return;
-    const label = formatServerLabel(li.find('.title').text(), `Servidor ${nume}`);
+    const rawTitle = li.find('.title').text();
     const embedUrl = sourceMap.get(nume) || '';
     if (!embedUrl) return;
-    const providerKind = classifyProviderKind(label, embedUrl);
+    const initialLabel = formatServerLabel(rawTitle, `Servidor ${nume}`);
+    const providerKind = classifyProviderKind(initialLabel, embedUrl);
+    const label = formatServerLabel(rawTitle, `Servidor ${nume}`, providerKind);
     options.push({
       nume,
       label,

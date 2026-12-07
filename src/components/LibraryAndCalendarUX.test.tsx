@@ -467,6 +467,121 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(container.querySelector('[data-download-episode-row="dl-dub-1"]')).not.toBeNull();
     expect(container.querySelector('[data-download-episode-row="dl-leg-2"]')).toBeNull();
   });
+
+  it('reconciles real storage when opening Downloads tab, displays orphan files with real size, allows watching playable orphans and deleting all orphans', async () => {
+    const user = userEvent.setup();
+    const onRefreshOfflineDownloads = vi.fn().mockResolvedValue(undefined);
+    const onOpenOfflineEpisode = vi.fn();
+    const onDeleteOfflineDownload = vi.fn();
+
+    const playableOrphan: OfflineDownloadRecord = {
+      id: 'dl_orphan_video',
+      episodeUrl: 'anisync://offline-orphan/dl_orphan_video',
+      canonicalUrl: 'anisync://offline-orphan/dl_orphan_video',
+      title: 'dl_orphan_video',
+      seriesTitle: '',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: Math.round(145 * 1024 * 1024),
+      totalBytes: Math.round(145 * 1024 * 1024),
+      sizeBytes: Math.round(145 * 1024 * 1024),
+      format: 'mp4',
+      mediaFile: 'video.mp4',
+      storageKind: 'native',
+      playbackUrl: 'http://127.0.0.1:45555/offline/dl_orphan_video/video.mp4',
+      subtitles: [],
+      savedAt: Date.now(),
+      isOrphan: true,
+      orphanReason: 'missing-meta',
+      playable: true,
+    };
+
+    const brokenOrphan: OfflineDownloadRecord = {
+      id: 'leftover_chunk.tmp',
+      episodeUrl: 'anisync://offline-orphan/leftover_chunk.tmp',
+      canonicalUrl: 'anisync://offline-orphan/leftover_chunk.tmp',
+      title: 'leftover_chunk.tmp',
+      seriesTitle: '',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: Math.round(55 * 1024 * 1024),
+      totalBytes: Math.round(55 * 1024 * 1024),
+      sizeBytes: Math.round(55 * 1024 * 1024),
+      format: 'unknown',
+      storageKind: 'native',
+      subtitles: [],
+      savedAt: Date.now() - 1000,
+      isOrphan: true,
+      orphanReason: 'unindexed-file',
+      playable: false,
+    };
+
+    const { container } = render(
+      <LibraryListsView
+        activeTab="downloads"
+        onChangeTab={vi.fn()}
+        favorites={[]}
+        history={[]}
+        alerts={[]}
+        offlineDownloads={[playableOrphan, brokenOrphan]}
+        onRefreshOfflineDownloads={onRefreshOfflineDownloads}
+        onOpenItem={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={onOpenOfflineEpisode}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={onDeleteOfflineDownload}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => <div key={entry.url}>{entry.title}</div>}
+      />
+    );
+
+    // Entering Downloads tab triggers automatic storage reconciliation
+    expect(onRefreshOfflineDownloads).toHaveBeenCalledTimes(1);
+
+    // Empty state must NOT show when orphan files exist on disk
+    expect(screen.queryByText(/Nenhum episódio baixado ainda/i)).not.toBeInTheDocument();
+
+    // Storage summary card shows real disk usage (145 + 55 = 200 MB) and "Apagar todos"
+    const storageCard = container.querySelector('[data-downloads-storage-card="true"]');
+    expect(storageCard?.textContent).toContain('200.0 MB');
+    expect(container.querySelector('[data-downloads-delete-all="true"]')).not.toBeNull();
+
+    // Dedicated orphan section renders both items with real sizes
+    const orphanSection = container.querySelector('[data-orphan-downloads-section="true"]');
+    expect(orphanSection).not.toBeNull();
+
+    const playableRow = container.querySelector('[data-orphan-download-row="dl_orphan_video"]');
+    expect(playableRow?.textContent).toContain('dl_orphan_video');
+    expect(playableRow?.textContent).toContain('145.0 MB');
+
+    const playBtn = playableRow?.querySelector('button[aria-label*="Assistir"]') as HTMLButtonElement | null;
+    expect(playBtn).not.toBeNull();
+    await user.click(playBtn!);
+    expect(onOpenOfflineEpisode).toHaveBeenCalledWith(playableOrphan);
+
+    const brokenRow = container.querySelector('[data-orphan-download-row="leftover_chunk.tmp"]');
+    expect(brokenRow?.textContent).toContain('leftover_chunk.tmp');
+    expect(brokenRow?.textContent).toContain('55.0 MB');
+    // Non-playable orphan must NOT show Assistir, only Excluir
+    expect(brokenRow?.querySelector('button[aria-label*="Assistir"]')).toBeNull();
+
+    const deleteBrokenBtn = brokenRow?.querySelector('button[aria-label*="Excluir"]') as HTMLButtonElement | null;
+    expect(deleteBrokenBtn).not.toBeNull();
+    await user.click(deleteBrokenBtn!);
+    expect(onDeleteOfflineDownload).toHaveBeenCalledWith('leftover_chunk.tmp');
+
+    // Manual storage verification button triggers reconciliation again
+    const refreshBtn = container.querySelector('[data-downloads-refresh-storage="true"]') as HTMLButtonElement | null;
+    expect(refreshBtn).not.toBeNull();
+    await user.click(refreshBtn!);
+    expect(onRefreshOfflineDownloads).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => {

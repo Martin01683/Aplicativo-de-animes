@@ -130,7 +130,11 @@ describe('topanimesParser', () => {
     assert.equal(ep.options[4].providerKind, 'abyss');
     assert.equal(formatServerLabel('ruplay'), 'Ruplay');
     assert.equal(formatServerLabel('aniplay'), 'Aniplay');
+    assert.equal(formatServerLabel('ani'), 'Aniplay');
+    assert.equal(formatServerLabel('anipla'), 'Aniplay');
     assert.equal(formatServerLabel('KojimaCDN'), 'KojimaCDN');
+    assert.equal(formatServerLabel('OdaCDN', 'Servidor 1', 'kojima'), 'OdaCDN');
+    assert.equal(formatServerLabel('Servidor 4', 'Servidor 4', 'abyss'), 'Aniplay');
     assert.equal(ep.options[3].embedUrl, 'https://csst.online/embed/1095810');
   });
 
