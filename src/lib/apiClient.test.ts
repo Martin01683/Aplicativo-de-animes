@@ -408,6 +408,54 @@ test('/api/calendar asks LiveChart again next time when a dub could not be check
   }
 });
 
+test('clearAnisyncRouterCaches clears /api/schedule-notices cache too', async () => {
+  clearAnisyncRouterCaches();
+  liveChartRequestLimiter.reset();
+  let noticeFetches = 0;
+  const fetchHttp = async (url: string) => {
+    if (url === 'https://www.livechart.me/anime/13426') {
+      noticeFetches += 1;
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <div class="lc-grid-template-scheduling-note-gist">
+            <span class="lc-scheduling-note-gist__message">Delayed by 1 week</span>
+          </div>`,
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  try {
+    const first = await dispatchAnisyncApiRequest(
+      '/api/schedule-notices?livechartId=13426',
+      { method: 'GET' },
+      { fetchHttp, serviceName: 'test', useCache: true }
+    );
+    assert.equal(first.status, 200);
+    assert.equal(noticeFetches, 1);
+
+    await dispatchAnisyncApiRequest(
+      '/api/schedule-notices?livechartId=13426',
+      { method: 'GET' },
+      { fetchHttp, serviceName: 'test', useCache: true }
+    );
+    assert.equal(noticeFetches, 1, 'cached while caches are warm');
+
+    clearAnisyncRouterCaches();
+    await dispatchAnisyncApiRequest(
+      '/api/schedule-notices?livechartId=13426',
+      { method: 'GET' },
+      { fetchHttp, serviceName: 'test', useCache: true }
+    );
+    assert.equal(noticeFetches, 2, 'fetched again after clearAnisyncRouterCaches');
+  } finally {
+    clearAnisyncRouterCaches();
+  }
+});
+
 test('routeNativeApiRequest hydrates TopAnimes /api/episode via doo_player_ajax fallback', async () => {
   const episodeHtml = `
     <html><body>

@@ -995,7 +995,7 @@ export async function fetchCalendarCached(
       const res = await apiFetch(`/api/calendar?${params.toString()}`);
       const data = (await res.json()) as WeeklyCalendarResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar calendário no LiveChart.me.');
-      if (Array.isArray(data.days) && data.days.length > 0) {
+      if (Array.isArray(data.days) && data.days.length > 0 && !data.dubCheckIncomplete) {
         persistSwrCalendar(mode, data.days, dubLanguage);
       }
       return data;

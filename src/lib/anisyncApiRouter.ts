@@ -68,9 +68,11 @@ import {
   type PreloadedTvdbProfile,
 } from './catalog/providers/thetvdbProvider.ts';
 import {
+  clearLiveChartNoticesCache,
   clearLiveChartScheduleAudioCache,
   fetchLiveChartAnimeSchedulingNotices,
 } from './catalog/providers/livechartProvider.ts';
+import { liveChartRequestLimiter } from './catalog/livechartRateLimit.ts';
 import {
   enrichDetailsWithMyAnimeListFallback,
   enrichDetailsWithMyAnimeListRating,
@@ -306,6 +308,7 @@ export function clearAnisyncRouterCaches(): void {
   searchPageCache.clear();
   calendarCache.clear();
   clearLiveChartScheduleAudioCache();
+  clearLiveChartNoticesCache();
   mediaDetailsCache.clear();
   tvdbPreloadCache.clear();
   rawServerDetailsCache.clear();
@@ -3247,10 +3250,14 @@ export async function dispatchAnisyncApiRequest(
       }
 
       // livechart
-      const res = await fetchHttp('https://www.livechart.me/schedule', {
-        method: 'GET',
-        timeoutMs: 8500,
-      });
+      const res = await liveChartRequestLimiter.run(
+        () =>
+          fetchHttp('https://www.livechart.me/schedule', {
+            method: 'GET',
+            timeoutMs: 8500,
+          }),
+        'high'
+      );
       const latencyMs = Date.now() - startedAt;
       return {
         status: 200,

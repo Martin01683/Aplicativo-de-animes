@@ -587,4 +587,44 @@ describe('calendar per dub language', () => {
       clearPersistedSwrSnapshot();
     }
   });
+
+  it('does not persist an incomplete calendar (dubCheckIncomplete) into the SWR snapshot', async () => {
+    clearPrefetchCaches('all');
+    clearPersistedSwrSnapshot();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const goodDays = [{ id: 'hoje', label: 'Hoje', isToday: true, items: [{ id: 'a', title: 'Complete' }] }];
+    const incompleteDays = [{ id: 'hoje', label: 'Hoje', isToday: true, items: [{ id: 'b', title: 'Incomplete' }] }];
+    const mockFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          days: incompleteDays,
+          sourceMode: 'live',
+          scheduleMode: 'dub',
+          dubLanguage: 'pt-br',
+          dubCheckIncomplete: true,
+          fetchedAt: '',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      persistSwrCalendar('dub', goodDays as never, 'pt-br');
+      await fetchCalendarCached('dub', -180, { dubLanguage: 'pt-br' });
+      const snap = readSwrCalendarSnapshot('dub', 'pt-br');
+      assert.equal(snap?.days[0].items[0].title, 'Complete');
+
+      clearPersistedSwrSnapshot();
+      await fetchCalendarCached('dub', -180, { dubLanguage: 'pt-br', refresh: true });
+      assert.equal(readSwrCalendarSnapshot('dub', 'pt-br'), null);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+      clearPersistedSwrSnapshot();
+    }
+  });
 });

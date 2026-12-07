@@ -214,4 +214,48 @@ describe('SettingsModal app update buttons while the APK downloads', () => {
     );
     expect(layout.scrollTop).toBe(544);
   });
+
+  it('keeps the buttons still inside an ancestor scroll container with overflow-y: overlay', () => {
+    const layout = fakeLayout({ scrollTop: 544, rowOffset: 1244 });
+    const { rerender } = render(<SettingsModal {...modalProps()} />);
+
+    const scroller = document.querySelector('[data-settings-content-scroll="true"]') as HTMLElement;
+    expect(scroller).toBeTruthy();
+    const realGetComputedStyle = window.getComputedStyle;
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === scroller) {
+        return { overflowY: 'overlay' } as CSSStyleDeclaration;
+      }
+      return realGetComputedStyle.call(window, el, pseudo);
+    });
+    let containerScrollTop = 544;
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => containerScrollTop,
+      set: (value: number) => {
+        containerScrollTop = value;
+      },
+    });
+    scroller.getBoundingClientRect = () =>
+      ({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 393,
+        bottom: 768,
+        width: 393,
+        height: 768,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    rerender(
+      <SettingsModal
+        {...modalProps({ downloadingAppUpdate: true, apkDownloadProgress: downloadingAt0 })}
+      />
+    );
+    expect(containerScrollTop).toBe(544 + 88);
+    // Document scroller was not touched because the overlay ancestor was picked instead.
+    expect(layout.scrollTop).toBe(544);
+  });
 });

@@ -37,8 +37,8 @@ export interface LiveChartRequestLimiter {
 /**
  * The highest count Cloudflare could reach if one more request started at `t`, over every
  * place its windows could start. Within a window position the count grows as the window start
- * nears `t`, and it drops where a request crosses a window edge, so the highest values sit at
- * `t` itself, just before each request, and one period after each request.
+ * nears `t`, and it drops right after a request crosses a window edge, so the highest values
+ * sit at `t` itself, at each request's timestamp, and one period after each request.
  */
 function worstCloudflareCount(starts: readonly number[], t: number, periodMs: number): number {
   const countForWindowAt = (windowStart: number) => {
@@ -50,13 +50,16 @@ function worstCloudflareCount(starts: readonly number[], t: number, periodMs: nu
     }
     return previous * (1 - (t - windowStart) / periodMs) + current;
   };
-  let worst = countForWindowAt(t);
+  const candidates = new Set<number>([t]);
+  const minWindowStart = t - periodMs;
   for (const at of starts) {
-    for (const windowStart of [at - 0.5, at + periodMs]) {
-      if (windowStart > t - periodMs && windowStart <= t) {
-        worst = Math.max(worst, countForWindowAt(windowStart));
-      }
-    }
+    if (at > minWindowStart && at <= t) candidates.add(at);
+    const nextPeriod = at + periodMs;
+    if (nextPeriod > minWindowStart && nextPeriod <= t) candidates.add(nextPeriod);
+  }
+  let worst = 0;
+  for (const windowStart of candidates) {
+    worst = Math.max(worst, countForWindowAt(windowStart));
   }
   return worst;
 }
@@ -75,6 +78,7 @@ export function createLiveChartRequestLimiter(
   const limit = Math.max(1, options.limit ?? 14);
   const periodMs = Math.max(1, options.periodMs ?? 10_000);
   const blockedPauseMs = Math.max(0, options.blockedPauseMs ?? 10_000);
+  const lookAheadStepMs = Math.max(1, Math.min(LOOK_AHEAD_STEP_MS, periodMs));
 
   let startedAt: number[] = [];
   let blockedUntil = 0;
@@ -106,8 +110,9 @@ export function createLiveChartRequestLimiter(
       next.start();
     }
     if (waiting.length === 0) return;
-    let at = now + LOOK_AHEAD_STEP_MS;
-    while (at < now + 2 * periodMs && !fits(at)) at += LOOK_AHEAD_STEP_MS;
+    const maxAt = now + 2 * periodMs;
+    let at = Math.min(maxAt, now + lookAheadStepMs);
+    while (at < maxAt && !fits(at)) at = Math.min(maxAt, at + lookAheadStepMs);
     wakeIn(at - now);
   }
 

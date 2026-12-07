@@ -410,6 +410,11 @@ function extractTimetableEntries($: cheerio.CheerioAPI): Array<{
 
         const relRaw = cleanText($b.find('.lc-timetable-anime-block__label').first().text());
         const parsedRel = parseLiveChartReleaseLabel(relRaw);
+        const scheduleHref = cleanText(
+          $b.find('a[href*="/schedules/"]').first().attr('href') || $b.attr('href')
+        );
+        const scheduleIdRaw = scheduleHref.match(/\/anime\/\d+\/schedules\/(\d+)/)?.[1];
+        const scheduleId = scheduleIdRaw ? Number.parseInt(scheduleIdRaw, 10) : undefined;
 
         const streamHref = cleanText(
           $b.find('a.lc-timetable-anime-block__action-button[href^="http"]').first().attr('href')
@@ -427,6 +432,7 @@ function extractTimetableEntries($: cheerio.CheerioAPI): Array<{
         const uri = buildLiveChartScheduleUri(livechartId, title, engTitle || undefined);
         const scheduleMeta: ScheduleReleaseInfo = {
           livechartId,
+          ...(scheduleId && scheduleId > 0 ? { scheduleId } : {}),
           releaseLabel: parsedRel.releaseLabel,
           hasDub: parsedRel.hasDub,
           hasSub: parsedRel.hasSub,
@@ -585,7 +591,7 @@ export function parseLiveChartReleaseScheduleAudio(html: string): Map<number, st
   const audioBySchedule = new Map<number, string[]>();
   if (!html || !html.includes('auralTracklist')) return audioBySchedule;
   const $ = cheerio.load(html);
-  $('[data-controller="release-schedule"]').each((_, el) => {
+  $('[data-controller~="release-schedule"]').each((_, el) => {
     const $s = $(el);
     const idRaw =
       cleanText($s.find('a[href*="/schedules/"]').first().attr('href')).match(/\/schedules\/(\d+)/)?.[1] ||
@@ -661,20 +667,36 @@ function restoreLiveChartScheduleAudio(): void {
     if (!Array.isArray(stored)) return;
     const now = Date.now();
     for (const entry of stored) {
+      if (liveChartScheduleAudioCache.size >= MAX_LIVECHART_SCHEDULE_AUDIO_CACHE) break;
       if (!Array.isArray(entry)) continue;
       const [animeId, expiresAt, schedules] = entry;
-      if (typeof animeId !== 'number' || typeof expiresAt !== 'number' || expiresAt <= now) continue;
-      if (!Array.isArray(schedules) || liveChartScheduleAudioCache.has(animeId)) continue;
+      if (
+        typeof animeId !== 'number' ||
+        !Number.isFinite(animeId) ||
+        animeId <= 0 ||
+        typeof expiresAt !== 'number' ||
+        expiresAt <= now
+      ) {
+        continue;
+      }
+      const normalizedId = Math.floor(animeId);
+      if (!Array.isArray(schedules) || liveChartScheduleAudioCache.has(normalizedId)) continue;
       const audio = new Map<number, string[]>();
       for (const schedule of schedules) {
-        if (Array.isArray(schedule) && typeof schedule[0] === 'number' && Array.isArray(schedule[1])) {
+        if (
+          Array.isArray(schedule) &&
+          typeof schedule[0] === 'number' &&
+          Number.isFinite(schedule[0]) &&
+          schedule[0] > 0 &&
+          Array.isArray(schedule[1])
+        ) {
           audio.set(
-            schedule[0],
+            Math.floor(schedule[0]),
             schedule[1].filter((code): code is string => typeof code === 'string')
           );
         }
       }
-      if (audio.size > 0) liveChartScheduleAudioCache.set(animeId, { audio, expiresAt });
+      if (audio.size > 0) liveChartScheduleAudioCache.set(normalizedId, { audio, expiresAt });
     }
   } catch {
     // A damaged copy is ignored: those pages are fetched again.
@@ -683,9 +705,15 @@ function restoreLiveChartScheduleAudio(): void {
 
 function persistLiveChartScheduleAudio(): void {
   try {
-    const stored: StoredScheduleAudio = [...liveChartScheduleAudioCache.entries()].map(
-      ([animeId, { audio, expiresAt }]) => [animeId, expiresAt, [...audio.entries()]]
-    );
+    const now = Date.now();
+    const stored: StoredScheduleAudio = [];
+    for (const [animeId, { audio, expiresAt }] of liveChartScheduleAudioCache.entries()) {
+      if (expiresAt <= now) {
+        liveChartScheduleAudioCache.delete(animeId);
+        continue;
+      }
+      stored.push([animeId, expiresAt, [...audio.entries()]]);
+    }
     scheduleAudioStorage()?.setItem(LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY, JSON.stringify(stored));
   } catch {
     // Storage full or unavailable: the copy in memory still works.
@@ -695,6 +723,7 @@ function persistLiveChartScheduleAudio(): void {
 export function clearLiveChartScheduleAudioCache(): void {
   liveChartScheduleAudioCache.clear();
   inFlightLiveChartScheduleAudio.clear();
+  liveChartScheduleAudioRestored = false;
   try {
     scheduleAudioStorage()?.removeItem(LIVECHART_SCHEDULE_AUDIO_STORAGE_KEY);
   } catch {
@@ -719,12 +748,15 @@ export async function fetchLiveChartReleaseScheduleAudio(
   if (useCache) {
     restoreLiveChartScheduleAudio();
     const hit = liveChartScheduleAudioCache.get(id);
-    if (
-      hit &&
-      hit.expiresAt > Date.now() &&
-      (options.needScheduleIds ?? []).every((scheduleId) => hit.audio.has(scheduleId))
-    ) {
-      return hit.audio;
+    if (hit) {
+      if (hit.expiresAt <= Date.now()) {
+        liveChartScheduleAudioCache.delete(id);
+      } else if ((options.needScheduleIds ?? []).every((scheduleId) => hit.audio.has(scheduleId))) {
+        // Refresh LRU recency order on cache hit.
+        liveChartScheduleAudioCache.delete(id);
+        liveChartScheduleAudioCache.set(id, hit);
+        return hit.audio;
+      }
     }
     const pending = inFlightLiveChartScheduleAudio.get(id);
     if (pending) return pending;
@@ -925,12 +957,11 @@ export async function fetchLiveChartWeeklySchedule(
     ]);
     await confirmDubLanguage(fetchHttp, dubEntries, dubLanguage, useCache, settled);
     if (streamEntries) {
-      const dubbedAnime = new Set(
-        dubEntries.filter((e) => e.item.scheduleMeta?.hasDub).map(liveChartIdOf)
-      );
+      const dubbedEntries = dubEntries.filter((e) => e.item.scheduleMeta?.hasDub);
+      const dubbedAnime = new Set(dubbedEntries.map(liveChartIdOf));
       const otherAnime = streamEntries.filter((e) => !dubbedAnime.has(liveChartIdOf(e)));
       await confirmDubLanguage(fetchHttp, otherAnime, dubLanguage, useCache, settled);
-      entries = [...dubEntries.filter((e) => dubbedAnime.has(liveChartIdOf(e))), ...otherAnime];
+      entries = [...dubbedEntries, ...otherAnime];
     } else {
       streamsGridFailed = true;
       entries = dubEntries;

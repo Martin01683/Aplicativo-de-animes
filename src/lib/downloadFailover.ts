@@ -90,7 +90,10 @@ function measuredServerQuality(option: PlayerOption): { height: number; unavaila
     getCachedServerQuality(option.embedUrl || option.directStreamUrl)
   );
   return {
-    height: parseResolutionHeightFromText(known.torrentMeta?.resolution || known.qualityLabel),
+    height: Math.max(
+      parseResolutionHeightFromText(known.qualityLabel),
+      parseResolutionHeightFromText(known.torrentMeta?.resolution)
+    ),
     unavailable: Boolean(known.unavailable),
   };
 }
@@ -107,24 +110,69 @@ function qualitySortKey(height: number, cap: number | null): number {
   return 100_000 + (height - cap);
 }
 
-function serverTypeScore(o: PlayerOption, audioPreference?: AudioType | 'ALL'): number {
-  let score = 1;
-  if (o.directStreamUrl) score = 4;
-  else if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) score = 3;
-  else if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) score = 2;
+function matchesPreferredAudio(opt: PlayerOption, audioPreference?: AudioType | 'ALL'): boolean {
+  if (audioPreference !== 'DUB' && audioPreference !== 'LEG') return false;
+  const hint = inferOptionAudioHint(opt);
+  return hint === audioPreference || hint === 'MULTI';
+}
 
-  if (audioPreference === 'DUB' || audioPreference === 'LEG') {
-    const hint = inferOptionAudioHint(o);
-    if (hint === audioPreference || hint === 'MULTI') {
-      score += 3;
-    }
-  }
-  return score;
+function serverTypeScore(o: PlayerOption): number {
+  if (o.directStreamUrl) return 4;
+  if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) return 3;
+  if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) return 2;
+  return 1;
+}
+
+interface ResolvedOptionOverride {
+  optionKey: string;
+  qualityKey: number;
+}
+
+function rankDownloadServerOptionsWithOverride(
+  options: readonly PlayerOption[],
+  audioPreference?: AudioType | 'ALL',
+  strictAudioPreference = false,
+  preferredOption?: PlayerOption | null,
+  maxQualityHeight?: number | null,
+  resolvedOverride?: ResolvedOptionOverride | null
+): PlayerOption[] {
+  const usable = filterUsableDownloadOptions(options, audioPreference, strictAudioPreference);
+  const preferredKey = preferredOption ? buildOptionKey(preferredOption) : '';
+  const cap = normalizeQualityCap(maxQualityHeight);
+
+  return usable
+    .map((option, idx) => {
+      const optionKey = buildOptionKey(option);
+      const measured = measuredServerQuality(option);
+      const useOverride = Boolean(resolvedOverride && resolvedOverride.optionKey === optionKey);
+      return {
+        option,
+        idx,
+        preferred: preferredKey !== '' && optionKey === preferredKey,
+        unavailable: useOverride ? false : measured.unavailable,
+        audioMatch: matchesPreferredAudio(option, audioPreference),
+        qualityKey: useOverride
+          ? Math.min(qualitySortKey(measured.height, cap), resolvedOverride!.qualityKey)
+          : qualitySortKey(measured.height, cap),
+        score: serverTypeScore(option),
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.preferred) - Number(a.preferred) ||
+        Number(a.unavailable) - Number(b.unavailable) ||
+        Number(b.audioMatch) - Number(a.audioMatch) ||
+        a.qualityKey - b.qualityKey ||
+        b.score - a.score ||
+        a.idx - b.idx
+    )
+    .map((item) => item.option);
 }
 
 /**
- * Download order: the server the user picked, then servers that did not just fail, then the
- * resolution measured by the player (see `qualitySortKey`), then server type and audio match.
+ * Download order: the server the user picked, then servers that did not just fail, then audio
+ * preference match, then the resolution measured by the player (see `qualitySortKey`), then
+ * server type.
  */
 export function rankDownloadServerOptions(
   options: readonly PlayerOption[],
@@ -133,34 +181,16 @@ export function rankDownloadServerOptions(
   preferredOption?: PlayerOption | null,
   maxQualityHeight?: number | null
 ): PlayerOption[] {
-  const usable = filterUsableDownloadOptions(options, audioPreference, strictAudioPreference);
-  const preferredKey = preferredOption ? buildOptionKey(preferredOption) : '';
-  const cap = normalizeQualityCap(maxQualityHeight);
-
-  return usable
-    .map((option, idx) => {
-      const measured = measuredServerQuality(option);
-      return {
-        option,
-        idx,
-        preferred: preferredKey !== '' && buildOptionKey(option) === preferredKey,
-        unavailable: measured.unavailable,
-        qualityKey: qualitySortKey(measured.height, cap),
-        score: serverTypeScore(option, audioPreference),
-      };
-    })
-    .sort(
-      (a, b) =>
-        Number(b.preferred) - Number(a.preferred) ||
-        Number(a.unavailable) - Number(b.unavailable) ||
-        a.qualityKey - b.qualityKey ||
-        b.score - a.score ||
-        a.idx - b.idx
-    )
-    .map((item) => item.option);
+  return rankDownloadServerOptionsWithOverride(
+    options,
+    audioPreference,
+    strictAudioPreference,
+    preferredOption,
+    maxQualityHeight
+  );
 }
 
-function resolveStreamHeight(stream: Pick<StreamQuality, 'height' | 'label'>): number {
+function resolveStreamHeight(stream: Pick<StreamQuality, 'height' | 'label'> & { url?: string }): number {
   if (typeof stream.height === 'number' && Number.isFinite(stream.height) && stream.height > 0) {
     return stream.height;
   }
@@ -170,9 +200,9 @@ function resolveStreamHeight(stream: Pick<StreamQuality, 'height' | 'label'>): n
     const parsed = Number.parseInt(match[1], 10);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
-  if (/full\s*hd|fhd/i.test(label)) return 1080;
-  if (/\bhd\b/i.test(label)) return 720;
-  return 0;
+  const fromLabel = parseResolutionHeightFromText(label);
+  if (fromLabel > 0) return fromLabel;
+  return parseResolutionHeightFromText(stream.url);
 }
 
 export function partitionStreamsForDownload(
@@ -389,11 +419,19 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
   const initialKey = params.initialOption ? buildOptionKey(params.initialOption) : '';
   const initialLabel = (embed: ResolvedEmbed) =>
     params.initialServerLabel || params.initialOption?.label || embed.provider || 'Servidor atual';
+  const hasUsableInitialEmbed = Boolean(
+    params.initialEmbed &&
+      params.initialEmbed.status === 'resolved' &&
+      Array.isArray(params.initialEmbed.streams) &&
+      params.initialEmbed.streams.length > 0
+  );
 
   // In automatic mode, hold the player's server back when another server measured a better
-  // quality for the chosen cap. Its links stay ready for when its turn comes in the ranking.
+  // audio/quality match for the chosen cap. Its links stay ready for when its turn comes in the ranking.
   let heldBackInitialEmbed: ResolvedEmbed | null = null;
-  if (params.autoServer && params.initialEmbed && params.initialOption) {
+  let heldBackOverride: ResolvedOptionOverride | null = null;
+  if (params.autoServer && hasUsableInitialEmbed && params.initialEmbed && params.initialOption) {
+    const initialAudioMatch = matchesPreferredAudio(params.initialOption, params.audioPreference);
     const initialQualityKey = Math.min(
       qualitySortKey(measuredServerQuality(params.initialOption).height, qualityCap),
       ...params.initialEmbed.streams.map((s) => qualitySortKey(resolveStreamHeight(s), qualityCap))
@@ -405,14 +443,22 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
     ).some((o) => {
       if (buildOptionKey(o) === initialKey) return false;
       const measured = measuredServerQuality(o);
-      return !measured.unavailable && qualitySortKey(measured.height, qualityCap) < initialQualityKey;
+      if (measured.unavailable) return false;
+      const candidateAudioMatch = matchesPreferredAudio(o, params.audioPreference);
+      if (candidateAudioMatch !== initialAudioMatch) {
+        return candidateAudioMatch;
+      }
+      return qualitySortKey(measured.height, qualityCap) < initialQualityKey;
     });
-    if (betterMeasured) heldBackInitialEmbed = params.initialEmbed;
+    if (betterMeasured) {
+      heldBackInitialEmbed = params.initialEmbed;
+      heldBackOverride = { optionKey: initialKey, qualityKey: initialQualityKey };
+    }
   }
 
   // Phase 1: Try the already-resolved embed from the player first (zero extra resolution latency),
   // but if downloading from it fails, seamlessly continue to all other servers!
-  if (params.initialEmbed && !heldBackInitialEmbed) {
+  if (hasUsableInitialEmbed && params.initialEmbed && !heldBackInitialEmbed) {
     if (params.initialOption) {
       triedOptionKeys.add(initialKey);
     }
@@ -428,12 +474,13 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
     batch: readonly PlayerOption[],
     meta?: TMeta
   ): Promise<MultiServerDownloadResult<TMeta, TResult> | null> => {
-    const ranked = rankDownloadServerOptions(
+    const ranked = rankDownloadServerOptionsWithOverride(
       batch,
       params.audioPreference,
       Boolean(params.strictAudioPreference),
       params.autoServer ? null : params.initialOption,
-      params.maxQualityHeight
+      params.maxQualityHeight,
+      heldBackOverride
     );
     for (const opt of ranked) {
       ensureNotCancelled();
