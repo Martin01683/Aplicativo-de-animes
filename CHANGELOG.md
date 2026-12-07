@@ -2,7 +2,30 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.56] — 2026-12-07
+## [v1.0.57] — 2026-12-07
+
+### Novidades
+- Vigia de recarga para o npm run dev (`27770c2`)
+- Idioma da dublagem no calendário e outros ajustes (`c82d902`)
+
+### Correções
+- Npm run dev volta a usar o PORT do .env (`f586060`)
+- Npm start sobe o modo produção pelo tsx (`c1ce1b9`)
+- Página volta sozinha após reinícios seguidos e .env reinicia o servidor (`2c3b7c0`)
+- Coloca entre aspas os globs do --exclude no script dev (`3127497`)
+- Reduz rajadas no Google Tradutor com batch posicional, limite de concorrência e detecção de /sorry (`79644d3`)
+- Evita HTTP 429 do nginx de origem e retentativa oculta no hostResilience (`a630f1e`)
+- Corrige bugs e fortalece implementação dos commits c82d902..b4a8fce (`7666313`)
+- Registra /api/schedule-notices no servidor web (`b4a8fce`)
+- Endurece transporte HTTPS do DeepL contra exceções não tratadas e respostas abusivas (`ea7cedb`)
+- Corrige erro 429 do DeepL no Node usando perfil TLS Safari (`4fff57a`)
+
+### Melhorias e Manutenção
+- Atualiza .env.example e allowlist do gitleaks (`be58bec`)
+- Plano de implementação da recarga automática no npm run dev (`18e79af`)
+- Design da recarga automática no npm run dev e ajustes de configuração (`f193594`)
+
+## [v1.0.56] — 2026-12-06
 
 ### Correções
 - Reconciliação de armazenamento offline, correção de download nativo, unificação de cards e ajustes de UX (`ed2fbe4`)
