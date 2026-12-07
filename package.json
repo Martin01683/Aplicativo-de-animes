@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch --clear-screen=false --exclude \"dev-dist/**\" --exclude \"dist/**\" --exclude \"android/**\" --exclude \"coverage/**\" server.ts",
+    "dev": "node scripts/dev.mjs",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",

@@ -1,5 +1,9 @@
+import { spawn } from 'node:child_process';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createRequire } from 'node:module';
+import net, { type AddressInfo } from 'node:net';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -183,4 +187,136 @@ describe('buildDevReloadClientScript', () => {
     setVisibility('visible');
     expect(sources).toHaveLength(2);
   });
+});
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const TSX_CLI = createRequire(import.meta.url).resolve('tsx/cli');
+
+async function freePort(): Promise<number> {
+  const probe = net.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+/** Starts this repository's server.ts in development mode on a free port. */
+async function startDevServer({
+  disableHmr = false,
+  publicPort,
+}: { disableHmr?: boolean; publicPort?: number } = {}) {
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    NODE_ENV: 'development',
+    PORT: String(port),
+    DISABLE_HMR: String(disableHmr),
+    ANISYNC_PUBLIC_PORT: publicPort === undefined ? undefined : String(publicPort),
+  };
+  for (const key of Object.keys(env)) if (key.startsWith('VITEST')) delete env[key];
+  const child = spawn(process.execPath, [TSX_CLI, 'server.ts'], { cwd: ROOT, env });
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  const stop = async () => {
+    child.kill('SIGTERM');
+    await exited;
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`server.ts did not start:\n${output}`)),
+        60_000,
+      );
+      child.stdout.on('data', () => {
+        if (!output.includes('Anisync server running')) return;
+        clearTimeout(timer);
+        resolve();
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`server.ts exited with code ${code}:\n${output}`));
+      });
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { url: `http://127.0.0.1:${port}`, output: () => output, stop };
+}
+
+/** Opens a URL and returns its content type and the first chunk of its body. */
+async function readFirstChunk(url: string) {
+  const controller = new AbortController();
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const { value } = await res.body!.getReader().read();
+    return { contentType: res.headers.get('content-type'), body: new TextDecoder().decode(value) };
+  } finally {
+    controller.abort();
+  }
+}
+
+describe('npm run dev server (server.ts in development)', () => {
+  it('serves pages that carry the boot id its reload stream announces', async () => {
+    const server = await startDevServer();
+    try {
+      const stream = await readFirstChunk(`${server.url}/__anisync/dev-reload`);
+      expect(stream.contentType).toMatch(/^text\/event-stream/);
+      const bootId = /^data: (.+)$/m.exec(stream.body)?.[1];
+      expect(bootId).toMatch(/\S/);
+
+      const html = await (await fetch(`${server.url}/`)).text();
+      expect(html).toContain('<title>Anisync');
+      expect(html).toContain(`"${bootId}"`);
+    } finally {
+      await server.stop();
+    }
+  }, 90_000);
+
+  it('leaves the guard out when DISABLE_HMR=true', async () => {
+    const server = await startDevServer({ disableHmr: true });
+    try {
+      const html = await (await fetch(`${server.url}/`)).text();
+      expect(html).toContain('<title>Anisync');
+      expect(html).not.toContain('/__anisync/dev-reload');
+
+      const stream = await readFirstChunk(`${server.url}/__anisync/dev-reload`);
+      expect(stream.contentType).not.toMatch(/event-stream/);
+    } finally {
+      await server.stop();
+    }
+  }, 90_000);
+
+  const hasLanAddress = Object.values(os.networkInterfaces()).some((entries) =>
+    entries?.some((entry) => entry.family === 'IPv4' && !entry.internal),
+  );
+
+  // `npm run dev` runs the server on an internal port behind scripts/dev.mjs, which keeps the
+  // public port open while the server restarts.
+  it.skipIf(!hasLanAddress)(
+    'gives the browser and TVs the public port when the dev launcher runs it on an internal one',
+    async () => {
+      const publicPort = await freePort();
+      const server = await startDevServer({ publicPort });
+      try {
+        expect(server.output()).toContain(`Anisync server running on http://0.0.0.0:${publicPort}`);
+
+        const res = await fetch(`${server.url}/api/tv-cast/prepare-link`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            media: { streamUrl: 'https://example.com/video.mp4' },
+            preserveActiveController: false,
+          }),
+        });
+        const { lanStreamUrl } = (await res.json()) as { lanStreamUrl: string };
+        expect(new URL(lanStreamUrl).port).toBe(String(publicPort));
+      } finally {
+        await server.stop();
+      }
+    },
+    90_000,
+  );
 });
