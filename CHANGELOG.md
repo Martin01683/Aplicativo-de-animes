@@ -2,7 +2,16 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.54] — 2026-12-05
+## [v1.0.55] — 2026-12-07
+
+### Novidades
+- Metadados de downloads com seletor prévio, nova busca dedicada, tags flutuantes e melhorias no player/TV Cast (`f426632`)
+- Filtros por categoria, ordenação padrão por qualidade e legendas restritas ao servidor ativo (`eef5fb8`)
+
+### Melhorias e Manutenção
+- Acelera marcador dublado/legendado e exibe qualidade nos servidores do episódio (`7530f95`)
+
+## [v1.0.54] — 2026-12-04
 
 - Build de manutenção sem novos commits desde a versão anterior.
 
