@@ -15,6 +15,7 @@ import {
   runGoogleTitleBatchJob,
   splitTextForTranslation,
   TITLE_BATCH_CONCURRENCY,
+  translateEnglishBatchToPtBr,
   translateEnglishToPtBr,
   translateTextToPtBr,
   writeTitleCache,
@@ -338,11 +339,12 @@ const MAX_OVERVIEW_TRANSLATION_CACHE = 400;
 export async function translateEpisodeOverviewsBatchWithFallback(
   fetchHttp: HttpFetcher,
   rawOverviews: string[],
-  options: { useCache?: boolean; timeoutMs?: number } = {},
+  options: { useCache?: boolean; timeoutMs?: number; maxOverviews?: number } = {},
 ): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   const useCache = options.useCache !== false;
   const timeoutMs = options.timeoutMs ?? 6000;
+  const maxOverviews = options.maxOverviews ?? 120;
   const now = Date.now();
 
   const uniquePending: Array<{ raw: string; clean: string }> = [];
@@ -378,12 +380,22 @@ export async function translateEpisodeOverviewsBatchWithFallback(
 
   if (uniquePending.length === 0) return result;
 
+  // For massive multi-hundred-episode series, cover both the beginning and latest episodes
+  let scopedPending = uniquePending;
+  if (maxOverviews > 0 && scopedPending.length > maxOverviews) {
+    const half = Math.floor(maxOverviews / 2);
+    scopedPending = [
+      ...scopedPending.slice(0, half),
+      ...scopedPending.slice(scopedPending.length - (maxOverviews - half)),
+    ];
+  }
+
   // Group into chunks safely under DeepL's 1400-char limit
   const chunks: Array<Array<{ raw: string; clean: string }>> = [];
   let currentChunk: Array<{ raw: string; clean: string }> = [];
   let currentChars = 0;
 
-  for (const item of uniquePending) {
+  for (const item of scopedPending) {
     const len = item.clean.length;
     if (currentChunk.length > 0 && (currentChars + len > 1250 || currentChunk.length >= 6)) {
       chunks.push(currentChunk);
@@ -423,15 +435,18 @@ export async function translateEpisodeOverviewsBatchWithFallback(
     }
 
     if (unresolved.length > 0) {
-      await Promise.all(
-        unresolved.map(async (item) => {
-          const out = cleanSynopsisWhitespace((await translateEnglishToPtBr(fetchHttp, item.clean)) || '');
-          if (out) {
-            translatedByClean.set(item.clean, out);
-            saveCache(item.clean, out);
-          }
-        })
+      const viaGoogle = await translateEnglishBatchToPtBr(
+        fetchHttp,
+        unresolved.map((item) => item.clean),
+        { timeoutMs },
       );
+      unresolved.forEach((item, idx) => {
+        const out = cleanSynopsisWhitespace(viaGoogle[idx] || '');
+        if (out) {
+          translatedByClean.set(item.clean, out);
+          saveCache(item.clean, out);
+        }
+      });
     }
   };
 

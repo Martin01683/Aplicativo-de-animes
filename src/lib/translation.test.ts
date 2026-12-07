@@ -19,9 +19,14 @@ import {
   resolveLocalizedEpisodeSynopsis,
   splitTextForTranslation,
 } from './episodeSynopsis.ts';
-import { clearTitleTranslationCache, translateTitlesBatchToPtBr } from './googleTranslate.ts';
+import {
+  clearTitleTranslationCache,
+  GOOGLE_DICT_TRANSLATE_ENDPOINT,
+  translateTitlesBatchToPtBr,
+} from './googleTranslate.ts';
 import {
   synopsisSourceForEngine,
+  translateEpisodeOverviewsBatchWithFallback,
   translateSynopsisToPtBr,
   translateTitleToPtBr,
   translateTitlesBatchWithFallback,
@@ -651,3 +656,55 @@ test('episode list titles: Japanese titles are translated by DeepL (ja hint) wit
   assert.equal(net.bodyOf(net.deeplRequests()[0]).source_lang, 'ja');
   assert.equal(net.bodyOf(net.deeplRequests()[0]).text.length, 2);
 });
+
+test('translateEpisodeOverviewsBatchWithFallback batches Google fallback into positional clients5 POSTs and caps huge lists', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  freshState();
+  setDeeplWebEnabled(false);
+
+  const dictBatches: string[][] = [];
+  let gtxCalls = 0;
+  const fetchHttp: HttpFetcher = async (url, options = {}) => {
+    if (url.startsWith(GOOGLE_DICT_TRANSLATE_ENDPOINT)) {
+      const queries = new URLSearchParams(options.body || '').getAll('q');
+      dictBatches.push(queries);
+      return reply(
+        url,
+        200,
+        queries.map((q) => `PT: ${q}`),
+      );
+    }
+    if (url.includes('translate.googleapis.com')) {
+      gtxCalls += 1;
+      const q = new URL(url).searchParams.get('q') || '';
+      return reply(url, 200, [[[`GG: ${q}`, q]], null, 'en']);
+    }
+    return reply(url, 404);
+  };
+
+  // 12 short overviews should travel in 2 positional batches of 6 (NOT 12 separate GET requests)
+  const overviews12 = Array.from({ length: 12 }, (_, i) => `Episode ${i + 1} summary text.`);
+  const map12 = await translateEpisodeOverviewsBatchWithFallback(fetchHttp, overviews12, {
+    useCache: false,
+  });
+  assert.equal(map12.size, 12);
+  assert.equal(map12.get('Episode 1 summary text.'), 'PT: Episode 1 summary text.');
+  assert.equal(map12.get('Episode 12 summary text.'), 'PT: Episode 12 summary text.');
+  assert.equal(dictBatches.length, 2, '12 overviews should be sent as 2 batches of 6');
+  assert.equal(gtxCalls, 0);
+
+  // Huge series (> maxOverviews) must be scoped to first + last slices so it cannot flood Google Translate
+  dictBatches.length = 0;
+  const overviews30 = Array.from({ length: 30 }, (_, i) => `Long series ep ${i + 1} overview.`);
+  const mapScoped = await translateEpisodeOverviewsBatchWithFallback(fetchHttp, overviews30, {
+    useCache: false,
+    maxOverviews: 10,
+  });
+  assert.equal(mapScoped.size, 10);
+  assert.equal(mapScoped.has('Long series ep 1 overview.'), true);
+  assert.equal(mapScoped.has('Long series ep 5 overview.'), true);
+  assert.equal(mapScoped.has('Long series ep 15 overview.'), false);
+  assert.equal(mapScoped.has('Long series ep 26 overview.'), true);
+  assert.equal(mapScoped.has('Long series ep 30 overview.'), true);
+});
+

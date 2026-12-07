@@ -212,6 +212,14 @@ export function createResilientHttpFetcher(
 
         // Transient 408 / 5xx server hiccups
         if (isTransientHttpStatus(res.status)) {
+          const isDedicatedAntiAbuseBlock =
+            hasDedicatedRateLimiter &&
+            res.status === 503 &&
+            (Boolean(res.finalUrl?.includes('/sorry/')) ||
+              /unusual traffic|\/sorry\/|too many requests|rate limit|automated queries/i.test(res.body));
+          if (isDedicatedAntiAbuseBlock) {
+            return res;
+          }
           if (attempt >= maxAttempts) {
             if (!hasDedicatedRateLimiter) tracker.markFailed(host);
             return res;

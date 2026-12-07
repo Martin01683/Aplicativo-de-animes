@@ -1,4 +1,5 @@
-import type { HttpFetcher } from './httpTypes.ts';
+import { parseRetryAfterMs } from './hostResilience.ts';
+import type { HttpFetcher, HttpFetchResult } from './httpTypes.ts';
 
 export const GOOGLE_TRANSLATE_ENDPOINT = 'https://translate.googleapis.com/translate_a/single';
 export const GOOGLE_DICT_TRANSLATE_ENDPOINT = 'https://clients5.google.com/translate_a/t';
@@ -6,7 +7,46 @@ export const GOOGLE_DICT_TRANSLATE_ENDPOINT = 'https://clients5.google.com/trans
 type GoogleTranslateEndpointKey = 'gtx' | 'dict';
 
 const GOOGLE_ENDPOINT_REST_MS = 5 * 60 * 1000;
+const GOOGLE_ENDPOINT_MAX_REST_MS = 30 * 60 * 1000;
+const GOOGLE_MAX_CONCURRENT_PER_ENDPOINT = 4;
+const GOOGLE_ANTI_ABUSE_RE =
+  /unusual traffic|\/sorry\/index|automated queries|recaptcha|too many requests/i;
+
 const googleEndpointRestingUntil = new Map<GoogleTranslateEndpointKey, number>();
+
+interface EndpointSemaphore {
+  inFlight: number;
+  waiters: Array<() => void>;
+}
+
+const googleEndpointSemaphores: Record<GoogleTranslateEndpointKey, EndpointSemaphore> = {
+  gtx: { inFlight: 0, waiters: [] },
+  dict: { inFlight: 0, waiters: [] },
+};
+
+async function withGoogleEndpointSlot<T>(
+  endpoint: GoogleTranslateEndpointKey,
+  fn: () => Promise<T>
+): Promise<T | null> {
+  if (isGoogleEndpointResting(endpoint)) return null;
+  const sem = googleEndpointSemaphores[endpoint];
+  while (sem.inFlight >= GOOGLE_MAX_CONCURRENT_PER_ENDPOINT) {
+    await new Promise<void>((resolve) => {
+      sem.waiters.push(resolve);
+    });
+  }
+  sem.inFlight += 1;
+  try {
+    // Re-check after waking from the queue so a 429 on an earlier request immediately
+    // short-circuits queued callers instead of stampeding the blocked endpoint.
+    if (isGoogleEndpointResting(endpoint)) return null;
+    return await fn();
+  } finally {
+    sem.inFlight = Math.max(0, sem.inFlight - 1);
+    const next = sem.waiters.shift();
+    if (next) next();
+  }
+}
 
 export function resetGoogleTranslateState(): void {
   googleEndpointRestingUntil.clear();
@@ -22,11 +62,27 @@ export function isGoogleEndpointResting(
   return false;
 }
 
+function isGoogleRateLimitResponse(res: HttpFetchResult): boolean {
+  if (res.status === 429) return true;
+  if (res.status === 503 || res.status === 403 || res.status === 302) {
+    if (res.finalUrl?.includes('/sorry/')) return true;
+    if (res.body && GOOGLE_ANTI_ABUSE_RE.test(res.body)) return true;
+  }
+  return false;
+}
+
 function markGoogleEndpointRateLimited(
   endpoint: GoogleTranslateEndpointKey,
+  retryAfter?: string | null,
   nowMs = Date.now()
 ): void {
-  googleEndpointRestingUntil.set(endpoint, nowMs + GOOGLE_ENDPOINT_REST_MS);
+  const retryAfterMs = parseRetryAfterMs(retryAfter, nowMs, GOOGLE_ENDPOINT_MAX_REST_MS);
+  const restMs = Math.max(GOOGLE_ENDPOINT_REST_MS, retryAfterMs ?? 0);
+  const nextUntil = nowMs + restMs;
+  const currentUntil = googleEndpointRestingUntil.get(endpoint) ?? 0;
+  if (nextUntil > currentUntil) {
+    googleEndpointRestingUntil.set(endpoint, nextUntil);
+  }
 }
 
 /**
@@ -67,26 +123,28 @@ async function translateTextsViaGoogleDict(
   sourceLang: 'auto' | 'en' | 'ja',
   timeoutMs: number
 ): Promise<string[] | null> {
-  if (texts.length === 0 || isGoogleEndpointResting('dict')) return null;
-  const queryUrl = `${GOOGLE_DICT_TRANSLATE_ENDPOINT}?client=dict-chrome-ex&sl=${sourceLang}&tl=pt-BR`;
-  const formBody = texts.map((text) => `q=${encodeURIComponent(text)}`).join('&');
-  try {
-    const res = await fetchHttp(queryUrl, {
-      method: 'POST',
-      contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
-      body: formBody,
-      accept: 'application/json, text/plain, */*',
-      timeoutMs,
-    });
-    if (res.status === 429) {
-      markGoogleEndpointRateLimited('dict');
+  if (texts.length === 0) return null;
+  return withGoogleEndpointSlot('dict', async () => {
+    const queryUrl = `${GOOGLE_DICT_TRANSLATE_ENDPOINT}?client=dict-chrome-ex&sl=${sourceLang}&tl=pt-BR`;
+    const formBody = texts.map((text) => `q=${encodeURIComponent(text)}`).join('&');
+    try {
+      const res = await fetchHttp(queryUrl, {
+        method: 'POST',
+        contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+        body: formBody,
+        accept: 'application/json, text/plain, */*',
+        timeoutMs,
+      });
+      if (isGoogleRateLimitResponse(res)) {
+        markGoogleEndpointRateLimited('dict', res.retryAfter);
+        return null;
+      }
+      if (!res.ok) return null;
+      return parseGoogleDictBatchResponse(res.body, texts.length);
+    } catch {
       return null;
     }
-    if (!res.ok) return null;
-    return parseGoogleDictBatchResponse(res.body, texts.length);
-  } catch {
-    return null;
-  }
+  });
 }
 
 export function cleanSynopsisWhitespace(text: string): string {
@@ -287,12 +345,13 @@ export function cleanTranslatedTitle(raw: string): string {
 /**
  * Translates English text to Brazilian Portuguese via Google Translate,
  * failing over between `translate.googleapis.com/translate_a/single` (gtx) and
- * `clients5.google.com/translate_a/t` (dict-chrome-ex) with per-endpoint HTTP 429 cooldowns.
+ * `clients5.google.com/translate_a/t` (dict-chrome-ex) with per-endpoint HTTP 429/anti-abuse cooldowns.
  * Returns `null` if both endpoints fail or yield empty output so callers keep original English.
  */
 export async function translateEnglishToPtBr(
   fetchHttp: HttpFetcher,
-  englishText: string
+  englishText: string,
+  timeoutMs = 6000
 ): Promise<string | null> {
   const chunks = splitTextForTranslation(englishText);
   if (chunks.length === 0) return null;
@@ -301,26 +360,32 @@ export async function translateEnglishToPtBr(
   for (const chunk of chunks) {
     let translated = '';
 
-    if (!isGoogleEndpointResting('gtx')) {
+    const viaGtx = await withGoogleEndpointSlot('gtx', async () => {
       const queryUrl =
         `${GOOGLE_TRANSLATE_ENDPOINT}?client=gtx&sl=en&tl=pt-BR&dt=t&q=${encodeURIComponent(chunk)}`;
       try {
         const res = await fetchHttp(queryUrl, {
           accept: 'application/json, text/plain, */*',
-          timeoutMs: 6000,
+          timeoutMs,
         });
-        if (res.status === 429) {
-          markGoogleEndpointRateLimited('gtx');
-        } else if (res.ok) {
-          translated = parseGoogleTranslateResponse(res.body);
+        if (isGoogleRateLimitResponse(res)) {
+          markGoogleEndpointRateLimited('gtx', res.retryAfter);
+          return '';
+        }
+        if (res.ok) {
+          return parseGoogleTranslateResponse(res.body);
         }
       } catch {
         // Fall through to secondary Google endpoint
       }
+      return '';
+    });
+    if (viaGtx) {
+      translated = viaGtx;
     }
 
     if (!translated) {
-      const viaDict = await translateTextsViaGoogleDict(fetchHttp, [chunk], 'en', 6000);
+      const viaDict = await translateTextsViaGoogleDict(fetchHttp, [chunk], 'en', timeoutMs);
       if (viaDict?.[0]) {
         translated = cleanSynopsisWhitespace(viaDict[0]);
       }
@@ -332,6 +397,132 @@ export async function translateEnglishToPtBr(
 
   const joined = cleanSynopsisWhitespace(translatedChunks.join('\n\n'));
   return joined || null;
+}
+
+/**
+ * Batch-translates multiple English texts (such as episode overviews) into Brazilian Portuguese:
+ * - Single-item inputs delegate directly to `translateEnglishToPtBr` (gtx -> dict).
+ * - Multi-item batches prefer a single positional `clients5` `dict-chrome-ex` multi-`q` POST
+ *   (immune to multi-paragraph `\n\n` alignment merges and 6x fewer requests), falling back to a
+ *   single newline-joined `gtx` GET for single-line items, and finally to low-concurrency
+ *   per-item fallback only when batching wasn't possible or misaligned.
+ */
+export async function translateEnglishBatchToPtBr(
+  fetchHttp: HttpFetcher,
+  englishTexts: string[],
+  options: { timeoutMs?: number } = {}
+): Promise<Array<string | null>> {
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const output: Array<string | null> = englishTexts.map(() => null);
+  const entries: Array<{ index: number; text: string }> = [];
+
+  englishTexts.forEach((raw, index) => {
+    const clean = cleanSynopsisWhitespace(raw);
+    if (clean) entries.push({ index, text: clean });
+  });
+
+  if (entries.length === 0) return output;
+
+  if (entries.length === 1) {
+    output[entries[0].index] = await translateEnglishToPtBr(fetchHttp, entries[0].text, timeoutMs);
+    return output;
+  }
+
+  if (isGoogleEndpointResting('gtx') && isGoogleEndpointResting('dict')) {
+    return output;
+  }
+
+  const totalChars = entries.reduce((sum, entry) => sum + entry.text.length, 0);
+  const canUseDictBatch =
+    entries.every((entry) => entry.text.length <= 1400) && totalChars <= 2500;
+  let dictBatchAttemptedAndFailed = false;
+
+  if (canUseDictBatch && !isGoogleEndpointResting('dict')) {
+    const viaDict = await translateTextsViaGoogleDict(
+      fetchHttp,
+      entries.map((entry) => entry.text),
+      'en',
+      timeoutMs
+    );
+    if (viaDict && viaDict.length === entries.length) {
+      let anyStored = false;
+      for (let i = 0; i < entries.length; i += 1) {
+        const cleaned = cleanSynopsisWhitespace(viaDict[i] || '');
+        if (cleaned) {
+          output[entries[i].index] = cleaned;
+          anyStored = true;
+        }
+      }
+      if (anyStored) return output;
+    }
+    dictBatchAttemptedAndFailed = true;
+  }
+
+  // Secondary batch path: newline-joined gtx GET when every entry is single-line and fits safely
+  const joined = entries.map((entry) => entry.text).join('\n');
+  const canUseGtxLineBatch =
+    entries.every((entry) => !entry.text.includes('\n')) && joined.length <= 1350;
+  let gtxBatchFailedTransportOrHttp = false;
+
+  if (canUseGtxLineBatch && !isGoogleEndpointResting('gtx')) {
+    const gtxBatchResult = await withGoogleEndpointSlot('gtx', async () => {
+      const queryUrl =
+        `${GOOGLE_TRANSLATE_ENDPOINT}?client=gtx&sl=en&tl=pt-BR&dt=t&q=${encodeURIComponent(joined)}`;
+      try {
+        const res = await fetchHttp(queryUrl, {
+          accept: 'application/json, text/plain, */*',
+          timeoutMs,
+        });
+        if (isGoogleRateLimitResponse(res)) {
+          markGoogleEndpointRateLimited('gtx', res.retryAfter);
+          gtxBatchFailedTransportOrHttp = true;
+          return null;
+        }
+        if (!res.ok) {
+          gtxBatchFailedTransportOrHttp = true;
+          return null;
+        }
+        const rawTranslated = parseGoogleTranslateRawResponse(res.body);
+        if (!rawTranslated) return null;
+        const lines = rawTranslated
+          .split('\n')
+          .map((line) => cleanSynopsisWhitespace(line))
+          .filter((line) => line.length > 0);
+        return lines.length === entries.length ? lines : null;
+      } catch {
+        gtxBatchFailedTransportOrHttp = true;
+        return null;
+      }
+    });
+
+    if (gtxBatchResult && gtxBatchResult.length === entries.length) {
+      for (let i = 0; i < entries.length; i += 1) {
+        output[entries[i].index] = gtxBatchResult[i];
+      }
+      return output;
+    }
+  }
+
+  // Fallback per item only when at least one endpoint is healthy and did not just fail the batch
+  const gtxAvailableForIndividual = !isGoogleEndpointResting('gtx') && !gtxBatchFailedTransportOrHttp;
+  const dictAvailableForIndividual = !isGoogleEndpointResting('dict') && !dictBatchAttemptedAndFailed;
+  if (gtxAvailableForIndividual || dictAvailableForIndividual) {
+    const FALLBACK_CONCURRENCY = 2;
+    for (let i = 0; i < entries.length; i += FALLBACK_CONCURRENCY) {
+      if (isGoogleEndpointResting('gtx') && isGoogleEndpointResting('dict')) break;
+      const slice = entries.slice(i, i + FALLBACK_CONCURRENCY);
+      await Promise.all(
+        slice.map(async (entry) => {
+          const translated = await translateEnglishToPtBr(fetchHttp, entry.text, timeoutMs);
+          if (translated) {
+            output[entry.index] = translated;
+          }
+        })
+      );
+    }
+  }
+
+  return output;
 }
 
 const TITLE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -478,7 +669,7 @@ export async function translateTextToPtBr(
     sourceLang === 'auto' && hasJapaneseKana(normalized) ? 'ja' : sourceLang;
   let translated = '';
 
-  if (!isGoogleEndpointResting('gtx')) {
+  const viaGtx = await withGoogleEndpointSlot('gtx', async () => {
     const queryUrl =
       `${GOOGLE_TRANSLATE_ENDPOINT}?client=gtx&sl=${resolvedSourceLang}&tl=pt-BR&dt=t&q=${encodeURIComponent(normalized)}`;
     try {
@@ -486,14 +677,20 @@ export async function translateTextToPtBr(
         accept: 'application/json, text/plain, */*',
         timeoutMs,
       });
-      if (res.status === 429) {
-        markGoogleEndpointRateLimited('gtx');
-      } else if (res.ok) {
-        translated = cleanTranslatedTitle(parseGoogleTranslateResponse(res.body));
+      if (isGoogleRateLimitResponse(res)) {
+        markGoogleEndpointRateLimited('gtx', res.retryAfter);
+        return '';
+      }
+      if (res.ok) {
+        return cleanTranslatedTitle(parseGoogleTranslateResponse(res.body));
       }
     } catch {
       // Fall through to secondary Google endpoint
     }
+    return '';
+  });
+  if (viaGtx) {
+    translated = viaGtx;
   }
 
   if (!translated) {
@@ -645,8 +842,9 @@ export async function runGoogleTitleBatchJob(
 ): Promise<void> {
   const { useCache, timeoutMs } = options;
   let gtxHandled = false;
+  let gtxAlignmentMismatch = false;
 
-  if (!isGoogleEndpointResting('gtx')) {
+  await withGoogleEndpointSlot('gtx', async () => {
     const joined = job.batch.map((item) => item.normalized).join('\n');
     const queryUrl =
       `${GOOGLE_TRANSLATE_ENDPOINT}?client=gtx&sl=${job.sl}&tl=pt-BR&dt=t&q=${encodeURIComponent(joined)}`;
@@ -655,8 +853,8 @@ export async function runGoogleTitleBatchJob(
         accept: 'application/json, text/plain, */*',
         timeoutMs,
       });
-      if (res.status === 429) {
-        markGoogleEndpointRateLimited('gtx');
+      if (isGoogleRateLimitResponse(res)) {
+        markGoogleEndpointRateLimited('gtx', res.retryAfter);
       } else if (res.ok) {
         const rawTranslated = parseGoogleTranslateRawResponse(res.body);
         if (rawTranslated) {
@@ -673,13 +871,15 @@ export async function runGoogleTitleBatchJob(
               if (useCache) writeTitleCache(job.batch[i].raw, translated);
             }
             gtxHandled = true;
+          } else {
+            gtxAlignmentMismatch = true;
           }
         }
       }
     } catch {
       // Fall through to secondary endpoint
     }
-  }
+  });
 
   if (gtxHandled) return;
 
@@ -702,10 +902,17 @@ export async function runGoogleTitleBatchJob(
     if (anyStored) return;
   }
 
-  // Alignment mismatch safety fallback: translate individually for small batches
-  if (job.batch.length > 1 && job.batch.length <= 12) {
+  // Alignment mismatch safety fallback: translate individually ONLY when gtx returned a
+  // mismatched line count (never fan out after a 429/5xx/network failure) and an endpoint is healthy.
+  if (
+    gtxAlignmentMismatch &&
+    job.batch.length > 1 &&
+    job.batch.length <= 12 &&
+    (!isGoogleEndpointResting('gtx') || !isGoogleEndpointResting('dict'))
+  ) {
     const CONCURRENCY = 4;
     for (let idx = 0; idx < job.batch.length; idx += CONCURRENCY) {
+      if (isGoogleEndpointResting('gtx') && isGoogleEndpointResting('dict')) break;
       const slice = job.batch.slice(idx, idx + CONCURRENCY);
       await Promise.all(
         slice.map(async (item) => {
