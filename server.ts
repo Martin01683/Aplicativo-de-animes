@@ -14,6 +14,12 @@ import { isDeeplHost, mergeForwardedHeaders } from './src/lib/forwardedHeaders.t
 import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
 import { fetchDeeplHttps } from './src/lib/serverDeeplTransport.ts';
 import {
+  createDevReloadBootId,
+  DEV_RELOAD_PATH,
+  handleDevReloadEvents,
+  injectDevReloadScript,
+} from './src/lib/serverDevReload.ts';
+import {
   adjustContentRangeForStrip,
   findMpegTsSyncOffset,
   isDisguisedContentType,
@@ -53,6 +59,9 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ quiet: true });
 
 const PORT = Number(process.env.PORT) || 3000;
+// The port the browser and other devices use. `npm run dev` keeps it open (scripts/dev.mjs) and runs
+// this server behind it on PORT, so it stays reachable while the server restarts.
+const PUBLIC_PORT = Number(process.env.ANISYNC_PUBLIC_PORT) || PORT;
 const DEFAULT_STREAM_REFERER = 'https://topanimes.net/';
 
 async function assertPublicTarget(rawUrl: string): Promise<URL> {
@@ -584,7 +593,7 @@ async function createAppServer(): Promise<void> {
       const state = await startServerTvCast({
         device: body.device,
         media: body.media,
-        serverPort: PORT,
+        serverPort: PUBLIC_PORT,
         deliveryMode: body.deliveryMode || 'auto',
       });
       res.json({ started: true, state });
@@ -670,7 +679,11 @@ async function createAppServer(): Promise<void> {
       res.status(400).json({ error: 'Stream obrigatório.' });
       return;
     }
-    const prepared = prepareServerLanLink(body.media, PORT, body.preserveActiveController !== false);
+    const prepared = prepareServerLanLink(
+      body.media,
+      PUBLIC_PORT,
+      body.preserveActiveController !== false,
+    );
     res.json({ ...prepared, opened: false });
   });
 
@@ -1256,11 +1269,11 @@ async function createAppServer(): Promise<void> {
     });
     viteServer = vite;
 
-    if (!disableHmr) {
-      vite.watcher.on('change', (changedPath: string) => {
-        if (/^\.env(?:\..+)?$/i.test(path.basename(changedPath))) {
-          dotenv.config({ override: true, quiet: true });
-        }
+    // Pages reload by themselves after `tsx watch` restarts this process (see serverDevReload.ts).
+    const devBootId = disableHmr ? null : createDevReloadBootId();
+    if (devBootId) {
+      app.get(DEV_RELOAD_PATH, (req: Request, res: Response) => {
+        handleDevReloadEvents(req, res, devBootId);
       });
     }
 
@@ -1325,6 +1338,9 @@ export class ErrorOverlay extends HTMLElement {}
         if (disableHmr) {
           html = html.replace(/<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/i, '');
         }
+        if (devBootId) {
+          html = injectDevReloadScript(html, devBootId);
+        }
         res
           .status(200)
           .set({
@@ -1346,7 +1362,7 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Anisync server running on http://0.0.0.0:${PORT}`);
+    console.log(`Anisync server running on http://0.0.0.0:${PUBLIC_PORT}`);
   });
 
   let shuttingDown = false;

@@ -1,0 +1,246 @@
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net, { type AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+// `npm run dev` runs scripts/dev.mjs. These tests run it in a scratch folder whose server.ts is a
+// stand-in that answers with its pid, so they never touch this repository's own .env.
+const LAUNCHER = fileURLToPath(new URL('../../scripts/dev.mjs', import.meta.url));
+const NODE_MODULES = fileURLToPath(new URL('../../node_modules', import.meta.url));
+
+// Reads .env the way server.ts does, and says what it read when it boots.
+const STAND_IN_SERVER = `import http from 'node:http';
+import dotenv from 'dotenv';
+
+dotenv.config({ quiet: true });
+
+const server = http.createServer((_req, res) => res.end(String(process.pid)));
+let closing = false;
+process.on('SIGINT', () => {
+  if (closing) return;
+  closing = true;
+  setTimeout(() => {
+    console.log('closed cleanly');
+    process.exit(0);
+  }, 500);
+});
+// Like the real server, it takes a moment to start listening.
+setTimeout(() => {
+  server.listen(Number(process.env.PORT), '127.0.0.1', () => {
+    console.log(\`booted \${process.pid} with A=\${process.env.A}\`);
+  });
+}, 300);
+`;
+
+interface RunningLauncher {
+  dir: string;
+  url: string;
+  child: ChildProcessWithoutNullStreams;
+  exited: Promise<unknown>;
+  output: () => string;
+  bootedPids: () => number[];
+  waitFor: (what: string, done: () => boolean) => Promise<void>;
+}
+
+const started: RunningLauncher[] = [];
+
+async function freePort(): Promise<number> {
+  const probe = net.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+interface LaunchOptions {
+  /** The port the app should be served on. Defaults to a free one. */
+  port?: number;
+  /** Where that port is set: the shell's PORT (default) or a PORT line in .env. */
+  portFrom?: 'shell' | '.env';
+  /** More .env lines, written before the launcher starts. */
+  envFile?: string;
+}
+
+async function startLauncher({
+  port,
+  portFrom = 'shell',
+  envFile = '',
+}: LaunchOptions = {}): Promise<RunningLauncher> {
+  const publicPort = port ?? (await freePort());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anisync-dev-'));
+  fs.symlinkSync(NODE_MODULES, path.join(dir, 'node_modules'), 'junction');
+  fs.writeFileSync(path.join(dir, 'server.ts'), STAND_IN_SERVER);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.PORT;
+  if (portFrom === 'shell') {
+    env.PORT = String(publicPort);
+  } else {
+    envFile = `PORT=${publicPort}\n${envFile}`;
+  }
+  if (envFile) fs.writeFileSync(path.join(dir, '.env'), envFile);
+  // Its own process group, like a terminal job, so a test can press Ctrl+C on all of it.
+  const child = spawn(process.execPath, [LAUNCHER], { cwd: dir, detached: true, env });
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+  const launcher: RunningLauncher = {
+    dir,
+    url: `http://127.0.0.1:${publicPort}/`,
+    child,
+    exited: new Promise((resolve) => child.once('exit', resolve)),
+    output: () => output,
+    bootedPids: () => [...output.matchAll(/booted (\d+)/g)].map((match) => Number(match[1])),
+    async waitFor(what, done) {
+      const deadline = Date.now() + 20_000;
+      while (!done()) {
+        if (child.exitCode !== null) {
+          throw new Error(`the launcher exited while waiting for ${what}. Output:\n${output}`);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for ${what}. Output:\n${output}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    },
+  };
+  started.push(launcher);
+  return launcher;
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+afterEach(() => {
+  for (const launcher of started.splice(0)) {
+    try {
+      process.kill(-(launcher.child.pid ?? 0), 'SIGKILL');
+    } catch {
+      // the launcher and everything it started already exited
+    }
+    // Remove the link first so nothing below it can be reached from the scratch folder.
+    fs.rmSync(path.join(launcher.dir, 'node_modules'), { force: true });
+    fs.rmSync(launcher.dir, { recursive: true, force: true });
+  }
+});
+
+// Process groups and POSIX signals: Windows has neither.
+describe.skipIf(process.platform === 'win32')('npm run dev launcher (scripts/dev.mjs)', () => {
+  it('serves the app on the port it was given', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    const res = await fetch(launcher.url);
+    expect(await res.text()).toBe(String(launcher.bootedPids()[0]));
+  }, 60_000);
+
+  it('serves the app on the PORT set in .env when the shell sets none', async () => {
+    const launcher = await startLauncher({ portFrom: '.env' });
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    const res = await fetch(launcher.url);
+    expect(await res.text()).toBe(String(launcher.bootedPids()[0]));
+  }, 60_000);
+
+  it("lets the shell's PORT win over the one in .env, as the server's own settings do", async () => {
+    const portInEnvFile = await freePort();
+    const launcher = await startLauncher({ envFile: `PORT=${portInEnvFile}\n` });
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    const res = await fetch(launcher.url);
+    expect(await res.text()).toBe(String(launcher.bootedPids()[0]));
+    await expect(fetch(`http://127.0.0.1:${portInEnvFile}/`)).rejects.toThrow();
+  }, 60_000);
+
+  it('holds a request made while the server restarts instead of refusing it', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+    const [firstPid] = launcher.bootedPids();
+
+    launcher.child.stdin.write('\n');
+    await launcher.waitFor('the old server to stop', () => !isRunning(firstPid));
+    // Nothing listens behind the port until the new server is up.
+    const answer = fetch(launcher.url).then(
+      (res) => res.text(),
+      (error: unknown) => error,
+    );
+    await launcher.waitFor('the new server', () => launcher.bootedPids().length === 2);
+    expect(await answer).toBe(String(launcher.bootedPids()[1]));
+  }, 60_000);
+
+  it('exits with a message when its port is taken', async () => {
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, '0.0.0.0', resolve));
+    const { port } = blocker.address() as AddressInfo;
+    try {
+      const launcher = await startLauncher({ port });
+      expect(await launcher.exited).toBe(1);
+      expect(launcher.output()).toContain(`porta ${port}`);
+      expect(launcher.bootedPids()).toHaveLength(0);
+    } finally {
+      await new Promise((resolve) => blocker.close(resolve));
+    }
+  }, 60_000);
+
+  it('restarts the server every time .env changes', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    fs.writeFileSync(path.join(launcher.dir, '.env'), 'A=1\n');
+    await launcher.waitFor(
+      'a restart after .env was created',
+      () => launcher.bootedPids().length === 2,
+    );
+
+    fs.writeFileSync(path.join(launcher.dir, '.env'), 'A=2\n');
+    await launcher.waitFor(
+      'a restart after .env changed again',
+      () => launcher.bootedPids().length === 3,
+    );
+  }, 60_000);
+
+  it('gives the restarted server the values .env has now', async () => {
+    const launcher = await startLauncher({ envFile: 'A=1\n' });
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    fs.writeFileSync(path.join(launcher.dir, '.env'), 'A=2\n');
+    await launcher.waitFor('a restart', () => launcher.bootedPids().length === 2);
+    expect(launcher.output()).toContain(`booted ${launcher.bootedPids()[1]} with A=2`);
+  }, 60_000);
+
+  it('still restarts the server when Return is pressed in its terminal', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    launcher.child.stdin.write('\n');
+    await launcher.waitFor('a restart', () => launcher.bootedPids().length === 2);
+  }, 60_000);
+
+  it('lets the server finish shutting down on Ctrl+C', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    // A terminal sends Ctrl+C to the whole process group.
+    process.kill(-(launcher.child.pid ?? 0), 'SIGINT');
+    await launcher.exited;
+    expect(launcher.output()).toContain('closed cleanly');
+    expect(isRunning(launcher.bootedPids()[0])).toBe(false);
+  }, 60_000);
+
+  it('stops the server when the launcher gets SIGTERM', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+
+    launcher.child.kill('SIGTERM');
+    await launcher.exited;
+    expect(isRunning(launcher.bootedPids()[0])).toBe(false);
+  }, 60_000);
+});

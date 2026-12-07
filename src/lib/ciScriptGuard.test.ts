@@ -264,3 +264,24 @@ describe('Pre-push CI workflow, shell script, OpenSSL, and Java static guards', 
     }
   });
 });
+
+describe('package.json npm scripts', () => {
+  it('double-quotes every glob so the shell npm uses passes it through unexpanded', () => {
+    // npm runs scripts with sh on Linux/macOS and with cmd.exe on Windows. sh expands an unquoted
+    // glob against the working tree: `--exclude android/**` in the dev script became
+    // `--exclude android/app android/build.gradle ...`, so tsx ran android/build.gradle instead of
+    // server.ts (ERR_UNKNOWN_FILE_EXTENSION). Double quotes stop the expansion in sh and are
+    // stripped on Windows too, where single quotes would reach tsx as literal characters.
+    const { scripts } = JSON.parse(readRepoFile('package.json')) as {
+      scripts: Record<string, string>;
+    };
+    for (const [name, command] of Object.entries(scripts)) {
+      const outsideDoubleQuotes = command.replace(/"[^"]*"/g, '');
+      assert.doesNotMatch(
+        outsideDoubleQuotes,
+        /\*/,
+        `npm script "${name}" has an unquoted glob; wrap it in double quotes: ${command}`
+      );
+    }
+  });
+});

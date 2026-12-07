@@ -4,9 +4,10 @@ title = "TopAnimes Gitleaks Configuration"
 useDefault = true
 
 [[allowlists]]
-description = "Allowlist scraped public TopAnimes HTML snapshots and generated build outputs"
+description = "Allowlist scraped public TopAnimes HTML snapshots (public/assets/aistudio, tests/fixtures/topanimes) and generated build outputs"
 paths = [
   '''^public/assets/aistudio/.*\.html$''',
+  '''^tests/fixtures/topanimes/.*\.html$''',
   '''^dist/''',
   '''^dev-dist/''',
   '''^downloads/''',
