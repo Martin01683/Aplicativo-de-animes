@@ -264,7 +264,7 @@ test('a failing App Store lookup falls back to the pinned version instead of blo
         app_information: { app_version: string };
       }
     ).app_information.app_version,
-    '26.52',
+    '26.60',
   );
 });
 

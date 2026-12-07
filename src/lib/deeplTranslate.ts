@@ -12,9 +12,10 @@ import type { HttpFetcher } from './httpTypes.ts';
  * - This is an UNDOCUMENTED endpoint. DeepL can change or block it at any time, and automated
  *   use may conflict with DeepL's terms of service. Callers must always keep a fallback
  *   (see `translation.ts`: TheTVDB PT-BR > DeepL > Google Translate > original text).
- * - DeepL answers clients with an inconsistent or stale identity with HTTP 429/403. The iOS app
- *   version is therefore resolved at runtime from Apple's public lookup API; the pinned
- *   constants are only the fallback and may need a refresh now and then.
+ * - DeepL answers clients with an inconsistent/stale identity or a flagged TLS fingerprint
+ *   (including Node's default undici `fetch`) with HTTP 429/403. The iOS app version is therefore
+ *   resolved at runtime from Apple's public lookup API, and Node server requests use the Safari
+ *   TLS profile in `serverDeeplTransport.ts`.
  * - A 429/403 answer opens a circuit breaker so the app stops calling DeepL for a while instead
  *   of hammering it (and paying its latency) on every translation.
  * - Anonymous requests are capped at 1500 UTF-16 code units of text per request.
@@ -34,7 +35,7 @@ const APP_STORE_BUNDLE_ID = 'com.linguee.DeepLMobileTranslator';
 const APP_STORE_SELLER = 'DeepL SE';
 
 // Identity of the DeepL iOS client. Keep these on one coherent profile (see DeepLX).
-const FALLBACK_APP_VERSION = '26.52';
+const FALLBACK_APP_VERSION = '26.60';
 const APP_BUILD = '5443737';
 const OS_VERSION = '26.0';
 const CFNETWORK_VERSION = '3826.600.41';

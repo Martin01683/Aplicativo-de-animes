@@ -9,7 +9,9 @@
  * client or IP; the app then falls back to Google Translate on its own.
  */
 import { translateTextsWithDeepl } from '../src/lib/deeplTranslate.ts';
+import { isDeeplHost } from '../src/lib/forwardedHeaders.ts';
 import type { HttpFetcher } from '../src/lib/httpTypes.ts';
+import { fetchDeeplHttps } from '../src/lib/serverDeeplTransport.ts';
 
 const text =
   process.argv.slice(2).join(' ').trim() ||
@@ -25,15 +27,24 @@ const fetchHttp: HttpFetcher = async (url, options = {}) => {
 
   const started = Date.now();
   try {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: options.body,
-      signal: AbortSignal.timeout(options.timeoutMs ?? 5000),
-    });
+    const signal = AbortSignal.timeout(options.timeoutMs ?? 5000);
+    const res =
+      target.protocol === 'https:' && isDeeplHost(target.hostname)
+        ? await fetchDeeplHttps(url, {
+            method,
+            headers,
+            body: options.body,
+            signal,
+          })
+        : await fetch(url, {
+            method,
+            headers,
+            body: options.body,
+            signal,
+          });
     const body = await res.text();
     console.log(`${label} -> HTTP ${res.status} (${Date.now() - started} ms)`);
-    return { ok: res.ok, status: res.status, finalUrl: res.url, body };
+    return { ok: res.ok, status: res.status, finalUrl: res.url || url, body };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     console.log(`${label} -> failed: ${reason}`);

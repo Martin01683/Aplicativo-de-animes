@@ -10,8 +10,9 @@ import { createServer as createViteServer } from 'vite';
 import type { SnapshotAssetReader } from './src/lib/catalog/serverCatalog.ts';
 import type { HttpFetcher } from './src/lib/httpTypes.ts';
 import { dispatchAnisyncApiRequest } from './src/lib/anisyncApiRouter.ts';
-import { mergeForwardedHeaders } from './src/lib/forwardedHeaders.ts';
+import { isDeeplHost, mergeForwardedHeaders } from './src/lib/forwardedHeaders.ts';
 import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
+import { fetchDeeplHttps } from './src/lib/serverDeeplTransport.ts';
 import {
   adjustContentRangeForStrip,
   findMpegTsSyncOffset,
@@ -146,13 +147,22 @@ async function safeFetch(
 
     let res: globalThis.Response;
     try {
-      res = await fetch(validated.href, {
-        method: currentMethod,
-        headers,
-        body: currentMethod === 'POST' ? currentBody : undefined,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+      const requestBody = currentMethod === 'POST' ? currentBody : undefined;
+      res =
+        validated.protocol === 'https:' && isDeeplHost(validated.hostname)
+          ? await fetchDeeplHttps(validated.href, {
+              method: currentMethod,
+              headers,
+              body: requestBody,
+              signal: controller.signal,
+            })
+          : await fetch(validated.href, {
+              method: currentMethod,
+              headers,
+              body: requestBody,
+              redirect: 'manual',
+              signal: controller.signal,
+            });
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', onExternalAbort);
