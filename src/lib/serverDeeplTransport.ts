@@ -1,4 +1,6 @@
+import type http from 'node:http';
 import https from 'node:https';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 /**
@@ -27,7 +29,16 @@ export const DEEPL_TLS_OPTIONS = {
   minVersion: 'TLSv1.2' as const,
 };
 
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+/** Default cap on buffered and decompressed DeepL response bodies (2 MiB). */
+export const DEFAULT_DEEPL_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const SUPPORTED_ENCODINGS = new Set(['br', 'gzip', 'x-gzip', 'deflate']);
+
+const brotliDecompressAsync = promisify(zlib.brotliDecompress);
+const gunzipAsync = promisify(zlib.gunzip);
+const inflateAsync = promisify(zlib.inflate);
+const inflateRawAsync = promisify(zlib.inflateRaw);
 
 export function createDeeplHttpsAgent(overrides: https.AgentOptions = {}): https.Agent {
   return new https.Agent({
@@ -53,6 +64,8 @@ export interface DeeplHttpsFetchOptions {
   body?: string;
   signal?: AbortSignal;
   agent?: https.Agent;
+  /** Maximum response size in bytes (both raw transfer and decompressed payload). */
+  maxResponseBytes?: number;
   /** Test seam for injecting a custom `https.request` implementation. */
   requestImpl?: typeof https.request;
 }
@@ -68,40 +81,80 @@ function createAbortError(signal: AbortSignal): Error {
   return err;
 }
 
-function decodeCompressedBody(raw: Buffer, contentEncoding: string | undefined): Buffer {
-  if (!contentEncoding || raw.length === 0) return raw;
-  const normalized = contentEncoding.toLowerCase().trim();
-  try {
-    if (normalized.includes('br')) return zlib.brotliDecompressSync(raw);
-    if (normalized.includes('gzip')) return zlib.gunzipSync(raw);
-    if (normalized.includes('deflate')) return zlib.inflateSync(raw);
-  } catch {
-    return raw;
+function parseContentEncodings(header: string | string[] | undefined): string[] {
+  if (!header) return [];
+  const joined = Array.isArray(header) ? header.join(',') : header;
+  return joined
+    .split(',')
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token.length > 0 && token !== 'identity');
+}
+
+async function decodeCompressedBody(
+  raw: Buffer,
+  contentEncoding: string | string[] | undefined,
+  maxOutputLength: number,
+): Promise<{ body: Buffer; decompressed: boolean }> {
+  const encodings = parseContentEncodings(contentEncoding);
+  if (encodings.length === 0 || raw.length === 0) {
+    return { body: raw, decompressed: false };
   }
-  return raw;
+  if (!encodings.every((enc) => SUPPORTED_ENCODINGS.has(enc))) {
+    return { body: raw, decompressed: false };
+  }
+
+  let current = raw;
+  // Content-Encoding lists transformations in the order applied; decode in reverse order.
+  for (let i = encodings.length - 1; i >= 0; i -= 1) {
+    const enc = encodings[i];
+    if (enc === 'br') {
+      current = await brotliDecompressAsync(current, { maxOutputLength });
+    } else if (enc === 'gzip' || enc === 'x-gzip') {
+      current = await gunzipAsync(current, { maxOutputLength });
+    } else if (enc === 'deflate') {
+      try {
+        current = await inflateAsync(current, { maxOutputLength });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw err;
+        }
+        current = await inflateRawAsync(current, { maxOutputLength });
+      }
+    }
+  }
+  return { body: current, decompressed: true };
 }
 
 /**
  * Executes a single HTTPS request to DeepL via `node:https` using the Safari/Apple TLS profile,
  * returning a standard Fetch `Response` without automatically following redirects.
  */
-export function fetchDeeplHttps(
+export async function fetchDeeplHttps(
   rawUrl: string,
   options: DeeplHttpsFetchOptions = {},
 ): Promise<globalThis.Response> {
   const { signal } = options;
   if (signal?.aborted) {
-    return Promise.reject(createAbortError(signal));
+    throw createAbortError(signal);
   }
 
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'https:') {
-    return Promise.reject(new Error(`fetchDeeplHttps requer URL HTTPS (recebido: ${parsed.protocol})`));
+    throw new Error(`fetchDeeplHttps requer URL HTTPS (recebido: ${parsed.protocol})`);
   }
+
+  const maxResponseBytes =
+    typeof options.maxResponseBytes === 'number' &&
+    Number.isFinite(options.maxResponseBytes) &&
+    options.maxResponseBytes > 0
+      ? Math.floor(options.maxResponseBytes)
+      : DEFAULT_DEEPL_MAX_RESPONSE_BYTES;
 
   const method = (options.method || 'GET').toUpperCase();
   const bodyBuf =
-    method === 'POST' && options.body !== undefined ? Buffer.from(options.body, 'utf8') : null;
+    method !== 'GET' && method !== 'HEAD' && options.body !== undefined
+      ? Buffer.from(options.body, 'utf8')
+      : null;
 
   const headers: Record<string, string | number> = { ...(options.headers ?? {}) };
   if (bodyBuf !== null) {
@@ -114,8 +167,11 @@ export function fetchDeeplHttps(
   const requestFn = options.requestImpl ?? https.request;
   const agent = options.agent ?? getSharedDeeplHttpsAgent();
 
-  return new Promise<globalThis.Response>((resolve, reject) => {
+  return await new Promise<globalThis.Response>((resolve, reject) => {
     let settled = false;
+    let req: http.ClientRequest | null = null;
+    let activeRes: http.IncomingMessage | null = null;
+
     const cleanup = () => {
       if (signal) signal.removeEventListener('abort', onAbort);
     };
@@ -132,76 +188,121 @@ export function fetchDeeplHttps(
       reject(err);
     };
 
-    const req = requestFn(
-      {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || 443,
-        path: `${parsed.pathname}${parsed.search}`,
-        method,
-        headers,
-        agent,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer | string) => {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-        });
-        res.on('error', (err) => finishReject(err));
-        res.on('end', () => {
-          const status = res.statusCode ?? 500;
-          const statusText = res.statusMessage ?? '';
-          const rawBody = Buffer.concat(chunks);
-          const encodingHeader = res.headers['content-encoding'];
-          const encoding = Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader;
-          const decodedBody = decodeCompressedBody(rawBody, encoding);
-          const wasDecompressed = Boolean(encoding && decodedBody !== rawBody);
-
-          const responseHeaders = new Headers();
-          for (const [key, value] of Object.entries(res.headers)) {
-            if (value === undefined) continue;
-            const lower = key.toLowerCase();
-            if (wasDecompressed && (lower === 'content-encoding' || lower === 'content-length')) {
-              continue;
-            }
-            if (Array.isArray(value)) {
-              for (const item of value) responseHeaders.append(key, item);
-            } else {
-              responseHeaders.append(key, value);
-            }
-          }
-
-          const responseBody = NULL_BODY_STATUSES.has(status)
-            ? null
-            : new Uint8Array(decodedBody);
-
-          finishResolve(
-            new Response(responseBody, {
-              status,
-              statusText,
-              headers: responseHeaders,
-            }),
-          );
-        });
-      },
-    );
-
     const onAbort = () => {
       const abortErr = createAbortError(signal!);
-      req.destroy(abortErr);
+      req?.destroy(abortErr);
+      activeRes?.destroy(abortErr);
       finishReject(abortErr);
     };
 
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
+    try {
+      req = requestFn(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || 443,
+          path: `${parsed.pathname}${parsed.search}`,
+          method,
+          headers,
+          agent,
+        },
+        (res) => {
+          activeRes = res;
+          const chunks: Buffer[] = [];
+          let receivedBytes = 0;
 
-    req.on('error', (err) => finishReject(err));
+          res.on('data', (chunk: Buffer | string) => {
+            if (settled) return;
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+            receivedBytes += buf.byteLength;
+            if (receivedBytes > maxResponseBytes) {
+              const limitErr = new Error(
+                `Resposta DeepL excedeu o limite de ${maxResponseBytes} bytes.`,
+              );
+              req?.destroy(limitErr);
+              res.destroy(limitErr);
+              finishReject(limitErr);
+              return;
+            }
+            chunks.push(buf);
+          });
 
-    if (bodyBuf !== null) {
-      req.end(bodyBuf);
-    } else {
-      req.end();
+          res.on('error', (err) => finishReject(err));
+
+          res.on('close', () => {
+            if (!settled && res.complete === false) {
+              const prematureErr = Object.assign(
+                new Error('Conexão encerrada prematuramente (aborted) ao ler resposta do DeepL.'),
+                { code: 'ECONNRESET' },
+              );
+              finishReject(prematureErr);
+            }
+          });
+
+          res.on('end', () => {
+            void (async () => {
+              try {
+                if (settled) return;
+                const status = res.statusCode ?? 500;
+                if (status < 200 || status > 599) {
+                  throw new RangeError(`Status HTTP inválido para Response: ${status}`);
+                }
+                const statusText = res.statusMessage ?? '';
+                const rawBody = Buffer.concat(chunks);
+                const { body: decodedBody, decompressed: wasDecompressed } =
+                  await decodeCompressedBody(
+                    rawBody,
+                    res.headers['content-encoding'],
+                    maxResponseBytes,
+                  );
+                if (settled) return;
+
+                const responseHeaders = new Headers();
+                for (const [key, value] of Object.entries(res.headers)) {
+                  if (value === undefined) continue;
+                  const lower = key.toLowerCase();
+                  if (wasDecompressed && (lower === 'content-encoding' || lower === 'content-length')) {
+                    continue;
+                  }
+                  if (Array.isArray(value)) {
+                    for (const item of value) responseHeaders.append(key, item);
+                  } else {
+                    responseHeaders.append(key, value);
+                  }
+                }
+
+                const responseBody = NULL_BODY_STATUSES.has(status)
+                  ? null
+                  : new Uint8Array(decodedBody);
+
+                const response = new Response(responseBody, {
+                  status,
+                  statusText,
+                  headers: responseHeaders,
+                });
+                Object.defineProperty(response, 'url', { value: parsed.href });
+                finishResolve(response);
+              } catch (err) {
+                finishReject(err);
+              }
+            })();
+          });
+        },
+      );
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      req.on('error', (err) => finishReject(err));
+
+      if (bodyBuf !== null) {
+        req.end(bodyBuf);
+      } else {
+        req.end();
+      }
+    } catch (err) {
+      finishReject(err);
     }
   });
 }

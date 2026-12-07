@@ -16,6 +16,7 @@ interface CapturedRequest {
   options: https.RequestOptions;
   body: Buffer;
   destroyedWith: unknown;
+  resDestroyedWith: unknown;
 }
 
 function createFakeHttpsRequest(handler: {
@@ -23,8 +24,13 @@ function createFakeHttpsRequest(handler: {
   statusMessage?: string;
   headers?: http.IncomingHttpHeaders;
   body?: Buffer | string;
+  chunks?: Array<Buffer | string>;
   hang?: boolean;
+  hangAfterHeaders?: boolean;
+  closePrematurely?: boolean;
   emitError?: Error;
+  emitResError?: Error;
+  throwOnEnd?: Error;
 }) {
   const captured: CapturedRequest[] = [];
 
@@ -40,6 +46,7 @@ function createFakeHttpsRequest(handler: {
       options,
       body: Buffer.alloc(0),
       destroyedWith: undefined,
+      resDestroyedWith: undefined,
     };
     captured.push(record);
 
@@ -51,6 +58,9 @@ function createFakeHttpsRequest(handler: {
       if (chunk !== undefined) {
         record.body = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       }
+      if (handler.throwOnEnd) {
+        throw handler.throwOnEnd;
+      }
       if (handler.hang) return;
       queueMicrotask(() => {
         if (handler.emitError) {
@@ -61,22 +71,46 @@ function createFakeHttpsRequest(handler: {
           statusCode: number;
           statusMessage: string;
           headers: http.IncomingHttpHeaders;
+          complete: boolean;
+          destroy: (err?: Error) => void;
         };
         res.statusCode = handler.statusCode ?? 200;
         res.statusMessage = handler.statusMessage ?? 'OK';
         res.headers = handler.headers ?? { 'content-type': 'application/json; charset=utf-8' };
+        res.complete = false;
+        res.destroy = (err?: Error) => {
+          record.resDestroyedWith = err;
+        };
         callback?.(res as unknown as http.IncomingMessage);
 
-        const payload =
-          handler.body === undefined
-            ? Buffer.alloc(0)
-            : typeof handler.body === 'string'
-              ? Buffer.from(handler.body, 'utf8')
-              : handler.body;
-        if (payload.length > 0) {
-          res.emit('data', payload);
+        if (handler.hangAfterHeaders) {
+          return;
         }
+
+        const chunks: Array<Buffer | string> =
+          handler.chunks ??
+          (handler.body === undefined
+            ? []
+            : [typeof handler.body === 'string' ? Buffer.from(handler.body, 'utf8') : handler.body]);
+        for (const piece of chunks) {
+          if (record.destroyedWith || record.resDestroyedWith) return;
+          if (piece.length > 0) {
+            res.emit('data', piece);
+          }
+        }
+        if (record.destroyedWith || record.resDestroyedWith) return;
+        if (handler.emitResError) {
+          res.emit('error', handler.emitResError);
+          return;
+        }
+        if (handler.closePrematurely) {
+          res.complete = false;
+          res.emit('close');
+          return;
+        }
+        res.complete = true;
         res.emit('end');
+        res.emit('close');
       });
     };
 
@@ -213,6 +247,194 @@ describe('serverDeeplTransport', () => {
 
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(captured[0].destroyedWith).toBeInstanceOf(Error);
+  });
+
+  it('rejects invalid HTTP statuses (including 101) and malformed response headers cleanly without throwing uncaught', async () => {
+    const status101 = createFakeHttpsRequest({
+      statusCode: 101,
+      statusMessage: 'Switching Protocols',
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: status101.requestImpl,
+      }),
+    ).rejects.toThrow(/101|status|200/i);
+
+    const status600 = createFakeHttpsRequest({
+      statusCode: 600,
+      statusMessage: 'Upstream Extension',
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: status600.requestImpl,
+      }),
+    ).rejects.toThrow(/600|status|200/i);
+
+    const badHeader = createFakeHttpsRequest({
+      statusCode: 200,
+      headers: { 'bad header name': 'value' },
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: badHeader.requestImpl,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('rejects malformed URLs as a rejected Promise instead of throwing synchronously', async () => {
+    let promise: Promise<globalThis.Response> | undefined;
+    expect(() => {
+      promise = fetchDeeplHttps('not a valid url');
+    }).not.toThrow();
+    await expect(promise!).rejects.toThrow(/Invalid URL/i);
+  });
+
+  it('enforces maxResponseBytes during streaming and rejects compressed decompression bombs', async () => {
+    const oversizedRaw = createFakeHttpsRequest({
+      statusCode: 200,
+      chunks: [Buffer.alloc(60, 0x61), Buffer.alloc(60, 0x62)],
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: oversizedRaw.requestImpl,
+        maxResponseBytes: 100,
+      }),
+    ).rejects.toThrow(/limite|limit|size|large|bytes/i);
+    expect(oversizedRaw.captured[0].destroyedWith).toBeInstanceOf(Error);
+
+    // Highly compressible payload: tiny on the wire, exceeds maxResponseBytes once gunzipped
+    const expanded = 'A'.repeat(2048);
+    const tinyGzip = zlib.gzipSync(expanded);
+    expect(tinyGzip.byteLength).toBeLessThan(100);
+    const bomb = createFakeHttpsRequest({
+      statusCode: 200,
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      body: tinyGzip,
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: bomb.requestImpl,
+        maxResponseBytes: 256,
+      }),
+    ).rejects.toThrow(/large|limit|size|bytes/i);
+  });
+
+  it('decompresses deflate, raw deflate, and stacked encodings in reverse order, and rejects corrupt payloads', async () => {
+    const plain = JSON.stringify({ translations: [{ text: 'Tradução fiel' }] });
+
+    for (const [encoding, compressed] of [
+      ['deflate', zlib.deflateSync(plain)],
+      ['deflate', zlib.deflateRawSync(plain)],
+      [['gzip', 'br'], zlib.brotliCompressSync(zlib.gzipSync(plain))],
+      ['gzip, br', zlib.brotliCompressSync(zlib.gzipSync(plain))],
+    ] as const) {
+      const headers = {
+        'content-type': 'application/json',
+        'content-encoding': encoding,
+        'content-length': String(compressed.byteLength),
+      } as unknown as http.IncomingHttpHeaders;
+      const { requestImpl } = createFakeHttpsRequest({
+        statusCode: 200,
+        headers,
+        body: compressed,
+      });
+
+      const res = await fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl,
+      });
+      expect(await res.text()).toBe(plain);
+      expect(res.headers.get('content-encoding')).toBeNull();
+      expect(res.headers.get('content-length')).toBeNull();
+    }
+
+    const corruptGzip = createFakeHttpsRequest({
+      statusCode: 200,
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      body: Buffer.from('definitely-not-valid-gzip-bytes'),
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: corruptGzip.requestImpl,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('handles request/response errors, premature closes, mid-body aborts, and cleans up abort listeners when req.end throws', async () => {
+    const reqErr = createFakeHttpsRequest({ emitError: new Error('ECONNRESET') });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: reqErr.requestImpl,
+      }),
+    ).rejects.toThrow(/ECONNRESET/);
+
+    const resErr = createFakeHttpsRequest({ emitResError: new Error('stream-broken') });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: resErr.requestImpl,
+      }),
+    ).rejects.toThrow(/stream-broken/);
+
+    const premature = createFakeHttpsRequest({
+      statusCode: 200,
+      chunks: [Buffer.from('partial')],
+      closePrematurely: true,
+    });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        requestImpl: premature.requestImpl,
+      }),
+    ).rejects.toThrow(/closed|interromp|premature|aborted/i);
+
+    const midBodyAbort = new AbortController();
+    const hanging = createFakeHttpsRequest({ statusCode: 200, hangAfterHeaders: true });
+    const pendingMid = fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+      signal: midBodyAbort.signal,
+      requestImpl: hanging.requestImpl,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    midBodyAbort.abort(new Error('mid-body-cancel'));
+    await expect(pendingMid).rejects.toThrow(/mid-body-cancel/);
+    expect(hanging.captured[0].destroyedWith).toBeInstanceOf(Error);
+    expect(hanging.captured[0].resDestroyedWith).toBeInstanceOf(Error);
+
+    const endThrowController = new AbortController();
+    const endThrow = createFakeHttpsRequest({ throwOnEnd: new Error('sync-end-boom') });
+    await expect(
+      fetchDeeplHttps('https://oneshot-free.www.deepl.com/v1/translate', {
+        method: 'POST',
+        body: '{}',
+        signal: endThrowController.signal,
+        requestImpl: endThrow.requestImpl,
+      }),
+    ).rejects.toThrow(/sync-end-boom/);
+    // Aborting afterwards must not invoke a leaked listener that destroys the request
+    endThrowController.abort();
+    expect(endThrow.captured[0].destroyedWith).toBeUndefined();
+  });
+
+  it('populates Response.url, reassembles multi-chunk responses, and forwards body on non-GET/HEAD methods', async () => {
+    const targetUrl = 'https://oneshot-free.www.deepl.com/v1/translate?x=1';
+    const { requestImpl, captured } = createFakeHttpsRequest({
+      statusCode: 200,
+      chunks: ['{"translations":[', Buffer.from('{"text":"Olá"}]}', 'utf8')],
+    });
+
+    const res = await fetchDeeplHttps(targetUrl, {
+      method: 'PUT',
+      body: '{"text":["Hi"]}',
+      requestImpl,
+    });
+
+    expect(res.url).toBe(targetUrl);
+    expect(await res.text()).toBe('{"translations":[{"text":"Olá"}]}');
+    expect(captured[0].body.toString('utf8')).toBe('{"text":["Hi"]}');
+    expect((captured[0].options.headers as http.OutgoingHttpHeaders)['Content-Length']).toBe(15);
   });
 
   it('wires server.ts safeFetch to route DeepL HTTPS requests through fetchDeeplHttps', () => {

@@ -3,10 +3,11 @@
  *
  *   npx tsx scripts/deepl-smoke.ts "Your English text here"
  *
- * Sends a single translation request straight from this machine (plain Node fetch, none of the
- * app's own server code in between) and prints every HTTP status along the way, so you can tell in
- * seconds whether DeepL accepts requests from your network. HTTP 429/403 means DeepL refused this
- * client or IP; the app then falls back to Google Translate on its own.
+ * Sends a single translation request straight from this machine (using the Safari TLS transport in
+ * `src/lib/serverDeeplTransport.ts` for DeepL hosts and plain Node fetch for the App Store lookup)
+ * and prints every HTTP status along the way, so you can tell in seconds whether DeepL accepts
+ * requests from your network. HTTP 429/403 means DeepL refused this client or IP; the app then
+ * falls back to Google Translate on its own.
  */
 import { translateTextsWithDeepl } from '../src/lib/deeplTranslate.ts';
 import { isDeeplHost } from '../src/lib/forwardedHeaders.ts';
