@@ -1091,6 +1091,7 @@ export default function App() {
       patch.metadataFieldRules !== undefined
     ) {
       clearPrefetchCaches('all');
+      setWeeklyCalendarInitialized(false);
     }
     if (patch.episodeSources) {
       clearPrefetchCaches('catalog');
@@ -1105,6 +1106,7 @@ export default function App() {
         'live-action': { ...prev['live-action'], initialized: false },
       }));
     }
+    settingsRef.current = { ...settingsRef.current, ...patch };
     setSettings((prev) => {
       const next = { ...prev, ...patch };
       saveAppSettings(next);
@@ -1114,8 +1116,10 @@ export default function App() {
 
   const resetSettings = useCallback(() => {
     const defaults = { ...DEFAULT_APP_SETTINGS };
+    settingsRef.current = defaults;
     clearPrefetchCaches('all');
     setSettings(defaults);
+    setWeeklyCalendarInitialized(false);
     saveAppSettings(defaults);
     void setNativeVlcVideoScale(defaults.videoScale);
     setOfflineDownloadConcurrency(defaults.maxConcurrentDownloads);
@@ -1160,6 +1164,7 @@ export default function App() {
       setProgressMap(persisted.progressMap);
       setMutedFavoriteUrls(persisted.mutedFavoriteUrls);
       setSettings(persisted.settings);
+      setWeeklyCalendarInitialized(false);
       void setNativeVlcVideoScale(persisted.settings.videoScale);
       showToast(
         mode === 'replace'
@@ -1759,19 +1764,35 @@ export default function App() {
       const dubLanguage = settingsRef.current.calendarDubLanguage;
       const tzOffsetMinutes = -new Date().getTimezoneOffset();
       scheduleBackgroundPrefetch(`warmup-calendar:${mode}:${tzOffsetMinutes}:${dubLanguage}`, async () => {
+        if (
+          cancelled ||
+          settingsRef.current.calendarScheduleMode !== mode ||
+          settingsRef.current.calendarDubLanguage !== dubLanguage
+        ) {
+          return;
+        }
         const result = await loadLatestWeeklyCalendar.background(mode, tzOffsetMinutes, {
           dubLanguage,
         });
-        if (result.stale) return;
+        if (
+          result.stale ||
+          cancelled ||
+          settingsRef.current.calendarScheduleMode !== mode ||
+          settingsRef.current.calendarDubLanguage !== dubLanguage
+        ) {
+          return;
+        }
         const data = result.value;
-        if (!cancelled && Array.isArray(data.days) && data.days.length > 0) {
+        if (Array.isArray(data.days) && data.days.length > 0) {
           setWeeklyCalendarDays(data.days);
           setSelectedCalendarDay((current) =>
             current === 'all' || data.days.some((d) => d.id === current)
               ? current
               : data.days[0].id
           );
-          setWeeklyCalendarInitialized(true);
+          if (!data.dubCheckIncomplete) {
+            setWeeklyCalendarInitialized(true);
+          }
         }
       });
 

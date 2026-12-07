@@ -189,6 +189,76 @@ describe('LiveChart release schedule audio languages', () => {
     });
   });
 
+  it('parses release schedules even when LiveChart adds extra Stimulus controllers to the article', () => {
+    const html = `
+      <main>
+        <article data-controller="release-schedule anchor-positioning" class="lc-release-schedule-card">
+          <a href="/anime/13426/schedules/20041"></a>
+          <span data-release-schedule-info-target="auralTracklist"
+            data-tracklist-data="{&quot;pt-br&quot;:[[&quot;PT-BR&quot;],[&quot;Portuguese&quot;]]}">PT-BR</span>
+        </article>
+      </main>`;
+    const audio = parseLiveChartReleaseScheduleAudio(html);
+    expect(audio.get(20041)).toEqual(['pt-br']);
+    expect(audio.size).toBe(1);
+  });
+
+  it('reads the release schedule id from Timetable layout fallback cards too', () => {
+    const html = `
+      <div class="lc-timetable-day">
+        <div class="lc-timetable-day__heading"><time datetime="2026-12-07"></time></div>
+        <div class="lc-timetable-timeslot" data-timestamp="1796646600">
+          <div class="lc-timetable-anime-block" data-anime-item-id="13571"
+            data-anime-item-romanized-native-title="Ranma1/2 3rd Season">
+            <a href="/anime/13571/schedules/30001" class="lc-timetable-anime-block__label">EP11 · Dub, Sub - Netflix</a>
+          </div>
+        </div>
+      </div>`;
+    const parsed = parseLiveChartScheduleHtml(html, {
+      tzOffsetMinutes: -180,
+      nowMs: Date.parse('2026-12-07T12:00:00Z'),
+    });
+    expect(parsed.days[0].items[0].scheduleMeta?.scheduleId).toBe(30001);
+  });
+
+  it('prunes expired anime entries before persisting to localStorage and restores after cache clear', async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => void stored.set(key, value),
+      removeItem: (key: string) => void stored.delete(key),
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const site = fakeFetcher([
+        { match: /\/anime\/13426\/schedules$/, body: PSYREN_SCHEDULES },
+        { match: /\/anime\/13571\/schedules$/, body: schedulesPage(13571, [[30001, ['ja', 'pt-br']]]) },
+      ]);
+      await fetchLiveChartReleaseScheduleAudio(site.fetchHttp, 13426, { needScheduleIds: [20041] });
+
+      // Advance past the 7-day TTL and fetch another anime: the expired 13426 entry should be pruned.
+      vi.setSystemTime(Date.now() + 8 * 24 * 60 * 60 * 1000);
+      await fetchLiveChartReleaseScheduleAudio(site.fetchHttp, 13571, { needScheduleIds: [30001] });
+      const raw = stored.get('anisync:livechart_schedule_audio:v1') || '[]';
+      const parsed = JSON.parse(raw) as Array<[number, number, unknown]>;
+      expect(parsed.map(([id]) => id)).toEqual([13571]);
+
+      // Clearing memory cache should allow restoring fresh storage data without restarting the module.
+      const savedCopy = raw;
+      clearLiveChartScheduleAudioCache();
+      stored.set('anisync:livechart_schedule_audio:v1', savedCopy);
+      const offline = fakeFetcher([]);
+      const restored = await fetchLiveChartReleaseScheduleAudio(offline.fetchHttp, 13571, {
+        needScheduleIds: [30001],
+      });
+      expect(restored?.get(30001)).toEqual(['ja', 'pt-br']);
+      expect(offline.calls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('returns null when the schedules page fails, and does not keep the failure', async () => {
     const failing = fakeFetcher([{ match: /\/anime\/13426\/schedules$/, body: '', status: 500 }]);
     expect(await fetchLiveChartReleaseScheduleAudio(failing.fetchHttp, 13426)).toBeNull();
@@ -634,6 +704,38 @@ describe('LiveChart weekly schedule: DUB only for the chosen dub language', () =
       expect(itemFor(calendar, 'PSYREN').scheduleMeta?.hasDub).toBe(true);
       expect(itemFor(calendar, 'Sasaki to Pii-chan Season 2').scheduleMeta?.hasDub).toBe(false);
       expect(calendar.dubCheckIncomplete).toBe(true);
+    });
+
+    it('drops non-matching dub cards of an anime that also has a confirmed dub card in the chosen language', async () => {
+      const psyrenEnDub: GridCard = {
+        ...PSYREN_STREAM,
+        scheduleId: 20037,
+        label: '<strong>EP7</strong> · Streaming: Dub - Crunchyroll',
+        airingAt: at('2026-12-09T14:30:00Z'),
+      };
+      const s = liveChartSite({
+        streams: [PSYREN_STREAM],
+        dub: [PSYREN_PTBR_DUB, psyrenEnDub],
+        schedules: {
+          13426: [
+            [19468, ['ja']],
+            [20037, ['en']],
+            [20041, ['pt-br']],
+          ],
+        },
+      });
+
+      const calendar = await fetchLiveChartWeeklySchedule(s.fetchHttp, {
+        mode: 'dub',
+        tzOffsetMinutes: -180,
+        dubLanguage: 'pt-br',
+        nowMs: NOW_MS,
+      });
+
+      const psyrenCards = allItems(calendar).filter((item) => item.title === 'PSYREN');
+      expect(psyrenCards).toHaveLength(1);
+      expect(psyrenCards[0].episodeLabel).toBe('EP 6');
+      expect(psyrenCards[0].scheduleMeta?.hasDub).toBe(true);
     });
   });
 });

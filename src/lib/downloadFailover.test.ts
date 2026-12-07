@@ -582,4 +582,133 @@ describe('automatic download server choice uses the quality measured by the play
     assert.equal(outcome.result, 'https://cdn.example.com/picked-720.mp4');
     assert.deepEqual(resolved, []);
   });
+
+  it('keeps preferred audio ahead of a higher measured resolution in another audio when strictAudioPreference is false', () => {
+    const leg1080 = makeOption('leg1080', 'Servidor LEG', 'hinatasoul', { audioType: 'LEG' });
+    const dub720 = makeOption('dub720', 'Servidor DUB', 'kojima', { audioType: 'DUB' });
+    const dubUnmeasured = makeOption('dubUnmeasured', 'Servidor DUB 2', 'zuplay', { audioType: 'DUB' });
+    measure('leg1080', 1080);
+    measure('dub720', 720);
+
+    const ranked = rankDownloadServerOptions([leg1080, dubUnmeasured, dub720], 'DUB', false, null, null);
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['dub720', 'dubUnmeasured', 'leg1080']
+    );
+  });
+
+  it('in automatic mode, does not hold back a matching-audio player server for a higher-resolution server of another audio', async () => {
+    const dubPlayer = makeOption('dubPlayer', 'Srv DUB 720', 'kojima', { audioType: 'DUB' });
+    const legBetter = makeOption('legBetter', 'Srv LEG 1080', 'hinatasoul', { audioType: 'LEG' });
+    measure('dubPlayer', 720);
+    measure('legBetter', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('dubPlayer', [mp4('https://cdn.example.com/dub-720.mp4', 720)]),
+      initialOption: dubPlayer,
+      initialOptions: [dubPlayer, legBetter],
+      autoServer: true,
+      audioPreference: 'DUB',
+      strictAudioPreference: false,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        return makeEmbed(opt.nume, [mp4(`https://cdn.example.com/${opt.nume}.mp4`, 1080)]);
+      },
+      attemptDownload: async (candidate) => candidate.stream.url,
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/dub-720.mp4');
+    assert.deepEqual(resolved, []);
+  });
+
+  it('uses a higher probed resolution from cache even when torrentMeta.resolution holds a lower value', () => {
+    const torrent720Probed1080 = makeOption('t1', 'Torrent', 'kojima', {
+      torrentMeta: { resolution: '720p' } as PlayerOption['torrentMeta'],
+    });
+    const plain720 = makeOption('p720', 'Plain 720', 'hinatasoul');
+    measure('t1', 1080);
+    measure('p720', 720);
+
+    const ranked = rankDownloadServerOptions([plain720, torrent720Probed1080], 'ALL', false, null, null);
+
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['t1', 'p720']
+    );
+  });
+
+  it('in automatic mode, still resolves initialOption when initialEmbed is unresolved/empty', async () => {
+    const playerOption = makeOption('player', 'Srv Player', 'hinatasoul');
+    const otherOption = makeOption('other', 'Srv 1080', 'kojima');
+    measure('other', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [], 'error'),
+      initialOption: playerOption,
+      initialOptions: [playerOption, otherOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        if (opt.nume === 'other') {
+          return makeEmbed('other', [mp4('https://dead.example.com/other.mp4', 1080)]);
+        }
+        return makeEmbed('player', [mp4('https://cdn.example.com/player-recovered.mp4', 720)]);
+      },
+      attemptDownload: async (candidate) => {
+        if (candidate.stream.url.includes('dead.example.com')) {
+          throw new Error('HTTP 500');
+        }
+        return candidate.stream.url;
+      },
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/player-recovered.mp4');
+    assert.deepEqual(resolved, ['other', 'player']);
+  });
+
+  it('in automatic mode, preserves the held-back embed resolution during fallback ahead of unmeasured servers', async () => {
+    const playerOption = makeOption('player', 'Srv Player', 'kojima');
+    const betterOption = makeOption('better', 'Srv 1080', 'kojima');
+    const unmeasuredDirect = makeOption('direct', 'Srv Direct', 'direct', {
+      directStreamUrl: 'https://cdn.example.com/direct.mp4',
+    });
+    // playerOption is NOT in serverQualityCache; its 720p is known only from initialEmbed.streams.
+    measure('better', 1080);
+    const resolved: string[] = [];
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed: makeEmbed('player', [mp4('https://cdn.example.com/player-720.mp4', 720)]),
+      initialOption: playerOption,
+      initialOptions: [unmeasuredDirect, playerOption, betterOption],
+      autoServer: true,
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async (opt) => {
+        resolved.push(opt.nume);
+        if (opt.nume === 'better') {
+          return makeEmbed('better', [mp4('https://dead.example.com/better.mp4', 1080)]);
+        }
+        return makeEmbed(opt.nume, [mp4(`https://cdn.example.com/${opt.nume}.mp4`, 480)]);
+      },
+      attemptDownload: async (candidate) => {
+        if (candidate.stream.url.includes('dead.example.com')) {
+          throw new Error('HTTP 403');
+        }
+        return candidate.stream.url;
+      },
+    });
+
+    assert.equal(outcome.result, 'https://cdn.example.com/player-720.mp4');
+    assert.deepEqual(resolved, ['better']);
+  });
 });

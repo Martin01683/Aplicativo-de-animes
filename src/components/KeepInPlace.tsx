@@ -19,7 +19,7 @@ interface Snapshot {
 function findScrollContainer(el: HTMLElement): HTMLElement {
   for (let node = el.parentElement; node; node = node.parentElement) {
     const { overflowY } = getComputedStyle(node);
-    if (overflowY === 'auto' || overflowY === 'scroll') return node;
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return node;
   }
   return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
 }

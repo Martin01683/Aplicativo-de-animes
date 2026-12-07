@@ -137,4 +137,48 @@ describe('LiveChart request limiter', () => {
     await expect(result).rejects.toThrow('fetch failed');
     expect(tries).toBe(1);
   });
+
+  it('never exceeds the limit even when a Cloudflare window starts right on a prior request timestamp', async () => {
+    const limiter = createLiveChartRequestLimiter({ limit: 14, periodMs: 10_000 });
+    const t0 = Date.now();
+    const startedAt: number[] = [];
+    const fire = () =>
+      limiter.run(async () => {
+        startedAt.push(Date.now() - t0);
+        return ok();
+      });
+
+    // 13 requests at t=0, 1 request at t=9999, then another at t=10768.
+    // For a Cloudflare window starting at +9999 ms, a request at t=10768 reaches
+    // 13 * (1 - 769 / 10000) + 2 = 14.0003 > 14, while checking at-0.5 (9998.5) gets 13.99965 <= 14.
+    const burst = Array.from({ length: 13 }, fire);
+    await vi.advanceTimersByTimeAsync(9_999);
+    const fourteenth = fire();
+    await vi.advanceTimersByTimeAsync(769);
+    const fifteenth = fire();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await Promise.all([...burst, fourteenth, fifteenth]);
+
+    expect(Math.max(...cloudflareCounts(startedAt, 9_999))).toBeLessThanOrEqual(14);
+    expect(startedAt[14]).toBeGreaterThan(10_768);
+  });
+
+  it('scales its look-ahead step down for short periods instead of overshooting by 100 ms', async () => {
+    const limiter = createLiveChartRequestLimiter({ limit: 1, periodMs: 40 });
+    const t0 = Date.now();
+    const startedAt: number[] = [];
+    const fire = () =>
+      limiter.run(async () => {
+        startedAt.push(Date.now() - t0);
+        return ok();
+      });
+
+    const first = fire();
+    const second = fire();
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.all([first, second]);
+
+    expect(startedAt).toEqual([0, 80]);
+  });
 });
+
