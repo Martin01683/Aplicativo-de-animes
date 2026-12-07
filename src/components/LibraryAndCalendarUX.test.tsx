@@ -150,7 +150,15 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     // 2. Favoritos tab (independent query state)
     await user.click(screen.getByRole('tab', { name: /Favoritos/i }));
     const favInput = screen.getByPlaceholderText('Filtrar nos favoritos...');
+    expect(favInput).toHaveAttribute('type', 'text');
+    expect(favInput).toHaveAttribute('enterkeyhint', 'search');
     expect(favInput).toHaveValue('');
+    await user.type(favInput, 'frieren');
+    expect(screen.getByText('Sousou no Frieren')).toBeInTheDocument();
+    expect(screen.queryByText('Bleach Dublado')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Limpar busca nos favoritos' }));
+    expect(favInput).toHaveValue('');
+    expect(screen.getByText('Bleach Dublado')).toBeInTheDocument();
     await user.type(favInput, 'frieren');
     expect(screen.getByText('Sousou no Frieren')).toBeInTheDocument();
     expect(screen.queryByText('Bleach Dublado')).not.toBeInTheDocument();
@@ -357,6 +365,107 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(frierenCard).not.toBeUndefined();
     expect(frierenCard?.textContent).toContain('Favorito · Não assistido');
     expect(frierenCard?.textContent).toContain('12 episódios não assistidos');
+  });
+
+  it('displays audio badges, rich technical metadata, group audio summary, and audio search in Downloads tab', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <LibraryListsView
+        activeTab="downloads"
+        onChangeTab={vi.fn()}
+        alerts={[]}
+        favorites={[]}
+        baselines={{}}
+        releases={[]}
+        history={[]}
+        progressMap={{}}
+        offlineDownloads={[
+          {
+            id: 'dl-dub-1',
+            episodeUrl: 'anisync://episode/tvdb/101/s1/e1',
+            canonicalUrl: 'anisync://episode/tvdb/101/s1/e1',
+            title: 'Episódio 1',
+            seriesTitle: 'Solo Leveling',
+            seriesUrl: 'anisync://anime/tvdb/101',
+            episodeLabel: 'T1 · EP 1',
+            seasonNumber: 1,
+            episodeNumber: 1,
+            status: 'completed',
+            progress: 100,
+            downloadedBytes: Math.round(183.4 * 1024 * 1024),
+            totalBytes: Math.round(183.4 * 1024 * 1024),
+            sizeBytes: Math.round(183.4 * 1024 * 1024),
+            format: 'mp4',
+            qualityLabel: '1080p (Full HD)',
+            serverLabel: 'TopAnimes [DUB] · KojimaCDN',
+            audioType: 'DUB',
+            sourceName: 'TopAnimes',
+            sourceId: 'topanimes',
+            storageKind: 'native',
+            subtitles: [],
+            savedAt: Date.now(),
+          },
+          {
+            id: 'dl-leg-2',
+            episodeUrl: 'anisync://episode/tvdb/101/s1/e2',
+            canonicalUrl: 'anisync://episode/tvdb/101/s1/e2',
+            title: 'Episódio 2',
+            seriesTitle: 'Solo Leveling',
+            seriesUrl: 'anisync://anime/tvdb/101',
+            episodeLabel: 'T1 · EP 2',
+            seasonNumber: 1,
+            episodeNumber: 2,
+            status: 'completed',
+            progress: 100,
+            downloadedBytes: Math.round(150 * 1024 * 1024),
+            totalBytes: Math.round(150 * 1024 * 1024),
+            sizeBytes: Math.round(150 * 1024 * 1024),
+            format: 'hls',
+            qualityLabel: '720p',
+            serverLabel: 'Hinata Soul [LEG] · Full HD',
+            audioType: 'LEG',
+            sourceName: 'Hinata Soul',
+            sourceId: 'hinatasoul',
+            storageKind: 'native',
+            subtitles: [{ label: 'Português (BR)', url: 'http://127.0.0.1/s.vtt', isDefault: true }],
+            savedAt: Date.now(),
+          },
+        ]}
+        onOpenItem={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => <div key={entry.url}>{entry.title}</div>}
+      />
+    );
+
+    const groupToggle = container.querySelector('[data-download-anime-toggle]') as HTMLButtonElement;
+    expect(groupToggle).not.toBeNull();
+    expect(groupToggle.textContent).toContain('Dublado e Legendado');
+
+    await user.click(groupToggle);
+
+    const dubRow = container.querySelector('[data-download-episode-row="dl-dub-1"]');
+    expect(dubRow?.querySelector('[data-download-audio-badge="DUB"]')?.textContent).toContain('Dublado');
+    expect(dubRow?.textContent).toContain('TopAnimes · KojimaCDN');
+    expect(dubRow?.textContent).toContain('MP4');
+
+    const legRow = container.querySelector('[data-download-episode-row="dl-leg-2"]');
+    expect(legRow?.querySelector('[data-download-audio-badge="LEG"]')?.textContent).toContain('Legendado');
+    expect(legRow?.textContent).toContain('Legenda PT-BR');
+
+    const filterInput = container.querySelector('[data-library-filter="downloads"]') as HTMLInputElement;
+    await user.type(filterInput, 'dublado');
+    expect(container.querySelector('[data-download-episode-row="dl-dub-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-download-episode-row="dl-leg-2"]')).toBeNull();
   });
 });
 

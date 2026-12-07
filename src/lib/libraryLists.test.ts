@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'vitest';
 import {
   buildPendingListItems,
@@ -9,6 +11,8 @@ import {
   filterPendingItems,
   formatClearAllHistoryConfirmLabel,
   formatContinueWatchingSubtitle,
+  formatHistoryCardTitleAndSubtitle,
+  formatPlayerHeaderTitle,
   groupOfflineDownloadsByAnime,
   inferDownloadSeasonNumber,
   resolveSettingsCategory,
@@ -930,6 +934,124 @@ describe('libraryLists pure logic', () => {
       ),
       'Episódio 5 — O Retorno'
     );
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.net/episodio/magic-repo-man-episodio-4/',
+          title:
+            'Magic Repo Man: Dumped by My Party, I’ll Cash In With a Cute Support Fairy to Become the Strongest! Episódio 4',
+          seriesTitle:
+            "Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy to Become the Strongest!",
+          episodeNumber: 4,
+          kind: 'episode',
+        },
+        "Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy to Become the Strongest!"
+      ),
+      'Episódio 4'
+    );
+  });
+
+  it('formatPlayerHeaderTitle strips redundant long series titles so fullscreen player bars never truncate episode numbers', () => {
+    const longSeriesCurly =
+      'Magic Repo Man: Dumped by My Party, I’ll Cash In With a Cute Support Fairy to Become the Strongest!';
+    const longSeriesStraight =
+      "Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy to Become the Strongest!";
+
+    assert.equal(
+      formatPlayerHeaderTitle(`${longSeriesCurly} — Episódio 4`, longSeriesCurly, false),
+      'Episódio 4'
+    );
+    assert.equal(
+      formatPlayerHeaderTitle(`${longSeriesCurly} — EP 4 — O Início`, longSeriesStraight, false),
+      'EP 4 — O Início'
+    );
+    assert.equal(
+      formatPlayerHeaderTitle(`${longSeriesStraight} Episódio 7`, longSeriesCurly, false),
+      'Episódio 7'
+    );
+    assert.equal(
+      formatPlayerHeaderTitle('EP 11 — Canopus', 'A Tale of the Secret Saint', false),
+      'EP 11 — Canopus'
+    );
+    assert.equal(
+      formatPlayerHeaderTitle(
+        'Kimetsu no Yaiba: Mugen Train',
+        'Kimetsu no Yaiba: Mugen Train',
+        true
+      ),
+      'Kimetsu no Yaiba: Mugen Train'
+    );
+  });
+
+  it('formatHistoryCardTitleAndSubtitle separates clean series title and episode label so long titles never hide episode numbers on history cards', () => {
+    const longSeries =
+      'Magic Repo Man: Dumped by My Party, I’ll Cash In With a Cute Support Fairy to Become the Strongest!';
+
+    assert.deepEqual(
+      formatHistoryCardTitleAndSubtitle({
+        url: 'https://topanimes.net/episodio/magic-repo-man-episodio-3/',
+        title: `${longSeries} — Episódio 3`,
+        seriesTitle: longSeries,
+        episodeNumber: 3,
+        kind: 'episode',
+      }),
+      {
+        cardTitle: longSeries,
+        episodeLabel: 'Episódio 3',
+      }
+    );
+
+    assert.deepEqual(
+      formatHistoryCardTitleAndSubtitle({
+        url: 'https://topanimes.net/episodio/magic-repo-man-episodio-4/',
+        title: `${longSeries} — EP 4 — A Fada`,
+        seriesTitle: longSeries,
+        episodeNumber: 4,
+        kind: 'episode',
+      }),
+      {
+        cardTitle: longSeries,
+        episodeLabel: 'EP 4 — A Fada',
+      }
+    );
+
+    assert.deepEqual(
+      formatHistoryCardTitleAndSubtitle({
+        url: 'https://topanimes.net/filmes/suzume/',
+        title: 'Suzume Dublado',
+        seriesTitle: 'Suzume Dublado',
+        kind: 'movie',
+      }),
+      {
+        cardTitle: 'Suzume',
+        episodeLabel: undefined,
+      }
+    );
+
+    // Android native VLC player must strip redundant seriesTitle prefix in its top header & MediaSession
+    const vlcJavaPath = path.resolve(
+      process.cwd(),
+      'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'
+    );
+    const vlcXmlPath = path.resolve(
+      process.cwd(),
+      'android/app/src/main/res/layout/activity_vlc_player.xml'
+    );
+    const vlcJava = fs.readFileSync(vlcJavaPath, 'utf8');
+    const vlcXml = fs.readFileSync(vlcXmlPath, 'utf8');
+    assert.match(vlcJava, /formatHeaderEpisodeTitle\s*\(/);
+    assert.match(
+      vlcJava,
+      /private void updateHeaderTitles\(\)\s*\{[\s\S]*?formatHeaderEpisodeTitle\(seriesTitle,\s*episodeTitle,\s*isMovieFlag\)/
+    );
+    assert.match(
+      vlcJava,
+      /private void updateMediaSessionMetadata\(\)\s*\{[\s\S]*?formatHeaderEpisodeTitle\(seriesTitle,\s*episodeTitle,\s*isMovieFlag\)/
+    );
+    assert.match(
+      vlcXml,
+      /android:id="@\+id\/vlc_series_title"[\s\S]*?android:maxLines="2"/
+    );
   });
 
   it('clears pending unwatched_favorite for multi-season anime (e.g. KonoSuba S3 with stale episodesCount: 21) by aggregating season-split slugs while still counting Specials', () => {
@@ -1273,6 +1395,157 @@ describe('libraryLists pure logic', () => {
     assert.equal(pendingSynced.items.length, 1);
     assert.equal(pendingSynced.items[0].subtitle, '38 episódios não assistidos');
     assert.equal(pendingSynced.items[0].unwatchedEpisodesCount, 38);
+  });
+
+  it('hides unavailable favorited series and movies from Pendentes > Não assistidos until provider availability arrives', () => {
+    const unavailableSeries: CatalogMediaItem = {
+      id: 'anilist-777001',
+      title: 'Aired But Missing Anime',
+      url: 'anisync://anime/anilist/777001--aired-but-missing',
+      kind: 'anime',
+      poster: 'https://img/missing.jpg',
+      audioType: null,
+      anilistStatus: 'FINISHED',
+      episodesCount: 12,
+      providerAvailability: {
+        available: false,
+        hasLeg: false,
+        hasDub: false,
+        providerNames: [],
+      },
+    };
+    const unavailableMovie: CatalogMediaItem = {
+      id: 'anilist-777002',
+      title: 'Missing Anime Movie',
+      url: 'anisync://movie/anilist/777002--missing-movie',
+      kind: 'movie',
+      poster: 'https://img/missing-movie.jpg',
+      audioType: null,
+      providerAvailability: {
+        available: false,
+        hasLeg: false,
+        hasDub: false,
+        providerNames: [],
+      },
+    };
+    const awaitingBaselines: FavoriteBaselineMap = {
+      [unavailableSeries.url]: {
+        lastEpisodeUrl: '',
+        lastEpisodeNumber: null,
+        awaitingAvailability: true,
+        updatedAt: '2026-12-01T10:00:00Z',
+      },
+      [unavailableMovie.url]: {
+        lastEpisodeUrl: '',
+        lastEpisodeNumber: null,
+        awaitingAvailability: true,
+        updatedAt: '2026-12-01T10:00:00Z',
+      },
+    };
+
+    // While unavailable, neither series (even with AniList episodesCount=12) nor movie enters Pendentes
+    const beforeAvail = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [unavailableSeries, unavailableMovie],
+      baselines: awaitingBaselines,
+      progressMap: {},
+    });
+    assert.equal(beforeAvail.counts.unwatched, 0);
+    assert.equal(beforeAvail.items.length, 0);
+
+    // Once provider baseline arrives (even before fav.providerAvailability is updated), both auto-appear in Pendentes > Não assistidos
+    const availableBaselines: FavoriteBaselineMap = {
+      [unavailableSeries.url]: {
+        lastEpisodeUrl: 'https://topanimes.net/episodio/aired-but-missing-episodio-3/',
+        lastSeasonNumber: 1,
+        lastEpisodeNumber: 3,
+        lastEpisodeLabel: 'EP 3',
+        totalEpisodesCount: 3,
+        updatedAt: '2026-12-10T10:00:00Z',
+      },
+      [unavailableMovie.url]: {
+        lastEpisodeUrl: 'https://topanimes.net/filmes/missing-movie/',
+        lastEpisodeNumber: 1,
+        lastEpisodeLabel: 'Filme disponível',
+        totalEpisodesCount: 1,
+        updatedAt: '2026-12-10T10:00:00Z',
+      },
+    };
+    const afterAvail = buildPendingListItems({
+      alerts: [],
+      history: [],
+      favorites: [unavailableSeries, unavailableMovie],
+      baselines: availableBaselines,
+      progressMap: {},
+    });
+    assert.equal(afterAvail.counts.unwatched, 2);
+    const seriesPending = afterAvail.items.find((i) => i.animeUrl === unavailableSeries.url);
+    const moviePending = afterAvail.items.find((i) => i.animeUrl === unavailableMovie.url);
+    assert.ok(seriesPending);
+    assert.equal(seriesPending.sourceType, 'unwatched');
+    assert.equal(seriesPending.subtitle, '3 episódios não assistidos');
+    assert.equal(seriesPending.unwatchedEpisodesCount, 3);
+    assert.ok(moviePending);
+    assert.equal(moviePending.sourceType, 'unwatched');
+    assert.equal(moviePending.subtitle, 'Filme favoritado · Não assistido');
+  });
+
+  it('computes audioSummary on download groups and filters downloads by audio, provider, format, and subtitles', () => {
+    const grouped = groupOfflineDownloadsByAnime([
+      makeDownload({
+        id: 'dl-dub',
+        title: 'Episódio 1',
+        seriesTitle: 'Solo Leveling',
+        seriesUrl: 'https://topanimes.net/animes/solo-leveling/',
+        episodeLabel: 'T1 · EP 1',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 180_000_000,
+        format: 'mp4',
+        qualityLabel: '1080p',
+        audioType: 'DUB',
+        sourceName: 'TopAnimes',
+        serverLabel: 'TopAnimes [DUB] · KojimaCDN',
+        savedAt: 2000,
+      }),
+      makeDownload({
+        id: 'dl-leg',
+        title: 'Episódio 2',
+        seriesTitle: 'Solo Leveling',
+        seriesUrl: 'https://topanimes.net/animes/solo-leveling/',
+        episodeLabel: 'T1 · EP 2',
+        seasonNumber: 1,
+        episodeNumber: 2,
+        status: 'completed',
+        progress: 100,
+        sizeBytes: 150_000_000,
+        format: 'hls',
+        qualityLabel: '720p',
+        audioType: 'LEG',
+        sourceName: 'Hinata Soul',
+        serverLabel: 'Hinata Soul [LEG] · Full HD',
+        subtitles: [{ label: 'Português (BR)', url: 'http://127.0.0.1/s.vtt', isDefault: true }],
+        savedAt: 3000,
+      }),
+    ]);
+
+    assert.equal(grouped.completedGroups[0]?.audioSummary, 'Dublado e Legendado');
+    assert.equal(grouped.completedGroups[0]?.seasons[0]?.audioSummary, 'Dublado e Legendado');
+
+    const onlyDub = filterOfflineDownloadsResult(grouped, 'dublado');
+    assert.equal(onlyDub.completedCount, 1);
+    assert.equal(onlyDub.completedGroups[0]?.seasons[0]?.episodes[0]?.id, 'dl-dub');
+
+    const onlyKojima = filterOfflineDownloadsResult(grouped, 'kojimacdn');
+    assert.equal(onlyKojima.completedCount, 1);
+    assert.equal(onlyKojima.completedGroups[0]?.seasons[0]?.episodes[0]?.id, 'dl-dub');
+
+    const onlyPtBr = filterOfflineDownloadsResult(grouped, 'pt-br');
+    assert.equal(onlyPtBr.completedCount, 1);
+    assert.equal(onlyPtBr.completedGroups[0]?.seasons[0]?.episodes[0]?.id, 'dl-leg');
   });
 });
 

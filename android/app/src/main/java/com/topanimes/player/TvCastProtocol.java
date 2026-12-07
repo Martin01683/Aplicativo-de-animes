@@ -87,6 +87,8 @@ public final class TvCastProtocol {
         public final String avTransportControlUrl;
         public final String renderingControlUrl;
         public final String locationUrl;
+        public final String avTransportEventSubUrl;
+        public final String renderingControlEventSubUrl;
 
         public CastDevice(
             String id,
@@ -99,6 +101,36 @@ public final class TvCastProtocol {
             String avTransportControlUrl,
             String renderingControlUrl,
             String locationUrl
+        ) {
+            this(
+                id,
+                name,
+                manufacturer,
+                model,
+                host,
+                port,
+                protocol,
+                avTransportControlUrl,
+                renderingControlUrl,
+                locationUrl,
+                "",
+                ""
+            );
+        }
+
+        public CastDevice(
+            String id,
+            String name,
+            String manufacturer,
+            String model,
+            String host,
+            int port,
+            String protocol,
+            String avTransportControlUrl,
+            String renderingControlUrl,
+            String locationUrl,
+            String avTransportEventSubUrl,
+            String renderingControlEventSubUrl
         ) {
             this.id = safeStr(id);
             this.name = safeStr(name).isEmpty() ? safeStr(host) : safeStr(name);
@@ -114,6 +146,8 @@ public final class TvCastProtocol {
             this.avTransportControlUrl = safeStr(avTransportControlUrl);
             this.renderingControlUrl = safeStr(renderingControlUrl);
             this.locationUrl = safeStr(locationUrl);
+            this.avTransportEventSubUrl = safeStr(avTransportEventSubUrl);
+            this.renderingControlEventSubUrl = safeStr(renderingControlEventSubUrl);
         }
     }
 
@@ -335,18 +369,31 @@ public final class TvCastProtocol {
 
         String avControl = "";
         String rcControl = "";
+        String avEventSub = "";
+        String rcEventSub = "";
 
         Matcher svcMatcher = UPNP_SERVICE_BLOCK.matcher(xml);
         while (svcMatcher.find()) {
             String block = svcMatcher.group(1);
             String serviceType = extractXmlTagValue(block, "serviceType");
             String controlUrl = extractXmlTagValue(block, "controlURL");
-            if (serviceType.isEmpty() || controlUrl.isEmpty()) continue;
+            String eventSubUrl = extractXmlTagValue(block, "eventSubURL");
+            if (serviceType.isEmpty()) continue;
             String lowerType = serviceType.toLowerCase(Locale.ROOT);
-            if (avControl.isEmpty() && lowerType.contains("avtransport")) {
-                avControl = resolveUpnpUrl(resolveBase, controlUrl);
-            } else if (rcControl.isEmpty() && lowerType.contains("renderingcontrol")) {
-                rcControl = resolveUpnpUrl(resolveBase, controlUrl);
+            if (lowerType.contains("avtransport")) {
+                if (avControl.isEmpty() && !controlUrl.isEmpty()) {
+                    avControl = resolveUpnpUrl(resolveBase, controlUrl);
+                }
+                if (avEventSub.isEmpty() && !eventSubUrl.isEmpty()) {
+                    avEventSub = resolveUpnpUrl(resolveBase, eventSubUrl);
+                }
+            } else if (lowerType.contains("renderingcontrol")) {
+                if (rcControl.isEmpty() && !controlUrl.isEmpty()) {
+                    rcControl = resolveUpnpUrl(resolveBase, controlUrl);
+                }
+                if (rcEventSub.isEmpty() && !eventSubUrl.isEmpty()) {
+                    rcEventSub = resolveUpnpUrl(resolveBase, eventSubUrl);
+                }
             }
         }
 
@@ -386,7 +433,9 @@ public final class TvCastProtocol {
             PROTOCOL_DLNA,
             avControl,
             rcControl,
-            locationUrl.trim()
+            locationUrl.trim(),
+            avEventSub,
+            rcEventSub
         );
     }
 
@@ -646,9 +695,190 @@ public final class TvCastProtocol {
     public static Boolean parseDlnaMuteState(String xml) {
         if (xml == null || xml.isEmpty()) return null;
         String raw = extractXmlTagValue(xml, "CurrentMute").trim().toLowerCase(Locale.ROOT);
-        if ("1".equals(raw) || "true".equals(raw)) return Boolean.TRUE;
-        if ("0".equals(raw) || "false".equals(raw)) return Boolean.FALSE;
+        if ("1".equals(raw) || "true".equals(raw) || "yes".equals(raw)) return Boolean.TRUE;
+        if ("0".equals(raw) || "false".equals(raw) || "no".equals(raw)) return Boolean.FALSE;
         return null;
+    }
+
+    public static final class RenderingControlEvent {
+        public final double volume;
+        public final Boolean muted;
+
+        public RenderingControlEvent(double volume, Boolean muted) {
+            this.volume = volume;
+            this.muted = muted;
+        }
+
+        public boolean hasAny() {
+            return volume >= 0.0 || muted != null;
+        }
+    }
+
+    private static final Pattern RC_VOLUME_TAG_PATTERN = Pattern.compile(
+        "<(?:[\\w-]+:)?Volume(?=[\\s/>])([^>]*)/?>",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern RC_MUTE_TAG_PATTERN = Pattern.compile(
+        "<(?:[\\w-]+:)?Mute(?=[\\s/>])([^>]*)/?>",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern XML_VAL_ATTR_PATTERN = Pattern.compile(
+        "\\bval\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern XML_CHANNEL_ATTR_PATTERN = Pattern.compile(
+        "\\bchannel\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern GENA_TIMEOUT_DIGITS_PATTERN = Pattern.compile("(\\d+)");
+
+    private static String extractXmlAttribute(String attrs, Pattern pattern) {
+        if (attrs == null || attrs.isEmpty()) return "";
+        Matcher m = pattern.matcher(attrs);
+        if (!m.find()) return "";
+        String dbl = m.group(1);
+        if (dbl != null) return dbl.trim();
+        String sgl = m.group(2);
+        return sgl != null ? sgl.trim() : "";
+    }
+
+    private static Boolean parseBooleanToken(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String clean = raw.trim().toLowerCase(Locale.ROOT);
+        if ("1".equals(clean) || "true".equals(clean) || "yes".equals(clean)) return Boolean.TRUE;
+        if ("0".equals(clean) || "false".equals(clean) || "no".equals(clean)) return Boolean.FALSE;
+        return null;
+    }
+
+    /**
+     * Parses UPnP GENA NOTIFY payloads from RenderingControl:1 (typically wrapped in an
+     * XML-escaped or CDATA `<LastChange>` state variable) to extract live TV volume & mute
+     * updates triggered by the physical TV remote control.
+     */
+    public static RenderingControlEvent parseDlnaRenderingControlLastChange(String xml) {
+        if (xml == null || xml.trim().isEmpty()) {
+            return new RenderingControlEvent(-1.0, null);
+        }
+        String lastChange = extractXmlTagValue(xml, "LastChange");
+        String target = lastChange.isEmpty() ? xml : lastChange;
+        if (target.startsWith("<![CDATA[") && target.endsWith("]]>")) {
+            target = target.substring(9, target.length() - 3).trim();
+        }
+        if (target.contains("&lt;") || target.contains("&quot;") || target.contains("&amp;")) {
+            target = unescapeXml(target);
+            if (target.contains("&lt;")) {
+                target = unescapeXml(target);
+            }
+        }
+
+        double masterVol = -1.0;
+        double defaultChanVol = -1.0;
+        double firstVol = -1.0;
+        Matcher volMatcher = RC_VOLUME_TAG_PATTERN.matcher(target);
+        while (volMatcher.find()) {
+            String attrs = volMatcher.group(1);
+            String valStr = extractXmlAttribute(attrs, XML_VAL_ATTR_PATTERN);
+            if (valStr.isEmpty()) continue;
+            try {
+                double pct = Double.parseDouble(valStr);
+                if (!Double.isFinite(pct) || pct < 0.0) continue;
+                double level = Math.round(Math.max(0.0, Math.min(100.0, pct))) / 100.0;
+                String channel = extractXmlAttribute(attrs, XML_CHANNEL_ATTR_PATTERN);
+                if ("master".equalsIgnoreCase(channel)) {
+                    masterVol = level;
+                } else if (channel.isEmpty() && defaultChanVol < 0.0) {
+                    defaultChanVol = level;
+                } else if (firstVol < 0.0) {
+                    firstVol = level;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        double resolvedVol = masterVol >= 0.0
+            ? masterVol
+            : (defaultChanVol >= 0.0 ? defaultChanVol : firstVol);
+
+        Boolean masterMute = null;
+        Boolean defaultChanMute = null;
+        Boolean firstMute = null;
+        Matcher muteMatcher = RC_MUTE_TAG_PATTERN.matcher(target);
+        while (muteMatcher.find()) {
+            String attrs = muteMatcher.group(1);
+            Boolean parsed = parseBooleanToken(extractXmlAttribute(attrs, XML_VAL_ATTR_PATTERN));
+            if (parsed == null) continue;
+            String channel = extractXmlAttribute(attrs, XML_CHANNEL_ATTR_PATTERN);
+            if ("master".equalsIgnoreCase(channel)) {
+                masterMute = parsed;
+            } else if (channel.isEmpty() && defaultChanMute == null) {
+                defaultChanMute = parsed;
+            } else if (firstMute == null) {
+                firstMute = parsed;
+            }
+        }
+        Boolean resolvedMute = masterMute != null
+            ? masterMute
+            : (defaultChanMute != null ? defaultChanMute : firstMute);
+
+        if (resolvedVol < 0.0) {
+            double fallback = parseDlnaVolumeLevel(xml);
+            if (fallback >= 0.0) {
+                resolvedVol = fallback;
+            } else if (lastChange.isEmpty()) {
+                String plainVol = extractXmlTagValue(xml, "Volume").trim();
+                if (!plainVol.isEmpty()) {
+                    try {
+                        double pct = Double.parseDouble(plainVol);
+                        if (Double.isFinite(pct) && pct >= 0.0) {
+                            resolvedVol = Math.round(Math.max(0.0, Math.min(100.0, pct))) / 100.0;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        if (resolvedMute == null) {
+            resolvedMute = parseDlnaMuteState(xml);
+            if (resolvedMute == null && lastChange.isEmpty()) {
+                resolvedMute = parseBooleanToken(extractXmlTagValue(xml, "Mute"));
+            }
+        }
+
+        return new RenderingControlEvent(resolvedVol, resolvedMute);
+    }
+
+    public static int parseUpnpGenaTimeoutSeconds(String rawHeader) {
+        if (rawHeader == null || rawHeader.trim().isEmpty()) return 300;
+        String clean = rawHeader.trim().toLowerCase(Locale.ROOT);
+        if (clean.contains("infinite")) return 1800;
+        Matcher m = GENA_TIMEOUT_DIGITS_PATTERN.matcher(clean);
+        if (!m.find()) return 300;
+        try {
+            int sec = Integer.parseInt(m.group(1));
+            return Math.max(60, Math.min(1800, sec));
+        } catch (NumberFormatException e) {
+            return 300;
+        }
+    }
+
+    /**
+     * Prevents stale cached SOAP `GetVolume` responses (common on LG webOS DMR after
+     * changing volume via the physical TV remote) from overwriting fresher UPnP GENA
+     * `LastChange` volume events, while still accepting genuinely updated polls.
+     */
+    public static boolean shouldAcceptPolledDlnaVolume(
+        double polledVolume,
+        double prevPolledVolume,
+        double lastGenaVolume,
+        long lastGenaEventAtMs,
+        boolean genaActive,
+        long nowMs
+    ) {
+        if (!genaActive || lastGenaVolume < 0.0) return true;
+        if (Math.abs(polledVolume - lastGenaVolume) <= 0.004) return true;
+        boolean polledChanged = prevPolledVolume < 0.0 || Math.abs(polledVolume - prevPolledVolume) > 0.004;
+        if (!polledChanged) return false;
+        if (lastGenaEventAtMs > 0L && (nowMs - lastGenaEventAtMs) < 2500L) return false;
+        return true;
     }
 
     public static String escapeXml(String raw) {

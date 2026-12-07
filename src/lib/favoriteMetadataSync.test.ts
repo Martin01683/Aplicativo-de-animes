@@ -149,4 +149,84 @@ describe('favoriteMetadataSync', () => {
     assert.equal(marked.metadataPriorityKey, sig);
     assert.equal(needsFavoriteMetadataSync(marked, sig), false);
   });
+
+  it('keeps unavailable favorites unplayable when 0 server episodes exist and promotes providerAvailability when playable episodes arrive', () => {
+    const sig = getGeneralInfoPrioritySignature(undefined);
+    const unavailableFav: CatalogMediaItem = {
+      id: 'anisync://anime/anilist/555001--future-anime',
+      title: 'Future Anime',
+      url: 'anisync://anime/anilist/555001--future-anime',
+      kind: 'anime',
+      poster: 'https://img/future.jpg',
+      audioType: null,
+      providerAvailability: {
+        available: false,
+        hasLeg: false,
+        hasDub: false,
+        providerNames: [],
+      },
+    };
+
+    // Still unavailable (episodes are catalog-only with availableOnServer: false)
+    const stillUnavailable = applyResolvedMetadataToFavorite(
+      unavailableFav,
+      {
+        title: 'Future Anime',
+        poster: 'https://img/future.jpg',
+        year: '2026',
+        episodesTotalCount: '12',
+        episodes: [
+          {
+            numberLabel: 'EP 1',
+            episodeNumber: 1,
+            title: 'Ep 1',
+            url: 'anisync://episode/anime/thetvdb/1/s1/e1',
+            availableOnServer: false,
+          },
+        ],
+        catalogSource: 'anilist',
+        url: unavailableFav.url,
+        kind: 'anime',
+      },
+      sig
+    );
+    assert.equal(stillUnavailable.providerAvailability?.available, false);
+    assert.equal(stillUnavailable.episodesCount, undefined);
+
+    // Now available on server with 2 playable episodes
+    const nowAvailable = applyResolvedMetadataToFavorite(
+      stillUnavailable,
+      {
+        title: 'Future Anime',
+        poster: 'https://img/future.jpg',
+        year: '2026',
+        episodesTotalCount: '12',
+        episodes: [
+          {
+            numberLabel: 'EP 1',
+            episodeNumber: 1,
+            title: 'Ep 1',
+            url: 'https://topanimes.net/episodio/future-1/',
+            availableOnServer: true,
+          },
+          {
+            numberLabel: 'EP 2',
+            episodeNumber: 2,
+            title: 'Ep 2',
+            url: 'https://topanimes.net/episodio/future-2/',
+            availableOnServer: true,
+          },
+        ],
+        catalogSource: 'thetvdb',
+        url: 'https://topanimes.net/animes/future-anime/',
+        kind: 'anime',
+        audioType: 'LEG',
+        sourceServerName: 'TopAnimes',
+      },
+      sig
+    );
+    assert.equal(nowAvailable.providerAvailability?.available, true);
+    assert.equal(nowAvailable.providerAvailability?.unreleased, false);
+    assert.equal(nowAvailable.episodesCount, 2);
+  });
 });

@@ -273,6 +273,114 @@ describe('AnimeDetailView seasons, badges, schedule notices, and episode synopse
     expect(s2Badge).toHaveTextContent('0/12');
     expect(s2Badge?.textContent).not.toContain('(');
   });
+
+  it('opens pre-download audio/quality selector on Baixar and displays audio badge on saved episode pills', async () => {
+    const user = userEvent.setup();
+    const onStartOfflineDownload = vi.fn();
+    const legEp1 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 1,
+      url: 'https://topanimes.net/episodio/solo-ep-1/',
+      audioType: 'LEG',
+    });
+    const legEp2 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 2,
+      url: 'https://topanimes.net/episodio/solo-ep-2/',
+      audioType: 'LEG',
+    });
+    const dubEp1 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 1,
+      url: 'https://topanimes.net/episodio/solo-dublado-ep-1/',
+      audioType: 'DUB',
+    });
+    const dubEp2 = makeEpisode({
+      seasonNumber: 1,
+      episodeNumber: 2,
+      url: 'https://topanimes.net/episodio/solo-dublado-ep-2/',
+      audioType: 'DUB',
+    });
+    const anime: AnimeDetails = {
+      title: 'Solo Leveling',
+      url: 'https://topanimes.net/animes/solo-leveling/',
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: 'Sinopse.',
+      genres: ['Ação'],
+      episodes: [legEp1, legEp2],
+      audioTracks: {
+        LEG: { audioType: 'LEG', episodes: [legEp1, legEp2], playableCount: 2 },
+        DUB: { audioType: 'DUB', episodes: [dubEp1, dubEp2], playableCount: 2 },
+      },
+    };
+
+    const { container } = render(
+      <AnimeDetailView
+        anime={anime}
+        isFavorite={false}
+        watchedUrls={new Set()}
+        offlineDownloadsByKey={
+          new Map([
+            [
+              'https://topanimes.net/episodio/solo-ep-2',
+              {
+                id: 'dl_ep2',
+                episodeUrl: legEp2.url,
+                canonicalUrl: 'https://topanimes.net/episodio/solo-ep-2',
+                title: 'Episódio 2',
+                seriesTitle: 'Solo Leveling',
+                status: 'completed',
+                progress: 100,
+                downloadedBytes: 180_000_000,
+                totalBytes: 180_000_000,
+                sizeBytes: 180_000_000,
+                format: 'mp4',
+                qualityLabel: '1080p',
+                serverLabel: 'TopAnimes [DUB] · KojimaCDN',
+                audioType: 'DUB',
+                sourceName: 'TopAnimes',
+                storageKind: 'native',
+                subtitles: [],
+                savedAt: Date.now(),
+              },
+            ],
+          ])
+        }
+        onStartOfflineDownload={onStartOfflineDownload}
+        onToggleFavorite={vi.fn()}
+        onToggleEpisodesWatched={vi.fn()}
+        onOpenEpisode={vi.fn()}
+        onBack={vi.fn()}
+      />
+    );
+
+    // Saved episode pill displays compact DUB audio tag
+    expect(container.querySelector('[data-detail-saved-audio="DUB"]')?.textContent).toBe('DUB');
+
+    // Clicking Baixar on EP 1 opens DownloadOptionsModal instead of firing immediately
+    const downloadBtn = screen.getByRole('button', { name: /Baixar .*EP 1.*offline/i });
+    await user.click(downloadBtn);
+    expect(onStartOfflineDownload).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Dublado/i }));
+    await user.click(screen.getByRole('button', { name: /720p \(HD\)/i }));
+    await user.click(screen.getByRole('button', { name: /Iniciar download/i }));
+
+    expect(onStartOfflineDownload).toHaveBeenCalledTimes(1);
+    expect(onStartOfflineDownload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        episodeUrl: dubEp1.url,
+        audioType: 'DUB',
+        audioPreference: 'DUB',
+        strictAudioPreference: true,
+        maxQualityHeight: 720,
+      })
+    );
+  });
 });
 
 describe('SettingsModal system section and LibraryListsView history pagination / multi-line subtitles', () => {

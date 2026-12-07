@@ -446,6 +446,14 @@ function formatAniListMediaFormat(raw?: string | null): string | undefined {
   }
 }
 
+function toAniListGraphQLMinimumTagRank(inclusiveMinRank: number): number {
+  const clamped = Math.min(100, Math.max(0, Math.round(inclusiveMinRank)));
+  // AniList's GraphQL `minimumTagRank` evaluates a strict `rank > minimumTagRank` comparison,
+  // so sending `100` yields 0 results and any rank `R` excludes exact matches (`rank === R`).
+  // Subtracting 1 translates an inclusive `>= R` filter into AniList's strict `> R - 1` query.
+  return clamped > 0 ? clamped - 1 : 0;
+}
+
 export function buildAniListDiscoverVariables(
   filters: AniListDiscoverFilters,
   page: number,
@@ -509,9 +517,7 @@ export function buildAniListDiscoverVariables(
         .filter((t): t is string => t !== null && t.length > 0 && !includedTagSet.has(t.toLowerCase()))
     )
   ).slice(0, 12);
-  if (validExcludeTags.length > 0) {
-    vars.tagNotIn = validExcludeTags;
-  }
+
   const hasExplicitMinRank =
     typeof filters.minimumTagRank === 'number' && Number.isFinite(filters.minimumTagRank);
   const baseMinRank = hasExplicitMinRank
@@ -519,18 +525,51 @@ export function buildAniListDiscoverVariables(
     : DEFAULT_ANILIST_MIN_TAG_RANK;
 
   const customTagMinRanks = normalizePerTagMinRanks(validTags, filters.tagMinRanks);
-  if (Object.keys(customTagMinRanks).length > 0) {
-    const effectiveRanks = validTags.map((tag) =>
+  const customExcludeTagMinRanks = normalizePerTagMinRanks(
+    validExcludeTags,
+    filters.excludeTagMinRanks
+  );
+
+  // Determine the safe GraphQL minimumTagRank:
+  // - With included tags: use the lowest included tag threshold so AniList never prematurely drops
+  //   valid matches; excluded tags remain anchored at 18% (or their individual excludeTagMinRanks).
+  // - With exclude-only tags: use the highest excluded tag threshold so AniList never prematurely
+  //   drops anime whose excluded tag rank is below its individual exclusion threshold.
+  let graphQLMinRank: number | undefined;
+  if (validTags.length > 0) {
+    const effectiveIncludedRanks = validTags.map((tag) =>
       Object.hasOwn(customTagMinRanks, tag) ? customTagMinRanks[tag] : baseMinRank
     );
-    vars.minimumTagRank = Math.min(...effectiveRanks);
-  } else if (hasExplicitMinRank) {
-    if (
-      baseMinRank !== DEFAULT_ANILIST_MIN_TAG_RANK ||
-      validTags.length > 0 ||
-      validExcludeTags.length > 0
-    ) {
-      vars.minimumTagRank = baseMinRank;
+    graphQLMinRank = toAniListGraphQLMinimumTagRank(Math.min(...effectiveIncludedRanks));
+    vars.minimumTagRank = graphQLMinRank;
+  } else if (validExcludeTags.length > 0) {
+    const effectiveExcludeRanks = validExcludeTags.map((tag) =>
+      Object.hasOwn(customExcludeTagMinRanks, tag)
+        ? customExcludeTagMinRanks[tag]
+        : DEFAULT_ANILIST_MIN_TAG_RANK
+    );
+    graphQLMinRank = toAniListGraphQLMinimumTagRank(Math.max(...effectiveExcludeRanks));
+    vars.minimumTagRank = graphQLMinRank;
+  } else if (hasExplicitMinRank && baseMinRank !== DEFAULT_ANILIST_MIN_TAG_RANK) {
+    vars.minimumTagRank = toAniListGraphQLMinimumTagRank(baseMinRank);
+  }
+
+  // Only forward excluded tags to AniList's `tag_not_in` when GraphQL's single `minimumTagRank`
+  // won't over-exclude anime below that tag's individual threshold (`toGQL(E) <= graphQLMinRank`).
+  // Any stricter or higher-threshold exclusions are enforced locally via `matchesExcludedTagMinRanks`.
+  if (validExcludeTags.length > 0) {
+    const activeGraphQLMinRank =
+      typeof graphQLMinRank === 'number'
+        ? graphQLMinRank
+        : toAniListGraphQLMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+    const serverSafeExcludeTags = validExcludeTags.filter((tag) => {
+      const threshold = Object.hasOwn(customExcludeTagMinRanks, tag)
+        ? customExcludeTagMinRanks[tag]
+        : DEFAULT_ANILIST_MIN_TAG_RANK;
+      return toAniListGraphQLMinimumTagRank(threshold) <= activeGraphQLMinRank;
+    });
+    if (serverSafeExcludeTags.length > 0) {
+      vars.tagNotIn = serverSafeExcludeTags;
     }
   }
   if (filters.season && VALID_ANILIST_SEASONS.has(filters.season)) {
@@ -616,6 +655,48 @@ export function matchesPerTagMinRanks(
     if (requiredRank <= 0) continue;
     const actualRank = rankByLower.get(includedTag.toLowerCase());
     if (typeof actualRank !== 'number' || actualRank < requiredRank) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that an AniList media entry does NOT match any excluded tag at or above that tag's
+ * exclusion threshold (default 18%, overridable per tag from 0% to 100%, covering spoilers too).
+ * Returns `true` when the anime should be kept, or `false` when it must be excluded.
+ */
+export function matchesExcludedTagMinRanks(
+  mediaTags: readonly Pick<RawAniListTag, 'name' | 'rank'>[] | null | undefined,
+  excludedTags: readonly string[],
+  excludeTagMinRanks?: Record<string, number>,
+  defaultExcludeRank: number = DEFAULT_ANILIST_MIN_TAG_RANK
+): boolean {
+  if (excludedTags.length === 0 || !Array.isArray(mediaTags) || mediaTags.length === 0) {
+    return true;
+  }
+
+  const normalizedOverrides = normalizePerTagMinRanks(excludedTags, excludeTagMinRanks);
+  const clampedDefault = Math.min(100, Math.max(0, Math.round(defaultExcludeRank)));
+  const rankByLower = new Map<string, number>();
+  for (const tag of mediaTags) {
+    const cleanName = typeof tag?.name === 'string' ? tag.name.trim().toLowerCase() : '';
+    if (!cleanName) continue;
+    const rankVal =
+      typeof tag.rank === 'number' && Number.isFinite(tag.rank) ? tag.rank : 0;
+    const prev = rankByLower.get(cleanName);
+    if (prev === undefined || rankVal > prev) {
+      rankByLower.set(cleanName, rankVal);
+    }
+  }
+
+  for (const excludedTag of excludedTags) {
+    const actualRank = rankByLower.get(excludedTag.toLowerCase());
+    if (actualRank === undefined) continue;
+    const threshold = Object.hasOwn(normalizedOverrides, excludedTag)
+      ? normalizedOverrides[excludedTag]
+      : clampedDefault;
+    if (actualRank >= threshold) {
       return false;
     }
   }
@@ -835,14 +916,42 @@ export async function discoverAniListCatalog(
         .filter((t): t is string => Boolean(t))
     )
   ).slice(0, 6);
+  const includedTagSet = new Set(validIncludedTags.map((t) => t.toLowerCase()));
+  const rawExcludedTags = Array.isArray(filters.excludeTags) ? filters.excludeTags : [];
+  const validExcludedTags = Array.from(
+    new Set(
+      rawExcludedTags
+        .map((t) => sanitizeAniListTagName(t))
+        .filter((t): t is string => t !== null && t.length > 0 && !includedTagSet.has(t.toLowerCase()))
+    )
+  ).slice(0, 12);
+
   const effectiveTagMinRanks = normalizePerTagMinRanks(validIncludedTags, filters.tagMinRanks);
   const hasCustomPerTagRanks = Object.keys(effectiveTagMinRanks).length > 0;
+  const effectiveExcludeTagMinRanks = normalizePerTagMinRanks(
+    validExcludedTags,
+    filters.excludeTagMinRanks
+  );
   const fallbackMinRank =
     typeof filters.minimumTagRank === 'number' && Number.isFinite(filters.minimumTagRank)
       ? Math.min(100, Math.max(0, Math.round(filters.minimumTagRank)))
       : DEFAULT_ANILIST_MIN_TAG_RANK;
 
-  const needsBackfill = onlyAvailable || hasCustomPerTagRanks;
+  const activeQueryVars = buildAniListDiscoverVariables(filters, startPage, targetPageSize);
+  const activeGraphQLMinRank =
+    typeof activeQueryVars.minimumTagRank === 'number'
+      ? activeQueryVars.minimumTagRank
+      : toAniListGraphQLMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
+  const needsLocalExcludeBackfill =
+    validExcludedTags.length > 0 &&
+    validExcludedTags.some((tag) => {
+      const threshold = Object.hasOwn(effectiveExcludeTagMinRanks, tag)
+        ? effectiveExcludeTagMinRanks[tag]
+        : DEFAULT_ANILIST_MIN_TAG_RANK;
+      return threshold === 0 || toAniListGraphQLMinimumTagRank(threshold) !== activeGraphQLMinRank;
+    });
+
+  const needsBackfill = onlyAvailable || hasCustomPerTagRanks || needsLocalExcludeBackfill;
   const maxScanPages = needsBackfill ? (options.maxScanPages ?? 3) : 1;
   const perPage = needsBackfill ? 40 : targetPageSize;
   const matcher = options.matcher ?? matchTitlesAgainstProviderIndex;
@@ -871,16 +980,31 @@ export async function discoverAniListCatalog(
   let totalAniListItems = firstPageResult.total;
 
   const processPage = async (mediaList: RawAniListMedia[]) => {
-    const filteredMedia = hasCustomPerTagRanks
-      ? mediaList.filter((raw) =>
-          matchesPerTagMinRanks(
-            raw.tags,
-            validIncludedTags,
-            effectiveTagMinRanks,
-            fallbackMinRank
-          )
+    const filteredMedia = mediaList.filter((raw) => {
+      if (
+        hasCustomPerTagRanks &&
+        !matchesPerTagMinRanks(
+          raw.tags,
+          validIncludedTags,
+          effectiveTagMinRanks,
+          fallbackMinRank
         )
-      : mediaList;
+      ) {
+        return false;
+      }
+      if (
+        validExcludedTags.length > 0 &&
+        !matchesExcludedTagMinRanks(
+          raw.tags,
+          validExcludedTags,
+          effectiveExcludeTagMinRanks,
+          DEFAULT_ANILIST_MIN_TAG_RANK
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     const preEvaluated = filteredMedia.map((raw) => {
       const { allTitles } = collectAniListTitles(raw);

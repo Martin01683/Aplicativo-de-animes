@@ -393,6 +393,8 @@ public class TvCastPlugin extends Plugin {
         obj.put("avTransportControlUrl", device.avTransportControlUrl);
         obj.put("renderingControlUrl", device.renderingControlUrl);
         obj.put("locationUrl", device.locationUrl);
+        obj.put("avTransportEventSubUrl", device.avTransportEventSubUrl);
+        obj.put("renderingControlEventSubUrl", device.renderingControlEventSubUrl);
         return obj;
     }
 

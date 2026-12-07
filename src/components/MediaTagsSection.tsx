@@ -18,6 +18,7 @@ import {
   partitionMediaTags,
   resolveActiveMediaTag,
   selectVisiblePackedTagRows,
+  shouldBalanceTagRow,
 } from '../lib/mediaTags';
 import type { AnimeMediaTag } from '../lib/types';
 
@@ -208,7 +209,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
         (parseFloat(styles.paddingRight) || (isDesktop ? 12 : 8));
       const innerGap =
         rankWidth > 0
-          ? parseFloat(styles.columnGap || styles.gap) || (isDesktop ? 10 : 4)
+          ? parseFloat(styles.columnGap || styles.gap) || (isDesktop ? 10 : 6)
           : 0;
 
       nextWidths[name] = Math.ceil(padX + labelWidth + innerGap + rankWidth);
@@ -352,7 +353,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
     );
   };
 
-  const renderTagTile = (tag: AnimeMediaTag) => {
+  const renderTagTile = (tag: AnimeMediaTag, shouldFillRow: boolean) => {
     const isSelected = activeTag?.name === tag.name;
     const rank = clampTagRank(tag.rank);
     const tier = getTagRelevanceTier(rank);
@@ -406,7 +407,11 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
         onClick={() =>
           setActiveTagName((prev) => (prev === tag.name ? null : tag.name))
         }
-        className={`group relative flex min-h-[34px] max-w-full min-w-0 flex-auto items-center justify-between gap-1 overflow-hidden rounded-lg px-2 py-1.5 text-left ring-1 ring-inset transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f97316] sm:inline-flex sm:min-h-[38px] sm:flex-none sm:gap-2.5 sm:px-3 sm:py-2 ${surfaceClasses}`}
+        className={`group relative min-h-[34px] max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-lg px-2 py-1.5 text-left ring-1 ring-inset transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f97316] sm:min-h-[38px] sm:gap-2.5 sm:px-3 sm:py-2 ${
+          shouldFillRow
+            ? 'flex flex-auto justify-center'
+            : 'inline-flex flex-initial justify-between'
+        } ${surfaceClasses}`}
       >
         {rank !== null && (
           <span
@@ -460,15 +465,21 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
     packedRows: readonly (readonly AnimeMediaTag[])[]
   ) => (
     <div className="space-y-1.5 sm:space-y-2">
-      {packedRows.map((row) => {
+      {packedRows.map((row, rowIdx) => {
         const rowHasActive = Boolean(
           activeTag && row.some((t) => t.name === activeTag.name)
         );
+        const shouldFillRow = shouldBalanceTagRow(row, rowContainerWidth, {
+          isLastRow: rowIdx === packedRows.length - 1,
+          gapPx: isDesktop ? 8 : 6,
+          measureLabelPx,
+          measureChipWidthPx: (tag) => measuredChipWidths[tag.name],
+        });
         return (
           <Fragment key={row.map((t) => t.name).join('|')}>
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               {row.map((tag) => (
-                <Fragment key={tag.name}>{renderTagTile(tag)}</Fragment>
+                <Fragment key={tag.name}>{renderTagTile(tag, shouldFillRow)}</Fragment>
               ))}
             </div>
             {rowHasActive && renderActiveTagDetail()}
@@ -488,13 +499,21 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
     return renderPackedRowsWithInlineDetail(packedRows);
   };
 
+  const hasCategories = categories.length > 0;
+
   return (
     <div
       data-testid="media-tags-section"
-      className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0f12]/70"
+      className={`grid grid-cols-1 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0f12]/70 ${
+        hasCategories ? 'md:grid-cols-[minmax(0,1fr)_auto]' : ''
+      }`}
     >
-      {/* Compact Single-Row Header on both mobile and desktop */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-white/[0.07] px-2.5 py-2 sm:gap-2 sm:px-4 sm:py-2.5">
+      {/* Header Title: shares row 1 with the category dropdown on desktop, stays compact single-row on mobile */}
+      <div
+        className={`order-1 flex min-w-0 items-center justify-between gap-1.5 border-b border-white/[0.07] px-2.5 py-2 sm:gap-2 sm:px-4 sm:py-2.5 md:order-none md:col-start-1 md:row-start-1 md:py-2 ${
+          hasCategories ? 'md:pr-2' : 'md:pr-4'
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
           <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-semibold text-slate-100 sm:gap-1.5 sm:text-xs">
             <Tag className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
@@ -519,7 +538,7 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
       {hasRankedTags && (
         <div
           data-testid="tag-rank-info-box"
-          className="border-b border-white/[0.07] bg-[#12161e]/75 px-2.5 py-2 text-[11px] text-slate-300 sm:px-4 sm:py-2.5 sm:text-xs"
+          className="order-2 border-b border-white/[0.07] bg-[#12161e]/75 px-2.5 py-2 text-[11px] text-slate-300 sm:px-4 sm:py-2.5 sm:text-xs md:order-none md:col-span-2"
         >
           <div className="space-y-1.5">
             <p className="leading-relaxed text-slate-300">
@@ -555,147 +574,99 @@ export function MediaTagsSection({ tags, resetKey }: MediaTagsSectionProps) {
         </div>
       )}
 
-      {/* Main Content Area */}
-      <div className="p-2 sm:p-4">
-        <div ref={tagAreaRef} className="space-y-2.5 sm:space-y-3.5">
-          {/* Tags Toolbar: Category Filter + Spoilers Toggle positioned directly beside the tags */}
-          {(categories.length > 0 || spoilerTags.length > 0) && (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-              {categories.length > 0 && (
-                <div className="min-w-0 flex-1">
-                  {/* Mobile Dropdown Menu (< 640px) */}
-                  <div className="flex items-center gap-1.5 sm:hidden">
-                    <div className="relative min-w-0 flex-1">
-                      <SlidersHorizontal
-                        aria-hidden="true"
-                        className={`pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                          effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
-                        }`}
-                      />
-                      <select
-                        data-testid="tag-category-select"
-                        aria-label="Filtrar tags por categoria"
-                        value={effectiveCategory ?? ''}
-                        onChange={(e) => setSelectedCategory(e.target.value || null)}
-                        className={`h-9 w-full appearance-none truncate rounded-lg border pl-8 pr-8 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                          effectiveCategory
-                            ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74]'
-                            : 'border-white/[0.09] bg-[#12161e] text-slate-200'
-                        }`}
-                      >
-                        <option value="" className="bg-[#11151d] text-slate-100">
-                          Todas as categorias ({regularTags.length})
-                        </option>
-                        {categories.map((cat) => (
-                          <option
-                            key={cat.name}
-                            value={cat.name}
-                            className="bg-[#11151d] text-slate-100"
-                          >
-                            {cat.name} ({cat.count})
-                          </option>
-                        ))}
-                      </select>
-                      <ChevronDown
-                        aria-hidden="true"
-                        className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                          effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
-                        }`}
-                      />
-                    </div>
-
-                    {effectiveCategory && (
-                      <button
-                        type="button"
-                        data-testid="tag-category-clear"
-                        aria-label="Limpar filtro de categoria"
-                        onClick={() => setSelectedCategory(null)}
-                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Desktop Category Filter Tabs (>= 640px) */}
-                  <div
-                    role="group"
-                    aria-label="Filtrar tags por categoria"
-                    className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-1.5"
-                  >
-                    <button
-                      type="button"
-                      data-tag-category-filter="all"
-                      aria-pressed={effectiveCategory === null}
-                      onClick={() => setSelectedCategory(null)}
-                      className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                        effectiveCategory === null
-                          ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
-                          : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
-                      }`}
-                    >
-                      <span>Todas</span>
-                      <span className="font-mono text-[10px] tabular-nums opacity-75">
-                        {regularTags.length}
-                      </span>
-                    </button>
-
-                    {categories.map((cat) => {
-                      const isActive = effectiveCategory === cat.name;
-                      return (
-                        <button
-                          key={cat.name}
-                          type="button"
-                          data-tag-category-filter={cat.name}
-                          aria-pressed={isActive}
-                          onClick={() =>
-                            setSelectedCategory((prev) =>
-                              prev === cat.name ? null : cat.name
-                            )
-                          }
-                          className={`inline-flex min-h-[30px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] ${
-                            isActive
-                              ? 'bg-[#f97316]/16 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/45'
-                              : 'bg-white/[0.035] text-slate-400 hover:bg-white/[0.07] hover:text-white'
-                          }`}
-                        >
-                          <span>{cat.name}</span>
-                          <span className="font-mono text-[10px] tabular-nums opacity-75">
-                            {cat.count}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {spoilerTags.length > 0 && (
-                <button
-                  type="button"
-                  data-testid="toggle-spoiler-tags"
-                  aria-expanded={showSpoilers}
-                  onClick={() => setShowSpoilers((prev) => !prev)}
-                  className={`inline-flex min-h-[34px] w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:min-h-[30px] sm:w-auto sm:text-[11px] ${
-                    showSpoilers
-                      ? 'border-amber-400/50 bg-amber-500/18 text-amber-100 hover:bg-amber-500/25'
-                      : 'border-amber-500/25 bg-amber-500/[0.07] text-amber-300/95 hover:border-amber-400/45 hover:bg-amber-500/14 hover:text-amber-200'
-                  }`}
+      {/* Category Filter Dropdown: sits in the desktop header right (row 1) and right above spoilers/tags on mobile */}
+      {hasCategories && (
+        <div
+          data-testid="media-tags-category-control"
+          className="order-3 flex items-center gap-1.5 px-2 pt-2.5 sm:px-4 sm:pt-3.5 md:order-none md:col-start-2 md:row-start-1 md:justify-end md:border-b md:border-white/[0.07] md:px-0 md:py-2 md:pl-2 md:pr-4"
+        >
+          <div className="relative min-w-0 flex-1 md:w-[220px] md:flex-none lg:w-[240px]">
+            <SlidersHorizontal
+              aria-hidden="true"
+              className={`pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
+                effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+              }`}
+            />
+            <select
+              data-testid="tag-category-select"
+              aria-label="Filtrar tags por categoria"
+              value={effectiveCategory ?? ''}
+              onChange={(e) => setSelectedCategory(e.target.value || null)}
+              className={`h-9 w-full cursor-pointer appearance-none truncate rounded-lg border pl-8 pr-7 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] md:h-8 md:text-[11.5px] ${
+                effectiveCategory
+                  ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74] hover:border-[#f97316]/65'
+                  : 'border-white/[0.09] bg-[#12161e] text-slate-200 hover:border-white/[0.18] hover:text-white'
+              }`}
+            >
+              <option value="" className="bg-[#11151d] text-slate-100">
+                Todas as categorias ({regularTags.length})
+              </option>
+              {categories.map((cat) => (
+                <option
+                  key={cat.name}
+                  value={cat.name}
+                  className="bg-[#11151d] text-slate-100"
                 >
-                  {showSpoilers ? (
-                    <>
-                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
-                      <span>Ocultar spoilers ({spoilerTags.length})</span>
-                    </>
-                  ) : (
-                    <>
-                      <Eye className="h-3.5 w-3.5 shrink-0" />
-                      <span>Mostrar spoilers ({spoilerTags.length})</span>
-                    </>
-                  )}
-                </button>
+                  {cat.name} ({cat.count})
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className={`pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
+                effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+              }`}
+            />
+          </div>
+
+          {effectiveCategory && (
+            <button
+              type="button"
+              data-testid="tag-category-clear"
+              aria-label="Limpar filtro de categoria"
+              onClick={() => setSelectedCategory(null)}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.09] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] md:h-8 md:w-8"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div
+        className={`order-4 md:order-none md:col-span-2 ${
+          hasCategories
+            ? 'px-2 pb-2 pt-2 sm:px-4 sm:pb-4 sm:pt-2.5 md:pt-3.5'
+            : 'p-2 sm:p-4'
+        }`}
+      >
+        <div ref={tagAreaRef} className="space-y-2.5 sm:space-y-3">
+          {/* Spoilers Toggle: stays directly above the tags on both mobile and desktop */}
+          {spoilerTags.length > 0 && (
+            <button
+              type="button"
+              data-testid="toggle-spoiler-tags"
+              aria-expanded={showSpoilers}
+              onClick={() => setShowSpoilers((prev) => !prev)}
+              className={`inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:min-h-[36px] ${
+                showSpoilers
+                  ? 'border-amber-400/50 bg-amber-500/18 text-amber-100 hover:bg-amber-500/25'
+                  : 'border-amber-500/25 bg-amber-500/[0.07] text-amber-300/95 hover:border-amber-400/45 hover:bg-amber-500/14 hover:text-amber-200'
+              }`}
+            >
+              {showSpoilers ? (
+                <>
+                  <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                  <span>Ocultar spoilers ({spoilerTags.length})</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                  <span>Mostrar spoilers ({spoilerTags.length})</span>
+                </>
               )}
-            </div>
+            </button>
           )}
 
           {/* Separated Spoiler Section: expands directly below the Spoilers button and above regular tags */}

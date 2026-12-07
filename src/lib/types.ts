@@ -38,6 +38,7 @@ export interface AniListDiscoverFilters {
   excludeTags?: string[];
   minimumTagRank?: number;
   tagMinRanks?: Record<string, number>;
+  excludeTagMinRanks?: Record<string, number>;
   season?: AniListSeason | '';
   year?: string;
   format?: AniListFormat | '';
@@ -281,10 +282,17 @@ export interface SearchResultItem {
   rating?: string;
   excerpt?: string;
   audioType: AudioType;
+  statusBadge?: string;
   catalogSource?: CatalogSourceId;
   sourceServerName?: string;
   externalIds?: ExternalMediaIds;
   mediaFormat?: string;
+  englishTitle?: string;
+  alternativeTitles?: string[];
+  genres?: string[];
+  anilistStatus?: AniListStatus;
+  episodesCount?: number;
+  providerAvailability?: ProviderAvailabilityInfo;
 }
 
 export interface SearchSuggestResponse {
@@ -298,6 +306,9 @@ export interface PaginatedSearchResponse {
   results: SearchResultItem[];
   currentPage: number;
   totalPages: number;
+  onlyAvailable?: boolean;
+  hasNextPage?: boolean;
+  nextPage?: number | null;
   sourceMode: 'live' | 'snapshot';
 }
 
@@ -437,6 +448,15 @@ export interface TorrentServerMeta {
   releaseGroup?: string;
 }
 
+export interface OfflineServerMeta {
+  sizeBytes?: number;
+  format?: StreamFormat;
+  originProviderName?: string;
+  originServerName?: string;
+  subtitleSummary?: string;
+  savedAt?: number;
+}
+
 export interface PlayerOption {
   nume: string;
   label: string;
@@ -449,12 +469,15 @@ export interface PlayerOption {
   isMultiAudio?: boolean;
   audioTracks?: AudioTrackOption[];
   torrentMeta?: TorrentServerMeta;
+  offlineMeta?: OfflineServerMeta;
   matchedPageUrl?: string;
   directStreamUrl?: string;
   directFormat?: StreamFormat;
   directReferer?: string;
   directSubtitles?: SubtitleTrack[];
   qualityLabel?: string;
+  unavailable?: boolean;
+  unavailableReason?: string;
 }
 
 export interface StreamQuality {
@@ -599,6 +622,8 @@ export interface FavoriteAlertEntry {
   read: boolean;
   audioType?: AudioType;
   sourceServerName?: string;
+  alertKind?: 'episode' | 'available';
+  targetKind?: MediaKind;
 }
 
 export interface FavoriteEpisodeBaseline {
@@ -612,6 +637,7 @@ export interface FavoriteEpisodeBaseline {
   sourceServerName?: string;
   totalEpisodesCount?: number;
   lastDetectedNewEpisodeAt?: string;
+  awaitingAvailability?: boolean;
   updatedAt: string;
 }
 
@@ -627,6 +653,8 @@ export interface FavoriteLatestInfo {
   audioType?: AudioType;
   sourceServerName?: string;
   totalEpisodesCount?: number;
+  isMovie?: boolean;
+  resolvedAnimeUrl?: string;
   recentEpisodes?: Array<{
     episodeUrl: string;
     episodeTitle: string;

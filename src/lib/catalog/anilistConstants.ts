@@ -69,30 +69,130 @@ export const ANILIST_GENRE_LABEL_MAP: Record<string, string> = Object.fromEntrie
 );
 
 export const ANILIST_POPULAR_TAGS: readonly FilterChoice[] = [
-  { value: 'Isekai', label: 'Isekai' },
-  { value: 'Shounen', label: 'Shounen' },
-  { value: 'Seinen', label: 'Seinen' },
-  { value: 'Shoujo', label: 'Shoujo' },
-  { value: 'Josei', label: 'Josei' },
-  { value: 'School', label: 'Escola' },
-  { value: 'Magic', label: 'Magia' },
-  { value: 'Martial Arts', label: 'Artes Marciais' },
-  { value: 'Time Manipulation', label: 'Manipulação do Tempo' },
-  { value: 'Reincarnation', label: 'Reencarnação' },
-  { value: 'Cyberpunk', label: 'Cyberpunk' },
-  { value: 'Post-Apocalyptic', label: 'Pós-Apocalíptico' },
-  { value: 'Vampire', label: 'Vampiros' },
-  { value: 'Demons', label: 'Demônios' },
-  { value: 'Military', label: 'Militar' },
-  { value: 'Historical', label: 'Histórico' },
-  { value: 'Parody', label: 'Paródia' },
-  { value: 'Survival', label: 'Sobrevivência' },
-  { value: 'Revenge', label: 'Vingança' },
-  { value: 'Swordplay', label: 'Espadachins' },
-  { value: 'Detective', label: 'Detetive' },
-  { value: 'Space', label: 'Espaço' },
-  { value: 'Mythology', label: 'Mitologia' },
-  { value: 'Gore', label: 'Gore / Violento' },
+  {
+    value: 'Isekai',
+    label: 'Isekai',
+    description:
+      'Um personagem do mundo moderno é transportado para um mundo alternativo e precisa se adaptar.',
+  },
+  {
+    value: 'Shounen',
+    label: 'Shounen',
+    description: 'Demografia voltada ao público masculino adolescente e jovem adulto.',
+  },
+  {
+    value: 'Seinen',
+    label: 'Seinen',
+    description: 'Demografia voltada principalmente ao público masculino adulto.',
+  },
+  {
+    value: 'Shoujo',
+    label: 'Shoujo',
+    description: 'Demografia voltada ao público feminino adolescente e jovem adulto.',
+  },
+  {
+    value: 'Josei',
+    label: 'Josei',
+    description: 'Demografia voltada principalmente ao público feminino adulto.',
+  },
+  {
+    value: 'School',
+    label: 'Escola',
+    description: 'Ambientado parcial ou totalmente em escolas de ensino fundamental ou médio.',
+  },
+  {
+    value: 'Magic',
+    label: 'Magia',
+    description: 'Destaca elementos mágicos ou o uso de magia.',
+  },
+  {
+    value: 'Martial Arts',
+    label: 'Artes Marciais',
+    description: 'Centrado em artes marciais e combate corporal tradicional.',
+  },
+  {
+    value: 'Time Manipulation',
+    label: 'Manipulação do Tempo',
+    description: 'Destaca viagens no tempo ou habilidades de distorção temporal.',
+  },
+  {
+    value: 'Reincarnation',
+    label: 'Reencarnação',
+    description:
+      'Personagem renasce após a morte, geralmente como outra pessoa ou em outro mundo.',
+  },
+  {
+    value: 'Cyberpunk',
+    label: 'Cyberpunk',
+    description:
+      'Ambientado em um futuro de alta tecnologia e avanços científicos marcados por colapso social.',
+  },
+  {
+    value: 'Post-Apocalyptic',
+    label: 'Pós-Apocalíptico',
+    description: 'Ambientado parcial ou totalmente em um mundo após um desastre global.',
+  },
+  {
+    value: 'Vampire',
+    label: 'Vampiros',
+    description: 'Destaca personagens vampiros.',
+  },
+  {
+    value: 'Demons',
+    label: 'Demônios',
+    description: 'Destaca criaturas sobrenaturais malévolas de outro mundo.',
+  },
+  {
+    value: 'Military',
+    label: 'Militar',
+    description: 'Centrado na vida, treinamento e missões de forças militares.',
+  },
+  {
+    value: 'Historical',
+    label: 'Histórico',
+    description: 'Ambientado parcial ou totalmente em um período real da história mundial.',
+  },
+  {
+    value: 'Parody',
+    label: 'Paródia',
+    description:
+      'Exagera deliberadamente clichês populares ou gêneros específicos para efeito cômico.',
+  },
+  {
+    value: 'Survival',
+    label: 'Sobrevivência',
+    description: 'Centrado na luta pela sobrevivência diante de obstáculos extremos.',
+  },
+  {
+    value: 'Revenge',
+    label: 'Vingança',
+    description: 'Destaca um personagem movido pelo desejo de vingança.',
+  },
+  {
+    value: 'Swordplay',
+    label: 'Espadachins',
+    description: 'Destaca o uso de espadas em combate.',
+  },
+  {
+    value: 'Detective',
+    label: 'Detetive',
+    description: 'Apresenta um personagem que investiga mistérios e resolve crimes.',
+  },
+  {
+    value: 'Space',
+    label: 'Espaço',
+    description: 'Ambientado parcial ou totalmente no espaço sideral.',
+  },
+  {
+    value: 'Mythology',
+    label: 'Mitologia',
+    description: 'Destaca elementos mitológicos de tradições culturais ou religiosas.',
+  },
+  {
+    value: 'Gore',
+    label: 'Gore / Violento',
+    description: 'Destaca violência gráfica intensa e derramamento de sangue.',
+  },
 ];
 
 const POPULAR_TAG_LABEL_MAP: Record<string, string> = Object.fromEntries(

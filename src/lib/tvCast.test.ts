@@ -40,13 +40,16 @@ import {
   isChromecastVideoCapable,
   isGenuineServerDlnaCompletion,
   parseDlnaMuteState,
+  parseDlnaRenderingControlLastChange,
   parseDlnaTimeMs,
   parseDlnaVolumeLevel,
   parseMdnsResponsePacket,
   parseSsdpHeaders,
   parseUpnpDeviceXml,
+  parseUpnpGenaTimeoutSeconds,
   rewriteM3u8ForServerLanProxy,
   selectLanIpForDeviceHost,
+  shouldAcceptPolledDlnaVolume,
   UPNP_AV_TRANSPORT_SERVICE,
 } from './serverTvCast.ts';
 
@@ -927,5 +930,154 @@ describe('serverTvCast Node Wi-Fi discovery & protocol codecs', () => {
     const workspaceTsx = readRepoFile('src/components/EpisodeWorkspace.tsx');
     assert.match(workspaceTsx, /data-episode-action-bar="true"/);
     assert.doesNotMatch(workspaceTsx, /setSeriesExternalIds\(\(prev\)\s*=>\s*\(\{\s*\.\.\.data\.externalIds,\s*\.\.\.prev\s*\}\)\)/);
+  });
+
+  it('syncs TV remote volume via UPnP GENA eventSubURL LastChange notifications and rejects stale GetVolume polls', () => {
+    // 1. UPnP device XML extracts RenderingControl & AVTransport eventSubURL
+    const lgXml =
+      '<?xml version="1.0"?>' +
+      '<root xmlns="urn:schemas-upnp-org:device-1-0"><device>' +
+      '<friendlyName>[LG] webOS TV UQ7500PSF</friendlyName>' +
+      '<manufacturer>LG Electronics</manufacturer>' +
+      '<modelName>LG TV</modelName>' +
+      '<UDN>uuid:lg-uq7500</UDN>' +
+      '<serviceList>' +
+      '<service>' +
+      '<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>' +
+      '<controlURL>/AVTransport/control</controlURL>' +
+      '<eventSubURL>/AVTransport/event</eventSubURL>' +
+      '</service>' +
+      '<service>' +
+      '<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>' +
+      '<controlURL>/RenderingControl/control</controlURL>' +
+      '<eventSubURL>/RenderingControl/event</eventSubURL>' +
+      '</service>' +
+      '</serviceList></device></root>';
+
+    const lgTv = parseUpnpDeviceXml(lgXml, 'http://192.168.1.90:1500/dmr.xml');
+    assert.ok(lgTv);
+    assert.equal(lgTv.avTransportEventSubUrl, 'http://192.168.1.90:1500/AVTransport/event');
+    assert.equal(lgTv.renderingControlEventSubUrl, 'http://192.168.1.90:1500/RenderingControl/event');
+
+    // 2. Parses escaped GENA LastChange XML without confusing VolumeDB for Volume
+    const notifyBody =
+      '<?xml version="1.0" encoding="utf-8"?>' +
+      '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>' +
+      '&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/RCS/&quot;&gt;' +
+      '&lt;InstanceID val=&quot;0&quot;&gt;' +
+      '&lt;VolumeDB channel=&quot;Master&quot; val=&quot;-1200&quot;/&gt;' +
+      '&lt;Volume channel=&quot;LF&quot; val=&quot;12&quot;/&gt;' +
+      '&lt;Volume val=&quot;34&quot; channel=&quot;Master&quot;/&gt;' +
+      '&lt;Mute channel=&quot;Master&quot; val=&quot;0&quot;/&gt;' +
+      '&lt;/InstanceID&gt;&lt;/Event&gt;' +
+      '</LastChange></e:property></e:propertyset>';
+    const parsedNotify = parseDlnaRenderingControlLastChange(notifyBody);
+    assert.equal(parsedNotify.volume, 0.34);
+    assert.equal(parsedNotify.muted, false);
+
+    // 3. Parses CDATA mute-only LastChange without returning a bogus volume
+    const muteOnlyBody =
+      '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange><![CDATA[' +
+      '<Event xmlns="urn:schemas-upnp-org:metadata-1-0/RCS/"><InstanceID val="0">' +
+      "<Mute channel='Master' val='1'/></InstanceID></Event>" +
+      ']]></LastChange></e:property></e:propertyset>';
+    const parsedMute = parseDlnaRenderingControlLastChange(muteOnlyBody);
+    assert.equal(parsedMute.volume, null);
+    assert.equal(parsedMute.muted, true);
+
+    // 4. Parses GENA TIMEOUT headers cleanly
+    assert.equal(parseUpnpGenaTimeoutSeconds('Second-300'), 300);
+    assert.equal(parseUpnpGenaTimeoutSeconds('Second-1800'), 1800);
+    assert.equal(parseUpnpGenaTimeoutSeconds('Second-10'), 60);
+    assert.equal(parseUpnpGenaTimeoutSeconds('infinite'), 1800);
+    assert.equal(parseUpnpGenaTimeoutSeconds(''), 300);
+
+    // 5. Rejects stale unchanged GetVolume responses after a fresh GENA NOTIFY remote volume change
+    assert.equal(
+      shouldAcceptPolledDlnaVolume({
+        polledVolume: 0.2,
+        prevPolledVolume: 0.2,
+        lastGenaVolume: 0.34,
+        lastGenaEventAtMs: 10_000,
+        genaActive: true,
+        nowMs: 11_000,
+      }),
+      false
+    );
+    // Still rejects stale unchanged GetVolume even 30s later if GetVolume never moved from 0.20
+    assert.equal(
+      shouldAcceptPolledDlnaVolume({
+        polledVolume: 0.2,
+        prevPolledVolume: 0.2,
+        lastGenaVolume: 0.34,
+        lastGenaEventAtMs: 10_000,
+        genaActive: true,
+        nowMs: 40_000,
+      }),
+      false
+    );
+    // Accepts GetVolume when it agrees with GENA or genuinely changes after the settle window
+    assert.equal(
+      shouldAcceptPolledDlnaVolume({
+        polledVolume: 0.34,
+        prevPolledVolume: 0.2,
+        lastGenaVolume: 0.34,
+        lastGenaEventAtMs: 10_000,
+        genaActive: true,
+        nowMs: 11_000,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAcceptPolledDlnaVolume({
+        polledVolume: 0.41,
+        prevPolledVolume: 0.2,
+        lastGenaVolume: 0.34,
+        lastGenaEventAtMs: 10_000,
+        genaActive: true,
+        nowMs: 13_000,
+      }),
+      true
+    );
+    // Always accepts GetVolume when GENA has not produced events
+    assert.equal(
+      shouldAcceptPolledDlnaVolume({
+        polledVolume: 0.2,
+        prevPolledVolume: 0.2,
+        lastGenaVolume: null,
+        lastGenaEventAtMs: 0,
+        genaActive: false,
+        nowMs: 11_000,
+      }),
+      true
+    );
+
+    // 6. Static architecture guards across Android Java & Desktop Node server
+    const protocolJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TvCastProtocol.java'
+    );
+    const serviceJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TvCastService.java'
+    );
+    const pluginJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TvCastPlugin.java'
+    );
+    const serverCastTs = readRepoFile('src/lib/serverTvCast.ts');
+    const serverTs = readRepoFile('server.ts');
+
+    assert.match(protocolJava, /renderingControlEventSubUrl/);
+    assert.match(protocolJava, /parseDlnaRenderingControlLastChange/);
+    assert.match(protocolJava, /shouldAcceptPolledDlnaVolume/);
+    assert.match(protocolJava, /parseUpnpGenaTimeoutSeconds/);
+    assert.match(pluginJava, /renderingControlEventSubUrl/);
+    assert.match(serviceJava, /upnp-event\/rc/);
+    assert.match(serviceJava, /"NOTIFY"\.equals\(method\)/);
+    assert.match(serviceJava, /"SUBSCRIBE"/);
+    assert.match(serviceJava, /"UNSUBSCRIBE"/);
+    assert.match(serviceJava, /shouldAcceptPolledDlnaVolume/);
+    assert.match(serverCastTs, /renderingControlEventSubUrl/);
+    assert.match(serverCastTs, /handleServerDlnaRenderingControlNotify/);
+    assert.match(serverCastTs, /method:\s*'SUBSCRIBE'/);
+    assert.match(serverTs, /\/api\/tv-cast\/upnp-event\/:token\/rc/);
   });
 });

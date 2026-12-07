@@ -7,6 +7,7 @@ import {
   detectNewFavoriteEpisodes,
   extractEpisodeNumber,
   extractMediaSlug,
+  isFavoriteItemUnavailable,
   isItemFavorited,
   pickLatestAnimeEpisode,
   preserveAlertsInBaselines,
@@ -678,5 +679,186 @@ test('pickLatestAnimeEpisode and buildFavoriteBaseline preserve multi-season tot
   assert.equal(detected.newAlerts.length, 1);
   assert.equal(detected.nextBaselines[fav.url].lastEpisodeNumber, 11);
   assert.equal(detected.nextBaselines[fav.url].totalEpisodesCount, 39);
+});
+
+test('unavailable favorite seeds awaitingAvailability baseline and emits 1 single available alert when episodes arrive', () => {
+  const unavailableFav: CatalogMediaItem = {
+    id: 'anilist-999001',
+    title: 'Witch Hat Atelier',
+    url: 'anisync://anime/anilist/999001--witch-hat-atelier',
+    kind: 'anime',
+    poster: 'https://img/wha.jpg',
+    audioType: null,
+    anilistStatus: 'NOT_YET_RELEASED',
+    episodesCount: 12,
+    providerAvailability: {
+      available: false,
+      hasLeg: false,
+      hasDub: false,
+      providerNames: [],
+      unreleased: true,
+    },
+  };
+
+  assert.equal(isFavoriteItemUnavailable(unavailableFav), true);
+
+  // Favoriting strips non-playable episodesCount and creates awaitingAvailability sentinel baseline
+  const normalizedFav = toSeriesFavoriteItem(unavailableFav);
+  assert.equal(normalizedFav.episodesCount, undefined);
+
+  const initialBaseline = buildFavoriteBaseline(
+    normalizedFav,
+    [],
+    null,
+    '2026-12-01T10:00:00.000Z'
+  );
+  assert.ok(initialBaseline);
+  assert.equal(initialBaseline.awaitingAvailability, true);
+  assert.equal(initialBaseline.lastEpisodeUrl, '');
+
+  // When a full 12-episode season lands in providers, emit 1 single 'available' alert (no 12x spam)
+  const detected = detectNewFavoriteEpisodes({
+    favorites: [normalizedFav],
+    releases: [],
+    baselines: { [normalizedFav.url]: initialBaseline },
+    existingAlerts: [],
+    latestByAnimeUrl: {
+      [normalizedFav.url]: {
+        episodeUrl: 'https://topanimes.net/episodio/witch-hat-atelier-episodio-12/',
+        episodeTitle: 'Witch Hat Atelier — Episódio 12',
+        episodeLabel: 'EP 12',
+        episodeNumber: 12,
+        seasonNumber: 1,
+        totalEpisodesCount: 12,
+        poster: 'https://img/wha.jpg',
+        audioType: 'LEG',
+        sourceServerName: 'TopAnimes',
+        resolvedAnimeUrl: 'https://topanimes.net/animes/witch-hat-atelier/',
+        recentEpisodes: [
+          {
+            episodeUrl: 'https://topanimes.net/episodio/witch-hat-atelier-episodio-12/',
+            episodeTitle: 'Witch Hat Atelier — Episódio 12',
+            episodeLabel: 'EP 12',
+            episodeNumber: 12,
+            seasonNumber: 1,
+          },
+          {
+            episodeUrl: 'https://topanimes.net/episodio/witch-hat-atelier-episodio-11/',
+            episodeTitle: 'Witch Hat Atelier — Episódio 11',
+            episodeLabel: 'EP 11',
+            episodeNumber: 11,
+            seasonNumber: 1,
+          },
+        ],
+      },
+    },
+    nowIso: '2026-12-10T12:00:00.000Z',
+  });
+
+  assert.equal(detected.newAlerts.length, 1);
+  assert.equal(detected.newAlerts[0].alertKind, 'available');
+  assert.equal(detected.newAlerts[0].targetKind, 'anime');
+  assert.equal(detected.newAlerts[0].animeUrl, normalizedFav.url);
+  assert.match(detected.newAlerts[0].episodeLabel, /Agora disponível · 12 episódios/);
+  assert.equal(detected.nextBaselines[normalizedFav.url].awaitingAvailability, undefined);
+  assert.equal(detected.nextBaselines[normalizedFav.url].lastEpisodeNumber, 12);
+  assert.equal(detected.nextBaselines[normalizedFav.url].totalEpisodesCount, 12);
+  assert.equal(detected.newlyAvailableByUrl[normalizedFav.url]?.available, true);
+  assert.equal(detected.newlyAvailableByUrl[normalizedFav.url]?.totalEpisodesCount, 12);
+
+  // Subsequent episode 13 enters normal 'episode' alert flow cleanly
+  const nextEp = detectNewFavoriteEpisodes({
+    favorites: [
+      {
+        ...normalizedFav,
+        providerAvailability: { available: true, hasLeg: true, hasDub: false, providerNames: ['TopAnimes'] },
+      },
+    ],
+    releases: [
+      {
+        id: 'rel-wha-13',
+        title: 'Witch Hat Atelier',
+        episodeLabel: 'EP 13',
+        url: 'https://topanimes.net/episodio/witch-hat-atelier-episodio-13/',
+        kind: 'episode',
+        poster: 'https://img/wha.jpg',
+        audioType: 'LEG',
+      },
+    ],
+    baselines: detected.nextBaselines,
+    existingAlerts: detected.nextAlerts,
+    nowIso: '2026-12-17T12:00:00.000Z',
+  });
+  assert.equal(nextEp.newAlerts.length, 1);
+  assert.equal(nextEp.newAlerts[0].alertKind ?? 'episode', 'episode');
+  assert.equal(nextEp.newAlerts[0].episodeLabel, 'EP 13');
+});
+
+test('unavailable favorited movie transitions to available with 1 movie alert and respects mute', () => {
+  const movieFav: CatalogMediaItem = {
+    id: 'anilist-888001',
+    title: 'Chainsaw Man: Reze Arc',
+    url: 'anisync://movie/anilist/888001--chainsaw-man-reze-arc',
+    kind: 'movie',
+    poster: 'https://img/reze.jpg',
+    audioType: null,
+    providerAvailability: {
+      available: false,
+      hasLeg: false,
+      hasDub: false,
+      providerNames: [],
+    },
+  };
+
+  // Muted movie advances baseline & marks newlyAvailableByUrl without generating an alert
+  const mutedDetection = detectNewFavoriteEpisodes({
+    favorites: [movieFav],
+    releases: [],
+    baselines: {},
+    existingAlerts: [],
+    mutedFavoriteUrls: [movieFav.url],
+    latestByAnimeUrl: {
+      [movieFav.url]: {
+        episodeUrl: 'https://topanimes.net/filmes/chainsaw-man-reze/',
+        episodeTitle: 'Chainsaw Man: Reze Arc',
+        episodeLabel: 'Filme disponível',
+        episodeNumber: 1,
+        totalEpisodesCount: 1,
+        isMovie: true,
+        resolvedAnimeUrl: 'https://topanimes.net/filmes/chainsaw-man-reze/',
+        audioType: 'DUB',
+        sourceServerName: 'TopAnimes',
+      },
+    },
+    nowIso: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(mutedDetection.newAlerts.length, 0);
+  assert.equal(mutedDetection.newlyAvailableByUrl[movieFav.url]?.available, true);
+
+  // Unmuted movie emits 1 'available' alert with targetKind === 'movie'
+  const unmutedDetection = detectNewFavoriteEpisodes({
+    favorites: [movieFav],
+    releases: [],
+    baselines: {},
+    existingAlerts: [],
+    latestByAnimeUrl: {
+      [movieFav.url]: {
+        episodeUrl: 'https://topanimes.net/filmes/chainsaw-man-reze/',
+        episodeTitle: 'Chainsaw Man: Reze Arc',
+        episodeLabel: 'Filme disponível',
+        episodeNumber: 1,
+        totalEpisodesCount: 1,
+        isMovie: true,
+        resolvedAnimeUrl: 'https://topanimes.net/filmes/chainsaw-man-reze/',
+        audioType: 'DUB',
+        sourceServerName: 'TopAnimes',
+      },
+    },
+    nowIso: '2026-12-15T12:00:00.000Z',
+  });
+  assert.equal(unmutedDetection.newAlerts.length, 1);
+  assert.equal(unmutedDetection.newAlerts[0].alertKind, 'available');
+  assert.equal(unmutedDetection.newAlerts[0].targetKind, 'movie');
+  assert.equal(unmutedDetection.newAlerts[0].episodeLabel, 'Filme disponível');
 });
 

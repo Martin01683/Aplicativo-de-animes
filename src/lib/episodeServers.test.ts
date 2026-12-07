@@ -974,6 +974,38 @@ test('buildSubtitlePanelModel only includes active server subtitles and server b
   assert.equal(subModelVid.items.every((item) => item.isInActiveServer && !item.targetServerNume), true);
 });
 
+test('formatCleanServerOptionDisplay surfaces audioType and rich metaParts for offline saved episodes', () => {
+  const offlineOpt = makeOpt({
+    nume: OFFLINE_LOCAL_SERVER_NUME,
+    label: 'Salvo no celular (1080p (Full HD))',
+    embedUrl: 'offline://dl_1',
+    providerKind: 'direct',
+    sourceId: 'offline',
+    sourceName: 'Armazenamento local',
+    audioType: 'DUB',
+    qualityLabel: '1080p (Full HD)',
+    offlineMeta: {
+      sizeBytes: Math.round(183.4 * 1024 * 1024),
+      format: 'mp4',
+      originProviderName: 'TopAnimes',
+      originServerName: 'KojimaCDN',
+      subtitleSummary: 'Legenda PT-BR',
+    },
+  });
+
+  const display = formatCleanServerOptionDisplay(offlineOpt);
+  assert.equal(display.isOffline, true);
+  assert.equal(display.serverName, 'Salvo no dispositivo');
+  assert.equal(display.audioType, 'DUB');
+  assert.equal(display.qualityLabel, '1080p (Full HD)');
+  assert.deepEqual(display.metaParts, [
+    '183.4 MB',
+    'TopAnimes · KojimaCDN',
+    'MP4',
+    'Legenda PT-BR',
+  ]);
+});
+
 
 
 

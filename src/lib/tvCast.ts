@@ -29,12 +29,17 @@ export interface TvCastDevice {
   avTransportControlUrl?: string;
   renderingControlUrl?: string;
   locationUrl?: string;
+  avTransportEventSubUrl?: string;
+  renderingControlEventSubUrl?: string;
 }
 
 export interface TvCastSubtitleOption {
   label: string;
   url: string;
   default?: boolean;
+  language?: string;
+  format?: string;
+  kind?: 'full' | 'signs' | 'sdh';
 }
 
 export interface TvCastMediaTrack {
@@ -634,6 +639,9 @@ export function buildCastMediaPayload(params: {
         label: s.label || 'Legenda',
         url: s.url,
         default: Boolean(s.isDefault),
+        ...(s.language ? { language: s.language } : {}),
+        ...(s.format ? { format: s.format } : {}),
+        ...(s.kind ? { kind: s.kind } : {}),
       })),
     subtitleDisabled: explicitlyDisabled,
     qualityLabel: params.qualityLabel || params.stream.label || '',
@@ -855,6 +863,8 @@ export async function addManualTvCastDevice(options: {
     avTransportControlUrl: options.avTransportControlUrl || '',
     renderingControlUrl: '',
     locationUrl: '',
+    avTransportEventSubUrl: '',
+    renderingControlEventSubUrl: '',
   };
 }
 
@@ -889,6 +899,8 @@ export function loadLastTvCastDevice(expectedDeviceId?: string): TvCastDevice | 
       avTransportControlUrl: parsed.avTransportControlUrl || '',
       renderingControlUrl: parsed.renderingControlUrl || '',
       locationUrl: parsed.locationUrl || '',
+      avTransportEventSubUrl: parsed.avTransportEventSubUrl || '',
+      renderingControlEventSubUrl: parsed.renderingControlEventSubUrl || '',
     };
   } catch {
     return null;

@@ -262,4 +262,101 @@ describe('multi-server offline download failover', () => {
     assert.deepEqual(attempts, ['https://cdn.example.com/1.mp4']);
     assert.equal(fetchFullCalled, false);
   });
+
+  it('propagates initialOption in Phase 1 and prioritizes preferredStreamUrl', async () => {
+    const initialOption = makeOption('1', 'TopAnimes [DUB] · KojimaCDN', 'kojima', {
+      audioType: 'DUB',
+      sourceId: 'topanimes',
+      sourceName: 'TopAnimes',
+    });
+    const initialEmbed = makeEmbed('1', [
+      { label: '1080p', height: 1080, url: 'https://cdn.test/1080.mp4', format: 'mp4' },
+      { label: '720p', height: 720, url: 'https://cdn.test/720.mp4', format: 'mp4' },
+    ]);
+
+    const outcome = await runMultiServerDownload({
+      initialEmbed,
+      initialOption,
+      initialServerLabel: initialOption.label,
+      preferredStreamUrl: 'https://cdn.test/720.mp4',
+      preferMp4: true,
+      allowHlsFallback: true,
+      isCancelled: () => false,
+      resolveOption: async () => null,
+      attemptDownload: async (candidate) => ({
+        url: candidate.stream.url,
+        optionAudio: candidate.option?.audioType,
+        sourceName: candidate.option?.sourceName,
+      }),
+    });
+
+    assert.equal(outcome.result.url, 'https://cdn.test/720.mp4');
+    assert.equal(outcome.result.optionAudio, 'DUB');
+    assert.equal(outcome.result.sourceName, 'TopAnimes');
+    assert.equal(outcome.candidate.option?.nume, '1');
+  });
+
+  it('orders streams according to maxQualityHeight with safe fallback above cap', () => {
+    const streams: ResolvedEmbed['streams'] = [
+      { label: '1080p', height: 1080, url: 'https://cdn.test/1080.mp4', format: 'mp4' },
+      { label: '720p', height: 720, url: 'https://cdn.test/720.mp4', format: 'mp4' },
+      { label: '480p', height: 480, url: 'https://cdn.test/480.mp4', format: 'mp4' },
+    ];
+    const capped720 = partitionStreamsForDownload(streams, true, { maxQualityHeight: 720 });
+    assert.deepEqual(
+      capped720.primary.map((s) => s.url),
+      ['https://cdn.test/720.mp4', 'https://cdn.test/480.mp4', 'https://cdn.test/1080.mp4']
+    );
+
+    const onlyHigh: ResolvedEmbed['streams'] = [
+      { label: '1440p', height: 1440, url: 'https://cdn.test/1440.mp4', format: 'mp4' },
+      { label: '1080p', height: 1080, url: 'https://cdn.test/1080.mp4', format: 'mp4' },
+    ];
+    const fallbackAbove = partitionStreamsForDownload(onlyHigh, true, { maxQualityHeight: 720 });
+    assert.deepEqual(
+      fallbackAbove.primary.map((s) => s.url),
+      ['https://cdn.test/1080.mp4', 'https://cdn.test/1440.mp4']
+    );
+  });
+
+  it('enforces strictAudioPreference without silently downloading the opposite audio track', async () => {
+    const legOption = makeOption('leg1', 'TopAnimes [LEG] · KojimaCDN', 'kojima', {
+      audioType: 'LEG',
+    });
+    const dubOption = makeOption('dub1', 'TopAnimes [DUB] · KojimaCDN', 'kojima', {
+      audioType: 'DUB',
+    });
+    const multiOption = makeOption('multi1', 'SubsPlease [MULTI]', 'direct', {
+      isMultiAudio: true,
+      directStreamUrl: 'https://cdn.test/multi.mp4',
+    });
+
+    const strictDub = rankDownloadServerOptions([legOption, dubOption, multiOption], 'DUB', true);
+    assert.deepEqual(
+      strictDub.map((o) => o.nume),
+      ['multi1', 'dub1']
+    );
+
+    const tried: string[] = [];
+    await assert.rejects(
+      () =>
+        runMultiServerDownload({
+          initialOptions: [legOption],
+          audioPreference: 'DUB',
+          strictAudioPreference: true,
+          preferMp4: true,
+          allowHlsFallback: true,
+          isCancelled: () => false,
+          resolveOption: async (opt) => {
+            tried.push(opt.nume);
+            return makeEmbed(opt.nume, [
+              { label: '1080p', height: 1080, url: `https://cdn.test/${opt.nume}.mp4`, format: 'mp4' },
+            ]);
+          },
+          attemptDownload: async () => 'should-not-download-leg',
+        }),
+      /Dublado/i
+    );
+    assert.deepEqual(tried, []);
+  });
 });

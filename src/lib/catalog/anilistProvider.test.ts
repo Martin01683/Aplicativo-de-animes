@@ -15,6 +15,7 @@ import {
   enrichDetailsWithAniListMetadata,
   fetchAniListTaxonomy,
   mapRawAniListMediaTags,
+  matchesExcludedTagMinRanks,
   matchesPerTagMinRanks,
   sanitizeAniListTagName,
 } from './providers/anilistProvider';
@@ -577,7 +578,7 @@ test('buildAniListDiscoverVariables and GET /api/discover support excludeGenres 
   assert.deepEqual(vars.genreNotIn, ['Ecchi', 'Horror']);
   assert.deepEqual(vars.tagIn, ['Isekai']);
   assert.deepEqual(vars.tagNotIn, ['Harem', 'Gore']);
-  assert.equal(vars.minimumTagRank, 65);
+  assert.equal(vars.minimumTagRank, 64);
 
   clearAnisyncRouterCaches();
   let capturedVariables: Record<string, unknown> = {};
@@ -612,7 +613,7 @@ test('buildAniListDiscoverVariables and GET /api/discover support excludeGenres 
   assert.deepEqual(capturedVariables.genreNotIn, ['Ecchi', 'Horror']);
   assert.deepEqual(capturedVariables.tagIn, ['Isekai']);
   assert.deepEqual(capturedVariables.tagNotIn, ['Harem', 'Gore']);
-  assert.equal(capturedVariables.minimumTagRank, 60);
+  assert.equal(capturedVariables.minimumTagRank, 59);
 });
 
 test('per-tag tagMinRanks lowers GraphQL minimumTagRank safely and enforces individual tag thresholds in /api/discover', async () => {
@@ -626,7 +627,7 @@ test('per-tag tagMinRanks lowers GraphQL minimumTagRank safely and enforces indi
     1,
     20
   );
-  assert.equal(mixedVars.minimumTagRank, 20);
+  assert.equal(mixedVars.minimumTagRank, 19);
 
   const singleVars = buildAniListDiscoverVariables(
     {
@@ -637,7 +638,7 @@ test('per-tag tagMinRanks lowers GraphQL minimumTagRank safely and enforces indi
     1,
     20
   );
-  assert.equal(singleVars.minimumTagRank, 80);
+  assert.equal(singleVars.minimumTagRank, 79);
 
   assert.equal(
     matchesPerTagMinRanks(
@@ -717,11 +718,344 @@ test('per-tag tagMinRanks lowers GraphQL minimumTagRank safely and enforces indi
     { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
   );
   assert.equal(res.status, 200);
-  assert.equal(capturedVariables.minimumTagRank, 25);
+  assert.equal(capturedVariables.minimumTagRank, 24);
   const body = res.body as { items: Array<{ title: string }> };
   assert.deepEqual(
     body.items.map((item) => item.title),
     ['Strong Isekai Mild Magic']
+  );
+});
+
+test('100% tag filter converts inclusive >= thresholds to AniList strict > minimumTagRank so single 100% tags match', async () => {
+  // Single tag at 100% via per-tag tagMinRanks must send 99 (rank > 99 === rank >= 100)
+  const single100Vars = buildAniListDiscoverVariables(
+    {
+      tags: ['Gyaru'],
+      tagMinRanks: { Gyaru: 100 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(single100Vars.minimumTagRank, 99);
+
+  // Global minimumTagRank at 100% must also send 99
+  const global100Vars = buildAniListDiscoverVariables(
+    {
+      tags: ['Gyaru'],
+      minimumTagRank: 100,
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(global100Vars.minimumTagRank, 99);
+
+  // Zero threshold stays clamped at 0 (never negative)
+  const zeroVars = buildAniListDiscoverVariables(
+    {
+      tags: ['Gyaru'],
+      minimumTagRank: 0,
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(zeroVars.minimumTagRank, 0);
+
+  // Single 100% tag paired with excluded tags keeps GraphQL minimumTagRank=99 for fast
+  // server-side Gyaru===100 filtering while local exclusion enforces Police >= 18% accurately
+  const withExcludeVars = buildAniListDiscoverVariables(
+    {
+      tags: ['Gyaru'],
+      excludeTags: ['Police'],
+      tagMinRanks: { Gyaru: 100 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(withExcludeVars.minimumTagRank, 99);
+  assert.deepEqual(withExcludeVars.tagNotIn, ['Police']);
+
+  // Local matcher includes exact 100% rank and rejects 99%
+  assert.equal(
+    matchesPerTagMinRanks([{ name: 'Gyaru', rank: 100 }], ['Gyaru'], { Gyaru: 100 }, 18),
+    true
+  );
+  assert.equal(
+    matchesPerTagMinRanks([{ name: 'Gyaru', rank: 99 }], ['Gyaru'], { Gyaru: 100 }, 18),
+    false
+  );
+
+  // End-to-end /api/discover with single Gyaru=100% sends minimumTagRank=99 and returns only rank===100 anime
+  clearAnisyncRouterCaches();
+  let capturedVars: Record<string, unknown> = {};
+  const mockFetch: HttpFetcher = async (url, opts) => {
+    if (url.includes('graphql.anilist.co')) {
+      const parsed = JSON.parse(opts?.body || '{}') as { variables?: Record<string, unknown> };
+      capturedVars = parsed.variables || {};
+      const strictMin =
+        typeof capturedVars.minimumTagRank === 'number' ? capturedVars.minimumTagRank : 18;
+      const allMedia = [
+        {
+          id: 1728,
+          title: { romaji: 'Super GALS! Kotobuki Ran' },
+          format: 'TV',
+          status: 'FINISHED',
+          genres: ['Comedy', 'Slice of Life'],
+          tags: [{ name: 'Gyaru', rank: 100 }],
+        },
+        {
+          id: 155963,
+          title: { romaji: 'Dosanko Gal wa Namara Menkoi' },
+          format: 'TV',
+          status: 'FINISHED',
+          genres: ['Comedy', 'Romance'],
+          tags: [{ name: 'Gyaru', rank: 97 }],
+        },
+      ];
+      // Simulate real AniList backend behavior: strict `rank > minimumTagRank`
+      const filtered = allMedia.filter((m) =>
+        m.tags.some((t) => t.name === 'Gyaru' && t.rank > strictMin)
+      );
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify({
+          data: {
+            Page: {
+              pageInfo: { total: filtered.length, currentPage: 1, lastPage: 1, hasNextPage: false },
+              media: filtered,
+            },
+          },
+        }),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const res = await dispatchAnisyncApiRequest(
+    `/api/discover?tags=Gyaru&tagRanks=${encodeURIComponent(JSON.stringify({ Gyaru: 100 }))}&onlyAvailable=0`,
+    { method: 'GET' },
+    { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(capturedVars.minimumTagRank, 99);
+  const resBody = res.body as { items: Array<{ title: string }> };
+  assert.deepEqual(
+    resBody.items.map((item) => item.title),
+    ['Super GALS! Kotobuki Ran']
+  );
+});
+
+test('excluded tags default to 18% independent of included global slider and support per-tag excludeTagMinRanks (0% to 100%)', async () => {
+  // Pure unit checks for matchesExcludedTagMinRanks (including spoilers / low-rank tags)
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Gambling', rank: 13 }], ['Gambling']),
+    true
+  );
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Gambling', rank: 13 }], ['Gambling'], { Gambling: 0 }),
+    false
+  );
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Gambling', rank: 0 }], ['Gambling'], { Gambling: 0 }),
+    false
+  );
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Yandere', rank: 43 }], ['Yandere']),
+    false
+  );
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Romance', rank: 30 }], ['Romance'], { Romance: 60 }),
+    true
+  );
+  assert.equal(
+    matchesExcludedTagMinRanks([{ name: 'Romance', rank: 60 }], ['Romance'], { Romance: 60 }),
+    false
+  );
+
+  // Exclude-only defaults to 18% (GraphQL 17) even if global slider was raised to 60%
+  const excludeOnlyDefault = buildAniListDiscoverVariables(
+    {
+      excludeTags: ['Yandere'],
+      minimumTagRank: 60,
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.deepEqual(excludeOnlyDefault.tagNotIn, ['Yandere']);
+  assert.equal(excludeOnlyDefault.minimumTagRank, 17);
+
+  // Exclude-only set to 0% sends minimumTagRank=0 directly to AniList
+  const excludeOnlyZero = buildAniListDiscoverVariables(
+    {
+      excludeTags: ['Yandere'],
+      excludeTagMinRanks: { Yandere: 0 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.deepEqual(excludeOnlyZero.tagNotIn, ['Yandere']);
+  assert.equal(excludeOnlyZero.minimumTagRank, 0);
+
+  // Exclude-only with mixed thresholds (0% and 60%) sends max (59) so 30% Romance is never wrongly dropped
+  const excludeOnlyMixed = buildAniListDiscoverVariables(
+    {
+      excludeTags: ['Yandere', 'Romance'],
+      excludeTagMinRanks: { Yandere: 0, Romance: 60 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.deepEqual(excludeOnlyMixed.tagNotIn, ['Yandere', 'Romance']);
+  assert.equal(excludeOnlyMixed.minimumTagRank, 59);
+
+  // Included tag at 18% + excluded tag at 60%: omits Romance from GraphQL tag_not_in so Romance=30% is preserved
+  const includedLowExcludeHigh = buildAniListDiscoverVariables(
+    {
+      tags: ['Magic'],
+      excludeTags: ['Romance', 'Yandere'],
+      excludeTagMinRanks: { Romance: 60 },
+      onlyAvailable: false,
+    },
+    1,
+    20
+  );
+  assert.equal(includedLowExcludeHigh.minimumTagRank, 17);
+  assert.deepEqual(includedLowExcludeHigh.tagNotIn, ['Yandere']);
+
+  // End-to-end /api/discover:
+  // 1) Included Magic >= 60% + excluded Yandere (default 18%) -> locally removes Madoka (Yandere 43% spoiler) even though GraphQL minRank=59
+  clearAnisyncRouterCaches();
+  let capturedVars1: Record<string, unknown> = {};
+  const mockFetchHighGlobal: HttpFetcher = async (url, opts) => {
+    if (url.includes('graphql.anilist.co')) {
+      const parsed = JSON.parse(opts?.body || '{}') as { variables?: Record<string, unknown> };
+      capturedVars1 = parsed.variables || {};
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify({
+          data: {
+            Page: {
+              pageInfo: { total: 2, currentPage: 1, lastPage: 1, hasNextPage: false },
+              media: [
+                {
+                  id: 9756,
+                  title: { romaji: 'Mahou Shoujo Madoka Magica' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Drama'],
+                  tags: [
+                    { name: 'Magic', rank: 95 },
+                    { name: 'Yandere', rank: 43 },
+                  ],
+                },
+                {
+                  id: 154587,
+                  title: { romaji: 'Sousou no Frieren' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [{ name: 'Magic', rank: 94 }],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+  const res1 = await dispatchAnisyncApiRequest(
+    '/api/discover?tags=Magic&excludeTags=Yandere&minTagRank=60&onlyAvailable=0',
+    { method: 'GET' },
+    { fetchHttp: mockFetchHighGlobal, serviceName: 'test', useCache: false }
+  );
+  assert.equal(res1.status, 200);
+  assert.equal(capturedVars1.minimumTagRank, 59);
+  assert.deepEqual(
+    (res1.body as { items: Array<{ title: string }> }).items.map((i) => i.title),
+    ['Sousou no Frieren']
+  );
+
+  // 2) Included Magic (18%) + excludeTagRanks={"Romance":60,"Gambling":0}
+  // Keeps anime with Romance 30%, excludes anime with Romance 70%, excludes anime with Gambling 13%
+  clearAnisyncRouterCaches();
+  let capturedVars2: Record<string, unknown> = {};
+  const mockFetchMixedExclude: HttpFetcher = async (url, opts) => {
+    if (url.includes('graphql.anilist.co')) {
+      const parsed = JSON.parse(opts?.body || '{}') as { variables?: Record<string, unknown> };
+      capturedVars2 = parsed.variables || {};
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify({
+          data: {
+            Page: {
+              pageInfo: { total: 3, currentPage: 1, lastPage: 1, hasNextPage: false },
+              media: [
+                {
+                  id: 1,
+                  title: { romaji: 'Mild Romance Allowed' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [
+                    { name: 'Magic', rank: 85 },
+                    { name: 'Romance', rank: 30 },
+                  ],
+                },
+                {
+                  id: 2,
+                  title: { romaji: 'Heavy Romance Excluded' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [
+                    { name: 'Magic', rank: 85 },
+                    { name: 'Romance', rank: 70 },
+                  ],
+                },
+                {
+                  id: 3,
+                  title: { romaji: 'Low Rank Gambling Spoiler Excluded' },
+                  format: 'TV',
+                  status: 'FINISHED',
+                  genres: ['Fantasy'],
+                  tags: [
+                    { name: 'Magic', rank: 85 },
+                    { name: 'Gambling', rank: 13 },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+  const excludeRanksParam = encodeURIComponent(JSON.stringify({ Romance: 60, Gambling: 0 }));
+  const res2 = await dispatchAnisyncApiRequest(
+    `/api/discover?tags=Magic&excludeTags=Romance,Gambling&excludeTagRanks=${excludeRanksParam}&onlyAvailable=0`,
+    { method: 'GET' },
+    { fetchHttp: mockFetchMixedExclude, serviceName: 'test', useCache: false }
+  );
+  assert.equal(res2.status, 200);
+  assert.equal(capturedVars2.minimumTagRank, 17);
+  assert.deepEqual(capturedVars2.tagNotIn, ['Gambling']);
+  assert.deepEqual(
+    (res2.body as { items: Array<{ title: string }> }).items.map((i) => i.title),
+    ['Mild Romance Allowed']
   );
 });
 

@@ -678,6 +678,16 @@ export async function resolveTopAnimesEmbed(
       timeoutMs: 12000,
     });
     if (!res.ok) {
+      let upstreamReason = '';
+      if (res.body && res.body.trim().startsWith('{')) {
+        try {
+          const errJson = JSON.parse(res.body) as { message?: string; error?: string };
+          const msg = (errJson?.message || errJson?.error || '').trim();
+          if (msg && msg.length <= 160) upstreamReason = msg;
+        } catch {
+          // ignore malformed error JSON
+        }
+      }
       return {
         embedUrl: cleanEmbed,
         provider: isAbyssEmbedUrl(cleanEmbed) ? 'Aniplay' : 'Servidor',
@@ -685,7 +695,7 @@ export async function resolveTopAnimesEmbed(
         streams: [],
         subtitles: [],
         referer: baseReferer,
-        errorMessage: `Servidor respondeu com HTTP ${res.status}.`,
+        errorMessage: upstreamReason || `Servidor respondeu com HTTP ${res.status}.`,
       };
     }
 

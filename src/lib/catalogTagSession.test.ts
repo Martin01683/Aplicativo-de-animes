@@ -24,6 +24,7 @@ describe('catalogTagSession', () => {
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
       tagMinRanks: {},
+      excludeTagMinRanks: {},
     });
     expect(isCatalogTagSessionEmpty(state)).toBe(true);
   });
@@ -36,6 +37,7 @@ describe('catalogTagSession', () => {
       excludedTags: ['Ecchi'],
       minimumTagRank: 75,
       tagMinRanks: { Isekai: 90, Magic: 40 },
+      excludeTagMinRanks: { Ecchi: 0 },
     });
 
     const loaded = loadCatalogTagSession();
@@ -46,6 +48,7 @@ describe('catalogTagSession', () => {
       excludedTags: ['Ecchi'],
       minimumTagRank: 75,
       tagMinRanks: { Isekai: 90, Magic: 40 },
+      excludeTagMinRanks: { Ecchi: 0 },
     });
     expect(window.sessionStorage.length).toBe(1);
   });
@@ -81,6 +84,7 @@ describe('catalogTagSession', () => {
       excludedTags: ['Isekai', 'Mecha'],
       minimumTagRank: 180,
       tagMinRanks: { isekai: 145, Magic: 80, Mecha: 50 },
+      excludeTagMinRanks: { mecha: -5, Isekai: 30, Orphan: 10 },
     });
     expect(sanitized).toEqual({
       selectedGenres: ['Action'],
@@ -89,6 +93,7 @@ describe('catalogTagSession', () => {
       excludedTags: ['Mecha'],
       minimumTagRank: 100,
       tagMinRanks: { Isekai: 100 },
+      excludeTagMinRanks: { Mecha: 0 },
     });
   });
 

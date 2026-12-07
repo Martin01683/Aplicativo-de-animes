@@ -7,6 +7,23 @@ import {canAttemptStaleChunkReload} from './lib/lazyImport';
 
 if (!isNativeAndroidApp() && import.meta.env.PROD) {
   registerSW({immediate: true});
+} else if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker
+    .getRegistrations()
+    .then((registrations) => Promise.all(registrations.map((registration) => registration.unregister())))
+    .catch(() => {});
+  if (typeof caches !== 'undefined') {
+    void caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => /workbox|anisync-|google-fonts-/i.test(key))
+            .map((key) => caches.delete(key))
+        )
+      )
+      .catch(() => {});
+  }
 }
 
 if (typeof window !== 'undefined') {
@@ -20,6 +37,7 @@ if (typeof window !== 'undefined') {
 
 function isEditableTouchTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
+  if (target.closest('input[type="range"]')) return false;
   return Boolean(target.closest('input, textarea, [contenteditable="true"], .select-text'));
 }
 

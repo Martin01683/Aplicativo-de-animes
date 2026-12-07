@@ -1411,13 +1411,37 @@ export function extractStreamsFromEmbed(
       };
       if (json && Array.isArray(json.midias)) {
         if (json.capa && isSafeExternalHttpUrl(json.capa)) poster = json.capa;
+        // Vidstreaming's live player maps obfuscated codes SD -> 1080p, LD -> 720p, FD -> 360p
+        // when no explicit FHD/1080p entry is present.
+        const hasExplicitFullHd = json.midias.some((m) =>
+          /\b(?:fhd|full\s*hd|1080|2160|4k)\b/i.test(String(m?.qualidade || ''))
+        );
+        const usesVidstreamingTierCodes =
+          !hasExplicitFullHd &&
+          json.midias.some((m) => /^(?:sd|ld|fd)$/i.test(String(m?.qualidade || '').trim()));
+
         for (const m of json.midias) {
           if (!m?.url) continue;
           const abs = new URL(m.url, embedUrl).href;
           const format = guessStreamFormat(abs);
-          const height = labelToHeight(m.qualidade || '', abs);
+          const rawTier = String(m.qualidade || '').trim().toUpperCase();
+          let height: number;
+          let label: string;
+          if (usesVidstreamingTierCodes && rawTier === 'SD') {
+            height = 1080;
+            label = '1080p';
+          } else if (usesVidstreamingTierCodes && rawTier === 'LD') {
+            height = 720;
+            label = '720p';
+          } else if (usesVidstreamingTierCodes && rawTier === 'FD') {
+            height = 360;
+            label = '360p';
+          } else {
+            height = labelToHeight(m.qualidade || '', abs);
+            label = formatQualityLabel(m.qualidade || '', height, format);
+          }
           streams.push({
-            label: formatQualityLabel(m.qualidade || '', height, format),
+            label,
             height,
             url: abs,
             format,

@@ -197,45 +197,73 @@ function cleanEpisodeSeriesTitle(rawTitle: string): string {
     .trim();
 }
 
+export interface FavoriteAvailabilityUpdate {
+  available: true;
+  audioType?: CatalogMediaItem['audioType'];
+  sourceServerName?: string;
+  totalEpisodesCount?: number;
+  resolvedAnimeUrl?: string;
+  isMovie?: boolean;
+}
+
+export function isFavoriteItemUnavailable(
+  item: Pick<CatalogMediaItem, 'providerAvailability' | 'anilistStatus'>
+): boolean {
+  return Boolean(
+    item.providerAvailability?.available === false ||
+      item.providerAvailability?.unreleased === true ||
+      item.anilistStatus === 'NOT_YET_RELEASED'
+  );
+}
+
+function stripNonPlayableEpisodesCount(item: CatalogMediaItem): CatalogMediaItem {
+  if (!isFavoriteItemUnavailable(item) || item.episodesCount === undefined) {
+    return item;
+  }
+  const rest = { ...item };
+  delete rest.episodesCount;
+  return rest;
+}
+
 export function toSeriesFavoriteItem(item: CatalogMediaItem): CatalogMediaItem {
   const parsed = parseAnisyncUri(item.url);
   if (parsed.kind === 'episode') {
     const seriesUri = buildMediaUri(parsed.mediaType, parsed.source, parsed.externalId);
-    return {
+    return stripNonPlayableEpisodesCount({
       ...item,
       id: seriesUri,
       url: seriesUri,
       kind: parsed.mediaType,
       title: cleanEpisodeSeriesTitle(item.title) || item.title,
       episodeLabel: undefined,
-    };
+    });
   }
   if (parsed.kind === 'media') {
     const norm = normalizeTopAnimesUrl(item.url);
-    return {
+    return stripNonPlayableEpisodesCount({
       ...item,
       id: norm,
       url: norm,
       kind: parsed.mediaType,
-    };
+    });
   }
   if (item.kind !== 'episode' && !/\/(?:episodio|videos)\//i.test(item.url)) {
-    return {
+    return stripNonPlayableEpisodesCount({
       ...item,
       url: normalizeTopAnimesUrl(item.url),
       id: normalizeTopAnimesUrl(item.url),
-    };
+    });
   }
   if (/\/videos\/\d+/i.test(item.url)) {
     const norm = normalizeTopAnimesUrl(item.url);
-    return {
+    return stripNonPlayableEpisodesCount({
       ...item,
       id: norm,
       url: norm,
-    };
+    });
   }
   const slug = extractMediaSlug(item.url);
-  if (!slug) return item;
+  if (!slug) return stripNonPlayableEpisodesCount(item);
   let origin = 'https://topanimes.org';
   try {
     origin = new URL(item.url).origin;
@@ -243,14 +271,14 @@ export function toSeriesFavoriteItem(item: CatalogMediaItem): CatalogMediaItem {
     // default
   }
   const seriesUrl = `${origin}/animes/${slug}/`;
-  return {
+  return stripNonPlayableEpisodesCount({
     ...item,
     id: seriesUrl,
     url: seriesUrl,
     kind: 'anime',
     title: cleanEpisodeSeriesTitle(item.title) || item.title,
     episodeLabel: undefined,
-  };
+  });
 }
 
 export interface FavoriteLookupIndex {
@@ -586,7 +614,19 @@ export function buildFavoriteBaseline(
 ): FavoriteEpisodeBaseline | null {
   const fromReleases = findLatestReleaseForFavorite(favorite, releases);
   const chosen = pickNewerCandidate(knownLatest || null, fromReleases);
-  if (!chosen) return null;
+  if (!chosen) {
+    if (isFavoriteItemUnavailable(favorite)) {
+      return {
+        lastEpisodeUrl: '',
+        lastEpisodeNumber: null,
+        awaitingAvailability: true,
+        poster: favorite.poster || undefined,
+        audioType: favorite.audioType ?? null,
+        updatedAt: nowIso,
+      };
+    }
+    return null;
+  }
   const seasonNum =
     chosen.seasonNumber ??
     extractSeasonNumberFromTextOrUrl(chosen.episodeLabel) ??
@@ -902,10 +942,12 @@ export function syncBaselineFromAnimeDetails(params: {
   const nextEntry: FavoriteEpisodeBaseline = shouldKeepExistingNumber
     ? {
         ...current,
+        awaitingAvailability: undefined,
         totalEpisodesCount: Math.max(current.totalEpisodesCount ?? 0, playableCount) || undefined,
       }
     : {
         ...current,
+        awaitingAvailability: undefined,
         lastEpisodeUrl: latestUrl,
         lastEpisodeNumber: latest.episodeNumber ?? current?.lastEpisodeNumber ?? null,
         lastSeasonNumber: latestSeason,
@@ -921,6 +963,7 @@ export function syncBaselineFromAnimeDetails(params: {
 
   const unchanged =
     current &&
+    !current.awaitingAvailability &&
     normalizeTopAnimesUrl(current.lastEpisodeUrl) ===
       normalizeTopAnimesUrl(nextEntry.lastEpisodeUrl) &&
     current.lastEpisodeNumber === nextEntry.lastEpisodeNumber &&
@@ -950,6 +993,7 @@ export function detectNewFavoriteEpisodes(params: {
   newAlerts: FavoriteAlertEntry[];
   nextAlerts: FavoriteAlertEntry[];
   nextBaselines: FavoriteBaselineMap;
+  newlyAvailableByUrl: Record<string, FavoriteAvailabilityUpdate>;
 } {
   const {
     favorites,
@@ -964,10 +1008,12 @@ export function detectNewFavoriteEpisodes(params: {
   } = params;
 
   const nextBaselines: FavoriteBaselineMap = { ...baselines };
+  const newlyAvailableByUrl: Record<string, FavoriteAvailabilityUpdate> = {};
   const newAlerts: FavoriteAlertEntry[] = [];
   const existingEpisodeUrls = new Set(
     existingAlerts.map((a) => normalizeTopAnimesUrl(a.episodeUrl))
   );
+  const existingAlertIds = new Set(existingAlerts.map((a) => a.id));
 
   for (const fav of favorites) {
     const favNormUrl = normalizeTopAnimesUrl(fav.url);
@@ -1029,6 +1075,101 @@ export function detectNewFavoriteEpisodes(params: {
         : typeof fromCheck?.totalEpisodesCount === 'number' && fromCheck.totalEpisodesCount > 0
           ? fromCheck.totalEpisodesCount
           : undefined;
+
+    const isMovie = Boolean(
+      latest.isMovie || fromCheck?.isMovie || fav.kind === 'movie' || /\/filmes\//i.test(fav.url)
+    );
+    const resolvedAnimeUrl = latest.resolvedAnimeUrl || fromCheck?.resolvedAnimeUrl;
+    const recordNewlyAvailable = () => {
+      const update: FavoriteAvailabilityUpdate = {
+        available: true,
+        audioType: latest.audioType ?? fav.audioType ?? null,
+        sourceServerName: latest.sourceServerName || fav.sourceServerName || undefined,
+        ...(typeof latestTotalCount === 'number' && latestTotalCount > 0
+          ? { totalEpisodesCount: latestTotalCount }
+          : isMovie
+            ? { totalEpisodesCount: 1 }
+            : {}),
+        ...(resolvedAnimeUrl ? { resolvedAnimeUrl } : {}),
+        ...(isMovie ? { isMovie: true } : {}),
+      };
+      newlyAvailableByUrl[baselineKey] = update;
+      if (fav.url !== baselineKey) {
+        newlyAvailableByUrl[fav.url] = update;
+      }
+    };
+
+    const wasAwaitingAvailability = Boolean(
+      existingBaseline?.awaitingAvailability ||
+        (!existingBaseline && isFavoriteItemUnavailable(fav))
+    );
+
+    if (wasAwaitingAvailability) {
+      recordNewlyAvailable();
+      nextBaselines[baselineKey] = {
+        lastEpisodeUrl: latestEpUrl,
+        lastEpisodeNumber: latest.episodeNumber,
+        ...(isMovie ? {} : { lastSeasonNumber: latest.seasonNumber }),
+        lastEpisodeLabel: latest.episodeLabel || undefined,
+        lastEpisodeTitle: latest.episodeTitle || undefined,
+        poster: latest.poster || fav.poster || undefined,
+        audioType: latest.audioType ?? fav.audioType ?? null,
+        sourceServerName: latest.sourceServerName || fav.sourceServerName || undefined,
+        ...(typeof latestTotalCount === 'number' && latestTotalCount > 0
+          ? { totalEpisodesCount: latestTotalCount }
+          : isMovie
+            ? { totalEpisodesCount: 1 }
+            : {}),
+        lastDetectedNewEpisodeAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const isWatchedAlready = Boolean(
+        watchedEpisodeKeys &&
+          (watchedEpisodeKeys.has(canonicalEpisodeKey(latest.episodeUrl)) ||
+            watchedEpisodeKeys.has(latestEpUrl) ||
+            watchedEpisodeKeys.has(latest.episodeUrl))
+      );
+
+      if (
+        !isWatchedAlready &&
+        !isFavoriteEntryMuted(fav, mutedFavoriteUrls) &&
+        matchesAudioNotificationFilter(latest.audioType, fav.audioType, notifyAudioFilter)
+      ) {
+        const availableAlertId = `${baselineKey}::available`;
+        if (!existingAlertIds.has(availableAlertId)) {
+          existingAlertIds.add(availableAlertId);
+          const availabilityLabel = isMovie
+            ? 'Filme disponível'
+            : typeof latestTotalCount === 'number' && latestTotalCount > 1
+              ? `Agora disponível · ${latestTotalCount} episódios`
+              : `Agora disponível · ${latest.episodeLabel || 'EP 1'}`;
+          newAlerts.push({
+            id: availableAlertId,
+            animeUrl: fav.url,
+            animeTitle: fav.title,
+            episodeTitle: isMovie ? `${fav.title} — Filme disponível` : latest.episodeTitle,
+            episodeLabel: availabilityLabel,
+            episodeUrl: latest.episodeUrl,
+            ...(typeof latest.seasonNumber === 'number' && !isMovie
+              ? { seasonNumber: latest.seasonNumber }
+              : {}),
+            poster: latest.poster || fav.poster,
+            detectedAt: nowIso,
+            read: false,
+            audioType: latest.audioType ?? fav.audioType ?? null,
+            sourceServerName: latest.sourceServerName || fav.sourceServerName,
+            alertKind: 'available',
+            targetKind: isMovie ? 'movie' : 'anime',
+          });
+        }
+      }
+      continue;
+    }
+
+    if (isFavoriteItemUnavailable(fav)) {
+      recordNewlyAvailable();
+    }
 
     if (!existingBaseline) {
       // Seed baseline silently on first encounter so existing catalog episodes don't spam alerts
@@ -1199,5 +1340,5 @@ export function detectNewFavoriteEpisodes(params: {
   }
 
   const nextAlerts = [...newAlerts, ...existingAlerts].slice(0, 60);
-  return { newAlerts, nextAlerts, nextBaselines };
+  return { newAlerts, nextAlerts, nextBaselines, newlyAvailableByUrl };
 }

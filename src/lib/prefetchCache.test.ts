@@ -11,6 +11,7 @@ import {
   clearPersistedSwrSnapshot,
   clearPrefetchCaches,
   doesParentAnimeMatchEpisode,
+  fetchSearchPageCached,
   getCachedAnimeSynopsis,
   getCachedEpisodeSynopsis,
   isNavigatingWithinSameSeries,
@@ -433,5 +434,61 @@ describe('prefetchCache SWR persistence, queue, optimistic shells & shared cache
       /from '\.\.\/lib\/topanimesParser'/,
       'EpisodeWorkspace must import formatServerLabel from serverLabel.ts so web episode opens never load cheerio'
     );
+  });
+
+  it('isolates search page cache entries between onlyAvailable=true and onlyAvailable=false', async () => {
+    clearPrefetchCaches('catalog');
+    const requestedUrls: string[] = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const onlyAvail = !url.includes('onlyAvailable=0');
+      return new Response(
+        JSON.stringify({
+          query: 'Frieren',
+          results: [
+            {
+              id: onlyAvail ? 'avail-1' : 'unavail-1',
+              title: onlyAvail ? 'Frieren (Disponível)' : 'Frieren (AniList)',
+              url: onlyAvail ? 'https://topanimes.net/animes/frieren/' : 'anisync://anime/anilist/154587',
+              kind: 'anime',
+              poster: '',
+              audioType: onlyAvail ? 'LEG' : null,
+            },
+          ],
+          currentPage: 1,
+          totalPages: 1,
+          onlyAvailable: onlyAvail,
+          sourceMode: 'live',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      const resAvail = await fetchSearchPageCached('Frieren', 1, { onlyAvailable: true });
+      const resAll = await fetchSearchPageCached('Frieren', 1, { onlyAvailable: false });
+      const resAvailCached = await fetchSearchPageCached('Frieren', 1);
+
+      assert.equal(resAvail.results[0].id, 'avail-1');
+      assert.equal(resAll.results[0].id, 'unavail-1');
+      assert.equal(resAvailCached.results[0].id, 'avail-1');
+      assert.equal(
+        requestedUrls.length,
+        2,
+        'default onlyAvailable=true hit should reuse cache without polluting onlyAvailable=false'
+      );
+      assert.match(requestedUrls[0], /onlyAvailable=1/);
+      assert.match(requestedUrls[1], /onlyAvailable=0/);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('catalog');
+    }
   });
 });

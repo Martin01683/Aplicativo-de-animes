@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -330,6 +331,8 @@ export function parseUpnpDeviceXml(xml: string, locationUrl: string): TvCastDevi
 
   let avControl = '';
   let rcControl = '';
+  let avEventSub = '';
+  let rcEventSub = '';
 
   const serviceRe = /<(?:[\w-]+:)?service\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?service>/gi;
   let match: RegExpExecArray | null;
@@ -337,13 +340,15 @@ export function parseUpnpDeviceXml(xml: string, locationUrl: string): TvCastDevi
     const block = match[1];
     const svcType = extractXmlTagValue(block, 'serviceType').toLowerCase();
     const ctrl = extractXmlTagValue(block, 'controlURL');
-    if (!svcType || !ctrl) continue;
+    const eventSub = extractXmlTagValue(block, 'eventSubURL');
+    if (!svcType) continue;
     try {
-      const resolved = new URL(ctrl, urlBase).href;
-      if (!avControl && svcType.includes('avtransport')) {
-        avControl = resolved;
-      } else if (!rcControl && svcType.includes('renderingcontrol')) {
-        rcControl = resolved;
+      if (svcType.includes('avtransport')) {
+        if (!avControl && ctrl) avControl = new URL(ctrl, urlBase).href;
+        if (!avEventSub && eventSub) avEventSub = new URL(eventSub, urlBase).href;
+      } else if (svcType.includes('renderingcontrol')) {
+        if (!rcControl && ctrl) rcControl = new URL(ctrl, urlBase).href;
+        if (!rcEventSub && eventSub) rcEventSub = new URL(eventSub, urlBase).href;
       }
     } catch {
       // ignore malformed URL
@@ -379,6 +384,8 @@ export function parseUpnpDeviceXml(xml: string, locationUrl: string): TvCastDevi
     avTransportControlUrl: avControl,
     renderingControlUrl: rcControl,
     locationUrl: locationUrl.trim(),
+    avTransportEventSubUrl: avEventSub,
+    renderingControlEventSubUrl: rcEventSub,
   };
 }
 
@@ -476,6 +483,129 @@ export function parseDlnaMuteState(xml: string): boolean | null {
   if (raw === '1' || raw === 'true' || raw === 'yes') return true;
   if (raw === '0' || raw === 'false' || raw === 'no') return false;
   return null;
+}
+
+function extractXmlAttrValue(attrs: string, name: string): string {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = attrs.match(re);
+  return (m?.[1] ?? m?.[2] ?? '').trim();
+}
+
+function parseDlnaBooleanToken(raw: string): boolean | null {
+  const clean = (raw || '').trim().toLowerCase();
+  if (clean === '1' || clean === 'true' || clean === 'yes') return true;
+  if (clean === '0' || clean === 'false' || clean === 'no') return false;
+  return null;
+}
+
+export function parseDlnaRenderingControlLastChange(xml: string): {
+  volume: number | null;
+  muted: boolean | null;
+} {
+  if (!xml || !xml.trim()) return { volume: null, muted: null };
+  const lastChange = extractXmlTagValue(xml, 'LastChange');
+  let target = lastChange || xml;
+  if (target.startsWith('<![CDATA[') && target.endsWith(']]>')) {
+    target = target.slice(9, -3).trim();
+  }
+  if (/&(?:lt|quot|amp);/i.test(target)) {
+    target = unescapeXml(target);
+    if (/&lt;/i.test(target)) {
+      target = unescapeXml(target);
+    }
+  }
+
+  let masterVol: number | null = null;
+  let defaultChanVol: number | null = null;
+  let firstVol: number | null = null;
+  const volRe = /<(?:[\w-]+:)?Volume(?=[\s/>])([^>]*)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = volRe.exec(target)) !== null) {
+    const attrs = m[1] || '';
+    const valRaw = extractXmlAttrValue(attrs, 'val');
+    if (!valRaw) continue;
+    const pct = Number.parseFloat(valRaw);
+    if (!Number.isFinite(pct) || pct < 0) continue;
+    const level = Math.round(Math.max(0, Math.min(100, pct))) / 100;
+    const channel = extractXmlAttrValue(attrs, 'channel');
+    if (channel.toLowerCase() === 'master') {
+      masterVol = level;
+    } else if (!channel && defaultChanVol === null) {
+      defaultChanVol = level;
+    } else if (firstVol === null) {
+      firstVol = level;
+    }
+  }
+  let resolvedVol = masterVol ?? defaultChanVol ?? firstVol;
+
+  let masterMute: boolean | null = null;
+  let defaultChanMute: boolean | null = null;
+  let firstMute: boolean | null = null;
+  const muteRe = /<(?:[\w-]+:)?Mute(?=[\s/>])([^>]*)\/?>/gi;
+  while ((m = muteRe.exec(target)) !== null) {
+    const attrs = m[1] || '';
+    const parsed = parseDlnaBooleanToken(extractXmlAttrValue(attrs, 'val'));
+    if (parsed === null) continue;
+    const channel = extractXmlAttrValue(attrs, 'channel');
+    if (channel.toLowerCase() === 'master') {
+      masterMute = parsed;
+    } else if (!channel && defaultChanMute === null) {
+      defaultChanMute = parsed;
+    } else if (firstMute === null) {
+      firstMute = parsed;
+    }
+  }
+  let resolvedMute = masterMute ?? defaultChanMute ?? firstMute;
+
+  if (resolvedVol === null) {
+    resolvedVol = parseDlnaVolumeLevel(xml);
+    if (resolvedVol === null && !lastChange) {
+      const plain = extractXmlTagValue(xml, 'Volume').trim();
+      const pct = Number.parseFloat(plain);
+      if (plain && Number.isFinite(pct) && pct >= 0) {
+        resolvedVol = Math.round(Math.max(0, Math.min(100, pct))) / 100;
+      }
+    }
+  }
+  if (resolvedMute === null) {
+    resolvedMute = parseDlnaMuteState(xml);
+    if (resolvedMute === null && !lastChange) {
+      resolvedMute = parseDlnaBooleanToken(extractXmlTagValue(xml, 'Mute'));
+    }
+  }
+
+  return { volume: resolvedVol, muted: resolvedMute };
+}
+
+export function parseUpnpGenaTimeoutSeconds(rawHeader?: string): number {
+  const clean = (rawHeader || '').trim().toLowerCase();
+  if (!clean) return 300;
+  if (clean.includes('infinite')) return 1800;
+  const m = clean.match(/(\d+)/);
+  if (!m) return 300;
+  const parsed = Number.parseInt(m[1], 10);
+  if (!Number.isFinite(parsed)) return 300;
+  return Math.max(60, Math.min(1800, parsed));
+}
+
+export function shouldAcceptPolledDlnaVolume(params: {
+  polledVolume: number;
+  prevPolledVolume: number | null;
+  lastGenaVolume: number | null;
+  lastGenaEventAtMs: number;
+  genaActive: boolean;
+  nowMs: number;
+}): boolean {
+  if (!params.genaActive || params.lastGenaVolume === null) return true;
+  if (Math.abs(params.polledVolume - params.lastGenaVolume) <= 0.004) return true;
+  const polledChanged =
+    params.prevPolledVolume === null ||
+    Math.abs(params.polledVolume - params.prevPolledVolume) > 0.004;
+  if (!polledChanged) return false;
+  if (params.lastGenaEventAtMs > 0 && params.nowMs - params.lastGenaEventAtMs < 2500) {
+    return false;
+  }
+  return true;
 }
 
 export function isGenuineServerDlnaCompletion(
@@ -1011,9 +1141,16 @@ interface ActiveServerCastSession {
   // DLNA / volume sync state
   dlnaSawPlaying?: boolean;
   dlnaPollCount?: number;
+  dlnaPollInFlight?: boolean;
   dlnaConsecutiveStoppedPolls?: number;
   dlnaLastRawPosMs?: number;
   dlnaFrozenRawPolls?: number;
+  dlnaGenaSid?: string;
+  dlnaGenaRenewAtMs?: number;
+  dlnaGenaLastAttemptAtMs?: number;
+  dlnaLastPolledVolume?: number | null;
+  dlnaLastGenaVolume?: number | null;
+  dlnaLastGenaEventAtMs?: number;
   chromecastPollTick?: number;
   lastVolumeSetAtMs?: number;
   lastSeekTargetMs?: number;
@@ -1245,6 +1382,174 @@ async function sendDlnaSoap(
   throw lastErr instanceof Error ? lastErr : new Error(`Falha DLNA SOAP (${action})`);
 }
 
+async function sendUpnpGenaRequest(params: {
+  method: 'SUBSCRIBE' | 'UNSUBSCRIBE';
+  eventSubUrl: string;
+  callbackUrl?: string;
+  sid?: string;
+  timeoutSec?: number;
+}): Promise<{ ok: boolean; headers: Record<string, string> }> {
+  return new Promise((resolve) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(params.eventSubUrl);
+    } catch {
+      resolve({ ok: false, headers: {} });
+      return;
+    }
+    const headers: Record<string, string> = {
+      'Content-Length': '0',
+      Connection: 'close',
+    };
+    if (params.sid) {
+      headers.SID = params.sid;
+    } else if (params.callbackUrl) {
+      headers.CALLBACK = `<${params.callbackUrl}>`;
+      headers.NT = 'upnp:event';
+    }
+    if (params.timeoutSec && params.timeoutSec > 0) {
+      headers.TIMEOUT = `Second-${params.timeoutSec}`;
+    }
+
+    const req = http.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : 80,
+        path: `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`,
+        method: params.method,
+        headers,
+        timeout: 2500,
+      },
+      (res) => {
+        const outHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (typeof v === 'string') outHeaders[k.toLowerCase()] = v;
+          else if (Array.isArray(v) && v.length > 0) outHeaders[k.toLowerCase()] = v[0];
+        }
+        res.resume();
+        const code = res.statusCode || 0;
+        resolve({ ok: code >= 200 && code < 300, headers: outHeaders });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, headers: {} });
+    });
+    req.on('error', () => {
+      resolve({ ok: false, headers: {} });
+    });
+    req.end();
+  });
+}
+
+async function ensureServerDlnaRenderingControlSubscription(
+  sess: ActiveServerCastSession,
+  force = false
+): Promise<void> {
+  if (!sess.state.active || sess.device.protocol !== 'dlna' || !sess.lanBaseUrl) return;
+  const nowMs = Date.now();
+  if (sess.dlnaGenaSid) {
+    if (!force && nowMs < (sess.dlnaGenaRenewAtMs || 0)) return;
+  } else if (!force && nowMs - (sess.dlnaGenaLastAttemptAtMs || 0) < 15_000) {
+    return;
+  }
+  sess.dlnaGenaLastAttemptAtMs = nowMs;
+
+  if (!sess.device.renderingControlEventSubUrl && sess.device.locationUrl) {
+    try {
+      const res = await fetch(sess.device.locationUrl, { signal: AbortSignal.timeout(2500) });
+      if (res.ok) {
+        const refreshed = parseUpnpDeviceXml(await res.text(), sess.device.locationUrl);
+        if (refreshed?.renderingControlEventSubUrl) {
+          sess.device.renderingControlEventSubUrl = refreshed.renderingControlEventSubUrl;
+        }
+        if (refreshed?.avTransportEventSubUrl) {
+          sess.device.avTransportEventSubUrl = refreshed.avTransportEventSubUrl;
+        }
+      }
+    } catch {
+      // ignore location refresh failures
+    }
+  }
+
+  const eventSubUrl = sess.device.renderingControlEventSubUrl;
+  if (!eventSubUrl) return;
+
+  if (sess.dlnaGenaSid) {
+    const renew = await sendUpnpGenaRequest({
+      method: 'SUBSCRIBE',
+      eventSubUrl,
+      sid: sess.dlnaGenaSid,
+      timeoutSec: 300,
+    });
+    if (renew.ok) {
+      const sec = parseUpnpGenaTimeoutSeconds(renew.headers.timeout);
+      sess.dlnaGenaRenewAtMs = Date.now() + Math.max(45_000, sec * 650);
+      return;
+    }
+    sess.dlnaGenaSid = '';
+    sess.dlnaGenaRenewAtMs = 0;
+  }
+
+  const callbackUrl = `${sess.lanBaseUrl}/api/tv-cast/upnp-event/${sess.token}/rc`;
+  const sub = await sendUpnpGenaRequest({
+    method: 'SUBSCRIBE',
+    eventSubUrl,
+    callbackUrl,
+    timeoutSec: 300,
+  });
+  if (sub.ok && sub.headers.sid) {
+    sess.dlnaGenaSid = sub.headers.sid;
+    const sec = parseUpnpGenaTimeoutSeconds(sub.headers.timeout);
+    sess.dlnaGenaRenewAtMs = Date.now() + Math.max(45_000, sec * 650);
+  }
+}
+
+export function handleServerDlnaRenderingControlNotify(
+  token: string,
+  rawBody: string,
+  seqHeader?: string
+): boolean {
+  const sess = activeSession;
+  if (!sess || !sess.state.active || sess.token !== token || sess.device.protocol !== 'dlna') {
+    return false;
+  }
+  const ev = parseDlnaRenderingControlLastChange(rawBody);
+  if (ev.volume === null && ev.muted === null) return false;
+
+  const nowMs = Date.now();
+  const seqNum = Number.parseInt(String(seqHeader || '').trim(), 10);
+  const isInitialSeq = Number.isFinite(seqNum) && seqNum === 0;
+  const allowZero = !isInitialSeq || Boolean(sess.dlnaSawPlaying) || (sess.dlnaPollCount || 0) >= 3;
+
+  if (ev.volume !== null) {
+    const effectiveMuted = ev.muted !== null ? ev.muted : ev.volume <= 0.001;
+    if (!allowZero && (ev.volume <= 0.001 || effectiveMuted)) {
+      return false;
+    }
+    const recentAppSetMismatch =
+      nowMs - (sess.lastVolumeSetAtMs || 0) < 350 &&
+      Math.abs(ev.volume - sess.state.volume) > 0.005;
+    if (!recentAppSetMismatch) {
+      sess.dlnaLastGenaVolume = ev.volume;
+      sess.dlnaLastGenaEventAtMs = nowMs;
+      sess.state.volume = ev.volume;
+      sess.state.muted = effectiveMuted;
+      sess.state.volumeSynced = true;
+      sess.state.stateTimestampMs = nowMs;
+      return true;
+    }
+  } else if (ev.muted !== null && sess.state.volumeSynced) {
+    if (nowMs - (sess.lastVolumeSetAtMs || 0) >= 350) {
+      sess.dlnaLastGenaEventAtMs = nowMs;
+      sess.state.muted = ev.muted;
+      sess.state.stateTimestampMs = nowMs;
+      return true;
+    }
+  }
+  return false;
+}
+
 async function syncServerDlnaVolume(
   sess: ActiveServerCastSession,
   allowZeroAsSynced = false
@@ -1279,9 +1584,24 @@ async function syncServerDlnaVolume(
   } catch {
     // ignore TVs that do not implement GetMute
   }
+  const genaActive = Boolean(sess.dlnaGenaSid) || (sess.dlnaLastGenaEventAtMs || 0) > 0;
   if (parsedVol !== null) {
+    const prevPolled = sess.dlnaLastPolledVolume ?? null;
+    sess.dlnaLastPolledVolume = parsedVol;
     const effectiveMuted = parsedMute !== null ? parsedMute : parsedVol <= 0.001;
     if (!allowZeroAsSynced && (parsedVol <= 0.001 || effectiveMuted)) {
+      return false;
+    }
+    if (
+      !shouldAcceptPolledDlnaVolume({
+        polledVolume: parsedVol,
+        prevPolledVolume: prevPolled,
+        lastGenaVolume: sess.dlnaLastGenaVolume ?? null,
+        lastGenaEventAtMs: sess.dlnaLastGenaEventAtMs || 0,
+        genaActive,
+        nowMs: Date.now(),
+      })
+    ) {
       return false;
     }
     sess.state.volume = parsedVol;
@@ -1289,7 +1609,11 @@ async function syncServerDlnaVolume(
     sess.state.volumeSynced = true;
     return true;
   }
-  if (sess.state.volumeSynced && parsedMute !== null) {
+  if (
+    sess.state.volumeSynced &&
+    parsedMute !== null &&
+    (!genaActive || Date.now() - (sess.dlnaLastGenaEventAtMs || 0) >= 2500)
+  ) {
     sess.state.muted = parsedMute;
   }
   return false;
@@ -1332,15 +1656,27 @@ function teardownSession(sess: ActiveServerCastSession | null, sendStopToTv: boo
       // ignore
     }
     sess.tlsSocket = undefined;
-  } else if (sess.device.protocol === 'dlna' && sendStopToTv && sess.device.avTransportControlUrl) {
-    void sendDlnaSoap(
-      sess.device.avTransportControlUrl,
-      UPNP_AV_TRANSPORT_SERVICE,
-      'Stop',
-      { InstanceID: '0' },
-      2000,
-      1
-    ).catch(() => {});
+  } else if (sess.device.protocol === 'dlna') {
+    if (sess.dlnaGenaSid && sess.device.renderingControlEventSubUrl) {
+      const sid = sess.dlnaGenaSid;
+      sess.dlnaGenaSid = '';
+      sess.dlnaGenaRenewAtMs = 0;
+      void sendUpnpGenaRequest({
+        method: 'UNSUBSCRIBE',
+        eventSubUrl: sess.device.renderingControlEventSubUrl,
+        sid,
+      });
+    }
+    if (sendStopToTv && sess.device.avTransportControlUrl) {
+      void sendDlnaSoap(
+        sess.device.avTransportControlUrl,
+        UPNP_AV_TRANSPORT_SERVICE,
+        'Stop',
+        { InstanceID: '0' },
+        2000,
+        1
+      ).catch(() => {});
+    }
   }
 }
 
@@ -1705,6 +2041,7 @@ export async function startServerTvCast(params: {
 
       // Re-query TV volume immediately after Play (LG webOS DMR reports real volume once playback opens)
       await syncServerDlnaVolume(sess, false);
+      void ensureServerDlnaRenderingControlSubscription(sess, true);
 
       if (media.startPositionMs && media.startPositionMs > 2000) {
         sess.lastSeekTargetMs = media.startPositionMs;
@@ -1730,118 +2067,129 @@ export async function startServerTvCast(params: {
       sess.state.status = 'playing';
       sess.state.stateTimestampMs = Date.now();
       sess.pollTimer = setInterval(() => {
-        if (activeSession?.gen !== gen || !device.avTransportControlUrl) return;
+        if (activeSession?.gen !== gen || !device.avTransportControlUrl || sess.dlnaPollInFlight) return;
+        sess.dlnaPollInFlight = true;
         void (async () => {
-          let tState = '';
-          let anyOk = false;
           try {
-            const tXml = await sendDlnaSoap(
-              device.avTransportControlUrl!,
-              UPNP_AV_TRANSPORT_SERVICE,
-              'GetTransportInfo',
-              { InstanceID: '0' },
-              3000,
-              2
-            );
-            tState = extractXmlTagValue(tXml, 'CurrentTransportState').toUpperCase();
-            anyOk = true;
-          } catch {
-            // independent error handling
-          }
-
-          try {
-            const pXml = await sendDlnaSoap(
-              device.avTransportControlUrl!,
-              UPNP_AV_TRANSPORT_SERVICE,
-              'GetPositionInfo',
-              { InstanceID: '0' },
-              3000,
-              2
-            );
-            const relRaw = parseDlnaTimeMs(extractXmlTagValue(pXml, 'RelTime'));
-            const absRaw = parseDlnaTimeMs(extractXmlTagValue(pXml, 'AbsTime'));
-            const reportedPos = relRaw > 0 ? relRaw : absRaw > 0 ? absRaw : relRaw;
-            const dur = parseDlnaTimeMs(extractXmlTagValue(pXml, 'TrackDuration'));
-            const nowMs = Date.now();
-            const withinSeekGrace =
-              typeof sess.lastSeekTargetMs === 'number' &&
-              sess.lastSeekTargetMs >= 0 &&
-              nowMs - (sess.lastSeekRequestedAtMs || 0) < 8000;
-            const userSoughtNearStart =
-              typeof sess.lastSeekTargetMs === 'number' &&
-              sess.lastSeekTargetMs >= 0 &&
-              sess.lastSeekTargetMs <= 2000;
-            const ignoreZeroReset =
-              reportedPos <= 2000 &&
-              !userSoughtNearStart &&
-              (sess.state.positionMs >= 8000 || (withinSeekGrace && (sess.lastSeekTargetMs || 0) >= 4000)) &&
-              (tState === 'TRANSITIONING' || tState === 'PLAYING' || withinSeekGrace);
-            const ignoreStaleSeekPoll =
-              withinSeekGrace &&
-              Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) > 12_000;
-            if (reportedPos >= 0 && !ignoreZeroReset && !ignoreStaleSeekPoll) {
-              if (tState === 'PLAYING' && !withinSeekGrace) {
-                if (typeof sess.dlnaLastRawPosMs === 'number' && sess.dlnaLastRawPosMs > 0 && reportedPos === sess.dlnaLastRawPosMs) {
-                  sess.dlnaFrozenRawPolls = (sess.dlnaFrozenRawPolls || 0) + 1;
-                } else {
-                  sess.dlnaFrozenRawPolls = 0;
-                }
-                sess.dlnaLastRawPosMs = reportedPos;
-              }
-              sess.state.positionMs = reportedPos;
-              if (withinSeekGrace && Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) <= 8000) {
-                sess.lastSeekTargetMs = -1;
-              }
+            let tState = '';
+            let anyOk = false;
+            try {
+              const tXml = await sendDlnaSoap(
+                device.avTransportControlUrl!,
+                UPNP_AV_TRANSPORT_SERVICE,
+                'GetTransportInfo',
+                { InstanceID: '0' },
+                3000,
+                2
+              );
+              tState = extractXmlTagValue(tXml, 'CurrentTransportState').toUpperCase();
+              anyOk = true;
+            } catch {
+              // independent error handling
             }
-            if (dur > 0) sess.state.durationMs = dur;
-            anyOk = true;
-          } catch {
-            // independent error handling
-          }
 
-          if (!anyOk) return;
-          sess.state.stateTimestampMs = Date.now();
+            try {
+              const pXml = await sendDlnaSoap(
+                device.avTransportControlUrl!,
+                UPNP_AV_TRANSPORT_SERVICE,
+                'GetPositionInfo',
+                { InstanceID: '0' },
+                3000,
+                2
+              );
+              const relRaw = parseDlnaTimeMs(extractXmlTagValue(pXml, 'RelTime'));
+              const absRaw = parseDlnaTimeMs(extractXmlTagValue(pXml, 'AbsTime'));
+              const reportedPos = relRaw > 0 ? relRaw : absRaw > 0 ? absRaw : relRaw;
+              const dur = parseDlnaTimeMs(extractXmlTagValue(pXml, 'TrackDuration'));
+              const nowMs = Date.now();
+              const withinSeekGrace =
+                typeof sess.lastSeekTargetMs === 'number' &&
+                sess.lastSeekTargetMs >= 0 &&
+                nowMs - (sess.lastSeekRequestedAtMs || 0) < 8000;
+              const userSoughtNearStart =
+                typeof sess.lastSeekTargetMs === 'number' &&
+                sess.lastSeekTargetMs >= 0 &&
+                sess.lastSeekTargetMs <= 2000;
+              const ignoreZeroReset =
+                reportedPos <= 2000 &&
+                !userSoughtNearStart &&
+                (sess.state.positionMs >= 8000 || (withinSeekGrace && (sess.lastSeekTargetMs || 0) >= 4000)) &&
+                (tState === 'TRANSITIONING' || tState === 'PLAYING' || withinSeekGrace);
+              const ignoreStaleSeekPoll =
+                withinSeekGrace &&
+                Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) > 12_000;
+              if (reportedPos >= 0 && !ignoreZeroReset && !ignoreStaleSeekPoll) {
+                if (tState === 'PLAYING' && !withinSeekGrace) {
+                  if (typeof sess.dlnaLastRawPosMs === 'number' && sess.dlnaLastRawPosMs > 0 && reportedPos === sess.dlnaLastRawPosMs) {
+                    sess.dlnaFrozenRawPolls = (sess.dlnaFrozenRawPolls || 0) + 1;
+                  } else {
+                    sess.dlnaFrozenRawPolls = 0;
+                  }
+                  sess.dlnaLastRawPosMs = reportedPos;
+                }
+                sess.state.positionMs = reportedPos;
+                if (withinSeekGrace && Math.abs(reportedPos - (sess.lastSeekTargetMs || 0)) <= 8000) {
+                  sess.lastSeekTargetMs = -1;
+                }
+              }
+              if (dur > 0) sess.state.durationMs = dur;
+              anyOk = true;
+            } catch {
+              // independent error handling
+            }
 
-          const justStartedPlaying = !sess.dlnaSawPlaying && tState === 'PLAYING';
-          if (tState === 'PLAYING') {
-            sess.dlnaSawPlaying = true;
-            sess.dlnaConsecutiveStoppedPolls = 0;
-            sess.state.status = (sess.dlnaFrozenRawPolls || 0) >= 4 ? 'buffering' : 'playing';
-          } else if (
-            tState === 'PAUSED_PLAYBACK' ||
-            tState === 'PAUSED_RECORDING' ||
-            tState === 'PAUSED' ||
-            tState.startsWith('PAUSED')
-          ) {
-            sess.dlnaConsecutiveStoppedPolls = 0;
-            sess.dlnaFrozenRawPolls = 0;
-            sess.state.status = 'paused';
-          } else if (tState === 'TRANSITIONING') {
-            sess.dlnaConsecutiveStoppedPolls = 0;
-            sess.state.status = 'buffering';
-          } else if (tState === 'STOPPED' || tState === 'NO_MEDIA_PRESENT') {
-            sess.dlnaConsecutiveStoppedPolls = (sess.dlnaConsecutiveStoppedPolls || 0) + 1;
-            if (
-              isGenuineServerDlnaCompletion(
-                Boolean(sess.dlnaSawPlaying),
-                sess.state.positionMs,
-                sess.state.durationMs,
-                sess.dlnaConsecutiveStoppedPolls
-              )
-            ) {
-              sess.state.status = 'stopped';
-              sess.state.active = false;
-              teardownSession(sess, false);
+            if (!anyOk) {
+              if (Date.now() - (sess.lastVolumeSetAtMs || 0) >= 1200) {
+                await syncServerDlnaVolume(sess, Boolean(sess.dlnaSawPlaying) || (sess.dlnaPollCount || 0) >= 3);
+              }
               return;
             }
-          }
+            sess.state.stateTimestampMs = Date.now();
 
-          sess.dlnaPollCount = (sess.dlnaPollCount || 0) + 1;
-          if (Date.now() - (sess.lastVolumeSetAtMs || 0) >= 1200) {
-            await syncServerDlnaVolume(
-              sess,
-              (Boolean(sess.dlnaSawPlaying) || sess.dlnaPollCount >= 3) && !justStartedPlaying
-            );
+            const justStartedPlaying = !sess.dlnaSawPlaying && tState === 'PLAYING';
+            if (tState === 'PLAYING') {
+              sess.dlnaSawPlaying = true;
+              sess.dlnaConsecutiveStoppedPolls = 0;
+              sess.state.status = (sess.dlnaFrozenRawPolls || 0) >= 4 ? 'buffering' : 'playing';
+            } else if (
+              tState === 'PAUSED_PLAYBACK' ||
+              tState === 'PAUSED_RECORDING' ||
+              tState === 'PAUSED' ||
+              tState.startsWith('PAUSED')
+            ) {
+              sess.dlnaConsecutiveStoppedPolls = 0;
+              sess.dlnaFrozenRawPolls = 0;
+              sess.state.status = 'paused';
+            } else if (tState === 'TRANSITIONING') {
+              sess.dlnaConsecutiveStoppedPolls = 0;
+              sess.state.status = 'buffering';
+            } else if (tState === 'STOPPED' || tState === 'NO_MEDIA_PRESENT') {
+              sess.dlnaConsecutiveStoppedPolls = (sess.dlnaConsecutiveStoppedPolls || 0) + 1;
+              if (
+                isGenuineServerDlnaCompletion(
+                  Boolean(sess.dlnaSawPlaying),
+                  sess.state.positionMs,
+                  sess.state.durationMs,
+                  sess.dlnaConsecutiveStoppedPolls
+                )
+              ) {
+                sess.state.status = 'stopped';
+                sess.state.active = false;
+                teardownSession(sess, false);
+                return;
+              }
+            }
+
+            sess.dlnaPollCount = (sess.dlnaPollCount || 0) + 1;
+            if (Date.now() - (sess.lastVolumeSetAtMs || 0) >= 1200) {
+              await syncServerDlnaVolume(
+                sess,
+                (Boolean(sess.dlnaSawPlaying) || sess.dlnaPollCount >= 3) && !justStartedPlaying
+              );
+            }
+            void ensureServerDlnaRenderingControlSubscription(sess, false);
+          } finally {
+            sess.dlnaPollInFlight = false;
           }
         })();
       }, 1000);
@@ -2244,6 +2592,8 @@ export async function controlServerTvCast(command: {
       const level = Math.max(0, Math.min(1, Number(command.volume ?? sess.state.volume)));
       const volInt = Math.round(level * 100);
       sess.lastVolumeSetAtMs = Date.now();
+      sess.dlnaLastPolledVolume = volInt / 100;
+      sess.dlnaLastGenaVolume = null;
       if (volInt > 0 && sess.state.muted) {
         await sendDlnaSoap(sess.device.renderingControlUrl, UPNP_RENDERING_CONTROL_SERVICE, 'SetMute', {
           InstanceID: '0',

@@ -75,6 +75,7 @@ export type BackNavigationAction =
   | { type: 'settings-back-to-index' }
   | { type: 'close-settings' }
   | { type: 'pop-route'; nextStack: AppRouteFrame[]; target: AppRouteFrame }
+  | { type: 'close-search' }
   | { type: 'clear-search' }
   | { type: 'clear-catalog-filters' }
   | { type: 'switch-section'; section: string }
@@ -84,6 +85,7 @@ export function resolveBackNavigationStep(state: {
   settingsOpen: boolean;
   settingsMobileDetailOpen?: boolean;
   routeStack: readonly AppRouteFrame[];
+  searchOpen?: boolean;
   hasSearchResults: boolean;
   hasCatalogFilters: boolean;
   activeSection: string;
@@ -103,6 +105,10 @@ export function resolveBackNavigationStep(state: {
       nextStack: popped.nextStack,
       target: popped.target,
     };
+  }
+
+  if (state.searchOpen) {
+    return { type: 'close-search' };
   }
 
   if (state.hasSearchResults) {

@@ -605,4 +605,66 @@ public class TvCastProtocolTest {
         );
         assertTrue(didlWithSeek.contains("DLNA.ORG_OP=10;"));
     }
+
+    @Test
+    public void parsesUpnpEventSubUrlsRenderingControlLastChangeAndStaleVolumeGuard() {
+        String xml = "<?xml version=\"1.0\"?>"
+            + "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
+            + "<friendlyName>[LG] webOS TV UQ7500PSF</friendlyName>"
+            + "<manufacturer>LG Electronics</manufacturer>"
+            + "<modelName>LG TV</modelName>"
+            + "<UDN>uuid:lg-uq7500</UDN>"
+            + "<serviceList>"
+            + "<service>"
+            + "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+            + "<controlURL>/AVTransport/control</controlURL>"
+            + "<eventSubURL>/AVTransport/event</eventSubURL>"
+            + "</service>"
+            + "<service>"
+            + "<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>"
+            + "<controlURL>/RenderingControl/control</controlURL>"
+            + "<eventSubURL>/RenderingControl/event</eventSubURL>"
+            + "</service>"
+            + "</serviceList></device></root>";
+
+        TvCastProtocol.CastDevice dev = TvCastProtocol.parseUpnpDeviceDescription(
+            xml,
+            "http://192.168.1.90:1500/dmr.xml"
+        );
+        assertNotNull(dev);
+        assertEquals("http://192.168.1.90:1500/AVTransport/event", dev.avTransportEventSubUrl);
+        assertEquals("http://192.168.1.90:1500/RenderingControl/event", dev.renderingControlEventSubUrl);
+
+        String notifyXml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            + "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><LastChange>"
+            + "&lt;Event xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/RCS/&quot;&gt;"
+            + "&lt;InstanceID val=&quot;0&quot;&gt;"
+            + "&lt;VolumeDB channel=&quot;Master&quot; val=&quot;-1200&quot;/&gt;"
+            + "&lt;Volume channel=&quot;LF&quot; val=&quot;12&quot;/&gt;"
+            + "&lt;Volume val=&quot;34&quot; channel=&quot;Master&quot;/&gt;"
+            + "&lt;Mute channel=&quot;Master&quot; val=&quot;0&quot;/&gt;"
+            + "&lt;/InstanceID&gt;&lt;/Event&gt;"
+            + "</LastChange></e:property></e:propertyset>";
+        TvCastProtocol.RenderingControlEvent ev = TvCastProtocol.parseDlnaRenderingControlLastChange(notifyXml);
+        assertEquals(0.34, ev.volume, 0.0001);
+        assertEquals(Boolean.FALSE, ev.muted);
+
+        String muteOnly = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><LastChange><![CDATA["
+            + "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/RCS/\"><InstanceID val=\"0\">"
+            + "<Mute channel='Master' val='1'/></InstanceID></Event>"
+            + "]]></LastChange></e:property></e:propertyset>";
+        TvCastProtocol.RenderingControlEvent muteEv = TvCastProtocol.parseDlnaRenderingControlLastChange(muteOnly);
+        assertTrue(muteEv.volume < 0.0);
+        assertEquals(Boolean.TRUE, muteEv.muted);
+
+        assertEquals(300, TvCastProtocol.parseUpnpGenaTimeoutSeconds("Second-300"));
+        assertEquals(1800, TvCastProtocol.parseUpnpGenaTimeoutSeconds("infinite"));
+        assertEquals(60, TvCastProtocol.parseUpnpGenaTimeoutSeconds("Second-10"));
+
+        assertFalse(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.20, 0.20, 0.34, 10_000L, true, 11_000L));
+        assertFalse(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.20, 0.20, 0.34, 10_000L, true, 40_000L));
+        assertTrue(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.34, 0.20, 0.34, 10_000L, true, 11_000L));
+        assertTrue(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.41, 0.20, 0.34, 10_000L, true, 13_000L));
+        assertTrue(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.20, 0.20, -1.0, 0L, false, 11_000L));
+    }
 }

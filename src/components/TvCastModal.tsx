@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -12,8 +13,11 @@ import {
   Check,
   Copy,
   ExternalLink,
+  HardDrive,
+  Languages,
   Loader2,
   Maximize2,
+  Mic,
   Minus,
   Pause,
   Play,
@@ -35,11 +39,24 @@ import {
   X,
 } from 'lucide-react';
 import {
+  groupEpisodeServersByAudio,
+  type ServerAudioBucket,
+} from '../lib/episodeServers';
+import {
   DEFAULT_VIDEO_SCALE,
   VIDEO_SCALE_OPTIONS,
   type VideoScaleMode,
 } from '../lib/playbackProgress';
-import type { PlayerOption } from '../lib/types';
+import type { AudioType, PlayerOption } from '../lib/types';
+import {
+  buildCastActiveConfigSummary,
+  resolveCastAudioTone,
+  sortOrganizedServerOptionsByQuality,
+  type TvCastAudioOption,
+  type TvCastAudioTone,
+  type TvCastQualityOption,
+  type TvCastSubtitleChoice,
+} from '../lib/tvCastConfig';
 import {
   addManualTvCastDevice,
   addTvCastDevicesListener,
@@ -71,32 +88,48 @@ import {
   type TvCastStateSnapshot,
 } from '../lib/tvCast';
 
-export interface TvCastQualityOption {
-  id: string;
-  label: string;
-  url: string;
-  format: 'hls' | 'mp4' | 'unknown';
-  height?: number;
-  readOnly?: boolean;
+export type {
+  TvCastAudioOption,
+  TvCastAudioTone,
+  TvCastQualityOption,
+  TvCastSubtitleChoice,
+};
+
+function getCastAudioDotClasses(tone: TvCastAudioTone): string {
+  switch (tone) {
+    case 'emerald':
+      return 'bg-emerald-400';
+    case 'sky':
+      return 'bg-sky-400';
+    case 'amber':
+      return 'bg-amber-400';
+    default:
+      return 'bg-slate-400';
+  }
 }
 
-export interface TvCastAudioOption {
-  id: string;
-  label: string;
-  badge?: string;
-  kind: 'chromecast-track' | 'server-option' | 'audio-version';
-  trackId?: number;
-  serverOption?: PlayerOption;
-  targetEpisodeUrl?: string;
-  readOnly?: boolean;
+function getCastAudioBadgeClasses(tone: TvCastAudioTone): string {
+  switch (tone) {
+    case 'emerald':
+      return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300';
+    case 'sky':
+      return 'border-sky-500/35 bg-sky-500/15 text-sky-300';
+    case 'amber':
+      return 'border-amber-500/35 bg-amber-500/15 text-amber-200';
+    default:
+      return 'border-white/15 bg-white/[0.06] text-slate-300';
+  }
 }
 
-export interface TvCastSubtitleChoice {
-  id: string;
-  label: string;
-  url: string;
-  trackId?: number;
-  disabled?: boolean;
+function getCastSubtitleKindBadgeClasses(kind?: 'full' | 'signs' | 'sdh'): string {
+  switch (kind) {
+    case 'signs':
+      return 'border-amber-500/40 bg-amber-500/15 text-amber-200';
+    case 'sdh':
+      return 'border-sky-500/40 bg-sky-500/15 text-sky-200';
+    default:
+      return 'border-white/12 bg-white/[0.05] text-slate-300';
+  }
 }
 
 interface TvCastModalProps {
@@ -110,6 +143,8 @@ interface TvCastModalProps {
   videoScale?: VideoScaleMode;
   onChangeVideoScale?: (scale: VideoScaleMode) => Promise<void> | void;
   serverOptions?: PlayerOption[];
+  episodeAudioHint?: AudioType;
+  leadAudio?: 'DUB' | 'LEG' | null;
   loadingServers?: boolean;
   activeServerNume?: string;
   switchingServerNume?: string;
@@ -149,6 +184,8 @@ export function TvCastModal({
   videoScale = DEFAULT_VIDEO_SCALE,
   onChangeVideoScale,
   serverOptions = [],
+  episodeAudioHint = null,
+  leadAudio = null,
   loadingServers = false,
   activeServerNume = '',
   switchingServerNume = '',
@@ -195,6 +232,102 @@ export function TvCastModal({
   const [manualPort, setManualPort] = useState('8009');
   const [copiedLink, setCopiedLink] = useState(false);
   const [preparingExternal, setPreparingExternal] = useState(false);
+  const [serverAudioFilter, setServerAudioFilter] = useState<'ALL' | ServerAudioBucket>('ALL');
+
+  const configEpisodeKey =
+    (castState.active && castState.episodeUrl) || mediaPayload?.episodeUrl || '';
+
+  useEffect(() => {
+    setServerAudioFilter('ALL');
+  }, [configEpisodeKey]);
+
+  const groupedServers = useMemo(
+    () =>
+      groupEpisodeServersByAudio(serverOptions, {
+        fallbackAudio: episodeAudioHint,
+        activeOptionNume: activeServerNume,
+        leadAudio,
+      }),
+    [activeServerNume, episodeAudioHint, leadAudio, serverOptions]
+  );
+
+  const effectiveServerAudioFilter: 'ALL' | ServerAudioBucket =
+    serverAudioFilter !== 'ALL' &&
+    groupedServers.groups.some((g) => g.audio === serverAudioFilter)
+      ? serverAudioFilter
+      : 'ALL';
+
+  const visibleServerAudioGroups = useMemo(() => {
+    const groups =
+      effectiveServerAudioFilter === 'ALL'
+        ? groupedServers.groups
+        : groupedServers.groups.filter((g) => g.audio === effectiveServerAudioFilter);
+    return groups.map((group) => ({
+      ...group,
+      providers: group.providers.map((provider) => ({
+        ...provider,
+        options: sortOrganizedServerOptionsByQuality(provider.options),
+      })),
+    }));
+  }, [effectiveServerAudioFilter, groupedServers.groups]);
+
+  const activeServerOption = useMemo(
+    () => serverOptions.find((o) => o.nume === activeServerNume) || null,
+    [activeServerNume, serverOptions]
+  );
+
+  const activeQualityOption = useMemo(
+    () => qualityOptions.find((q) => q.id === activeQualityId) || qualityOptions[0] || null,
+    [activeQualityId, qualityOptions]
+  );
+
+  const activeAudioOption = useMemo(
+    () => audioOptions.find((a) => a.id === activeAudioId) || audioOptions[0] || null,
+    [activeAudioId, audioOptions]
+  );
+
+  const activeSubtitleOption = useMemo(
+    () => subtitleOptions.find((s) => s.id === activeSubtitleId) || null,
+    [activeSubtitleId, subtitleOptions]
+  );
+
+  const activeConfigSummary = useMemo(
+    () =>
+      buildCastActiveConfigSummary({
+        activeServerOption,
+        fallbackAudio: episodeAudioHint,
+        activeQualityLabel: activeQualityOption?.label || mediaPayload?.qualityLabel,
+        activeAudioLabel: activeAudioOption?.label || mediaPayload?.audioLabel,
+        activeAudioTone: activeAudioOption?.tone,
+        activeSubtitle: activeSubtitleOption,
+        subtitleEmptyHint,
+      }),
+    [
+      activeAudioOption?.label,
+      activeAudioOption?.tone,
+      activeQualityOption?.label,
+      activeServerOption,
+      activeSubtitleOption,
+      episodeAudioHint,
+      mediaPayload?.audioLabel,
+      mediaPayload?.qualityLabel,
+      subtitleEmptyHint,
+    ]
+  );
+
+  const subtitleGroups = useMemo(() => {
+    const offOption = subtitleOptions.find((s) => s.disabled) || null;
+    const real = subtitleOptions.filter((s) => !s.disabled);
+    const priority = real.filter((s) => s.isPriorityLanguage);
+    const others = real.filter((s) => !s.isPriorityLanguage);
+    return {
+      offOption,
+      real,
+      priority,
+      others,
+      hasPriorityAndOthers: priority.length > 0 && others.length > 0,
+    };
+  }, [subtitleOptions]);
 
   // Smooth press-hold-drag-release state for TV timeline & volume sliders
   const [scrubPositionMs, setScrubPositionMs] = useState<number | null>(null);
@@ -755,6 +888,448 @@ export function TvCastModal({
     }
   };
 
+  const renderActiveConfigSummary = (statusLabel: string) => {
+    if (!activeConfigSummary) return null;
+    return (
+      <div
+        data-testid="cast-active-config-summary"
+        className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-white/[0.08] bg-[#131823] px-2.5 py-2 text-[11px]"
+      >
+        <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f97316] shadow-[0_0_8px_rgba(249,115,22,0.75)]"
+          />
+          <span className="text-[10px] font-medium uppercase tracking-wide text-slate-400">
+            {statusLabel}:
+          </span>
+          <span className="truncate">{activeConfigSummary.serverLabel}</span>
+          {activeConfigSummary.providerLabel && (
+            <span className="font-normal text-slate-400">
+              · {activeConfigSummary.providerLabel}
+            </span>
+          )}
+        </span>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeConfigSummary.qualityLabel && (
+            <span className="inline-flex items-center rounded-md border border-[#f97316]/35 bg-[#f97316]/14 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-[#fdba74] tabular-nums">
+              {activeConfigSummary.qualityLabel}
+            </span>
+          )}
+          {activeConfigSummary.audioLabel && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${getCastAudioBadgeClasses(
+                activeConfigSummary.audioTone
+              )}`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${getCastAudioDotClasses(
+                  activeConfigSummary.audioTone
+                )}`}
+              />
+              <span>{activeConfigSummary.audioLabel}</span>
+            </span>
+          )}
+          {activeConfigSummary.subtitleLabel && (
+            <span className="inline-flex items-center rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium leading-none text-slate-300">
+              {activeConfigSummary.subtitleLabel}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderGroupedServerPanel = () => {
+    if (!onSelectCastServer || serverOptions.length === 0) return null;
+
+    return (
+      <div className="space-y-2">
+        {groupedServers.hasMultipleAudioBuckets && (
+          <div
+            role="tablist"
+            aria-label="Filtrar servidores por áudio"
+            className="flex w-full flex-wrap gap-1 rounded-lg border border-white/10 bg-[#0b0d12] p-0.5"
+          >
+            {(
+              [
+                { id: 'ALL' as const, label: 'Todos', count: groupedServers.onlineTotalCount },
+                ...groupedServers.groups.map((g) => ({
+                  id: g.audio,
+                  label: g.label,
+                  count: g.totalCount,
+                })),
+              ]
+            ).map((tab) => {
+              const selected = effectiveServerAudioFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setServerAudioFilter(tab.id)}
+                  className={`inline-flex min-h-[32px] flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
+                    selected
+                      ? 'bg-[#f97316] text-[#0b0d12]'
+                      : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`tabular-nums text-[10px] ${
+                      selected ? 'text-[#0b0d12]/80' : 'text-slate-500'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {groupedServers.offlineOption && (() => {
+          const offlineOpt = groupedServers.offlineOption;
+          const offlineAudio = offlineOpt.display.audioType;
+          const showAudioBadge =
+            offlineAudio === 'DUB' || offlineAudio === 'LEG' || offlineAudio === 'MULTI';
+          const isDub = offlineAudio === 'DUB';
+          const isLeg = offlineAudio === 'LEG';
+          return (
+            <button
+              type="button"
+              data-cast-server-option={offlineOpt.option.nume}
+              disabled={Boolean(switchingServerNume)}
+              onClick={() => void onSelectCastServer(offlineOpt.option, devices)}
+              className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors disabled:opacity-60 ${
+                offlineOpt.isActive
+                  ? 'border-emerald-400/65 bg-emerald-500/15 text-white shadow-[0_0_0_1px_rgba(52,211,153,0.25)]'
+                  : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-emerald-400/45 hover:bg-[#18202c] hover:text-white'
+              }`}
+            >
+              <span className="flex min-w-0 flex-1 items-start gap-2">
+                <span className="mt-0.5 shrink-0">
+                  {switchingServerNume === offlineOpt.option.nume ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+                  ) : offlineOpt.isActive ? (
+                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-emerald-400 text-[#0b0d12]">
+                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                    </span>
+                  ) : (
+                    <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate">{offlineOpt.display.serverName}</span>
+                    {showAudioBadge && (
+                      <span
+                        data-cast-offline-audio-badge={offlineAudio}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${
+                          isDub
+                            ? 'bg-[#f97316]/15 text-[#fb923c] ring-[#f97316]/30'
+                            : isLeg
+                              ? 'bg-sky-500/15 text-sky-300 ring-sky-400/25'
+                              : 'bg-violet-500/15 text-violet-300 ring-violet-400/30'
+                        }`}
+                      >
+                        {isDub ? (
+                          <Mic className="h-2.5 w-2.5 shrink-0" />
+                        ) : isLeg ? (
+                          <Subtitles className="h-2.5 w-2.5 shrink-0" />
+                        ) : (
+                          <Languages className="h-2.5 w-2.5 shrink-0" />
+                        )}
+                        <span>{isDub ? 'Dublado' : isLeg ? 'Legendado' : 'Multi-áudio'}</span>
+                      </span>
+                    )}
+                    {offlineOpt.display.qualityLabel && (
+                      <span
+                        data-cast-server-quality-badge={offlineOpt.display.qualityLabel}
+                        className="inline-flex shrink-0 items-center rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-200 ring-1 ring-inset ring-emerald-400/25 tabular-nums"
+                      >
+                        {offlineOpt.display.qualityLabel}
+                      </span>
+                    )}
+                  </span>
+                  {offlineOpt.display.metaParts.length > 0 && (
+                    <span className="mt-0.5 block truncate text-[11px] font-normal text-slate-400 tabular-nums">
+                      {offlineOpt.display.metaParts.join(' · ')}
+                    </span>
+                  )}
+                </span>
+              </span>
+              <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                Offline
+              </span>
+            </button>
+          );
+        })()}
+
+        {visibleServerAudioGroups.length > 0 && (
+          <div className="divide-y divide-white/[0.07] overflow-hidden rounded-xl border border-white/[0.09] bg-[#0e1118]">
+            {visibleServerAudioGroups.map((group) => {
+              const isDub = group.audio === 'DUB';
+              const isLeg = group.audio === 'LEG';
+              const isMulti = group.audio === 'MULTI';
+              const singleProvider = group.providers.length === 1 ? group.providers[0] : null;
+              const isFilteredSingleBucket =
+                groupedServers.hasMultipleAudioBuckets && effectiveServerAudioFilter !== 'ALL';
+
+              return (
+                <div
+                  key={group.audio}
+                  data-cast-server-audio-group={group.audio}
+                  className="space-y-2.5 p-2.5 sm:p-3"
+                >
+                  {!isFilteredSingleBucket && (
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${
+                            isDub
+                              ? 'bg-[#f97316]/15 text-[#fb923c]'
+                              : isLeg
+                                ? 'bg-sky-500/15 text-sky-400'
+                                : isMulti
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'bg-white/[0.07] text-slate-300'
+                          }`}
+                        >
+                          {isDub ? (
+                            <Mic className="h-3 w-3" />
+                          ) : isLeg ? (
+                            <Subtitles className="h-3 w-3" />
+                          ) : isMulti ? (
+                            <AudioLines className="h-3 w-3" />
+                          ) : (
+                            <Server className="h-3 w-3" />
+                          )}
+                        </span>
+                        <span className="text-[11.5px] font-semibold text-white">
+                          {group.label}
+                        </span>
+                        {singleProvider && (
+                          <span className="text-[11px] text-slate-400">
+                            · {singleProvider.providerName}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          ({group.totalCount})
+                        </span>
+                      </div>
+                      {group.hasActiveServer && visibleServerAudioGroups.length > 1 && (
+                        <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-[#fb923c]">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#f97316]" />
+                          <span>Ativo</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    {group.providers.map((provider) => {
+                      const showProviderHeader = !singleProvider || isFilteredSingleBucket;
+                      return (
+                        <div
+                          key={`${group.audio}-${provider.providerId}`}
+                          data-cast-server-provider-group={provider.providerId}
+                          className="space-y-1.5"
+                        >
+                          {showProviderHeader && (
+                            <div className="text-[10.5px] font-medium text-slate-400">
+                              {provider.providerName}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-1.5">
+                            {provider.options.map(({ option: opt, display, isActive }) => {
+                              const isSwitching = switchingServerNume === opt.nume;
+                              return (
+                                <button
+                                  key={opt.nume}
+                                  type="button"
+                                  data-cast-server-option={opt.nume}
+                                  title={
+                                    display.unavailable && !isActive
+                                      ? display.unavailableReason ||
+                                        'Servidor indisponível neste episódio'
+                                      : undefined
+                                  }
+                                  disabled={Boolean(switchingServerNume)}
+                                  onClick={() => void onSelectCastServer(opt, devices)}
+                                  className={`inline-flex min-h-[36px] max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-[11.5px] font-medium leading-snug transition-all disabled:opacity-60 ${
+                                    isActive
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.35)]'
+                                      : display.unavailable
+                                        ? 'border-white/[0.07] bg-[#121620] text-slate-400 opacity-80 hover:border-white/20 hover:text-slate-200 hover:opacity-100'
+                                        : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+                                  }`}
+                                >
+                                  {isSwitching ? (
+                                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fb923c]" />
+                                  ) : isActive ? (
+                                    <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#f97316] text-[#0b0d12]">
+                                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                                    </span>
+                                  ) : null}
+                                  <span className="min-w-0">
+                                    <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
+                                      <span className="break-words">{display.serverName}</span>
+                                      {display.unavailable && !isActive ? (
+                                        <span
+                                          data-cast-server-unavailable="true"
+                                          className="inline-flex shrink-0 items-center rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-300/90 ring-1 ring-inset ring-rose-500/25"
+                                        >
+                                          Indisponível
+                                        </span>
+                                      ) : display.qualityLabel && !display.isTorrent ? (
+                                        <span
+                                          data-cast-server-quality-badge={display.qualityLabel}
+                                          className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums ${
+                                            isActive
+                                              ? 'bg-[#f97316]/20 text-[#fdba74] ring-1 ring-inset ring-[#f97316]/35'
+                                              : 'bg-white/[0.07] text-slate-300 ring-1 ring-inset ring-white/[0.08]'
+                                          }`}
+                                        >
+                                          {display.qualityLabel}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    {display.metaParts.length > 0 && (
+                                      <span className="mt-0.5 block text-[10px] font-normal text-slate-400 tabular-nums">
+                                        {display.metaParts.join(' · ')}
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSubtitleTrackButton = (opt: TvCastSubtitleChoice) => {
+    const isActive = activeSubtitleId === opt.id;
+    const isSwitching = switchingSubtitleId === opt.id;
+    return (
+      <button
+        key={opt.id}
+        type="button"
+        disabled={Boolean(switchingSubtitleId)}
+        onClick={() => void onSelectCastSubtitle?.(opt, devices)}
+        className={`flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11.5px] transition-colors disabled:opacity-60 ${
+          isActive
+            ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+            : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+        }`}
+      >
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span className="break-words font-semibold leading-snug">{opt.label}</span>
+            {opt.kindBadgeLabel && (
+              <span
+                className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none ${getCastSubtitleKindBadgeClasses(
+                  opt.kind
+                )}`}
+              >
+                {opt.kindBadgeLabel}
+              </span>
+            )}
+            {opt.formatBadge && (
+              <span className="inline-flex items-center rounded border border-white/15 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9.5px] font-medium leading-none text-slate-300">
+                {opt.formatBadge}
+              </span>
+            )}
+          </span>
+        </span>
+        {isSwitching ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fb923c]" />
+        ) : isActive ? (
+          <Check className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
+        ) : null}
+      </button>
+    );
+  };
+
+  const renderSubtitleSectionBody = () => {
+    if (!onSelectCastSubtitle || subtitleOptions.length <= 1) {
+      const isHardsub = /embutid/i.test(subtitleEmptyHint);
+      return (
+        <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-white/[0.08] bg-[#141822] px-2.5 py-1.5 text-[11px] text-slate-300">
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              isHardsub ? 'bg-sky-400' : 'bg-slate-500'
+            }`}
+          />
+          <span>{subtitleEmptyHint}</span>
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-2">
+        {subtitleGroups.offOption && (
+          <button
+            type="button"
+            disabled={Boolean(switchingSubtitleId)}
+            onClick={() => void onSelectCastSubtitle(subtitleGroups.offOption!, devices)}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
+              activeSubtitleId === subtitleGroups.offOption.id
+                ? 'border-[#f97316] bg-[#181d28] text-[#fdba74] shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                : 'border-white/[0.09] bg-[#141822] text-slate-300 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+            }`}
+          >
+            {switchingSubtitleId === subtitleGroups.offOption.id ? (
+              <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+            ) : activeSubtitleId === subtitleGroups.offOption.id ? (
+              <Check className="h-3 w-3 text-[#f97316]" />
+            ) : null}
+            <span>{subtitleGroups.offOption.label}</span>
+          </button>
+        )}
+
+        {subtitleGroups.hasPriorityAndOthers ? (
+          <div className="space-y-2">
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/90">
+                Português
+              </div>
+              <div className="space-y-1.5">
+                {subtitleGroups.priority.map(renderSubtitleTrackButton)}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Outros idiomas
+              </div>
+              <div className="space-y-1.5">
+                {subtitleGroups.others.map(renderSubtitleTrackButton)}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {subtitleGroups.real.map(renderSubtitleTrackButton)}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       role="dialog"
@@ -765,7 +1340,7 @@ export function TvCastModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-white/12 bg-[#151921] text-slate-100 shadow-2xl sm:rounded-2xl"
+        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-white/12 bg-[#151921] text-slate-100 shadow-2xl sm:max-w-xl sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -1106,17 +1681,24 @@ export function TvCastModal({
                 Boolean(subtitleEmptyHint) ||
                 Boolean(onChangeVideoScale)) && (
                 <div className="space-y-3 border-t border-white/10 pt-3">
+                  {renderActiveConfigSummary('Na TV')}
+
                   {/* 1. Servidor */}
                   {onSelectCastServer && (serverOptions.length > 0 || loadingServers) && (
                     <div
                       data-cast-server-switcher="true"
                       data-cast-server-selector="true"
-                      className="space-y-1.5"
+                      className="space-y-2"
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
                         <span className="inline-flex items-center gap-1.5">
                           <Server className="h-3.5 w-3.5 text-[#f97316]" />
                           <span>Servidor na TV</span>
+                          {groupedServers.totalCount > 0 && (
+                            <span className="font-normal text-slate-500 tabular-nums">
+                              ({groupedServers.totalCount})
+                            </span>
+                          )}
                         </span>
                         {loadingServers && (
                           <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#fb923c]">
@@ -1125,53 +1707,30 @@ export function TvCastModal({
                           </span>
                         )}
                       </div>
-                      {serverOptions.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {serverOptions.map((opt) => {
-                            const isActiveServer = activeServerNume === opt.nume;
-                            const isSwitching = switchingServerNume === opt.nume;
-                            return (
-                              <button
-                                key={opt.nume}
-                                type="button"
-                                disabled={Boolean(switchingServerNume)}
-                                onClick={() => void onSelectCastServer(opt, devices)}
-                                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                                  isActiveServer
-                                    ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                    : 'border-white/10 bg-[#151921] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
-                                }`}
-                              >
-                                {isSwitching && (
-                                  <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
-                                )}
-                                <span>{opt.label}</span>
-                                {opt.audioType && (
-                                  <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
-                                    {opt.audioType}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+                      {renderGroupedServerPanel()}
                     </div>
                   )}
 
                   {/* 2. Opções disponíveis no servidor selecionado */}
                   {switchingServerNume ? (
-                    <div className="flex items-center gap-2 rounded-lg border border-white/8 bg-[#151921]/80 px-3 py-2 text-[11px] text-slate-300">
+                    <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#11151e] px-3 py-2.5 text-[11.5px] text-slate-300">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
                       <span>Carregando qualidade, áudio e legendas do servidor...</span>
                     </div>
                   ) : (
-                    <div className="space-y-2.5 rounded-lg border border-white/8 bg-[#151921]/50 p-2.5">
+                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#11151e]/90">
                       {onSelectCastQuality && qualityOptions.length > 0 && (
-                        <div data-cast-quality-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                            <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
-                            <span>Qualidade disponível</span>
+                        <div data-cast-quality-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                            <span className="inline-flex items-center gap-1.5">
+                              <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
+                              <span>Qualidade de vídeo</span>
+                            </span>
+                            {qualityOptions.length === 1 && (
+                              <span className="text-[10px] font-medium text-slate-500">
+                                Única disponível
+                              </span>
+                            )}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {qualityOptions.map((opt) => {
@@ -1182,9 +1741,10 @@ export function TvCastModal({
                                   <span
                                     key={opt.id}
                                     data-selected="true"
-                                    className="inline-flex min-h-[32px] items-center rounded-lg border border-[#f97316] bg-[#f97316]/18 px-2.5 py-1 text-[11px] font-semibold text-[#fb923c]"
+                                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#f97316] bg-[#181d28] px-2.5 py-1 text-[11.5px] font-semibold text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)] tabular-nums"
                                   >
-                                    {opt.label}
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                    <span>{opt.label}</span>
                                   </span>
                                 );
                               }
@@ -1194,15 +1754,17 @@ export function TvCastModal({
                                   type="button"
                                   disabled={Boolean(switchingQualityId)}
                                   onClick={() => void onSelectCastQuality(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold tabular-nums transition-colors disabled:opacity-60 ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-300 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
-                                  {isSwitching && (
+                                  {isSwitching ? (
                                     <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
-                                  )}
+                                  ) : isActive ? (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  ) : null}
                                   <span>{opt.label}</span>
                                 </button>
                               );
@@ -1212,25 +1774,50 @@ export function TvCastModal({
                       )}
 
                       {onSelectCastAudio && audioOptions.length > 0 && (
-                        <div data-cast-audio-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                            <AudioLines className="h-3.5 w-3.5 text-[#f97316]" />
-                            <span>Idioma / Áudio</span>
+                        <div data-cast-audio-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                            <span className="inline-flex items-center gap-1.5">
+                              <AudioLines className="h-3.5 w-3.5 text-[#f97316]" />
+                              <span>Idioma / Áudio</span>
+                            </span>
+                            {audioOptions.length > 1 && audioOptions.every((o) => o.readOnly) && (
+                              <span className="text-[10px] font-medium text-amber-300/90">
+                                Multi-áudio
+                              </span>
+                            )}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
-                            {audioOptions.map((opt) => {
+                            {audioOptions.map((opt, idx) => {
                               const isActive = activeAudioId === opt.id;
                               const isSwitching = switchingAudioId === opt.id;
+                              const tone =
+                                opt.tone || resolveCastAudioTone(opt.badge || opt.label);
                               if (opt.readOnly) {
+                                const isHighlightedReadOnly =
+                                  audioOptions.length === 1 || isActive || idx === 0;
                                 return (
                                   <span
                                     key={opt.id}
                                     data-selected="true"
-                                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#f97316] bg-[#f97316]/18 px-2.5 py-1 text-[11px] font-semibold text-[#fb923c]"
+                                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold ${
+                                      isHighlightedReadOnly
+                                        ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                        : 'border-white/[0.09] bg-[#141822] text-slate-200'
+                                    }`}
                                   >
+                                    <span
+                                      aria-hidden="true"
+                                      className={`h-2 w-2 shrink-0 rounded-full ${getCastAudioDotClasses(
+                                        tone
+                                      )}`}
+                                    />
                                     <span>{opt.label}</span>
                                     {opt.badge && (
-                                      <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
+                                      <span
+                                        className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase leading-none ${getCastAudioBadgeClasses(
+                                          tone
+                                        )}`}
+                                      >
                                         {opt.badge}
                                       </span>
                                     )}
@@ -1243,18 +1830,31 @@ export function TvCastModal({
                                   type="button"
                                   disabled={Boolean(switchingAudioId)}
                                   onClick={() => void onSelectCastAudio(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
-                                  {isSwitching && (
+                                  {isSwitching ? (
                                     <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+                                  ) : isActive ? (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  ) : (
+                                    <span
+                                      aria-hidden="true"
+                                      className={`h-2 w-2 shrink-0 rounded-full ${getCastAudioDotClasses(
+                                        tone
+                                      )}`}
+                                    />
                                   )}
                                   <span>{opt.label}</span>
                                   {opt.badge && (
-                                    <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
+                                    <span
+                                      className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase leading-none ${getCastAudioBadgeClasses(
+                                        tone
+                                      )}`}
+                                    >
                                       {opt.badge}
                                     </span>
                                   )}
@@ -1265,46 +1865,25 @@ export function TvCastModal({
                         </div>
                       )}
 
-                      <div data-cast-subtitle-selector="true" className="space-y-1.5">
-                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                          <Subtitles className="h-3.5 w-3.5 text-[#f97316]" />
-                          <span>Legendas</span>
-                        </div>
-                        {onSelectCastSubtitle && subtitleOptions.length > 1 ? (
-                          <div className="flex flex-wrap gap-1.5">
-                            {subtitleOptions.map((opt) => {
-                              const isActive = activeSubtitleId === opt.id;
-                              const isSwitching = switchingSubtitleId === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={Boolean(switchingSubtitleId)}
-                                  onClick={() => void onSelectCastSubtitle(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                                    isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
-                                  }`}
-                                >
-                                  {isSwitching && (
-                                    <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
-                                  )}
-                                  <span>{opt.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <span className="inline-flex min-h-[30px] items-center rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-[11px] text-slate-400">
-                            {subtitleEmptyHint}
+                      <div data-cast-subtitle-selector="true" className="space-y-2 p-3">
+                        <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Subtitles className="h-3.5 w-3.5 text-[#f97316]" />
+                            <span>Legendas</span>
                           </span>
-                        )}
+                          {subtitleGroups.real.length > 0 && (
+                            <span className="font-normal text-slate-500 tabular-nums">
+                              {subtitleGroups.real.length}{' '}
+                              {subtitleGroups.real.length === 1 ? 'faixa' : 'faixas'}
+                            </span>
+                          )}
+                        </div>
+                        {renderSubtitleSectionBody()}
                       </div>
 
                       {onChangeVideoScale && (
-                        <div data-cast-video-scale-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                        <div data-cast-video-scale-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-200">
                             <Maximize2 className="h-3.5 w-3.5 text-[#f97316]" />
                             <span>Modo de tela</span>
                           </div>
@@ -1317,12 +1896,15 @@ export function TvCastModal({
                                   type="button"
                                   data-selected={isActive ? 'true' : undefined}
                                   onClick={() => void onChangeVideoScale(opt.id)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-300 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
+                                  {isActive && (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  )}
                                   <span>{opt.label}</span>
                                 </button>
                               );
@@ -1364,13 +1946,16 @@ export function TvCastModal({
           {!castState.active &&
             (mediaPayload || serverOptions.length > 0 || loadingServers) && (
               <div className="space-y-3 rounded-xl border border-white/10 bg-[#0d0f12] p-3.5">
-                <div>
-                  <div className="text-xs font-semibold text-slate-200">
-                    Configurar transmissão
+                <div className="space-y-2">
+                  <div>
+                    <div className="text-xs font-semibold text-white">
+                      Configurar transmissão
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Escolha servidor, qualidade, idioma e legendas disponíveis antes de enviar.
+                    </p>
                   </div>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    Escolha o servidor para ver qualidade, idioma e legendas disponíveis antes de enviar.
-                  </p>
+                  {renderActiveConfigSummary('Pronto')}
                 </div>
 
                 {/* 1. Servidor (always visible before casting when episode servers exist) */}
@@ -1378,12 +1963,17 @@ export function TvCastModal({
                   <div
                     data-cast-server-switcher="true"
                     data-cast-server-selector="true"
-                    className="space-y-1.5"
+                    className="space-y-2"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-300">
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
                       <span className="inline-flex items-center gap-1.5">
                         <Server className="h-3.5 w-3.5 text-[#f97316]" />
                         <span>Servidor</span>
+                        {groupedServers.totalCount > 0 && (
+                          <span className="font-normal text-slate-500 tabular-nums">
+                            ({groupedServers.totalCount})
+                          </span>
+                        )}
                       </span>
                       {loadingServers && (
                         <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#fb923c]">
@@ -1392,54 +1982,31 @@ export function TvCastModal({
                         </span>
                       )}
                     </div>
-                    {serverOptions.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {serverOptions.map((opt) => {
-                          const isActiveServer = activeServerNume === opt.nume;
-                          const isSwitching = switchingServerNume === opt.nume;
-                          return (
-                            <button
-                              key={opt.nume}
-                              type="button"
-                              disabled={Boolean(switchingServerNume)}
-                              onClick={() => void onSelectCastServer(opt, devices)}
-                              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                                isActiveServer
-                                  ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                  : 'border-white/10 bg-[#151921] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
-                              }`}
-                            >
-                              {isSwitching && (
-                                <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
-                              )}
-                              <span>{opt.label}</span>
-                              {opt.audioType && (
-                                <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
-                                  {opt.audioType}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    {renderGroupedServerPanel()}
                   </div>
                 )}
 
                 {/* 2. Opções do servidor selecionado */}
                 {switchingServerNume ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-white/8 bg-[#151921]/80 px-3 py-2.5 text-[11px] text-slate-300">
+                  <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#11151e] px-3 py-2.5 text-[11.5px] text-slate-300">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
                     <span>Carregando qualidade, idioma e legendas do servidor...</span>
                   </div>
                 ) : (
                   mediaPayload && (
-                    <div className="space-y-2.5 rounded-lg border border-white/8 bg-[#151921]/55 p-2.5">
+                    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#11151e]/90">
                       {onSelectCastQuality && qualityOptions.length > 0 && (
-                        <div data-cast-quality-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                            <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
-                            <span>Qualidade disponível</span>
+                        <div data-cast-quality-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                            <span className="inline-flex items-center gap-1.5">
+                              <SlidersHorizontal className="h-3.5 w-3.5 text-[#f97316]" />
+                              <span>Qualidade de vídeo</span>
+                            </span>
+                            {qualityOptions.length === 1 && (
+                              <span className="text-[10px] font-medium text-slate-500">
+                                Única disponível
+                              </span>
+                            )}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {qualityOptions.map((opt) => {
@@ -1449,9 +2016,10 @@ export function TvCastModal({
                                   <span
                                     key={opt.id}
                                     data-selected="true"
-                                    className="inline-flex min-h-[32px] items-center rounded-lg border border-[#f97316] bg-[#f97316]/18 px-2.5 py-1 text-[11px] font-semibold text-[#fb923c]"
+                                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#f97316] bg-[#181d28] px-2.5 py-1 text-[11.5px] font-semibold text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)] tabular-nums"
                                   >
-                                    {opt.label}
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                    <span>{opt.label}</span>
                                   </span>
                                 );
                               }
@@ -1461,12 +2029,15 @@ export function TvCastModal({
                                   type="button"
                                   disabled={Boolean(switchingQualityId)}
                                   onClick={() => void onSelectCastQuality(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold tabular-nums transition-colors disabled:opacity-60 ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-300 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
+                                  {isActive && (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  )}
                                   <span>{opt.label}</span>
                                 </button>
                               );
@@ -1476,25 +2047,50 @@ export function TvCastModal({
                       )}
 
                       {onSelectCastAudio && audioOptions.length > 0 && (
-                        <div data-cast-audio-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                            <AudioLines className="h-3.5 w-3.5 text-[#f97316]" />
-                            <span>Idioma / Áudio</span>
+                        <div data-cast-audio-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                            <span className="inline-flex items-center gap-1.5">
+                              <AudioLines className="h-3.5 w-3.5 text-[#f97316]" />
+                              <span>Idioma / Áudio</span>
+                            </span>
+                            {audioOptions.length > 1 && audioOptions.every((o) => o.readOnly) && (
+                              <span className="text-[10px] font-medium text-amber-300/90">
+                                Multi-áudio
+                              </span>
+                            )}
                           </div>
                           <div className="flex flex-wrap gap-1.5">
-                            {audioOptions.map((opt) => {
+                            {audioOptions.map((opt, idx) => {
                               const isActive = activeAudioId === opt.id;
                               const isSwitching = switchingAudioId === opt.id;
+                              const tone =
+                                opt.tone || resolveCastAudioTone(opt.badge || opt.label);
                               if (opt.readOnly) {
+                                const isHighlightedReadOnly =
+                                  audioOptions.length === 1 || isActive || idx === 0;
                                 return (
                                   <span
                                     key={opt.id}
                                     data-selected="true"
-                                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#f97316] bg-[#f97316]/18 px-2.5 py-1 text-[11px] font-semibold text-[#fb923c]"
+                                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold ${
+                                      isHighlightedReadOnly
+                                        ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                        : 'border-white/[0.09] bg-[#141822] text-slate-200'
+                                    }`}
                                   >
+                                    <span
+                                      aria-hidden="true"
+                                      className={`h-2 w-2 shrink-0 rounded-full ${getCastAudioDotClasses(
+                                        tone
+                                      )}`}
+                                    />
                                     <span>{opt.label}</span>
                                     {opt.badge && (
-                                      <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
+                                      <span
+                                        className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase leading-none ${getCastAudioBadgeClasses(
+                                          tone
+                                        )}`}
+                                      >
                                         {opt.badge}
                                       </span>
                                     )}
@@ -1507,18 +2103,31 @@ export function TvCastModal({
                                   type="button"
                                   disabled={Boolean(switchingAudioId)}
                                   onClick={() => void onSelectCastAudio(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
-                                  {isSwitching && (
+                                  {isSwitching ? (
                                     <Loader2 className="h-3 w-3 animate-spin text-[#fb923c]" />
+                                  ) : isActive ? (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  ) : (
+                                    <span
+                                      aria-hidden="true"
+                                      className={`h-2 w-2 shrink-0 rounded-full ${getCastAudioDotClasses(
+                                        tone
+                                      )}`}
+                                    />
                                   )}
                                   <span>{opt.label}</span>
                                   {opt.badge && (
-                                    <span className="rounded bg-white/10 px-1 text-[9px] uppercase text-slate-300">
+                                    <span
+                                      className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase leading-none ${getCastAudioBadgeClasses(
+                                        tone
+                                      )}`}
+                                    >
                                       {opt.badge}
                                     </span>
                                   )}
@@ -1529,42 +2138,25 @@ export function TvCastModal({
                         </div>
                       )}
 
-                      <div data-cast-subtitle-selector="true" className="space-y-1.5">
-                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                          <Subtitles className="h-3.5 w-3.5 text-[#f97316]" />
-                          <span>Legendas</span>
-                        </div>
-                        {onSelectCastSubtitle && subtitleOptions.length > 1 ? (
-                          <div className="flex flex-wrap gap-1.5">
-                            {subtitleOptions.map((opt) => {
-                              const isActive = activeSubtitleId === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={Boolean(switchingSubtitleId)}
-                                  onClick={() => void onSelectCastSubtitle(opt, devices)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
-                                    isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
-                                  }`}
-                                >
-                                  <span>{opt.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <span className="inline-flex min-h-[30px] items-center rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-[11px] text-slate-400">
-                            {subtitleEmptyHint}
+                      <div data-cast-subtitle-selector="true" className="space-y-2 p-3">
+                        <div className="flex items-center justify-between gap-2 text-[11.5px] font-semibold text-slate-200">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Subtitles className="h-3.5 w-3.5 text-[#f97316]" />
+                            <span>Legendas</span>
                           </span>
-                        )}
+                          {subtitleGroups.real.length > 0 && (
+                            <span className="font-normal text-slate-500 tabular-nums">
+                              {subtitleGroups.real.length}{' '}
+                              {subtitleGroups.real.length === 1 ? 'faixa' : 'faixas'}
+                            </span>
+                          )}
+                        </div>
+                        {renderSubtitleSectionBody()}
                       </div>
 
                       {onChangeVideoScale && (
-                        <div data-cast-video-scale-selector="true" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                        <div data-cast-video-scale-selector="true" className="space-y-2 p-3">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-200">
                             <Maximize2 className="h-3.5 w-3.5 text-[#f97316]" />
                             <span>Modo de tela</span>
                           </div>
@@ -1577,12 +2169,15 @@ export function TvCastModal({
                                   type="button"
                                   data-selected={isActive ? 'true' : undefined}
                                   onClick={() => void onChangeVideoScale(opt.id)}
-                                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors ${
                                     isActive
-                                      ? 'border-[#f97316] bg-[#f97316]/18 text-[#fb923c]'
-                                      : 'border-white/10 bg-[#0d0f12] text-slate-300 hover:border-[#f97316]/50 hover:text-white'
+                                      ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.3)]'
+                                      : 'border-white/[0.09] bg-[#141822] text-slate-300 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
                                   }`}
                                 >
+                                  {isActive && (
+                                    <Check className="h-3 w-3 shrink-0 text-[#f97316]" />
+                                  )}
                                   <span>{opt.label}</span>
                                 </button>
                               );

@@ -3,6 +3,10 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DiscoverCatalogResponse, DiscoverTaxonomyResponse } from '../lib/types';
 import { resetCatalogTagSessionForTests } from '../lib/catalogTagSession';
+import {
+  consumeAndroidBackOverlay,
+  resetAndroidBackOverlaysForTests,
+} from '../lib/androidBackStack';
 
 const fetchDiscoverCatalogCachedMock = vi.fn();
 const fetchDiscoverTaxonomyCachedMock = vi.fn();
@@ -12,7 +16,11 @@ vi.mock('../lib/prefetchCache', () => ({
   fetchDiscoverTaxonomyCached: (...args: unknown[]) => fetchDiscoverTaxonomyCachedMock(...args),
 }));
 
-import { AniListDiscoverPanel } from './AniListDiscoverPanel';
+import {
+  AniListDiscoverPanel,
+  computeAnchoredCardOffsetPx,
+  computeAnchoredCardPosition,
+} from './AniListDiscoverPanel';
 
 function makePageResponse(overrides: Partial<DiscoverCatalogResponse> = {}): DiscoverCatalogResponse {
   return {
@@ -76,6 +84,7 @@ function makeTaxonomyResponse(): DiscoverTaxonomyResponse {
 describe('AniListDiscoverPanel & AniListTagPicker', () => {
   beforeEach(() => {
     resetCatalogTagSessionForTests();
+    resetAndroidBackOverlaysForTests();
     window.sessionStorage.clear();
     fetchDiscoverCatalogCachedMock.mockReset();
     fetchDiscoverTaxonomyCachedMock.mockReset();
@@ -261,7 +270,273 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
     // Clicking the Action genre body (outside X) does not remove it and shows the explanation
     const actionBody = screen.getByRole('button', { name: /^Ação/i });
     await user.click(actionBody);
-    expect(screen.getByTestId('genre-rank-info')).toHaveTextContent(/não possuem porcentagem/i);
+    const genreInfo = screen.getByTestId('genre-rank-info');
+    expect(genreInfo).toHaveTextContent(/não possuem porcentagem/i);
+    expect(genreInfo.className).toMatch(/\bsm:max-w-/);
     expect(screen.getByRole('button', { name: 'Remover gênero Ação' })).toBeInTheDocument();
+  });
+
+  it('shows tag descriptions and categories in the picker, in the selected tag card, and in excluded tag cards', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+
+    // Open picker and verify tag description is visible in the list and preview card
+    await user.click(
+      screen.getByRole('button', { name: 'Selecionar gêneros e tags do AniList' })
+    );
+
+    const searchInput = screen.getByLabelText('Buscar gênero ou tag do AniList');
+    await user.type(searchInput, 'bruxas');
+    await user.click(await screen.findByRole('button', { name: 'Ver descrição de Bruxas' }));
+    const pickerPreview = screen.getByTestId('anilist-tag-description-preview');
+    expect(pickerPreview).toHaveTextContent('Bruxas');
+    expect(pickerPreview).toHaveTextContent('Personagens bruxas.');
+
+    // Exclude Bruxas (2 clicks: include -> exclude) and include Isekai (1 click)
+    const witchBtn = screen.getByRole('button', { name: /^Bruxas/i });
+    await user.click(witchBtn);
+    await user.click(witchBtn);
+    await user.clear(searchInput);
+    await user.type(searchInput, 'isekai');
+    await user.click(await screen.findByRole('button', { name: /^Isekai/i }));
+    await user.keyboard('{Escape}');
+
+    // Clicking the included Isekai chip shows its description card together with percentage controls
+    await user.click(
+      screen.getByRole('button', { name: /Definir porcentagem mínima da tag Isekai/i })
+    );
+    const editor = screen.getByTestId('per-tag-rank-editor');
+    expect(editor.className).toMatch(/\bsm:max-w-/);
+    expect(editor).toHaveTextContent('Transportado para outro mundo.');
+    expect(screen.getByTestId('per-tag-description')).toHaveTextContent(
+      'Transportado para outro mundo.'
+    );
+
+    // Clicking the excluded Bruxas chip body opens its description card together with percentage controls starting at 18%
+    await user.click(
+      screen.getByRole('button', { name: /Ver descrição da tag excluída Bruxas/i })
+    );
+    const excludedCard = screen.getByTestId('excluded-tag-description-card');
+    expect(excludedCard.className).toMatch(/\bsm:max-w-/);
+    expect(excludedCard).toHaveTextContent('Bruxas');
+    expect(excludedCard).toHaveTextContent('Personagens bruxas.');
+    expect(excludedCard).toHaveTextContent(/Excluída/i);
+    expect(screen.getByTestId('excluded-tag-rank-value')).toHaveTextContent('≥ 18%');
+
+    // Selecting 0% on the excluded tag updates its badge/value and sends excludeTagMinRanks: { Witch: 0 }
+    await user.click(screen.getByRole('button', { name: '0%' }));
+    expect(screen.getByTestId('excluded-tag-rank-value')).toHaveTextContent('≥ 0%');
+    await waitFor(
+      () => {
+        const lastCall =
+          fetchDiscoverCatalogCachedMock.mock.calls[
+            fetchDiscoverCatalogCachedMock.mock.calls.length - 1
+          ];
+        expect(lastCall?.[0]?.excludeTagMinRanks).toEqual({ Witch: 0 });
+      },
+      { timeout: 2000 }
+    );
+
+    // Stepping +1% and resetting back to 18% default works cleanly
+    const exclIncBtn = screen.getByTestId('excluded-tag-rank-inc');
+    await user.pointer({ keys: '[MouseLeft>]', target: exclIncBtn });
+    await user.pointer({ keys: '[/MouseLeft]', target: exclIncBtn });
+    expect(screen.getByTestId('excluded-tag-rank-value')).toHaveTextContent('≥ 1%');
+    await user.click(screen.getByTestId('excluded-tag-rank-reset'));
+    expect(screen.getByTestId('excluded-tag-rank-value')).toHaveTextContent('≥ 18%');
+
+    // Clicking X on the excluded chip removes it cleanly and closes the card
+    await user.click(screen.getByRole('button', { name: 'Remover exclusão da tag Bruxas' }));
+    expect(screen.queryByTestId('excluded-tag-description-card')).not.toBeInTheDocument();
+  });
+
+  it('closes the open tag picker window when Android system Back button is pressed', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+
+    // When closed, Android back overlay stack does not consume Back
+    expect(consumeAndroidBackOverlay()).toBe(false);
+
+    const pickerTrigger = screen.getByRole('button', {
+      name: 'Selecionar gêneros e tags do AniList',
+    });
+    await user.click(pickerTrigger);
+    expect(screen.getByRole('dialog', { name: 'Gêneros e Tags do AniList' })).toBeInTheDocument();
+
+    // Pressing Android Back consumes the press and closes the tag picker window
+    expect(consumeAndroidBackOverlay()).toBe(true);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Gêneros e Tags do AniList' })
+      ).not.toBeInTheDocument();
+    });
+
+    // Subsequent Android Back press is no longer consumed by the closed picker
+    expect(consumeAndroidBackOverlay()).toBe(false);
+  });
+
+  it('anchors the floating tag/genre popover directly below the clicked chip and clamps horizontally within container bounds', () => {
+    // Mobile / full-width container -> no offset
+    expect(
+      computeAnchoredCardOffsetPx({
+        chipLeft: 120,
+        containerLeft: 16,
+        containerWidth: 380,
+        cardWidth: 380,
+      })
+    ).toBe(0);
+
+    // Chip on far left -> 0px offset
+    expect(
+      computeAnchoredCardOffsetPx({
+        chipLeft: 100,
+        containerLeft: 100,
+        containerWidth: 1150,
+        cardWidth: 380,
+      })
+    ).toBe(0);
+
+    // Chip on the right half -> aligns card directly beneath chip left edge
+    expect(
+      computeAnchoredCardOffsetPx({
+        chipLeft: 750,
+        containerLeft: 100,
+        containerWidth: 1150,
+        cardWidth: 380,
+      })
+    ).toBe(650);
+
+    // Chip near the far right edge -> clamps flush inside container (1150 - 380 = 770)
+    expect(
+      computeAnchoredCardOffsetPx({
+        chipLeft: 1050,
+        containerLeft: 100,
+        containerWidth: 1150,
+        cardWidth: 380,
+      })
+    ).toBe(770);
+
+    // Desktop row-1 chip on the right -> floats right below row 1 (chipBottom - containerTop + 8)
+    expect(
+      computeAnchoredCardPosition({
+        chipLeft: 750,
+        chipBottom: 238,
+        chipHeight: 28,
+        containerLeft: 100,
+        containerTop: 200,
+        containerWidth: 1150,
+        cardWidth: 380,
+        isMobile: false,
+      })
+    ).toEqual({ left: 650, top: 46 });
+
+    // Mobile -> full-width (left 0) while still anchoring vertically beneath the tapped chip row
+    expect(
+      computeAnchoredCardPosition({
+        chipLeft: 180,
+        chipBottom: 274,
+        chipHeight: 28,
+        containerLeft: 16,
+        containerTop: 200,
+        containerWidth: 360,
+        cardWidth: 360,
+        isMobile: true,
+      })
+    ).toEqual({ left: 0, top: 82 });
+
+    // Unmeasured DOM (chipHeight 0) -> top falls back to null for CSS positioning
+    expect(
+      computeAnchoredCardPosition({
+        chipLeft: 0,
+        chipBottom: 0,
+        chipHeight: 0,
+        containerLeft: 0,
+        containerTop: 0,
+        containerWidth: 0,
+        cardWidth: 380,
+      })
+    ).toEqual({ left: 0, top: null });
+  });
+
+  it('renders the tag detail card as a floating popover and dismisses it on outside pointerdown, Escape, and Android Back', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+
+    // Pick Isekai tag
+    await user.click(
+      screen.getByRole('button', { name: 'Selecionar gêneros e tags do AniList' })
+    );
+    const searchInput = screen.getByLabelText('Buscar gênero ou tag do AniList');
+    await user.type(searchInput, 'isekai');
+    await user.click(await screen.findByRole('button', { name: /^Isekai/i }));
+    await user.keyboard('{Escape}');
+
+    const isekaiTrigger = screen.getByRole('button', {
+      name: /Definir porcentagem mínima da tag Isekai/i,
+    });
+
+    // Open floating editor -> positioned absolutely as floating overlay
+    await user.click(isekaiTrigger);
+    const editor = screen.getByTestId('per-tag-rank-editor');
+    expect(editor.className).toMatch(/\babsolute\b/);
+    expect(editor.className).toMatch(/\bz-30\b/);
+
+    // Escape closes the floating popover
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('per-tag-rank-editor')).not.toBeInTheDocument();
+
+    // Re-open -> clicking outside (e.g. sort tab in toolbar) dismisses it
+    await user.click(isekaiTrigger);
+    expect(screen.getByTestId('per-tag-rank-editor')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Em Alta' }));
+    expect(screen.queryByTestId('per-tag-rank-editor')).not.toBeInTheDocument();
+
+    // Re-open -> Android system Back consumes and closes the floating popover
+    await user.click(isekaiTrigger);
+    expect(screen.getByTestId('per-tag-rank-editor')).toBeInTheDocument();
+    expect(consumeAndroidBackOverlay()).toBe(true);
+    await waitFor(() => {
+      expect(screen.queryByTestId('per-tag-rank-editor')).not.toBeInTheDocument();
+    });
+    expect(consumeAndroidBackOverlay()).toBe(false);
   });
 });

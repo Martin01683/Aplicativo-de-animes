@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellRing, Cast, Settings } from 'lucide-react';
+import { Bell, BellRing, Cast, Search, Settings } from 'lucide-react';
 import type { RemoteAppRelease } from '../lib/appUpdater';
 import type { NotificationPermissionStatus } from '../lib/notifications';
 import type { FavoriteAlertEntry } from '../lib/types';
@@ -38,6 +38,8 @@ interface HeaderProps {
   castActive?: boolean;
   castDeviceName?: string;
   onOpenTvCastControls?: () => void;
+  searchOpen?: boolean;
+  onOpenSearch?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
@@ -78,6 +80,8 @@ export function Header({
   castActive = false,
   castDeviceName = '',
   onOpenTvCastControls,
+  searchOpen = false,
+  onOpenSearch,
 }: HeaderProps) {
   const [openPopover, setOpenPopover] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -182,6 +186,26 @@ export function Header({
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#f97316] opacity-75" />
                 <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#f97316]" />
               </span>
+            </button>
+          )}
+          {onOpenSearch && (
+            <button
+              type="button"
+              data-header-search-btn="true"
+              onClick={() => {
+                setOpenPopover(false);
+                onOpenSearch();
+              }}
+              aria-pressed={searchOpen}
+              aria-label={searchOpen ? 'Fechar busca' : 'Buscar animes'}
+              title={searchOpen ? 'Fechar busca' : 'Buscar animes (atalho: /)'}
+              className={`relative flex h-10 w-10 items-center justify-center rounded-lg border transition-colors ${
+                searchOpen
+                  ? 'border-[#f97316]/75 bg-[#f97316]/15 text-[#fb923c]'
+                  : 'border-white/10 bg-[#151921] text-slate-200 hover:border-[#f97316]/60 hover:text-white'
+              }`}
+            >
+              <Search className="h-4.5 w-4.5" />
             </button>
           )}
           <div ref={popoverRef} className="relative">

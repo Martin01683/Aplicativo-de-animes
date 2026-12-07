@@ -9,6 +9,7 @@ import {
   resolveActiveMediaTag,
   selectVisiblePackedTagRows,
   selectVisibleRegularTags,
+  shouldBalanceTagRow,
 } from './mediaTags';
 import type { AnimeMediaTag } from './types';
 
@@ -257,6 +258,84 @@ test('selectVisiblePackedTagRows completes the last visible row instead of leavi
   const expanded = selectVisiblePackedTagRows(packedRows, true, 9);
   assert.equal(expanded.visibleTags.length, 12);
   assert.equal(expanded.hiddenCount, 0);
+});
+
+test('shouldBalanceTagRow fills dense multi-tag rows on mobile and desktop while refusing to stretch solo or sparse last rows', () => {
+  const makeTag = (name: string, rank = 80): AnimeMediaTag => ({
+    name,
+    label: name,
+    rank,
+    isSpoiler: false,
+  });
+
+  // Solo tag never balances on mobile or desktop
+  assert.equal(
+    shouldBalanceTagRow([makeTag('Solo')], 320, {
+      isLastRow: false,
+      measureChipWidthPx: () => 200,
+    }),
+    false
+  );
+  assert.equal(
+    shouldBalanceTagRow([makeTag('Solo')], 960, {
+      isLastRow: false,
+      measureChipWidthPx: () => 220,
+    }),
+    false
+  );
+
+  // Full desktop middle row (6 tags totaling ~820px in 960px container) balances smoothly
+  const desktopRow = ['A', 'B', 'C', 'D', 'E', 'F'].map((n) => makeTag(n));
+  assert.equal(
+    shouldBalanceTagRow(desktopRow, 960, {
+      isLastRow: false,
+      gapPx: 8,
+      measureChipWidthPx: () => 130,
+    }),
+    true
+  );
+
+  // Sparse desktop last row (2 short tags totaling ~220px in 960px container) must NOT stretch
+  const sparseDesktopLast = [makeTag('A'), makeTag('B')];
+  assert.equal(
+    shouldBalanceTagRow(sparseDesktopLast, 960, {
+      isLastRow: true,
+      gapPx: 8,
+      measureChipWidthPx: () => 106,
+    }),
+    false
+  );
+
+  // Nearly full desktop last row (5 tags totaling ~780px in 960px) balances cleanly
+  const denseDesktopLast = ['A', 'B', 'C', 'D', 'E'].map((n) => makeTag(n));
+  assert.equal(
+    shouldBalanceTagRow(denseDesktopLast, 960, {
+      isLastRow: true,
+      gapPx: 8,
+      measureChipWidthPx: () => 150,
+    }),
+    true
+  );
+
+  // Mobile 2-tag middle row (~216px in 320px) balances cleanly
+  assert.equal(
+    shouldBalanceTagRow([makeTag('Trabalho'), makeTag('Estrangeiro')], 320, {
+      isLastRow: false,
+      gapPx: 6,
+      measureChipWidthPx: (t) => (t.name === 'Trabalho' ? 95 : 115),
+    }),
+    true
+  );
+
+  // Sparse mobile last row (2 tiny tags totaling ~126px in 320px) does NOT over-stretch
+  assert.equal(
+    shouldBalanceTagRow([makeTag('A'), makeTag('B')], 320, {
+      isLastRow: true,
+      gapPx: 6,
+      measureChipWidthPx: () => 60,
+    }),
+    false
+  );
 });
 
 

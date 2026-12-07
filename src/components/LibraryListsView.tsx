@@ -10,10 +10,13 @@ import {
   ExternalLink,
   HardDrive,
   Heart,
+  Languages,
   Loader2,
+  Mic,
   Play,
   Search,
   SlidersHorizontal,
+  Subtitles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -35,6 +38,10 @@ import {
   type LibraryTabId,
   type PendingFilterId,
 } from '../lib/libraryLists';
+import {
+  resolveOfflineDownloadMeta,
+  type OfflineAudioBucket,
+} from '../lib/offlineDownloadMeta';
 import {
   formatDownloadSpeed,
   type OfflineDownloadRecord,
@@ -312,7 +319,9 @@ export function LibraryListsView({
     <div className="relative w-full sm:max-w-xs">
       <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
       <input
-        type="search"
+        type="text"
+        enterKeyHint="search"
+        autoComplete="off"
         data-library-filter={opts.tab}
         value={opts.value}
         onChange={(e) => setTabQuery(opts.tab, e.target.value)}
@@ -1009,20 +1018,32 @@ export function LibraryListsView({
                     item.status === 'downloading' || item.status === 'resolving';
                   const isQueued = item.status === 'queued';
                   const isError = item.status === 'error';
+                  const itemMeta = resolveOfflineDownloadMeta(item);
+                  const activeOrigin = [itemMeta.qualityLabel, itemMeta.originLabel]
+                    .filter(Boolean)
+                    .join(' · ');
                   return (
                     <div
                       key={item.id}
                       className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-[#0d0f12]/80 px-3.5 py-2.5"
                     >
                       <div className="min-w-0 flex-1 space-y-1">
-                        <p className="truncate text-xs font-semibold text-white">
-                          {item.seriesTitle || item.title}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="truncate text-xs font-semibold text-white">
+                            {item.seriesTitle || item.title}
+                          </p>
+                          {itemMeta.audioBucket && (
+                            <OfflineAudioBadgePill bucket={itemMeta.audioBucket} />
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
                           <span className="truncate">
                             {item.episodeLabel ? `${item.episodeLabel} · ` : ''}
                             {item.title}
                           </span>
+                          {activeOrigin && (
+                            <span className="truncate text-slate-500">· {activeOrigin}</span>
+                          )}
                           {isQueued && (
                             <span className="font-mono tabular-nums text-amber-300">
                               · {item.queuePosition ? `Na fila (#${item.queuePosition})` : 'Na fila'}
@@ -1123,6 +1144,7 @@ export function LibraryListsView({
                   seasonSummary,
                   `${group.totalCount} ${group.totalCount === 1 ? 'episódio' : 'episódios'}`,
                   group.totalBytes > 0 ? formatBytes(group.totalBytes) : null,
+                  group.audioSummary || null,
                 ]
                   .filter(Boolean)
                   .join(' · ');
@@ -1244,6 +1266,7 @@ export function LibraryListsView({
                                         {season.totalBytes > 0
                                           ? ` · ${formatBytes(season.totalBytes)}`
                                           : ''}
+                                        {season.audioSummary ? ` · ${season.audioSummary}` : ''}
                                       </span>
                                     </div>
 
@@ -1280,46 +1303,67 @@ export function LibraryListsView({
                                 )}
 
                                 <div className="divide-y divide-white/6 rounded-lg border border-white/8 bg-[#151921]/90">
-                                  {season.episodes.map((ep) => (
-                                    <div
-                                      key={ep.id}
-                                      data-download-episode-row={ep.id}
-                                      className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 sm:flex-nowrap sm:gap-3"
-                                    >
-                                      <div className="min-w-[160px] flex-1">
-                                        <p className="line-clamp-2 text-xs font-medium text-white sm:truncate">
-                                          {ep.episodeLabel && !ep.title.includes(ep.episodeLabel)
-                                            ? `${ep.episodeLabel} · ${ep.title}`
-                                            : ep.title}
-                                        </p>
-                                        <p className="mt-0.5 text-[11px] tabular-nums text-slate-400">
-                                          {ep.sizeBytes > 0 ? formatBytes(ep.sizeBytes) : 'Salvo offline'}
-                                          {ep.qualityLabel ? ` · ${ep.qualityLabel}` : ''}
-                                        </p>
-                                      </div>
+                                  {season.episodes.map((ep) => {
+                                    const epMeta = resolveOfflineDownloadMeta(ep);
+                                    const epDetailLine = [
+                                      epMeta.sizeLabel || 'Salvo offline',
+                                      epMeta.qualityLabel,
+                                      epMeta.isMultiAudio && epMeta.audioLanguages.length > 0
+                                        ? `Áudio ${epMeta.audioLanguages.slice(0, 3).join(', ')}`
+                                        : null,
+                                      epMeta.originLabel,
+                                      epMeta.formatLabel,
+                                      epMeta.subtitleSummary,
+                                      epMeta.savedDateLabel ? `Salvo: ${epMeta.savedDateLabel}` : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ');
+                                    return (
+                                      <div
+                                        key={ep.id}
+                                        data-download-episode-row={ep.id}
+                                        title={epMeta.tooltipText}
+                                        className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 sm:flex-nowrap sm:gap-3"
+                                      >
+                                        <div className="min-w-[160px] flex-1">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <p className="line-clamp-2 text-xs font-medium text-white sm:truncate">
+                                              {ep.episodeLabel && !ep.title.includes(ep.episodeLabel)
+                                                ? `${ep.episodeLabel} · ${ep.title}`
+                                                : ep.title}
+                                            </p>
+                                            {epMeta.audioBucket && (
+                                              <OfflineAudioBadgePill bucket={epMeta.audioBucket} />
+                                            )}
+                                          </div>
+                                          <p className="mt-0.5 text-[11px] leading-relaxed tabular-nums text-slate-400">
+                                            {epDetailLine}
+                                          </p>
+                                        </div>
 
-                                      <div className="flex shrink-0 items-center gap-1.5">
-                                        <button
-                                          type="button"
-                                          onClick={() => onOpenOfflineEpisode(ep)}
-                                          aria-label={`Assistir ${ep.title} offline`}
-                                          className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
-                                        >
-                                          <Play className="h-3 w-3 fill-current" />
-                                          <span>Assistir</span>
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => onDeleteOfflineDownload(ep.id)}
-                                          aria-label={`Apagar episódio ${ep.title}`}
-                                          title="Apagar episódio"
-                                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/45 hover:text-rose-300"
-                                        >
-                                          <Trash2 className="h-3.5 w-3.5" />
-                                        </button>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => onOpenOfflineEpisode(ep)}
+                                            aria-label={`Assistir ${ep.title} offline`}
+                                            className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                                          >
+                                            <Play className="h-3 w-3 fill-current" />
+                                            <span>Assistir</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => onDeleteOfflineDownload(ep.id)}
+                                            aria-label={`Apagar episódio ${ep.title}`}
+                                            title="Apagar episódio"
+                                            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#0d0f12] text-slate-400 transition-colors hover:border-rose-500/45 hover:text-rose-300"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
                                       </div>
-                                    </div>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               </div>
                             );
@@ -1335,5 +1379,31 @@ export function LibraryListsView({
         </section>
       )}
     </div>
+  );
+}
+
+function OfflineAudioBadgePill({ bucket }: { bucket: Exclude<OfflineAudioBucket, null> }) {
+  const isDub = bucket === 'DUB';
+  const isLeg = bucket === 'LEG';
+  const label = isDub ? 'Dublado' : isLeg ? 'Legendado' : 'Multi-áudio';
+  const classes = isDub
+    ? 'bg-[#f97316]/15 text-[#fb923c] ring-[#f97316]/30'
+    : isLeg
+      ? 'bg-sky-500/15 text-sky-300 ring-sky-400/25'
+      : 'bg-violet-500/15 text-violet-300 ring-violet-400/30';
+  return (
+    <span
+      data-download-audio-badge={bucket}
+      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${classes}`}
+    >
+      {isDub ? (
+        <Mic className="h-2.5 w-2.5 shrink-0" />
+      ) : isLeg ? (
+        <Subtitles className="h-2.5 w-2.5 shrink-0" />
+      ) : (
+        <Languages className="h-2.5 w-2.5 shrink-0" />
+      )}
+      <span>{label}</span>
+    </span>
   );
 }

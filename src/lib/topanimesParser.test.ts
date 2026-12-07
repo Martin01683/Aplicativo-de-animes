@@ -151,6 +151,27 @@ describe('topanimesParser', () => {
     assert.equal(vidstreaming.streams[0].height, 1080);
     assert.equal(vidstreaming.subtitles[0].isDefault, true);
 
+    // Current Vidstreaming tier codes: SD=1080p, LD=720p, FD=360p (without FHD)
+    const vidstreamingModern = extractStreamsFromEmbed(
+      'https://sk-boyceta.booonceivu.shop/?id=romelia/10',
+      JSON.stringify({
+        status: 'success',
+        midias: [
+          { qualidade: 'FD', url: 'https://cdn.example.com/microframe-fd.m3u8' },
+          { qualidade: 'LD', url: 'https://cdn.example.com/microframe-ld.m3u8' },
+          { qualidade: 'SD', url: 'https://cdn.example.com/microframe-sd.m3u8' },
+        ],
+      })
+    );
+    assert.deepEqual(
+      vidstreamingModern.streams.map((s) => ({ label: s.label, height: s.height })),
+      [
+        { label: '1080p', height: 1080 },
+        { label: '720p', height: 720 },
+        { label: '360p', height: 360 },
+      ]
+    );
+
     const playerjs = extractStreamsFromEmbed(
       'https://csst.online/embed/1095810',
       `<script>new Playerjs({id:'v1', subtitle:'[Português]https://cdn.example.com/sub.srt', file:'[360p]https://cdn.example.com/360.mp4/,[1080p]https://cdn.example.com/1080.mp4/'});</script>`

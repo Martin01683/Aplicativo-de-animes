@@ -13,9 +13,14 @@ import {
   registerYtDlpEmbedFallbackResolver,
   resolveEmbedCachedGlobal,
 } from './prefetchCache.ts';
+import {
+  extractOfflineMetadataFromOption,
+  resolveOfflineDownloadMeta,
+} from './offlineDownloadMeta.ts';
 import type { EpisodeSourceConfig } from './sources/types.ts';
 import type {
   AnimeEpisodeLink,
+  AudioType,
   EpisodeDetails,
   PlayerOption,
   ResolvedEmbed,
@@ -66,6 +71,11 @@ export interface OfflineDownloadRecord {
   format: StreamFormat;
   qualityLabel?: string;
   serverLabel?: string;
+  audioType?: AudioType;
+  isMultiAudio?: boolean;
+  audioLanguages?: string[];
+  sourceName?: string;
+  sourceId?: string;
   storageKind: 'native' | 'web-idb';
   playbackUrl?: string;
   mediaFile?: string;
@@ -87,10 +97,19 @@ export interface OfflineDownloadInput {
   prevUrl?: string;
   nextUrl?: string;
   resolvedEmbed?: ResolvedEmbed | null;
+  initialOption?: PlayerOption | null;
   serverLabel?: string;
+  audioType?: AudioType;
+  isMultiAudio?: boolean;
+  audioLanguages?: string[];
+  sourceName?: string;
+  sourceId?: string;
   episodeOptions?: PlayerOption[];
   sources?: EpisodeSourceConfig[];
   audioPreference?: 'ALL' | 'DUB' | 'LEG';
+  strictAudioPreference?: boolean;
+  maxQualityHeight?: number | null;
+  preferredStreamUrl?: string | null;
 }
 
 interface NativeOfflineProgressEvent {
@@ -155,6 +174,11 @@ interface OfflineDownloadsNativePlugin {
     poster: string;
     qualityLabel: string;
     serverLabel: string;
+    audioType?: string;
+    isMultiAudio?: boolean;
+    audioLanguages?: string[];
+    sourceName?: string;
+    sourceId?: string;
     isMovie: boolean;
     seasonNumber?: number;
     episodeNumber?: number;
@@ -302,7 +326,17 @@ export function shouldAutoSelectCompletedOfflineOption(params: {
 }
 
 export function buildOfflinePlayerOption(record: OfflineDownloadRecord): PlayerOption {
+  const meta = resolveOfflineDownloadMeta(record);
   const qualityTag = record.qualityLabel ? ` (${record.qualityLabel})` : '';
+  const audioTracks =
+    meta.isMultiAudio && meta.audioLanguages.length > 0
+      ? meta.audioLanguages.map((lang, idx) => ({
+          id: `offline-audio-${idx}`,
+          label: lang,
+          language: lang,
+          isDefault: idx === 0,
+        }))
+      : undefined;
   return {
     nume: OFFLINE_LOCAL_SERVER_NUME,
     label: `Salvo no celular${qualityTag}`,
@@ -310,6 +344,17 @@ export function buildOfflinePlayerOption(record: OfflineDownloadRecord): PlayerO
     providerKind: 'direct',
     sourceId: 'offline',
     sourceName: 'Armazenamento local',
+    ...(meta.audioType ? { audioType: meta.audioType } : {}),
+    ...(meta.isMultiAudio ? { isMultiAudio: true } : {}),
+    ...(audioTracks ? { audioTracks } : {}),
+    offlineMeta: {
+      sizeBytes: record.sizeBytes,
+      format: record.format,
+      ...(meta.providerName ? { originProviderName: meta.providerName } : {}),
+      ...(meta.serverName ? { originServerName: meta.serverName } : {}),
+      ...(meta.subtitleSummary ? { subtitleSummary: meta.subtitleSummary } : {}),
+      savedAt: record.savedAt,
+    },
     directStreamUrl: record.playbackUrl || '',
     directFormat: record.format || 'mp4',
     directReferer: '',
@@ -842,6 +887,12 @@ function loadIndexFromLocalStorage(): void {
         format: rec.format || 'mp4',
         qualityLabel: rec.qualityLabel,
         serverLabel: rec.serverLabel,
+        audioType: rec.audioType === 'DUB' || rec.audioType === 'LEG' ? rec.audioType : undefined,
+        isMultiAudio: rec.isMultiAudio ? true : undefined,
+        audioLanguages: Array.isArray(rec.audioLanguages) ? rec.audioLanguages : undefined,
+        sourceName: rec.sourceName || undefined,
+        sourceId: rec.sourceId || undefined,
+        engine: rec.engine || undefined,
         storageKind: rec.storageKind === 'native' ? 'native' : 'web-idb',
         playbackUrl: rec.storageKind === 'native' ? rec.playbackUrl : undefined,
         mediaFile: rec.mediaFile,
@@ -1012,35 +1063,57 @@ function attachWebBlobUrls(
   return { playbackUrl, subtitles };
 }
 
-function normalizeNativeRecord(raw: Partial<OfflineDownloadRecord>): OfflineDownloadRecord | null {
+export function normalizeNativeOfflineRecord(
+  raw: Partial<OfflineDownloadRecord>,
+  existing?: OfflineDownloadRecord | null
+): OfflineDownloadRecord | null {
   if (!raw?.id || !raw?.episodeUrl) return null;
   const sizeBytes = Number(raw.sizeBytes || 0);
+  const rawAudioType =
+    raw.audioType === 'DUB' || raw.audioType === 'LEG' ? raw.audioType : undefined;
+  const rawAudioLanguages =
+    Array.isArray(raw.audioLanguages) && raw.audioLanguages.length > 0
+      ? raw.audioLanguages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : undefined;
+  const rawIsMultiAudio = typeof raw.isMultiAudio === 'boolean' ? raw.isMultiAudio : undefined;
   return {
     id: raw.id,
     episodeUrl: raw.episodeUrl,
     canonicalUrl: raw.canonicalUrl || canonicalOfflineEpisodeUrl(raw.episodeUrl),
-    title: raw.title || 'Episódio salvo',
-    seriesTitle: raw.seriesTitle || '',
-    seriesUrl: raw.seriesUrl || undefined,
-    episodeLabel: raw.episodeLabel || undefined,
-    poster: raw.poster || undefined,
+    title: raw.title || existing?.title || 'Episódio salvo',
+    seriesTitle: raw.seriesTitle || existing?.seriesTitle || '',
+    seriesUrl: raw.seriesUrl || existing?.seriesUrl || undefined,
+    episodeLabel: raw.episodeLabel || existing?.episodeLabel || undefined,
+    poster: raw.poster || existing?.poster || undefined,
     isMovie: Boolean(raw.isMovie),
-    seasonNumber: raw.seasonNumber && raw.seasonNumber > 0 ? raw.seasonNumber : undefined,
-    episodeNumber: raw.episodeNumber && raw.episodeNumber > 0 ? raw.episodeNumber : undefined,
-    prevUrl: raw.prevUrl || undefined,
-    nextUrl: raw.nextUrl || undefined,
+    seasonNumber:
+      raw.seasonNumber && raw.seasonNumber > 0
+        ? raw.seasonNumber
+        : existing?.seasonNumber,
+    episodeNumber:
+      raw.episodeNumber && raw.episodeNumber > 0
+        ? raw.episodeNumber
+        : existing?.episodeNumber,
+    prevUrl: raw.prevUrl || existing?.prevUrl || undefined,
+    nextUrl: raw.nextUrl || existing?.nextUrl || undefined,
     status: 'completed',
     progress: 100,
     downloadedBytes: sizeBytes,
     totalBytes: sizeBytes,
     sizeBytes,
-    format: (raw.format as StreamFormat) || 'mp4',
-    qualityLabel: raw.qualityLabel || undefined,
-    serverLabel: raw.serverLabel || undefined,
+    format: (raw.format as StreamFormat) || existing?.format || 'mp4',
+    qualityLabel: raw.qualityLabel || existing?.qualityLabel || undefined,
+    serverLabel: raw.serverLabel || existing?.serverLabel || undefined,
+    audioType: rawAudioType ?? existing?.audioType,
+    isMultiAudio: rawIsMultiAudio ?? existing?.isMultiAudio,
+    audioLanguages: rawAudioLanguages ?? existing?.audioLanguages,
+    sourceName: raw.sourceName || existing?.sourceName || undefined,
+    sourceId: raw.sourceId || existing?.sourceId || undefined,
+    engine: raw.engine || existing?.engine || undefined,
     storageKind: 'native',
-    playbackUrl: raw.playbackUrl || undefined,
-    mediaFile: raw.mediaFile || undefined,
-    subtitles: Array.isArray(raw.subtitles) ? raw.subtitles : [],
+    playbackUrl: raw.playbackUrl || existing?.playbackUrl || undefined,
+    mediaFile: raw.mediaFile || existing?.mediaFile || undefined,
+    subtitles: Array.isArray(raw.subtitles) ? raw.subtitles : existing?.subtitles || [],
     savedAt: typeof raw.savedAt === 'number' && raw.savedAt > 0 ? raw.savedAt : Date.now(),
   };
 }
@@ -1078,7 +1151,7 @@ async function attachNativeProgressListenerOnce(): Promise<void> {
         return;
       }
       if (event.status === 'completed') {
-        const merged = event.record ? normalizeNativeRecord(event.record) : null;
+        const merged = event.record ? normalizeNativeOfflineRecord(event.record, existing) : null;
         if (merged) {
           recordsById.set(merged.id, merged);
         } else if (existing) {
@@ -1137,7 +1210,8 @@ export async function hydrateOfflineDownloads(): Promise<OfflineDownloadRecord[]
       const res = await OfflineDownloadsNative.listDownloads();
       const nativeIds = new Set<string>();
       for (const raw of res?.downloads || []) {
-        const normalized = normalizeNativeRecord(raw);
+        const existingRec = raw?.id ? recordsById.get(raw.id) : undefined;
+        const normalized = normalizeNativeOfflineRecord(raw, existingRec);
         if (normalized) {
           nativeIds.add(normalized.id);
           recordsById.set(normalized.id, normalized);
@@ -1199,7 +1273,7 @@ export async function ensureOfflinePlaybackSource(
         rebuildSnapshotAndNotify();
         return null;
       }
-      const normalized = res.record ? normalizeNativeRecord(res.record) : null;
+      const normalized = res.record ? normalizeNativeOfflineRecord(res.record, record) : null;
       const updated: OfflineDownloadRecord = normalized || {
         ...record,
         playbackUrl: res.playbackUrl,
@@ -1461,9 +1535,13 @@ async function executeQueuedOfflineDownload(
 
     await runMultiServerDownload<EpisodeDetails, void>({
       initialEmbed: input.resolvedEmbed,
-      initialServerLabel: input.serverLabel,
+      initialOption: input.initialOption,
+      initialServerLabel: input.serverLabel || input.initialOption?.label,
       initialOptions,
       audioPreference: input.audioPreference,
+      strictAudioPreference: input.strictAudioPreference,
+      maxQualityHeight: input.maxQualityHeight,
+      preferredStreamUrl: input.preferredStreamUrl,
       preferMp4: !native,
       allowHlsFallback,
       isCancelled: isCancelledNow,
@@ -1533,6 +1611,27 @@ async function executeQueuedOfflineDownload(
           episodeUrl: current.episodeUrl,
         });
 
+        const candidateMeta = candidate.option
+          ? extractOfflineMetadataFromOption(
+              candidate.option,
+              input.audioType ??
+                (input.audioPreference === 'DUB' || input.audioPreference === 'LEG'
+                  ? input.audioPreference
+                  : null)
+            )
+          : {
+              audioType:
+                input.audioType ??
+                (input.audioPreference === 'DUB' || input.audioPreference === 'LEG'
+                  ? input.audioPreference
+                  : current.audioType),
+              isMultiAudio: input.isMultiAudio ?? current.isMultiAudio,
+              audioLanguages: input.audioLanguages ?? current.audioLanguages,
+              sourceName: input.sourceName ?? current.sourceName,
+              sourceId: input.sourceId ?? current.sourceId,
+              serverLabel: candidate.serverLabel || input.serverLabel || current.serverLabel,
+            };
+
         const updated: OfflineDownloadRecord = {
           ...current,
           title: resolvedTitle,
@@ -1552,7 +1651,12 @@ async function executeQueuedOfflineDownload(
           totalBytes: 0,
           format: candidate.stream.format,
           qualityLabel: candidate.stream.label,
-          serverLabel: candidate.serverLabel,
+          serverLabel: candidate.serverLabel || candidateMeta.serverLabel,
+          audioType: candidateMeta.isMultiAudio ? undefined : (candidateMeta.audioType ?? undefined),
+          isMultiAudio: candidateMeta.isMultiAudio ? true : undefined,
+          audioLanguages: candidateMeta.audioLanguages,
+          sourceName: candidateMeta.sourceName,
+          sourceId: candidateMeta.sourceId,
           errorMessage: undefined,
         };
         recordsById.set(id, updated);
@@ -1577,6 +1681,11 @@ async function executeQueuedOfflineDownload(
               poster: updated.poster || '',
               qualityLabel: updated.qualityLabel || '',
               serverLabel: updated.serverLabel || '',
+              audioType: updated.audioType || '',
+              isMultiAudio: Boolean(updated.isMultiAudio),
+              audioLanguages: updated.audioLanguages || [],
+              sourceName: updated.sourceName || '',
+              sourceId: updated.sourceId || '',
               isMovie: Boolean(updated.isMovie),
               seasonNumber: updated.seasonNumber,
               episodeNumber: updated.episodeNumber,
@@ -1711,6 +1820,14 @@ export async function startEpisodeOfflineDownload(
     episodeUrl: input.episodeUrl,
   });
 
+  const initialOptionMeta = extractOfflineMetadataFromOption(
+    input.initialOption,
+    input.audioType ??
+      (input.audioPreference === 'DUB' || input.audioPreference === 'LEG'
+        ? input.audioPreference
+        : null)
+  );
+
   const initial: OfflineDownloadRecord = {
     id,
     episodeUrl: input.episodeUrl,
@@ -1732,7 +1849,15 @@ export async function startEpisodeOfflineDownload(
     totalBytes: 0,
     sizeBytes: 0,
     format: 'unknown',
-    serverLabel: input.serverLabel,
+    serverLabel: input.serverLabel || initialOptionMeta.serverLabel,
+    audioType:
+      input.isMultiAudio || initialOptionMeta.isMultiAudio
+        ? undefined
+        : (input.audioType ?? initialOptionMeta.audioType ?? undefined),
+    isMultiAudio: input.isMultiAudio || initialOptionMeta.isMultiAudio ? true : undefined,
+    audioLanguages: input.audioLanguages ?? initialOptionMeta.audioLanguages,
+    sourceName: input.sourceName || initialOptionMeta.sourceName,
+    sourceId: input.sourceId || initialOptionMeta.sourceId,
     storageKind: native ? 'native' : 'web-idb',
     subtitles: [],
     savedAt: Date.now(),

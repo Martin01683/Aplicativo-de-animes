@@ -31,11 +31,18 @@ export function isHlsStreamQuality(stream: Pick<StreamQuality, 'format' | 'url'>
   return stream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(stream.url || '');
 }
 
-function inferOptionAudioHint(opt: PlayerOption): 'DUB' | 'LEG' | 'OTHER' {
+const MULTI_AUDIO_HINT_PATTERN =
+  /\[\s*multi(?:[- ]?audio|[- ]?áudio)?\s*\]|\bdual[- ]?audio\b|\bmulti[- ]?[aá]udio\b|\bdub\s*[+/&]\s*leg\b/i;
+
+function inferOptionAudioHint(opt: PlayerOption): 'MULTI' | 'DUB' | 'LEG' | 'OTHER' {
+  if (opt.isMultiAudio || (Array.isArray(opt.audioTracks) && opt.audioTracks.length > 1)) {
+    return 'MULTI';
+  }
+  const text = `${opt.label || ''} ${opt.sourceName || ''} ${opt.matchedPageUrl || ''}`.toLowerCase();
+  if (MULTI_AUDIO_HINT_PATTERN.test(text)) return 'MULTI';
   if (opt.audioType === 'DUB' || opt.audioType === 'LEG') {
     return opt.audioType;
   }
-  const text = `${opt.label || ''} ${opt.sourceName || ''}`.toLowerCase();
   if (/\bdub(?:lado)?\b|\bpt-?br\b|\bportugu[eê]s\b/i.test(text)) return 'DUB';
   if (/\bleg(?:endado)?\b|\bsub(?:bed)?\b|\bjapon[eê]s\b/i.test(text)) return 'LEG';
   return 'OTHER';
@@ -43,14 +50,26 @@ function inferOptionAudioHint(opt: PlayerOption): 'DUB' | 'LEG' | 'OTHER' {
 
 export function rankDownloadServerOptions(
   options: readonly PlayerOption[],
-  audioPreference?: AudioType | 'ALL'
+  audioPreference?: AudioType | 'ALL',
+  strictAudioPreference = false,
+  preferredOption?: PlayerOption | null
 ): PlayerOption[] {
-  const usable = options.filter(
-    (o) =>
-      o &&
-      o.nume !== DOWNLOAD_OFFLINE_LOCAL_NUME &&
-      Boolean((o.directStreamUrl && o.directStreamUrl.trim()) || (o.embedUrl && o.embedUrl.trim()))
-  );
+  const usable = options.filter((o) => {
+    if (
+      !o ||
+      o.nume === DOWNLOAD_OFFLINE_LOCAL_NUME ||
+      !((o.directStreamUrl && o.directStreamUrl.trim()) || (o.embedUrl && o.embedUrl.trim()))
+    ) {
+      return false;
+    }
+    if (strictAudioPreference && (audioPreference === 'DUB' || audioPreference === 'LEG')) {
+      const hint = inferOptionAudioHint(o);
+      return hint === audioPreference || hint === 'MULTI';
+    }
+    return true;
+  });
+
+  const preferredKey = preferredOption ? buildOptionKey(preferredOption) : '';
 
   const scoreOption = (o: PlayerOption): number => {
     let score = 1;
@@ -60,9 +79,12 @@ export function rankDownloadServerOptions(
 
     if (audioPreference === 'DUB' || audioPreference === 'LEG') {
       const hint = inferOptionAudioHint(o);
-      if (hint === audioPreference) {
+      if (hint === audioPreference || hint === 'MULTI') {
         score += 3;
       }
+    }
+    if (preferredKey && buildOptionKey(o) === preferredKey) {
+      score += 100;
     }
     return score;
   };
@@ -76,9 +98,28 @@ export function rankDownloadServerOptions(
     .map((item) => item.option);
 }
 
+function resolveStreamHeight(stream: Pick<StreamQuality, 'height' | 'label'>): number {
+  if (typeof stream.height === 'number' && Number.isFinite(stream.height) && stream.height > 0) {
+    return stream.height;
+  }
+  const label = stream.label || '';
+  const match = label.match(/(\d{3,4})p/i);
+  if (match) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (/full\s*hd|fhd/i.test(label)) return 1080;
+  if (/\bhd\b/i.test(label)) return 720;
+  return 0;
+}
+
 export function partitionStreamsForDownload(
   streams: readonly StreamQuality[],
-  preferMp4: boolean
+  preferMp4: boolean,
+  qualityOptions?: {
+    maxQualityHeight?: number | null;
+    preferredStreamUrl?: string | null;
+  }
 ): { primary: StreamQuality[]; deferredHls: StreamQuality[] } {
   const valid = streams.filter((s) => s && typeof s.url === 'string' && s.url.trim().length > 0);
   if (!valid.length) return { primary: [], deferredHls: [] };
@@ -92,21 +133,57 @@ export function partitionStreamsForDownload(
     deduped.push(s);
   }
 
-  const sortByQualityDesc = (list: StreamQuality[]) =>
+  const maxQualityHeight =
+    typeof qualityOptions?.maxQualityHeight === 'number' &&
+    Number.isFinite(qualityOptions.maxQualityHeight) &&
+    qualityOptions.maxQualityHeight > 0
+      ? qualityOptions.maxQualityHeight
+      : null;
+  const preferredUrl = (qualityOptions?.preferredStreamUrl || '').trim();
+
+  const sortByQuality = (list: StreamQuality[]) =>
     [...list].sort((a, b) => {
-      const hDiff = (b.height || 0) - (a.height || 0);
-      if (hDiff !== 0) return hDiff;
+      const aPreferred = preferredUrl && a.url.trim() === preferredUrl ? 0 : 1;
+      const bPreferred = preferredUrl && b.url.trim() === preferredUrl ? 0 : 1;
+      if (aPreferred !== bPreferred) return aPreferred - bPreferred;
+
+      const ah = resolveStreamHeight(a);
+      const bh = resolveStreamHeight(b);
+
+      if (maxQualityHeight !== null) {
+        const aTier = ah > 0 && ah <= maxQualityHeight ? 0 : ah > maxQualityHeight ? 1 : 2;
+        const bTier = bh > 0 && bh <= maxQualityHeight ? 0 : bh > maxQualityHeight ? 1 : 2;
+        if (aTier !== bTier) return aTier - bTier;
+        if (aTier === 0 && bh !== ah) return bh - ah;
+        if (aTier === 1 && ah !== bh) return ah - bh;
+      } else if (bh !== ah) {
+        return bh - ah;
+      }
+
       const aMp4 = !isHlsStreamQuality(a) ? 0 : 1;
       const bMp4 = !isHlsStreamQuality(b) ? 0 : 1;
       return aMp4 - bMp4;
     });
 
   if (!preferMp4) {
-    return { primary: sortByQualityDesc(deduped), deferredHls: [] };
+    return { primary: sortByQuality(deduped), deferredHls: [] };
   }
 
-  const nonHls = sortByQualityDesc(deduped.filter((s) => !isHlsStreamQuality(s)));
-  const hls = sortByQualityDesc(deduped.filter((s) => isHlsStreamQuality(s)));
+  const explicitPreferred = preferredUrl
+    ? deduped.find((s) => s.url.trim() === preferredUrl) || null
+    : null;
+  const rest = explicitPreferred
+    ? deduped.filter((s) => s.url.trim() !== preferredUrl)
+    : deduped;
+
+  const nonHls = sortByQuality(rest.filter((s) => !isHlsStreamQuality(s)));
+  const hls = sortByQuality(rest.filter((s) => isHlsStreamQuality(s)));
+  if (explicitPreferred) {
+    if (isHlsStreamQuality(explicitPreferred)) {
+      return { primary: nonHls, deferredHls: [explicitPreferred, ...hls] };
+    }
+    return { primary: [explicitPreferred, ...nonHls], deferredHls: hls };
+  }
   return { primary: nonHls, deferredHls: hls };
 }
 
@@ -116,9 +193,13 @@ function buildOptionKey(opt: PlayerOption): string {
 
 export async function runMultiServerDownload<TMeta, TResult>(params: {
   initialEmbed?: ResolvedEmbed | null;
+  initialOption?: PlayerOption | null;
   initialServerLabel?: string;
   initialOptions?: readonly PlayerOption[];
   audioPreference?: AudioType | 'ALL';
+  strictAudioPreference?: boolean;
+  maxQualityHeight?: number | null;
+  preferredStreamUrl?: string | null;
   preferMp4: boolean;
   allowHlsFallback: boolean;
   defaultReferer?: string;
@@ -204,7 +285,10 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
     if (embed.status !== 'resolved' || !Array.isArray(embed.streams) || !embed.streams.length) {
       return null;
     }
-    const { primary, deferredHls } = partitionStreamsForDownload(embed.streams, params.preferMp4);
+    const { primary, deferredHls } = partitionStreamsForDownload(embed.streams, params.preferMp4, {
+      maxQualityHeight: params.maxQualityHeight,
+      preferredStreamUrl: params.preferredStreamUrl,
+    });
     const referer = embed.referer || option?.directReferer || defaultReferer;
     const subtitles = Array.isArray(embed.subtitles) ? embed.subtitles : [];
 
@@ -237,9 +321,13 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
   // Phase 1: Try the already-resolved embed from the player first (zero extra resolution latency),
   // but if downloading from it fails, seamlessly continue to all other servers!
   if (params.initialEmbed) {
+    if (params.initialOption) {
+      triedOptionKeys.add(buildOptionKey(params.initialOption));
+    }
     const initialHit = await tryResolvedEmbed(
       params.initialEmbed,
-      params.initialServerLabel || params.initialEmbed.provider || 'Servidor atual'
+      params.initialServerLabel || params.initialOption?.label || params.initialEmbed.provider || 'Servidor atual',
+      params.initialOption ?? undefined
     );
     if (initialHit) return initialHit;
   }
@@ -248,7 +336,12 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
     batch: readonly PlayerOption[],
     meta?: TMeta
   ): Promise<MultiServerDownloadResult<TMeta, TResult> | null> => {
-    const ranked = rankDownloadServerOptions(batch, params.audioPreference);
+    const ranked = rankDownloadServerOptions(
+      batch,
+      params.audioPreference,
+      Boolean(params.strictAudioPreference),
+      params.initialOption
+    );
     for (const opt of ranked) {
       ensureNotCancelled();
       const key = buildOptionKey(opt);
@@ -333,6 +426,17 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
       `Falha ao baixar vídeo após tentar ${attemptCount} ${
         attemptCount === 1 ? 'servidor' : 'servidores'
       }${suffix}`
+    );
+  }
+
+  if (
+    params.strictAudioPreference &&
+    (params.audioPreference === 'DUB' || params.audioPreference === 'LEG')
+  ) {
+    const audioName = params.audioPreference === 'DUB' ? 'Dublado' : 'Legendado';
+    throw new Error(
+      lastError?.message ||
+        `Nenhum servidor ${audioName} disponível para download neste episódio.`
     );
   }
 

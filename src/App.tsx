@@ -16,6 +16,7 @@ import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { Header, type NavSection } from './components/Header';
 import { MobileTabBar } from './components/MobileTabBar';
 import { NotificationToastStack } from './components/NotificationToastStack';
+import { SearchView } from './components/SearchView';
 import {
   TvCastModal,
   type TvCastAudioOption,
@@ -60,7 +61,10 @@ import {
   showNativeLocalNotification,
   type ApkDownloadProgressEvent,
 } from './lib/apiClient';
+import { consumeAndroidBackOverlay } from './lib/androidBackStack';
 import {
+  formatCleanServerOptionDisplay,
+  formatLanguageShortCode,
   inferPlayerOptionAudioType,
   mergeEpisodeServerOptionsAndReports,
 } from './lib/episodeServers';
@@ -89,6 +93,7 @@ import {
   canonicalEpisodeKey,
   detectNewFavoriteEpisodes,
   findMatchingFavorite,
+  isFavoriteItemUnavailable,
   isItemFavorited,
   normalizeTopAnimesUrl,
   preserveAlertsInBaselines,
@@ -197,6 +202,8 @@ import {
   fetchReleasesPageCached,
   fetchSearchPageCached,
   getCachedAnimeDetailsFull,
+  getCachedAnimeDetailsQuick,
+  getCachedEmbed,
   getCachedEpisodeDetails,
   isNavigatingWithinSameSeries,
   isSwrDataFresh,
@@ -216,6 +223,18 @@ import {
   type MediaNavigationSeed,
 } from './lib/prefetchCache';
 import { formatServerLabel } from './lib/serverLabel';
+import {
+  enrichPlayerOptionWithResolvedMeta,
+  extractBestQualityFromResolvedEmbed,
+  getCachedServerQuality,
+  setCachedServerQuality,
+  subscribeServerQualityCache,
+} from './lib/serverQuality';
+import {
+  buildCastSubtitleChoices,
+  normalizeCastQualityOptions,
+  resolveCastAudioTone,
+} from './lib/tvCastConfig';
 import {
   DEFAULT_APP_SETTINGS,
   getEpisodeCheckIntervalMs,
@@ -249,6 +268,7 @@ import {
 import {
   clearAllEpisodeProgress,
   clearHistory,
+  clearRecentSearches,
   collectUserBackupData,
   enrichHistoryWithAnimeDetailsInStorage,
   hydrateUnlimitedWatchData,
@@ -262,10 +282,13 @@ import {
   loadFavorites,
   loadHistory,
   loadMutedFavoriteUrls,
+  loadRecentSearches,
   persistUserBackupData,
   pushHistoryEntry,
+  pushRecentSearch,
   removeHistoryAnime,
   removeHistoryEpisode,
+  removeRecentSearch,
   saveAcknowledgedReleaseKey,
   saveActiveRouteSession,
   saveAppSettings,
@@ -280,6 +303,7 @@ import {
 import { isHinataSoulUrl } from './lib/urlSafety';
 import type {
   AnimeDetails,
+  AudioType,
   CalendarDaySection,
   CalendarLayout,
   CatalogArchiveCategory,
@@ -394,6 +418,12 @@ export default function App() {
   );
   const [activeCastServerNume, setActiveCastServerNume] = useState<string>('');
   const [switchingCastServerNume, setSwitchingCastServerNume] = useState<string>('');
+  const [castServerQualityVersion, setCastServerQualityVersion] = useState(0);
+
+  useEffect(() => {
+    if (!tvCastModalOpen) return;
+    return subscribeServerQualityCache(() => setCastServerQualityVersion((v) => v + 1));
+  }, [tvCastModalOpen]);
   const [castBarHiddenInBackground, setCastBarHiddenInBackground] = useState(false);
   const [castAvailableStreams, setCastAvailableStreams] = useState<StreamQuality[]>([]);
   const [castAvailableSubtitles, setCastAvailableSubtitles] = useState<SubtitleTrack[]>([]);
@@ -518,13 +548,20 @@ export default function App() {
     return Boolean(snap && snap.days.length > 0 && isSwrDataFresh(snap.fetchedAtMs));
   });
 
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchOnlyAvailable, setSearchOnlyAvailable] = useState(true);
   const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchPage, setSearchPage] = useState(1);
   const [searchTotalPages, setSearchTotalPages] = useState(1);
+  const [searchHasNextPage, setSearchHasNextPage] = useState(false);
+  const [searchNextPage, setSearchNextPage] = useState<number | null>(null);
   const [loadingMoreSearch, setLoadingMoreSearch] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [loadingRandom, setLoadingRandom] = useState(false);
+  const searchReqSeqRef = useRef(0);
 
   const [animeDetails, setAnimeDetails] = useState<AnimeDetails | null>(null);
   const [animeDetailStage, setAnimeDetailStage] = useState<AnimeDetailLoadingStage>('idle');
@@ -901,8 +938,8 @@ export default function App() {
       try {
         const rec = await startEpisodeOfflineDownload({
           ...input,
-          sources: settingsRef.current.episodeSources,
-          audioPreference: settingsRef.current.defaultAudioFilter,
+          sources: input.sources ?? settingsRef.current.episodeSources,
+          audioPreference: input.audioPreference ?? settingsRef.current.defaultAudioFilter,
         });
         if (rec.status === 'queued' && rec.queuePosition) {
           showToast(`Adicionado à fila de downloads (#${rec.queuePosition}).`, {
@@ -930,8 +967,8 @@ export default function App() {
       try {
         const enriched = inputs.map((item) => ({
           ...item,
-          sources: settingsRef.current.episodeSources,
-          audioPreference: settingsRef.current.defaultAudioFilter,
+          sources: item.sources ?? settingsRef.current.episodeSources,
+          audioPreference: item.audioPreference ?? settingsRef.current.defaultAudioFilter,
         }));
         const res = await startBatchEpisodeOfflineDownloads(enriched);
         const added = res.started + res.queued;
@@ -1181,22 +1218,25 @@ export default function App() {
     async (newAlerts: FavoriteAlertEntry[]) => {
       if (!newAlerts.length) return;
       const first = newAlerts[0];
-      const title =
-        newAlerts.length === 1
+      const isSingleAvailable = newAlerts.length === 1 && first.alertKind === 'available';
+      const title = isSingleAvailable
+        ? `Agora disponível: ${first.animeTitle}`
+        : newAlerts.length === 1
           ? `Novo episódio: ${first.animeTitle}`
-          : `${newAlerts.length} novos episódios dos favoritos`;
-      const body =
-        newAlerts.length === 1
+          : `${newAlerts.length} novos avisos dos favoritos`;
+      const body = isSingleAvailable
+        ? `${first.episodeLabel}${first.audioType ? ` (${first.audioType})` : ''} já está disponível no Anisync.`
+        : newAlerts.length === 1
           ? `${first.episodeLabel}${first.audioType ? ` (${first.audioType})` : ''} já está disponível para assistir.`
-          : `${first.animeTitle} (${first.episodeLabel}) e mais ${newAlerts.length - 1} episódio(s).`;
+          : `${first.animeTitle} (${first.episodeLabel}) e mais ${newAlerts.length - 1} aviso(s).`;
 
       await deliverSystemNotification({
         title,
         body,
         channel: 'episodes',
         tag: `anisync-${first.id}`,
-        targetUrl: first.episodeUrl,
-        targetKind: 'episode',
+        targetUrl: isSingleAvailable ? first.animeUrl : first.episodeUrl,
+        targetKind: isSingleAvailable ? first.targetKind || 'anime' : 'episode',
       });
     },
     [deliverSystemNotification]
@@ -1218,17 +1258,24 @@ export default function App() {
       setCheckingAlerts(true);
       try {
         let latestByAnimeUrl: Record<string, FavoriteLatestInfo> = {};
-        const seriesUrls = initialFavs
-          .filter((f) => f.kind !== 'movie' && !/\/filmes\//i.test(f.url))
+        const checkUrls = initialFavs
+          .filter((f) => {
+            const norm = normalizeTopAnimesUrl(f.url);
+            const base = baselinesRef.current[norm] || baselinesRef.current[f.url];
+            if (isFavoriteItemUnavailable(f) || base?.awaitingAvailability || isAnisyncUri(f.url)) {
+              return true;
+            }
+            return f.kind !== 'movie' && !/\/filmes\//i.test(f.url);
+          })
           .map((f) => f.url)
           .slice(0, 30);
 
-        if (seriesUrls.length > 0 && navigator.onLine) {
+        if (checkUrls.length > 0 && navigator.onLine) {
           try {
             const res = await apiFetch('/api/favorites/check', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ urls: seriesUrls }),
+              body: JSON.stringify({ urls: checkUrls }),
             });
             if (res.ok) {
               const data = (await res.json()) as {
@@ -1254,6 +1301,53 @@ export default function App() {
           notifyAudioFilter: settingsRef.current.notifyAudioFilter,
         });
 
+        // Promote newly available favorites so Listas > Pendentes > Não assistidos updates immediately
+        if (Object.keys(detection.newlyAvailableByUrl).length > 0) {
+          let favoritesChanged = false;
+          const promotedFavs = currentFavs.map((fav) => {
+            const norm = normalizeTopAnimesUrl(fav.url);
+            const availUpdate =
+              detection.newlyAvailableByUrl[norm] || detection.newlyAvailableByUrl[fav.url];
+            if (!availUpdate) return fav;
+            const prevAvail = fav.providerAvailability;
+            const providerNames = Array.from(
+              new Set([
+                ...(prevAvail?.providerNames || []),
+                ...(availUpdate.sourceServerName ? [availUpdate.sourceServerName] : []),
+              ])
+            );
+            const nextAudio = availUpdate.audioType ?? fav.audioType ?? null;
+            const nextProviderAvailability = {
+              available: true,
+              unreleased: false,
+              hasDub: prevAvail?.hasDub || nextAudio === 'DUB',
+              hasLeg: prevAvail?.hasLeg || nextAudio !== 'DUB',
+              ...(prevAvail?.legUrl ? { legUrl: prevAvail.legUrl } : {}),
+              ...(prevAvail?.dubUrl ? { dubUrl: prevAvail.dubUrl } : {}),
+              providerNames,
+            };
+            favoritesChanged = true;
+            return {
+              ...fav,
+              audioType: nextAudio,
+              ...(availUpdate.sourceServerName
+                ? { sourceServerName: availUpdate.sourceServerName }
+                : {}),
+              ...(typeof availUpdate.totalEpisodesCount === 'number' &&
+              availUpdate.totalEpisodesCount > 0 &&
+              !availUpdate.isMovie
+                ? { episodesCount: availUpdate.totalEpisodesCount }
+                : {}),
+              providerAvailability: nextProviderAvailability,
+            };
+          });
+          if (favoritesChanged) {
+            favoritesRef.current = promotedFavs;
+            setFavorites(promotedFavs);
+            saveFavorites(promotedFavs);
+          }
+        }
+
         baselinesRef.current = detection.nextBaselines;
         setBaselines(detection.nextBaselines);
         saveFavoriteBaselines(detection.nextBaselines);
@@ -1270,21 +1364,32 @@ export default function App() {
 
         if (detection.newAlerts.length > 0) {
           const first = detection.newAlerts[0];
+          const isSingleAvailable =
+            detection.newAlerts.length === 1 && first.alertKind === 'available';
           const inQuietHours = isWithinQuietHours(settingsRef.current);
 
           if (settingsRef.current.showInAppEpisodeToasts) {
             showToast(
-              detection.newAlerts.length === 1
-                ? `Novo episódio: ${first.animeTitle}`
-                : `${detection.newAlerts.length} novos episódios disponíveis`,
+              isSingleAvailable
+                ? `Agora disponível: ${first.animeTitle}`
+                : detection.newAlerts.length === 1
+                  ? `Novo episódio: ${first.animeTitle}`
+                  : `${detection.newAlerts.length} novos avisos disponíveis`,
               {
                 kind: 'episode',
-                description:
-                  detection.newAlerts.length === 1
+                description: isSingleAvailable
+                  ? `${first.episodeLabel}${first.audioType ? ` · ${first.audioType}` : ''}`
+                  : detection.newAlerts.length === 1
                     ? `${first.episodeLabel}${first.audioType ? ` · ${first.audioType}` : ''} pronto para assistir`
                     : `${first.animeTitle} (${first.episodeLabel}) e mais ${detection.newAlerts.length - 1}`,
                 poster: first.poster || undefined,
-                actionLabel: detection.newAlerts.length === 1 ? 'Assistir' : 'Ver avisos',
+                actionLabel: isSingleAvailable
+                  ? first.targetKind === 'movie'
+                    ? 'Assistir'
+                    : 'Ver episódios'
+                  : detection.newAlerts.length === 1
+                    ? 'Assistir'
+                    : 'Ver avisos',
                 onAction: () => {
                   if (detection.newAlerts.length === 1) {
                     setAlerts((prev) => {
@@ -1292,8 +1397,16 @@ export default function App() {
                       saveFavoriteAlerts(next);
                       return next;
                     });
-                    openNotificationTargetRef.current(first.episodeUrl, 'episode');
+                    if (isSingleAvailable) {
+                      openNotificationTargetRef.current(
+                        first.animeUrl,
+                        first.targetKind || 'anime'
+                      );
+                    } else {
+                      openNotificationTargetRef.current(first.episodeUrl, 'episode');
+                    }
                   } else {
+                    setSearchOpen(false);
                     setActiveSection('library');
                     setRouteStack([{ view: 'catalog' }]);
                   }
@@ -2133,53 +2246,163 @@ export default function App() {
     [archiveState, fetchArchivePage]
   );
 
-  const handleSearch = useCallback(
-    async (query: string) => {
-      if (!query) {
-        setSearchQuery('');
-        setSearchResults(null);
-        setSearchPage(1);
-        setSearchTotalPages(1);
-        return;
-      }
+  const handleClearSearch = useCallback(() => {
+    searchReqSeqRef.current += 1;
+    setSearchQuery('');
+    setSearchResults(null);
+    setSearching(false);
+    setSearchPage(1);
+    setSearchTotalPages(1);
+    setSearchHasNextPage(false);
+    setSearchNextPage(null);
+  }, []);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    handleClearSearch();
+  }, [handleClearSearch]);
+
+  const handleOpenSearchFromHeader = useCallback(() => {
+    if (routeRef.current.view !== 'catalog') {
       navRequestGenRef.current += 1;
       setRouteStack([{ view: 'catalog' }]);
-      setSearchQuery(query);
+      setSearchOpen(true);
+      setSearchFocusNonce((n) => n + 1);
+      return;
+    }
+    setSearchOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setSearchFocusNonce((n) => n + 1);
+      } else {
+        handleClearSearch();
+      }
+      return next;
+    });
+  }, [handleClearSearch]);
+
+  const handleCommitRecentSearch = useCallback((rawTerm: string) => {
+    const trimmed = rawTerm.trim();
+    if (trimmed.length < 2) return;
+    setRecentSearches(pushRecentSearch(trimmed));
+  }, []);
+
+  const handleRemoveRecentSearch = useCallback((term: string) => {
+    setRecentSearches(removeRecentSearch(term));
+  }, []);
+
+  const handleClearRecentSearches = useCallback(() => {
+    clearRecentSearches();
+    setRecentSearches([]);
+  }, []);
+
+  const handleSearch = useCallback(
+    async (
+      query: string,
+      options: { onlyAvailable?: boolean; recordHistory?: boolean } = {}
+    ) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        handleClearSearch();
+        return;
+      }
+      const effectiveOnlyAvailable = options.onlyAvailable ?? searchOnlyAvailable;
+      const reqSeq = ++searchReqSeqRef.current;
+      navRequestGenRef.current += 1;
+      setRouteStack([{ view: 'catalog' }]);
+      setSearchOpen(true);
+      setSearchQuery(trimmed);
       setSearching(true);
       setSearchPage(1);
       setSearchTotalPages(1);
+      setSearchHasNextPage(false);
+      setSearchNextPage(null);
+      if (options.recordHistory && trimmed.length >= 2) {
+        setRecentSearches(pushRecentSearch(trimmed));
+      }
       try {
-        const data = await fetchSearchPageCached(query, 1);
-        setSearchResults(Array.isArray(data.results) ? data.results : []);
-        setSearchPage(data.currentPage || 1);
-        setSearchTotalPages(data.totalPages || 1);
+        const data = await fetchSearchPageCached(trimmed, 1, {
+          onlyAvailable: effectiveOnlyAvailable,
+        });
+        if (searchReqSeqRef.current !== reqSeq) return;
+        const list = Array.isArray(data.results) ? data.results : [];
+        const currentPage = data.currentPage || 1;
+        const totalPages = data.totalPages || 1;
+        const hasNext =
+          typeof data.hasNextPage === 'boolean' ? data.hasNextPage : currentPage < totalPages;
+        setSearchResults(list);
+        setSearchPage(currentPage);
+        setSearchTotalPages(totalPages);
+        setSearchHasNextPage(hasNext);
+        setSearchNextPage(
+          hasNext ? (data.nextPage ?? currentPage + 1) : null
+        );
       } catch (err) {
+        if (searchReqSeqRef.current !== reqSeq) return;
         showToast(err instanceof Error ? err.message : 'Erro ao buscar');
         setSearchResults([]);
       } finally {
-        setSearching(false);
+        if (searchReqSeqRef.current === reqSeq) {
+          setSearching(false);
+        }
       }
     },
-    [showToast]
+    [handleClearSearch, searchOnlyAvailable, showToast]
+  );
+
+  const handleChangeSearchOnlyAvailable = useCallback(
+    (nextOnlyAvailable: boolean, activeInputQuery?: string) => {
+      setSearchOnlyAvailable(nextOnlyAvailable);
+      const targetQuery = (activeInputQuery ?? searchQuery).trim();
+      if (targetQuery.length >= 2) {
+        void handleSearch(targetQuery, {
+          onlyAvailable: nextOnlyAvailable,
+          recordHistory: false,
+        });
+      }
+    },
+    [handleSearch, searchQuery]
   );
 
   const handleLoadMoreSearch = useCallback(async () => {
-    if (!searchQuery || loadingMoreSearch || searchPage >= searchTotalPages) return;
-    const nextPage = searchPage + 1;
+    if (!searchQuery || loadingMoreSearch || !searchHasNextPage) return;
+    const nextPage = searchNextPage ?? searchPage + 1;
+    const reqSeq = searchReqSeqRef.current;
     setLoadingMoreSearch(true);
     try {
-      const data = await fetchSearchPageCached(searchQuery, nextPage);
+      const data = await fetchSearchPageCached(searchQuery, nextPage, {
+        onlyAvailable: searchOnlyAvailable,
+      });
+      if (searchReqSeqRef.current !== reqSeq) return;
+      const currentPage = data.currentPage || nextPage;
+      const totalPages = data.totalPages || searchTotalPages;
+      const hasNext =
+        typeof data.hasNextPage === 'boolean' ? data.hasNextPage : currentPage < totalPages;
       setSearchResults((prev) =>
         dedupeSearchItems([...(prev || []), ...(data.results || [])])
       );
-      setSearchPage(data.currentPage || nextPage);
-      setSearchTotalPages(data.totalPages || searchTotalPages);
+      setSearchPage(currentPage);
+      setSearchTotalPages(totalPages);
+      setSearchHasNextPage(hasNext);
+      setSearchNextPage(hasNext ? (data.nextPage ?? currentPage + 1) : null);
     } catch (err) {
+      if (searchReqSeqRef.current !== reqSeq) return;
       showToast(err instanceof Error ? err.message : 'Erro ao carregar mais resultados');
     } finally {
-      setLoadingMoreSearch(false);
+      if (searchReqSeqRef.current === reqSeq) {
+        setLoadingMoreSearch(false);
+      }
     }
-  }, [loadingMoreSearch, searchPage, searchQuery, searchTotalPages, showToast]);
+  }, [
+    loadingMoreSearch,
+    searchHasNextPage,
+    searchNextPage,
+    searchOnlyAvailable,
+    searchPage,
+    searchQuery,
+    searchTotalPages,
+    showToast,
+  ]);
 
   const loadAnimeDetailsForRoute = useCallback(
     async (url: string, reqGen: number, seed?: MediaNavigationSeed) => {
@@ -3247,14 +3470,14 @@ export default function App() {
   ]);
 
   const handlePrefetchMoreSearch = useCallback(() => {
-    if (!searchQuery || searchPage >= searchTotalPages) return;
-    const nextPage = searchPage + 1;
+    if (!searchQuery || !searchHasNextPage) return;
+    const nextPage = searchNextPage ?? searchPage + 1;
     scheduleBackgroundPrefetch(
-      `search:${searchQuery.trim().toLowerCase()}:p${nextPage}`,
-      () => fetchSearchPageCached(searchQuery, nextPage),
+      `search:${searchQuery.trim().toLowerCase()}:p${nextPage}:avail:${searchOnlyAvailable ? '1' : '0'}`,
+      () => fetchSearchPageCached(searchQuery, nextPage, { onlyAvailable: searchOnlyAvailable }),
       { intentTriggered: true }
     );
-  }, [searchPage, searchQuery, searchTotalPages]);
+  }, [searchHasNextPage, searchNextPage, searchOnlyAvailable, searchPage, searchQuery]);
 
   const toggleFavorite = useCallback(
     (rawItem: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => {
@@ -3319,7 +3542,11 @@ export default function App() {
         saveFavoriteBaselines(nextBaselines);
       }
 
-      showToast('Adicionado aos favoritos! Você será avisado quando sair episódio novo.');
+      showToast(
+        isFavoriteItemUnavailable(normalizedItem)
+          ? 'Adicionado aos favoritos! Você será avisado assim que ficar disponível nos provedores.'
+          : 'Adicionado aos favoritos! Você será avisado quando sair episódio novo.'
+      );
     },
     [showToast]
   );
@@ -3386,7 +3613,12 @@ export default function App() {
 
   useEffect(() => {
     if (!animeDetails?.url) return;
-    const favMatch = findMatchingFavorite(animeDetails.url, favoritesRef.current);
+    const favMatch = findMatchingFavorite(animeDetails.url, favoritesRef.current, {
+      title: animeDetails.title,
+      originalTitle: animeDetails.originalTitle,
+      alternativeTitles: animeDetails.alternativeTitles,
+      externalIds: animeDetails.externalIds,
+    });
     if (!favMatch) return;
 
     if (animeDetails.episodes?.length) {
@@ -3400,6 +3632,29 @@ export default function App() {
         baselines: baselinesRef.current,
       });
       if (nextBaselines !== baselinesRef.current) {
+        baselinesRef.current = nextBaselines;
+        setBaselines(nextBaselines);
+        saveFavoriteBaselines(nextBaselines);
+      }
+    } else if (
+      animeDetails.kind === 'movie' &&
+      !isAnisyncUri(animeDetails.url)
+    ) {
+      const key = normalizeTopAnimesUrl(favMatch.url) || favMatch.url;
+      const cur = baselinesRef.current[key] || baselinesRef.current[favMatch.url];
+      if (cur?.awaitingAvailability) {
+        const nextBaselines: FavoriteBaselineMap = {
+          ...baselinesRef.current,
+          [key]: {
+            ...cur,
+            awaitingAvailability: undefined,
+            lastEpisodeUrl: normalizeTopAnimesUrl(animeDetails.url),
+            lastEpisodeNumber: 1,
+            lastEpisodeLabel: 'Filme disponível',
+            totalEpisodesCount: 1,
+            updatedAt: new Date().toISOString(),
+          },
+        };
         baselinesRef.current = nextBaselines;
         setBaselines(nextBaselines);
         saveFavoriteBaselines(nextBaselines);
@@ -3584,6 +3839,18 @@ export default function App() {
         saveFavoriteAlerts(next);
         return next;
       });
+      if (alert.alertKind === 'available') {
+        const targetKind: MediaKind = alert.targetKind || 'anime';
+        void openMediaUrl(alert.animeUrl, targetKind, {
+          title: alert.animeTitle,
+          poster: alert.poster,
+          kind: targetKind,
+          audioType: alert.audioType ?? null,
+          sourceServerName: alert.sourceServerName,
+          isMovie: targetKind === 'movie',
+        });
+        return;
+      }
       void openMediaUrl(alert.episodeUrl, 'episode', {
         title: alert.episodeTitle || `${alert.animeTitle} — ${alert.episodeLabel}`,
         seriesTitle: alert.animeTitle,
@@ -3848,10 +4115,7 @@ export default function App() {
   const handleSelectSection = (section: NavSection) => {
     navRequestGenRef.current += 1;
     setActiveSection(section);
-    setSearchQuery('');
-    setSearchResults(null);
-    setSearchPage(1);
-    setSearchTotalPages(1);
+    handleCloseSearch();
     setRouteStack([{ view: 'catalog' }]);
   };
 
@@ -3867,10 +4131,13 @@ export default function App() {
     []
   );
 
-  const navigateBackStep = useCallback((): boolean => {
+  const navigateBackStep = useCallback((options?: { fromAndroidBack?: boolean }): boolean => {
     if (pendingHistoryRemoval) {
       setClearAllHistoryCountdown(0);
       setPendingHistoryRemoval(null);
+      return true;
+    }
+    if (options?.fromAndroidBack && !settingsOpen && consumeAndroidBackOverlay()) {
       return true;
     }
     const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
@@ -3879,6 +4146,7 @@ export default function App() {
       settingsMobileDetailOpen:
         settingsOpen && isMobileViewport && settingsMobileDetailOpenRef.current,
       routeStack: routeStackRef.current,
+      searchOpen,
       hasSearchResults: searchResults !== null,
       hasCatalogFilters: Boolean(selectedGenre || selectedYear || selectedGlossary),
       activeSection,
@@ -3905,11 +4173,11 @@ export default function App() {
         }
         return true;
       }
+      case 'close-search':
+        handleCloseSearch();
+        return true;
       case 'clear-search':
-        setSearchQuery('');
-        setSearchResults(null);
-        setSearchPage(1);
-        setSearchTotalPages(1);
+        handleClearSearch();
         return true;
       case 'clear-catalog-filters':
         handleClearCatalogFilters();
@@ -3924,9 +4192,12 @@ export default function App() {
   }, [
     activeSection,
     handleClearCatalogFilters,
+    handleClearSearch,
+    handleCloseSearch,
     loadAnimeDetailsForRoute,
     loadEpisodeDetailsForRoute,
     pendingHistoryRemoval,
+    searchOpen,
     searchResults,
     selectedGenre,
     selectedGlossary,
@@ -3997,11 +4268,15 @@ export default function App() {
             label: s.label,
             url: s.url,
             isDefault: Boolean(s.default),
+            ...(s.language ? { language: s.language } : {}),
+            ...(s.format ? { format: s.format } : {}),
+            ...(s.kind ? { kind: s.kind } : {}),
           }))
         );
       } else {
         setCastAvailableSubtitles([]);
       }
+      setCastServerQualityVersion((v) => v + 1);
       setTvCastWebHelpers({
         pauseLocal: helpers?.pauseLocal,
         canPromptWebRemote: helpers?.canPromptWebRemote,
@@ -4149,6 +4424,7 @@ export default function App() {
   ]);
 
   const castModalServerOptions = useMemo<PlayerOption[]>(() => {
+    void castServerQualityVersion;
     const rawOpts = activeCastEpisodeDetails?.options || [];
     const remote = rawOpts
       .filter(
@@ -4157,12 +4433,29 @@ export default function App() {
           o.providerKind !== 'abyss' &&
           !/aniplay/i.test(o.label)
       )
-      .map((o) => ({ ...o, label: formatServerLabel(o.label, `Servidor ${o.nume}`) }));
+      .map((o) => {
+        const formatted: PlayerOption = {
+          ...o,
+          label: formatServerLabel(o.label, `Servidor ${o.nume}`),
+        };
+        const cachedEmbed = !formatted.directStreamUrl
+          ? getCachedEmbed(formatted.embedUrl)
+          : undefined;
+        const probed = getCachedServerQuality(formatted.embedUrl || formatted.directStreamUrl);
+        return enrichPlayerOptionWithResolvedMeta(formatted, cachedEmbed, probed);
+      });
     if (activeCastOfflineRecord) {
       return [buildOfflinePlayerOption(activeCastOfflineRecord), ...remote];
     }
     return remote;
-  }, [activeCastEpisodeDetails, activeCastOfflineRecord]);
+  }, [activeCastEpisodeDetails, activeCastOfflineRecord, castServerQualityVersion]);
+
+  const castEpisodeAudioHint = useMemo<AudioType>(() => {
+    const hintText = `${activeCastEpisodeDetails?.seriesTitle || ''} ${activeCastEpisodeDetails?.title || ''}`;
+    if (/\bdublad[oa]\b/i.test(hintText)) return 'DUB';
+    if (/\blegendad[oa]\b/i.test(hintText)) return 'LEG';
+    return null;
+  }, [activeCastEpisodeDetails?.seriesTitle, activeCastEpisodeDetails?.title]);
 
   // Extract HLS master playlist variants when only a single master .m3u8 stream is exposed
   useEffect(() => {
@@ -4193,6 +4486,16 @@ export default function App() {
         if (cancelled || !manifest) return;
         const parsed = parseHlsMasterVariants(manifest, candidate.url);
         setCastHlsParsedVariants({ masterUrl: candidate.url, variants: parsed });
+        const maxH = parsed.reduce((acc, v) => Math.max(acc, v.height || 0), 0);
+        const activeOpt = activeCastEpisodeDetails?.options?.find(
+          (o) => o.nume === activeCastServerNume
+        );
+        if (maxH > 0 && activeOpt) {
+          setCachedServerQuality(activeOpt.embedUrl || activeOpt.directStreamUrl, {
+            height: maxH,
+          });
+          setCastServerQualityVersion((v) => v + 1);
+        }
       })
       .catch(() => {
         // ignore manifest probe errors
@@ -4201,6 +4504,8 @@ export default function App() {
       cancelled = true;
     };
   }, [
+    activeCastEpisodeDetails?.options,
+    activeCastServerNume,
     castAvailableStreams,
     castHlsParsedVariants.masterUrl,
     tvCastMediaPayload?.qualityLabel,
@@ -4259,16 +4564,35 @@ export default function App() {
           resolved = await resolveEmbedCachedGlobal(opt);
         }
 
+        const cleanServerName = formatCleanServerOptionDisplay(opt, castEpisodeAudioHint).serverName;
+
         if (resolved.status !== 'resolved' || resolved.streams.length === 0) {
-          showToast(`O servidor ${opt.label} não respondeu agora. Tente outro servidor.`);
+          setCachedServerQuality(opt.embedUrl || opt.directStreamUrl, {
+            unavailable: true,
+            unavailableReason: resolved.errorMessage || 'Servidor indisponível neste episódio.',
+          });
+          showToast(
+            resolved.errorMessage
+              ? `${cleanServerName}: ${resolved.errorMessage}`
+              : `O servidor ${cleanServerName} não respondeu agora. Tente outro servidor.`
+          );
           return;
         }
+
+        const extractedQuality = extractBestQualityFromResolvedEmbed(resolved);
+        setCachedServerQuality(opt.embedUrl || opt.directStreamUrl, {
+          qualityLabel: extractedQuality.qualityLabel,
+          height: extractedQuality.height,
+          subtitles: resolved.subtitles,
+          audioTracks: resolved.audioTracks,
+        });
+        setCastServerQualityVersion((v) => v + 1);
 
         const bestStream =
           [...resolved.streams].sort((a, b) => (b.height || 0) - (a.height || 0))[0] ||
           resolved.streams[0];
         if (!bestStream) {
-          showToast(`Nenhum stream disponível em ${opt.label}.`);
+          showToast(`Nenhum stream disponível em ${cleanServerName}.`);
           return;
         }
 
@@ -4284,12 +4608,15 @@ export default function App() {
           : tvCastMediaPayload?.durationMs || 0;
         const ep = activeCastEpisodeDetails;
         const epAudioHintText = `${ep?.seriesTitle || ''} ${ep?.title || ''}`;
+        const inferredOptAudio = inferPlayerOptionAudioType(opt, castEpisodeAudioHint);
         const audioLabel =
-          opt.audioType === 'DUB' || /\bdublad[oa]\b/i.test(epAudioHintText)
-            ? 'Português (Dublado)'
-            : opt.audioType === 'LEG' || /\blegendad[oa]\b/i.test(epAudioHintText)
-              ? 'Japonês (Legendado)'
-              : '';
+          inferredOptAudio === 'MULTI'
+            ? 'Multi-áudio'
+            : inferredOptAudio === 'DUB' || /\bdublad[oa]\b/i.test(epAudioHintText)
+              ? 'Português (Dublado)'
+              : inferredOptAudio === 'LEG' || /\blegendad[oa]\b/i.test(epAudioHintText)
+                ? 'Japonês (Legendado)'
+                : '';
         const targetEpUrl =
           ep?.url || (curState.active ? curState.episodeUrl : '') || tvCastMediaPayload?.episodeUrl;
         const payloadMatchesEp = Boolean(
@@ -4358,15 +4685,16 @@ export default function App() {
           setTvCastClock(nextClock);
           setTvCastTickNow(now);
 
-          showToast(`Servidor alterado na TV para ${opt.label}.`);
+          showToast(`Servidor alterado na TV para ${cleanServerName}.`);
         } else {
-          showToast(`Servidor selecionado: ${opt.label}.`);
+          showToast(`Servidor selecionado: ${cleanServerName}.`);
         }
       } catch (err) {
+        const cleanErrName = formatCleanServerOptionDisplay(opt, castEpisodeAudioHint).serverName;
         const msg =
           err instanceof Error && err.message
             ? err.message
-            : `Não foi possível trocar para ${opt.label} na TV.`;
+            : `Não foi possível trocar para ${cleanErrName} na TV.`;
         showToast(msg);
       } finally {
         setSwitchingCastServerNume('');
@@ -4377,6 +4705,7 @@ export default function App() {
       activeCastOfflineRecord,
       activeCastServerNume,
       activeTvCastDevice,
+      castEpisodeAudioHint,
       clearStaleCastError,
       showToast,
       tvCastDeliveryPref,
@@ -4384,58 +4713,15 @@ export default function App() {
     ]
   );
 
-  const castModalQualityOptions = useMemo<TvCastQualityOption[]>(() => {
-    if (castAvailableStreams.length > 1) {
-      return castAvailableStreams.map((s, idx) => ({
-        id: s.url,
-        label: s.label || (s.height ? `${s.height}p` : `Qualidade ${idx + 1}`),
-        url: s.url,
-        format: s.format,
-        height: s.height,
-      }));
-    }
-    const baseStream =
-      castAvailableStreams[0] ||
-      (tvCastMediaPayload?.streamUrl
-        ? {
-            label: tvCastMediaPayload.qualityLabel || 'Padrão',
-            height: 0,
-            url: tvCastMediaPayload.streamUrl,
-            format: tvCastMediaPayload.streamFormat,
-          }
-        : null);
-    if (!baseStream?.url) return [];
-    if (
-      castHlsParsedVariants.masterUrl === baseStream.url &&
-      castHlsParsedVariants.variants.length > 1
-    ) {
-      return [
-        {
-          id: baseStream.url,
-          label: 'Automático',
-          url: baseStream.url,
-          format: baseStream.format,
-        },
-        ...castHlsParsedVariants.variants.map((v) => ({
-          id: v.url,
-          label: v.label,
-          url: v.url,
-          format: v.format,
-          height: v.height,
-        })),
-      ];
-    }
-    return [
-      {
-        id: baseStream.url,
-        label: baseStream.label || 'Padrão',
-        url: baseStream.url,
-        format: baseStream.format,
-        height: baseStream.height,
-        readOnly: true,
-      },
-    ];
-  }, [castAvailableStreams, castHlsParsedVariants, tvCastMediaPayload]);
+  const castModalQualityOptions = useMemo<TvCastQualityOption[]>(
+    () =>
+      normalizeCastQualityOptions({
+        streams: castAvailableStreams,
+        hlsParsedVariants: castHlsParsedVariants,
+        payload: tvCastMediaPayload,
+      }),
+    [castAvailableStreams, castHlsParsedVariants, tvCastMediaPayload]
+  );
 
   const activeCastQualityId = useMemo(() => {
     const activeUrl =
@@ -4551,10 +4837,12 @@ export default function App() {
       const embeddedAudio = syncedTvCastState.mediaTracks.filter((tr) => tr.type === 'AUDIO');
       if (embeddedAudio.length > 0) {
         for (const tr of embeddedAudio) {
+          const shortCode = formatLanguageShortCode(tr.language || tr.name);
           items.push({
             id: `cc-audio-${tr.trackId}`,
             label: tr.name || tr.language || `Áudio ${tr.trackId}`,
-            badge: tr.language || undefined,
+            badge: shortCode || tr.language || undefined,
+            tone: resolveCastAudioTone(tr.language || tr.name),
             kind: 'chromecast-track',
             trackId: tr.trackId,
             readOnly: embeddedAudio.length === 1,
@@ -4562,6 +4850,27 @@ export default function App() {
         }
         return items;
       }
+    }
+
+    // 1b. Pre-cast advertised embedded audio tracks on multi-audio servers
+    if (
+      selectedCastServerOption?.audioTracks &&
+      selectedCastServerOption.audioTracks.length > 1
+    ) {
+      selectedCastServerOption.audioTracks.forEach((tr, idx) => {
+        const shortCode = formatLanguageShortCode(tr.language || tr.label);
+        const techMeta = [tr.codec, tr.channels].filter(Boolean).join(' · ');
+        items.push({
+          id: `server-audio-track-${tr.id || idx}`,
+          label: tr.label || shortCode || `Áudio ${idx + 1}`,
+          badge: shortCode || undefined,
+          tone: resolveCastAudioTone(tr.language || tr.label),
+          detail: techMeta || undefined,
+          kind: 'server-option',
+          readOnly: true,
+        });
+      });
+      return items;
     }
 
     // 2. If the selected episode itself DOES NOT already list both DUB and LEG servers in Servidor,
@@ -4579,7 +4888,7 @@ export default function App() {
         (animeDetails && seriesUrl && isSameEpisodeUrl(animeDetails.url, seriesUrl)
           ? animeDetails
           : seriesUrl
-            ? getCachedAnimeDetailsFull(seriesUrl)
+            ? getCachedAnimeDetailsFull(seriesUrl) || getCachedAnimeDetailsQuick(seriesUrl)
             : null) || null;
       const dubTrack = parentAnime?.audioTracks?.DUB;
       const legTrack = parentAnime?.audioTracks?.LEG;
@@ -4610,6 +4919,7 @@ export default function App() {
               id: 'ver-audio-DUB',
               label: 'Português (Dublado)',
               badge: 'DUB',
+              tone: 'emerald',
               kind: 'audio-version',
               targetEpisodeUrl: dubEp.url,
             },
@@ -4617,6 +4927,7 @@ export default function App() {
               id: 'ver-audio-LEG',
               label: 'Japonês (Legendado)',
               badge: 'LEG',
+              tone: 'sky',
               kind: 'audio-version',
               targetEpisodeUrl: legEp.url,
             }
@@ -4628,32 +4939,40 @@ export default function App() {
 
     // 3. Otherwise display the real fixed audio language of the currently selected server cleanly (read-only)
     if (tvCastMediaPayload || syncedTvCastState.active) {
-      const rawAudioType = selectedCastServerOption?.audioType;
+      const inferredAudio = selectedCastServerOption
+        ? inferPlayerOptionAudioType(selectedCastServerOption, castEpisodeAudioHint)
+        : null;
       const rawLabel =
         (syncedTvCastState.active ? syncedTvCastState.audioLabel : '') ||
         tvCastMediaPayload?.audioLabel ||
         '';
       const epTextHint = `${activeCastEpisodeDetails?.seriesTitle || ''} ${activeCastEpisodeDetails?.title || ''}`;
+      const isMulti = inferredAudio === 'MULTI' || /\bmulti[- ]?[aá]udio\b/i.test(rawLabel);
       const isDub =
-        rawAudioType === 'DUB' || /\bdub/i.test(rawLabel) || /\bdublad[oa]\b/i.test(epTextHint);
+        !isMulti &&
+        (inferredAudio === 'DUB' || /\bdub/i.test(rawLabel) || /\bdublad[oa]\b/i.test(epTextHint));
       const isLeg =
-        rawAudioType === 'LEG' || /\bleg/i.test(rawLabel) || /\blegendad[oa]\b/i.test(epTextHint);
+        !isMulti &&
+        (inferredAudio === 'LEG' || /\bleg/i.test(rawLabel) || /\blegendad[oa]\b/i.test(epTextHint));
       const looksLikeServerName =
         Boolean(rawLabel) &&
         castModalServerOptions.some(
           (o) => o.label.trim().toLowerCase() === rawLabel.trim().toLowerCase()
         );
-      const displayLabel = isDub
-        ? 'Português (Dublado)'
-        : isLeg
-          ? 'Japonês (Legendado)'
-          : !looksLikeServerName && rawLabel
-            ? rawLabel
-            : 'Áudio padrão';
+      const displayLabel = isMulti
+        ? 'Multi-áudio'
+        : isDub
+          ? 'Português (Dublado)'
+          : isLeg
+            ? 'Japonês (Legendado)'
+            : !looksLikeServerName && rawLabel
+              ? rawLabel
+              : 'Áudio padrão';
       items.push({
         id: 'server-fixed-audio',
         label: displayLabel,
-        badge: isDub ? 'DUB' : isLeg ? 'LEG' : undefined,
+        badge: isMulti ? 'MULTI' : isDub ? 'DUB' : isLeg ? 'LEG' : undefined,
+        tone: isMulti ? 'amber' : isDub ? 'emerald' : isLeg ? 'sky' : 'slate',
         kind: 'server-option',
         readOnly: true,
       });
@@ -4663,8 +4982,9 @@ export default function App() {
   }, [
     activeCastEpisodeDetails,
     animeDetails,
+    castEpisodeAudioHint,
     castModalServerOptions,
-    selectedCastServerOption?.audioType,
+    selectedCastServerOption,
     syncedTvCastState.active,
     syncedTvCastState.audioLabel,
     syncedTvCastState.deviceProtocol,
@@ -4863,55 +5183,51 @@ export default function App() {
       tvCastMediaPayload.selectedServerNume === activeCastServerNume;
     const subsSource =
       castAvailableSubtitles.length > 0
-        ? castAvailableSubtitles.map((s) => ({ label: s.label, url: s.url }))
+        ? castAvailableSubtitles.map((s) => ({
+            label: s.label,
+            url: s.url,
+            language: s.language,
+            format: s.format,
+            kind: s.kind,
+          }))
         : payloadMatchesActiveServer
-          ? (tvCastMediaPayload?.subtitles || []).map((s) => ({ label: s.label, url: s.url }))
+          ? (tvCastMediaPayload?.subtitles || []).map((s) => ({
+              label: s.label,
+              url: s.url,
+              language: s.language,
+              format: s.format,
+              kind: s.kind,
+            }))
           : [];
-
-    const realTracks: TvCastSubtitleChoice[] = [];
-    subsSource.forEach((s, idx) => {
-      if (!s.url) return;
-      realTracks.push({
-        id: `sub-${idx}-${s.url}`,
-        label: s.label || `Legenda ${idx + 1}`,
-        url: s.url,
-        trackId: idx + 1,
-        disabled: false,
-      });
-    });
 
     const castStreamMatchesPayload =
       !tvCastMediaPayload?.streamUrl ||
       !syncedTvCastState.streamUrl ||
       syncedTvCastState.streamUrl === tvCastMediaPayload.streamUrl;
 
-    if (
+    const chromecastTextTracks =
       syncedTvCastState.active &&
       syncedTvCastState.deviceProtocol === 'chromecast' &&
       castStreamMatchesPayload &&
       Array.isArray(syncedTvCastState.mediaTracks)
-    ) {
-      for (const tr of syncedTvCastState.mediaTracks) {
-        if (tr.type !== 'TEXT') continue;
-        if (realTracks.some((item) => item.trackId === tr.trackId)) continue;
-        realTracks.push({
-          id: `cc-sub-${tr.trackId}`,
-          label: tr.name || tr.language || `Legenda ${tr.trackId}`,
-          url: '',
-          trackId: tr.trackId,
-          disabled: false,
-        });
-      }
-    }
+        ? syncedTvCastState.mediaTracks.filter((tr) => tr.type === 'TEXT')
+        : [];
 
-    if (realTracks.length === 0) {
-      return [];
-    }
+    const activeDisplay = selectedCastServerOption
+      ? formatCleanServerOptionDisplay(selectedCastServerOption, castEpisodeAudioHint)
+      : null;
 
-    return [{ id: 'off', label: 'Desativada', url: '', disabled: true }, ...realTracks];
+    return buildCastSubtitleChoices({
+      subtitles: subsSource,
+      chromecastTextTracks,
+      activeServerName: activeDisplay?.serverName,
+      activeProviderName: activeDisplay?.providerName,
+    });
   }, [
     activeCastServerNume,
     castAvailableSubtitles,
+    castEpisodeAudioHint,
+    selectedCastServerOption,
     switchingCastServerNume,
     syncedTvCastState.active,
     syncedTvCastState.deviceProtocol,
@@ -5128,7 +5444,7 @@ export default function App() {
         setTvCastModalOpen(false);
         return true;
       }
-      return navigateBackStepRef.current();
+      return navigateBackStepRef.current({ fromAndroidBack: true });
     };
 
     const onPopState = () => {
@@ -5147,6 +5463,33 @@ export default function App() {
       window.removeEventListener('popstate', onPopState);
     };
   }, []);
+
+  // Global keyboard shortcut ("/" or Ctrl/Cmd+K) opens dedicated Search outside text inputs
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (settingsOpen || tvCastModalOpen || pendingHistoryRemoval) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+      const isSlash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable;
+      const isModK = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k';
+      if (!isSlash && !isModK) return;
+      e.preventDefault();
+      if (routeRef.current.view !== 'catalog') {
+        navRequestGenRef.current += 1;
+        setRouteStack([{ view: 'catalog' }]);
+      }
+      setSearchOpen(true);
+      setSearchFocusNonce((n) => n + 1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingHistoryRemoval, settingsOpen, tvCastModalOpen]);
 
   const isClearAllHistoryLockActive =
     pendingHistoryRemoval?.kind === 'all' && clearAllHistoryCountdown > 0;
@@ -5397,6 +5740,8 @@ export default function App() {
         castActive={syncedTvCastState.active}
         castDeviceName={syncedTvCastState.deviceName}
         onOpenTvCastControls={() => setTvCastModalOpen(true)}
+        searchOpen={route.view === 'catalog' && searchOpen}
+        onOpenSearch={handleOpenSearchFromHeader}
       />
 
       {!isOnline && (
@@ -5416,20 +5761,52 @@ export default function App() {
             : 'pb-24 md:pb-16'
         }
       >
-        <div className={route.view === 'catalog' ? '' : 'hidden'} aria-hidden={route.view !== 'catalog'}>
+        {searchOpen && (
+          <div
+            className={route.view === 'catalog' ? '' : 'hidden'}
+            aria-hidden={route.view !== 'catalog'}
+          >
+            <SearchView
+              query={searchQuery}
+              onlyAvailable={searchOnlyAvailable}
+              results={searchResults}
+              searching={searching}
+              hasNextPage={searchHasNextPage}
+              searchPage={searchPage}
+              searchTotalPages={searchTotalPages}
+              loadingMore={loadingMoreSearch}
+              loadingRandom={loadingRandom}
+              recentSearches={recentSearches}
+              favorites={favorites}
+              isHidden={route.view !== 'catalog'}
+              focusNonce={searchFocusNonce}
+              onSearch={(q, opts) => void handleSearch(q, opts)}
+              onChangeOnlyAvailable={handleChangeSearchOnlyAvailable}
+              onLoadMore={() => void handleLoadMoreSearch()}
+              onPrefetchMore={handlePrefetchMoreSearch}
+              onClearSearch={handleClearSearch}
+              onClose={handleCloseSearch}
+              onOpenRandom={() => void handleOpenRandom()}
+              onCommitRecentSearch={handleCommitRecentSearch}
+              onRemoveRecentSearch={handleRemoveRecentSearch}
+              onClearRecentSearches={handleClearRecentSearches}
+              onOpenItem={openMediaUrl}
+              onPrefetchItem={handlePrefetchItem}
+              onToggleFavorite={toggleFavorite}
+            />
+          </div>
+        )}
+
+        <div
+          className={route.view === 'catalog' && !searchOpen ? '' : 'hidden'}
+          aria-hidden={route.view !== 'catalog' || searchOpen}
+        >
           <CatalogView
             catalog={catalog}
             loading={loadingCatalog}
             error={catalogError}
             activeSection={activeSection}
-            isHidden={route.view !== 'catalog'}
-            searchQuery={searchQuery}
-            searchResults={searchResults}
-            searching={searching}
-            searchPage={searchPage}
-            searchTotalPages={searchTotalPages}
-            loadingMoreSearch={loadingMoreSearch}
-            loadingRandom={loadingRandom}
+            isHidden={route.view !== 'catalog' || searchOpen}
             releases={releases}
             releasesPage={releasesPage}
             releasesTotalPages={releasesTotalPages}
@@ -5455,15 +5832,6 @@ export default function App() {
             alerts={alerts}
             baselines={baselines}
             onRetryCatalog={fetchCatalog}
-            onSearch={handleSearch}
-            onLoadMoreSearch={handleLoadMoreSearch}
-            onClearSearch={() => {
-              setSearchQuery('');
-              setSearchResults(null);
-              setSearchPage(1);
-              setSearchTotalPages(1);
-            }}
-            onOpenRandom={() => void handleOpenRandom()}
             onLoadMoreReleases={handleLoadMoreReleases}
             onSelectArchiveCategory={handleSelectArchiveCategory}
             onLoadMoreArchiveCategory={handleLoadMoreArchiveCategory}
@@ -5483,7 +5851,6 @@ export default function App() {
             onPrefetchMoreReleases={handlePrefetchMoreReleases}
             onPrefetchMoreArchive={handlePrefetchMoreArchive}
             onPrefetchMoreFiltered={handlePrefetchMoreFiltered}
-            onPrefetchMoreSearch={handlePrefetchMoreSearch}
             onToggleFavorite={toggleFavorite}
             onToggleMuteFavorite={handleToggleMuteFavorite}
             onOpenDownloadSettings={() => openSettingsModal('downloads', true)}
@@ -5895,6 +6262,12 @@ export default function App() {
         }
         onChangeVideoScale={handleSelectCastVideoScale}
         serverOptions={castModalServerOptions}
+        episodeAudioHint={castEpisodeAudioHint}
+        leadAudio={
+          settings.defaultAudioFilter === 'DUB' || settings.defaultAudioFilter === 'LEG'
+            ? settings.defaultAudioFilter
+            : null
+        }
         loadingServers={loadingCastEpisodeServers}
         activeServerNume={activeCastServerNume}
         switchingServerNume={switchingCastServerNume}

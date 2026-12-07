@@ -96,6 +96,32 @@ test('resolveBackNavigationStep prioritizes settings subpage, settings close, ro
   assert.equal(
     resolveBackNavigationStep({
       settingsOpen: false,
+      routeStack: [{ view: 'catalog' }, { view: 'anime', url: 'https://topanimes.net/animes/frieren/' }],
+      searchOpen: true,
+      hasSearchResults: true,
+      hasCatalogFilters: false,
+      activeSection: 'library',
+      defaultSection: 'releases',
+    }).type,
+    'pop-route'
+  );
+
+  assert.equal(
+    resolveBackNavigationStep({
+      settingsOpen: false,
+      routeStack: [{ view: 'catalog' }],
+      searchOpen: true,
+      hasSearchResults: false,
+      hasCatalogFilters: false,
+      activeSection: 'library',
+      defaultSection: 'releases',
+    }).type,
+    'close-search'
+  );
+
+  assert.equal(
+    resolveBackNavigationStep({
+      settingsOpen: false,
       routeStack: [{ view: 'catalog' }],
       hasSearchResults: true,
       hasCatalogFilters: false,

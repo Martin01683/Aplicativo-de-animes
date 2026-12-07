@@ -46,6 +46,7 @@ import {
   resolveAnimeHeroAudioBadges,
   resolveVisibleGenres,
 } from '../lib/animeInfoMeta';
+import { isAnisyncUri } from '../lib/catalog/idCodec';
 import { formatScheduleNoticeDisplay } from '../lib/catalog/providers/livechartProvider';
 import {
   formatEpisodeCardBadge,
@@ -62,6 +63,7 @@ import {
 } from '../lib/episodeAvailability';
 import { pickLatestAnimeEpisode } from '../lib/favoriteAlerts';
 import { formatSynopsisSourceCaption } from '../lib/translation';
+import { resolveOfflineDownloadMeta } from '../lib/offlineDownloadMeta';
 import {
   canonicalOfflineEpisodeUrl,
   type OfflineDownloadInput,
@@ -91,6 +93,11 @@ import type {
   FavoriteLatestInfo,
   ScheduleNotice,
 } from '../lib/types';
+import {
+  DownloadOptionsModal,
+  type DownloadAudioChoice,
+  type DownloadOptionsSelection,
+} from './DownloadOptionsModal';
 import { MediaPoster } from './MediaPoster';
 import { MediaTagsSection } from './MediaTagsSection';
 
@@ -155,6 +162,24 @@ export function AnimeDetailView({
   const [episodeFilter, setEpisodeFilter] = useState('');
   const [sortDesc, setSortDesc] = useState(false);
   const [confirmDeleteOfflineId, setConfirmDeleteOfflineId] = useState('');
+  const [downloadPickerTarget, setDownloadPickerTarget] = useState<
+    | {
+        mode: 'single';
+        ep: AnimeEpisodeLink;
+        epBadge: string;
+        epDisplayTitle: string;
+      }
+    | {
+        mode: 'batch';
+        groupLabel: string;
+        episodes: AnimeEpisodeLink[];
+      }
+    | null
+  >(null);
+
+  useEffect(() => {
+    setDownloadPickerTarget(null);
+  }, [anime.url]);
 
   useEffect(() => {
     if (!confirmDeleteOfflineId) return;
@@ -1069,20 +1094,45 @@ export function AnimeDetailView({
     const playableEps = anime.episodes.filter(isEpisodeAvailableOnServer);
     const availableEpisodesCount =
       playableEps.filter((ep) => ep.seasonNumber !== 0).length || playableEps.length;
+    const isMovieKind = anime.kind === 'movie';
+    const isPlayableOnProvider =
+      availableEpisodesCount > 0 || (isMovieKind && !isAnisyncUri(anime.url));
+    const isConfirmedUnavailable =
+      !isPlayableOnProvider && (loadingStage === 'ready' || isAnisyncUri(anime.url));
     const episodesCount =
       availableEpisodesCount > 0
         ? availableEpisodesCount
-        : Number.isFinite(parsedTotal) && parsedTotal > 0
-          ? parsedTotal
-          : anime.episodes.length > 0
-            ? anime.episodes.length
-            : undefined;
+        : isConfirmedUnavailable
+          ? undefined
+          : Number.isFinite(parsedTotal) && parsedTotal > 0
+            ? parsedTotal
+            : anime.episodes.length > 0
+              ? anime.episodes.length
+              : undefined;
     const isExternalCatalog = Boolean(anime.catalogSource && anime.catalogSource !== 'server');
     const providerPoster = anime.fallbackPoster || (!isExternalCatalog ? effectivePoster : undefined);
     const knownLatestWithTotal =
       primaryLatestEpisode && availableEpisodesCount > 0
         ? { ...primaryLatestEpisode, totalEpisodesCount: availableEpisodesCount }
         : primaryLatestEpisode;
+    const isUnreleasedStatus =
+      /not[_\s-]*yet[_\s-]*released|em breve|n[aã]o lan[çc]ado|upcoming/i.test(anime.status || '');
+    const providerAvailability = isConfirmedUnavailable
+      ? {
+          available: false,
+          hasLeg: false,
+          hasDub: false,
+          providerNames: [],
+          ...(isUnreleasedStatus ? { unreleased: true } : {}),
+        }
+      : isPlayableOnProvider
+        ? {
+            available: true,
+            hasLeg: anime.audioType !== 'DUB' || Boolean(anime.audioTracks?.LEG?.playableCount),
+            hasDub: anime.audioType === 'DUB' || Boolean(anime.audioTracks?.DUB?.playableCount),
+            providerNames: anime.sourceServerName ? [anime.sourceServerName] : [],
+          }
+        : undefined;
     onToggleFavorite(
       {
         id: anime.url,
@@ -1096,6 +1146,8 @@ export function AnimeDetailView({
         catalogSource: anime.catalogSource,
         sourceServerName: anime.sourceServerName,
         externalIds: anime.externalIds,
+        ...(isUnreleasedStatus ? { anilistStatus: 'NOT_YET_RELEASED' as const } : {}),
+        ...(providerAvailability ? { providerAvailability } : {}),
         ...(episodesCount ? { episodesCount } : {}),
         ...(providerPoster ? { providerPoster } : {}),
         ...(anime.originalTitle && !isExternalCatalog ? { providerTitle: anime.title } : {}),
@@ -2079,41 +2131,12 @@ export function AnimeDetailView({
                   }
                   return;
                 }
-                const inputs: OfflineDownloadInput[] = seasonOfflineRemainingEps.map((ep) => {
-                  const seed = buildSeedFromAnimeEpisode(anime, ep, activeEpisodes);
-                  const epBadge = formatEpisodeCardBadge(ep, isMovie);
-                  const hydratedTitle =
-                    ep.tvdbEpisodeId && hydratedTitlesById[ep.tvdbEpisodeId]
-                      ? hydratedTitlesById[ep.tvdbEpisodeId]
-                      : '';
-                  const epTitle = hydratedTitle || formatEpisodeCardTitle(ep, isMovie);
-                  const epDownloadTitle =
-                    epBadge &&
-                    !epTitle.toLowerCase().startsWith(epBadge.toLowerCase()) &&
-                    !/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(epTitle)
-                      ? `${epBadge} — ${epTitle}`
-                      : epTitle;
-                  return {
-                    episodeUrl: ep.url,
-                    title: epDownloadTitle,
-                    seriesTitle: anime.title,
-                    seriesUrl: anime.url,
-                    episodeLabel: epBadge,
-                    poster: ep.thumb || anime.backdrop || anime.poster,
-                    isMovie: false,
-                    seasonNumber: ep.seasonNumber,
-                    episodeNumber: ep.episodeNumber ?? undefined,
-                    prevUrl: seed.prevUrl,
-                    nextUrl: seed.nextUrl,
-                  };
+                if (seasonOfflineRemainingEps.length === 0) return;
+                setDownloadPickerTarget({
+                  mode: 'batch',
+                  groupLabel: group.label,
+                  episodes: seasonOfflineRemainingEps,
                 });
-                if (onStartBatchOfflineDownload) {
-                  void onStartBatchOfflineDownload(inputs, group.label);
-                } else if (onStartOfflineDownload) {
-                  for (const item of inputs) {
-                    void onStartOfflineDownload(item);
-                  }
-                }
               };
               const seasonDownloadLabel = seasonAllSavedOffline
                 ? 'Temporada salva'
@@ -2854,6 +2877,14 @@ export function AnimeDetailView({
 
                                     if (isSaved && epOffline) {
                                       const confirming = confirmDeleteOfflineId === epOffline.id;
+                                      const savedMeta = resolveOfflineDownloadMeta(epOffline);
+                                      const audioShort = savedMeta.audioShortLabel;
+                                      const audioBadgeClass =
+                                        audioShort === 'DUB'
+                                          ? 'bg-[#f97316]/20 text-[#fdba74] ring-[#f97316]/35'
+                                          : audioShort === 'LEG'
+                                            ? 'bg-sky-500/20 text-sky-200 ring-sky-400/35'
+                                            : 'bg-violet-500/20 text-violet-200 ring-violet-400/35';
                                       return (
                                         <div
                                           data-episode-download-btn="true"
@@ -2863,15 +2894,19 @@ export function AnimeDetailView({
                                             type="button"
                                             onClick={() => onOpenEpisode(ep.url, epSeed)}
                                             aria-label={`Assistir ${epBadge} offline`}
-                                            title={
-                                              epOffline.sizeBytes > 0
-                                                ? `Salvo offline (${formatBytes(epOffline.sizeBytes)}) · Toque para assistir`
-                                                : 'Salvo offline · Toque para assistir'
-                                            }
+                                            title={`${savedMeta.tooltipText} · Toque para assistir`}
                                             className="inline-flex items-center gap-1 px-2 py-0.5 transition-colors hover:bg-emerald-500/20 sm:px-2.5 sm:py-1"
                                           >
                                             <HardDrive className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
                                             <span>Salvo</span>
+                                            {audioShort && (
+                                              <span
+                                                data-detail-saved-audio={audioShort}
+                                                className={`inline-flex shrink-0 items-center rounded px-1 py-0.5 text-[9px] font-bold leading-none ring-1 ring-inset ${audioBadgeClass}`}
+                                              >
+                                                {audioShort}
+                                              </span>
+                                            )}
                                           </button>
                                           {onDeleteOfflineDownload && (
                                             <button
@@ -2914,27 +2949,14 @@ export function AnimeDetailView({
                                       <button
                                         type="button"
                                         data-episode-download-btn="true"
-                                        onClick={() => {
-                                          const epDownloadTitle =
-                                            epBadge &&
-                                            !epDisplayTitle.toLowerCase().startsWith(epBadge.toLowerCase()) &&
-                                            !/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(epDisplayTitle)
-                                              ? `${epBadge} — ${epDisplayTitle}`
-                                              : epDisplayTitle;
-                                          void onStartOfflineDownload({
-                                            episodeUrl: ep.url,
-                                            title: epDownloadTitle,
-                                            seriesTitle: anime.title,
-                                            seriesUrl: anime.url,
-                                            episodeLabel: epBadge,
-                                            poster: ep.thumb || anime.backdrop || anime.poster,
-                                            isMovie,
-                                            seasonNumber: ep.seasonNumber,
-                                            episodeNumber: ep.episodeNumber ?? undefined,
-                                            prevUrl: epSeed.prevUrl,
-                                            nextUrl: epSeed.nextUrl,
-                                          });
-                                        }}
+                                        onClick={() =>
+                                          setDownloadPickerTarget({
+                                            mode: 'single',
+                                            ep,
+                                            epBadge,
+                                            epDisplayTitle,
+                                          })
+                                        }
                                         aria-label={
                                           isError
                                             ? `Tentar baixar ${epBadge} novamente`
@@ -2943,8 +2965,8 @@ export function AnimeDetailView({
                                         title={
                                           isError
                                             ? epOffline?.errorMessage ||
-                                              'Falha no download. Toque para tentar novamente.'
-                                            : 'Baixar vídeo para assistir sem internet'
+                                              'Falha no download. Toque para escolher opções e tentar novamente.'
+                                            : 'Escolher áudio e qualidade para baixar'
                                         }
                                         className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors sm:px-2.5 sm:py-1 sm:text-xs ${
                                           isError
@@ -2991,6 +3013,127 @@ export function AnimeDetailView({
           </div>
         )}
       </section>
+
+      {downloadPickerTarget && (
+        <DownloadOptionsModal
+          open
+          title={
+            downloadPickerTarget.mode === 'batch'
+              ? downloadPickerTarget.groupLabel
+              : downloadPickerTarget.epDisplayTitle
+          }
+          subtitle={displayTitle}
+          availableAudioChoices={(() => {
+            if (hasBothAudioTracks) {
+              return ['LEG', 'DUB'] as DownloadAudioChoice[];
+            }
+            if (anime.audioType === 'DUB' || anime.audioType === 'LEG') {
+              return [anime.audioType] as DownloadAudioChoice[];
+            }
+            return ['ALL'] as DownloadAudioChoice[];
+          })()}
+          defaultAudio={
+            hasBothAudioTracks
+              ? activeAudioTab
+              : anime.audioType === 'DUB' || anime.audioType === 'LEG'
+                ? anime.audioType
+                : 'ALL'
+          }
+          batchCount={
+            downloadPickerTarget.mode === 'batch'
+              ? downloadPickerTarget.episodes.length
+              : undefined
+          }
+          onClose={() => setDownloadPickerTarget(null)}
+          onConfirm={(selection: DownloadOptionsSelection) => {
+            const target = downloadPickerTarget;
+            setDownloadPickerTarget(null);
+            const chosenAudio =
+              selection.audioPreference === 'DUB' || selection.audioPreference === 'LEG'
+                ? selection.audioPreference
+                : null;
+            const chosenTrackEpisodes =
+              hasBothAudioTracks && chosenAudio === 'DUB' && dubTrack
+                ? dubTrack.episodes
+                : hasBothAudioTracks && chosenAudio === 'LEG' && legTrack
+                  ? legTrack.episodes
+                  : activeEpisodes;
+
+            const resolveEpForChosenAudio = (ep: AnimeEpisodeLink): AnimeEpisodeLink => {
+              if (!hasBothAudioTracks || !chosenAudio || ep.episodeNumber === null) {
+                return ep;
+              }
+              const sNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
+              const matched = chosenTrackEpisodes.find(
+                (cand) =>
+                  isEpisodeAvailableOnServer(cand) &&
+                  (typeof cand.seasonNumber === 'number' ? cand.seasonNumber : 1) === sNum &&
+                  cand.episodeNumber === ep.episodeNumber
+              );
+              return matched || ep;
+            };
+
+            const buildDownloadInput = (
+              ep: AnimeEpisodeLink,
+              epBadge: string,
+              epTitle: string,
+              movieFlag: boolean
+            ): OfflineDownloadInput => {
+              const targetEp = resolveEpForChosenAudio(ep);
+              const seed = buildSeedFromAnimeEpisode(anime, targetEp, chosenTrackEpisodes);
+              const epDownloadTitle =
+                epBadge &&
+                !epTitle.toLowerCase().startsWith(epBadge.toLowerCase()) &&
+                !/(?:epis[oó]dio|episode|\bep\.?|\besp\.?|\bova\b)\s*\d+/i.test(epTitle)
+                  ? `${epBadge} — ${epTitle}`
+                  : epTitle;
+              return {
+                episodeUrl: targetEp.url,
+                title: epDownloadTitle,
+                seriesTitle: anime.title,
+                seriesUrl: anime.url,
+                episodeLabel: epBadge,
+                poster: targetEp.thumb || ep.thumb || anime.backdrop || anime.poster,
+                isMovie: movieFlag,
+                seasonNumber: targetEp.seasonNumber,
+                episodeNumber: targetEp.episodeNumber ?? undefined,
+                prevUrl: seed.prevUrl,
+                nextUrl: seed.nextUrl,
+                audioType: chosenAudio ?? targetEp.audioType ?? anime.audioType ?? undefined,
+                sourceName: anime.sourceServerName || undefined,
+                audioPreference: selection.audioPreference,
+                strictAudioPreference: selection.strictAudioPreference,
+                maxQualityHeight: selection.maxQualityHeight,
+              };
+            };
+
+            if (target.mode === 'single') {
+              if (!onStartOfflineDownload) return;
+              void onStartOfflineDownload(
+                buildDownloadInput(target.ep, target.epBadge, target.epDisplayTitle, isMovie)
+              );
+              return;
+            }
+
+            const batchInputs = target.episodes.map((ep) => {
+              const epBadge = formatEpisodeCardBadge(ep, false);
+              const hydratedTitle =
+                ep.tvdbEpisodeId && hydratedTitlesById[ep.tvdbEpisodeId]
+                  ? hydratedTitlesById[ep.tvdbEpisodeId]
+                  : '';
+              const epTitle = hydratedTitle || formatEpisodeCardTitle(ep, false);
+              return buildDownloadInput(ep, epBadge, epTitle, false);
+            });
+            if (onStartBatchOfflineDownload) {
+              void onStartBatchOfflineDownload(batchInputs, target.groupLabel);
+            } else if (onStartOfflineDownload) {
+              for (const item of batchInputs) {
+                void onStartOfflineDownload(item);
+              }
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

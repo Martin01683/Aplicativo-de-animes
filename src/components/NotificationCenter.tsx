@@ -371,18 +371,32 @@ export function NotificationCenter({
                       <span className="line-clamp-2 text-xs font-semibold leading-snug text-white group-hover:text-[#fb923c]">
                         {displayAnimeTitle}
                       </span>
-                      {!alert.read && (
+                      {alert.alertKind === 'available' ? (
+                        <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          Disponível
+                        </span>
+                      ) : !alert.read ? (
                         <span className="shrink-0 pt-0.5 text-[10px] font-semibold text-[#fb923c]">
                           · Novo
                         </span>
-                      )}
+                      ) : null}
                     </div>
                     <p className="mt-0.5 truncate text-[11px] font-medium tabular-nums text-slate-300">
                       {metaItems.join(' · ')}
                     </p>
-                    <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#fb923c]">
+                    <span
+                      className={`mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold ${
+                        alert.alertKind === 'available' ? 'text-emerald-300' : 'text-[#fb923c]'
+                      }`}
+                    >
                       <Play className="h-3 w-3 fill-current" />
-                      <span>Assistir episódio</span>
+                      <span>
+                        {alert.alertKind === 'available'
+                          ? alert.targetKind === 'movie'
+                            ? 'Assistir filme'
+                            : 'Ver episódios'
+                          : 'Assistir episódio'}
+                      </span>
                     </span>
                   </div>
                 </button>

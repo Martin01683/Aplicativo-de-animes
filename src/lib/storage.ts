@@ -73,6 +73,8 @@ const PROGRESS_KEY = 'anisync:progress:v1';
 const LEGACY_PROGRESS_KEY = 'topvlc:progress:v1';
 const ALERTS_KEY = 'anisync:alerts:v1';
 const LEGACY_ALERTS_KEY = 'topvlc:alerts:v1';
+const RECENT_SEARCHES_KEY = 'anisync:recent-searches:v1';
+const MAX_RECENT_SEARCHES = 8;
 const BASELINES_KEY = 'anisync:fav_baselines:v1';
 const LEGACY_BASELINES_KEY = 'topvlc:fav_baselines:v1';
 const SETTINGS_KEY = 'anisync:settings:v1';
@@ -1394,5 +1396,81 @@ export function persistUserBackupData(data: AnisyncBackupData): AnisyncBackupDat
   saveMutedFavoriteUrls(data.mutedFavoriteUrls);
   saveAppSettings(data.settings);
   return collectUserBackupData();
+}
+
+export function loadRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (clean.length < 2) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= MAX_RECENT_SEARCHES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentSearches(items: string[]): void {
+  try {
+    const seen = new Set<string>();
+    const cleanList: string[] = [];
+    for (const item of items) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (clean.length < 2) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleanList.push(clean);
+      if (cleanList.length >= MAX_RECENT_SEARCHES) break;
+    }
+    if (cleanList.length === 0) {
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+      return;
+    }
+    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(cleanList));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function pushRecentSearch(query: string): string[] {
+  const clean = query.trim();
+  const current = loadRecentSearches();
+  if (clean.length < 2) return current;
+  const lower = clean.toLowerCase();
+  const next = [clean, ...current.filter((item) => item.toLowerCase() !== lower)].slice(
+    0,
+    MAX_RECENT_SEARCHES
+  );
+  saveRecentSearches(next);
+  return next;
+}
+
+export function removeRecentSearch(query: string): string[] {
+  const lower = query.trim().toLowerCase();
+  const next = loadRecentSearches().filter((item) => item.toLowerCase() !== lower);
+  saveRecentSearches(next);
+  return next;
+}
+
+export function clearRecentSearches(): void {
+  try {
+    localStorage.removeItem(RECENT_SEARCHES_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 

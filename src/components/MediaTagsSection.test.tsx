@@ -62,28 +62,41 @@ describe('MediaTagsSection', () => {
     expect(screen.queryByTestId('media-tag-detail-box')).not.toBeInTheDocument();
   });
 
-  it('supports category filtering and shows the relevance explanation notice by default', async () => {
+  it('uses a category dropdown on both mobile and desktop and clears stale detail when switched', async () => {
     const user = userEvent.setup();
-    render(<MediaTagsSection tags={buildTags(true)} resetKey="anime-2" />);
+    const { container } = render(<MediaTagsSection tags={buildTags(true)} resetKey="anime-2" />);
 
     // Relevance guide is always visible when ranked tags are present
     expect(screen.getByTestId('tag-rank-info-box')).toBeInTheDocument();
     expect(screen.queryByTestId('tag-rank-info-toggle')).not.toBeInTheDocument();
 
+    // Unified dropdown is visible on desktop too (never hidden with sm:hidden, no desktop pill row)
+    // and integrates into the desktop header row while Mostrar spoilers stays right beside the tags
+    const categorySelect = screen.getByRole('combobox', {
+      name: /Filtrar tags por categoria/i,
+    });
+    expect(categorySelect.closest('.sm\\:hidden')).toBeNull();
+    expect(container.querySelectorAll('[data-tag-category-filter]')).toHaveLength(0);
+    expect(categorySelect).toHaveValue('');
+
+    const categoryControl = screen.getByTestId('media-tags-category-control');
+    expect(categoryControl.className).toContain('md:col-start-2');
+    expect(categoryControl.className).toContain('md:row-start-1');
+    expect(categoryControl).toContainElement(categorySelect);
+
+    const spoilerToggle = screen.getByTestId('toggle-spoiler-tags');
+    expect(categoryControl).not.toContainElement(spoilerToggle);
+    expect(spoilerToggle.className).toContain('w-full');
+
     // Category filter slices regular tags cleanly and clears stale active detail when switched
     await user.click(screen.getByRole('button', { name: /Tema 1/ }));
     expect(screen.getByTestId('media-tag-detail-box')).toHaveTextContent('Fantasia');
 
-    await user.click(screen.getByRole('button', { name: /Cenário/ }));
+    await user.selectOptions(categorySelect, 'Cenário');
+    expect(categorySelect).toHaveValue('Cenário');
     expect(screen.queryByTestId('media-tag-detail-box')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Tema 2/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Tema 1\b/ })).not.toBeInTheDocument();
-
-    // Mobile dropdown stays synced and can switch or reset categories
-    const categorySelect = screen.getByRole('combobox', {
-      name: /Filtrar tags por categoria/i,
-    });
-    expect(categorySelect).toHaveValue('Cenário');
 
     await user.selectOptions(categorySelect, 'Elenco Principal');
     expect(categorySelect).toHaveValue('Elenco Principal');
@@ -117,5 +130,44 @@ describe('MediaTagsSection', () => {
     expect(screen.getByRole('button', { name: /Kuudere/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Computação Gráfica/ })).not.toBeInTheDocument();
     expect(screen.getByTestId('toggle-more-tags')).toHaveTextContent('Ver mais 2 tags');
+  });
+
+  it('balances multi-tag rows edge-to-edge with centered label+rank while never stretching solo-tag rows', () => {
+    const tags: AnimeMediaTag[] = [
+      { name: 'Magic', label: 'Magia', rank: 92, isSpoiler: false },
+      { name: 'School', label: 'Escola', rank: 85, isSpoiler: false },
+      {
+        name: 'Primarily Adult Cast',
+        label: 'Elenco Principalmente Adulto',
+        rank: 76,
+        isSpoiler: false,
+      },
+      {
+        name: 'Unrequited Love',
+        label: 'Amor Não Correspondido',
+        rank: 61,
+        isSpoiler: false,
+      },
+    ];
+
+    render(<MediaTagsSection tags={tags} resetKey="anime-balanced-rows" />);
+
+    // Row 1 packs Magia + Escola side-by-side -> balanced fill on both mobile and desktop (no sm:flex-none override)
+    const magicBtn = screen.getByRole('button', { name: /Magia/ });
+    const schoolBtn = screen.getByRole('button', { name: /Escola/ });
+    for (const btn of [magicBtn, schoolBtn]) {
+      expect(btn.className).toContain('flex-auto');
+      expect(btn.className).toContain('justify-center');
+      expect(btn.className).not.toContain('sm:flex-none');
+    }
+
+    // Solo wide tags never stretch to 100% width
+    const adultCastBtn = screen.getByRole('button', { name: /Elenco Principalmente Adulto/ });
+    const unrequitedBtn = screen.getByRole('button', { name: /Amor Não Correspondido/ });
+    for (const btn of [adultCastBtn, unrequitedBtn]) {
+      expect(btn.className).toContain('inline-flex');
+      expect(btn.className).toContain('flex-initial');
+      expect(btn.className).not.toContain('flex-auto');
+    }
   });
 });

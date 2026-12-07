@@ -5,6 +5,8 @@ export interface ServerProbedMeta {
   height: number;
   subtitles?: SubtitleTrack[];
   audioTracks?: AudioTrackOption[];
+  unavailable?: boolean;
+  unavailableReason?: string;
   probedAt: number;
 }
 
@@ -17,9 +19,28 @@ export interface ExtractedEmbedQuality {
 }
 
 const SERVER_QUALITY_CACHE_TTL_MS = 20 * 60 * 1000;
+const SERVER_UNAVAILABLE_CACHE_TTL_MS = 2 * 60 * 1000;
 const SERVER_QUALITY_CACHE_MAX = 240;
 
 const serverQualityCache = new Map<string, ServerProbedMeta>();
+const serverQualityListeners = new Set<() => void>();
+
+function notifyServerQualityListeners(): void {
+  for (const listener of serverQualityListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeServerQualityCache(listener: () => void): () => void {
+  serverQualityListeners.add(listener);
+  return () => {
+    serverQualityListeners.delete(listener);
+  };
+}
 
 export function snapPixelHeightToStandard(rawHeight?: number | null): number {
   if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight) || rawHeight < 200) {
@@ -172,7 +193,11 @@ export function getCachedServerQuality(embedUrl?: string | null): ServerProbedMe
   if (!key) return undefined;
   const hit = serverQualityCache.get(key);
   if (!hit) return undefined;
-  if (Date.now() - hit.probedAt > SERVER_QUALITY_CACHE_TTL_MS) {
+  const ttl =
+    hit.unavailable && hit.height === 0
+      ? SERVER_UNAVAILABLE_CACHE_TTL_MS
+      : SERVER_QUALITY_CACHE_TTL_MS;
+  if (Date.now() - hit.probedAt > ttl) {
     serverQualityCache.delete(key);
     return undefined;
   }
@@ -189,6 +214,8 @@ export function setCachedServerQuality(
   const existing = getCachedServerQuality(key);
   const incomingHeight = snapPixelHeightToStandard(incoming.height);
   const existingHeight = existing?.height || 0;
+  const hasIncomingConcreteQuality =
+    incomingHeight > 0 || Boolean(incoming.qualityLabel && incoming.qualityLabel.trim());
 
   let nextHeight = existingHeight;
   let nextLabel = existing?.qualityLabel;
@@ -198,6 +225,20 @@ export function setCachedServerQuality(
     nextLabel = `${incomingHeight}p`;
   } else if (incoming.qualityLabel && (!nextLabel || (existingHeight === 0 && nextLabel === 'HLS'))) {
     nextLabel = incoming.qualityLabel.trim();
+  }
+
+  let nextUnavailable = existing?.unavailable;
+  let nextUnavailableReason = existing?.unavailableReason;
+
+  if (hasIncomingConcreteQuality) {
+    nextUnavailable = false;
+    nextUnavailableReason = undefined;
+  } else if (incoming.unavailable === true && nextHeight === 0) {
+    nextUnavailable = true;
+    nextUnavailableReason = incoming.unavailableReason?.trim() || existing?.unavailableReason;
+  } else if (incoming.unavailable === false) {
+    nextUnavailable = false;
+    nextUnavailableReason = undefined;
   }
 
   const next: ServerProbedMeta = {
@@ -211,6 +252,10 @@ export function setCachedServerQuality(
       incoming.audioTracks && incoming.audioTracks.length > 0
         ? incoming.audioTracks
         : existing?.audioTracks,
+    ...(typeof nextUnavailable === 'boolean' ? { unavailable: nextUnavailable } : {}),
+    ...(nextUnavailable && nextUnavailableReason
+      ? { unavailableReason: nextUnavailableReason }
+      : {}),
     probedAt: Date.now(),
   };
 
@@ -221,11 +266,13 @@ export function setCachedServerQuality(
     if (oldest !== undefined) serverQualityCache.delete(oldest);
   }
   serverQualityCache.set(key, next);
+  notifyServerQualityListeners();
   return next;
 }
 
 export function clearServerQualityCache(): void {
   serverQualityCache.clear();
+  notifyServerQualityListeners();
 }
 
 export async function probeHlsMasterResolution(
@@ -311,18 +358,42 @@ export function enrichPlayerOptionWithResolvedMeta(
           ? cachedEmbed.audioTracks
           : undefined;
 
+  const hasResolvedStreams =
+    Boolean(cachedEmbed && cachedEmbed.status === 'resolved' && cachedEmbed.streams.length > 0) ||
+    Boolean(probed && probed.height > 0);
+  const nextUnavailable = hasResolvedStreams
+    ? undefined
+    : probed?.unavailable === true
+      ? true
+      : cachedEmbed && cachedEmbed.status !== 'resolved'
+        ? true
+        : option.unavailable;
+  const nextUnavailableReason = nextUnavailable
+    ? probed?.unavailableReason || cachedEmbed?.errorMessage || option.unavailableReason
+    : undefined;
+
   if (
     nextQuality === option.qualityLabel &&
     nextSubtitles === option.directSubtitles &&
-    nextAudioTracks === option.audioTracks
+    nextAudioTracks === option.audioTracks &&
+    nextUnavailable === option.unavailable &&
+    nextUnavailableReason === option.unavailableReason
   ) {
     return option;
   }
 
-  return {
+  const enriched: PlayerOption = {
     ...option,
     ...(nextQuality ? { qualityLabel: nextQuality } : {}),
     ...(nextSubtitles ? { directSubtitles: nextSubtitles } : {}),
     ...(nextAudioTracks ? { audioTracks: nextAudioTracks } : {}),
   };
+  if (nextUnavailable) {
+    enriched.unavailable = true;
+    if (nextUnavailableReason) enriched.unavailableReason = nextUnavailableReason;
+  } else {
+    delete enriched.unavailable;
+    delete enriched.unavailableReason;
+  }
+  return enriched;
 }

@@ -678,7 +678,7 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
   });
 
   it('omits redundant top Avisos/Favoritos buttons in AnimeDetailView and avoids duplicate bottom toast for unavailable upcoming episodes', () => {
-    const detailTsx = readRepoFile('src/components/AnimeDetailView.tsx');
+    const detailTsx = readRepoFile('src/components/AnimeDetailView.tsx').replace(/\r\n/g, '\n');
     const returnIdx = detailTsx.lastIndexOf('  return (\n    <div className="mx-auto max-w-7xl');
     const heroCardIdx = detailTsx.indexOf('{/* Hero Info Card enriched by TheTVDB */}');
     assert.ok(returnIdx > 0 && heroCardIdx > returnIdx, 'Top bar and Hero Info Card markers must exist in AnimeDetailView');
@@ -763,7 +763,8 @@ describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
     assert.match(calendarTsx, /data-calendar-episode-tag="true"/);
     assert.match(calendarTsx, /data-calendar-service-name="true"/);
     assert.match(calendarTsx, /renderReleaseBadges\(item, true\)/);
-    assert.match(playerTsx, /onClick=\{\(\) => setMenuTab\('quality'\)\}\s*className="[^"]*sm:hidden"/);
+    assert.match(playerTsx, /<PlayerSettingsMenu/);
+    assert.match(playerTsx, /setMenuTab\('quality'\)/);
     assert.match(playerTsx, /setMenuTab\('subs'\)/);
     assert.match(playerTsx, /<PlayerTracksPanel/);
   });

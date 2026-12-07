@@ -861,13 +861,20 @@ export function PlayerTracksPanel({
                 type="button"
                 data-player-server-card={card.nume}
                 data-player-server-choice={card.nume}
+                title={
+                  card.unavailable && !card.isActive
+                    ? card.unavailableReason || 'Servidor indisponível neste episódio'
+                    : undefined
+                }
                 onClick={() => {
                   if (!card.isActive) onSelectServer(card.nume);
                 }}
                 className={`flex min-h-[54px] w-full items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
                   card.isActive
                     ? 'border-[#f97316] bg-[#161b26] text-white'
-                    : 'border-white/[0.09] bg-[#11151e] text-slate-200 hover:border-white/25 hover:bg-[#171c27] hover:text-white'
+                    : card.unavailable
+                      ? 'border-white/[0.07] bg-[#0f131b] text-slate-400 opacity-80 hover:border-white/20 hover:text-slate-200 hover:opacity-100'
+                      : 'border-white/[0.09] bg-[#11151e] text-slate-200 hover:border-white/25 hover:bg-[#171c27] hover:text-white'
                 }`}
               >
                 <span className="min-w-0 flex-1">
@@ -882,6 +889,11 @@ export function PlayerTracksPanel({
                         )}`}
                       >
                         {card.singleBadge.label}
+                      </span>
+                    )}
+                    {card.unavailable && !card.isActive && (
+                      <span className="inline-flex items-center rounded-md border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[10px] font-medium leading-tight text-rose-300">
+                        Indisponível
                       </span>
                     )}
                   </span>

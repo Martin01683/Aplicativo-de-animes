@@ -3,6 +3,7 @@ import type {
   AniListDiscoverFilters,
   AnimeDetails,
   CatalogArchiveCategory,
+  CatalogMediaItem,
   CatalogPreferences,
   DiscoverCatalogResponse,
   DiscoverTaxonomyResponse,
@@ -12,6 +13,7 @@ import type {
   MediaKind,
   PaginatedCatalogResponse,
   PaginatedSearchResponse,
+  SearchResultItem,
   SearchSuggestResponse,
   WeeklyCalendarResponse,
 } from '../types.ts';
@@ -364,17 +366,64 @@ export async function getAggregatedSearchSuggest(
   return getServerSearchSuggest(fetchHttp, query);
 }
 
+function annotateAvailableSearchResult(item: SearchResultItem): SearchResultItem {
+  if (item.providerAvailability) return item;
+  const hasDub = item.audioType === 'DUB';
+  const hasLeg = item.audioType !== 'DUB';
+  return {
+    ...item,
+    providerAvailability: {
+      available: true,
+      hasLeg,
+      hasDub,
+      ...(hasLeg ? { legUrl: item.url } : {}),
+      ...(hasDub ? { dubUrl: item.url } : {}),
+      providerNames: item.sourceServerName ? [item.sourceServerName] : [],
+    },
+  };
+}
+
+function mapCatalogItemToSearchResult(item: CatalogMediaItem): SearchResultItem {
+  return {
+    id: item.id,
+    title: item.title,
+    url: item.url,
+    kind: item.kind,
+    poster: item.poster,
+    year: item.year,
+    rating: item.rating,
+    audioType: item.audioType,
+    statusBadge: item.statusBadge,
+    catalogSource: item.catalogSource,
+    sourceServerName: item.sourceServerName,
+    externalIds: item.externalIds,
+    mediaFormat: item.mediaFormat,
+    englishTitle: item.englishTitle,
+    alternativeTitles: item.alternativeTitles,
+    genres: item.genres,
+    anilistStatus: item.anilistStatus,
+    episodesCount: item.episodesCount,
+    providerAvailability: item.providerAvailability,
+  };
+}
+
 /**
- * Full Paginated Search strictly from the integrated server
- * (with direct `tvdb:<id>` lookup shortcut).
+ * Full Paginated Search:
+ * - `onlyAvailable: true` (default): queries integrated streaming providers (plus `tvdb:<id>` shortcut).
+ * - `onlyAvailable: false`: queries AniList search annotated with real provider availability so users
+ *   can find, open, and favorite titles not yet available in streaming providers.
  */
 export async function getAggregatedSearch(
   fetchHttp: HttpFetcher,
   query: string,
   options: {
     page?: number;
+    onlyAvailable?: boolean;
   } = {}
 ): Promise<PaginatedSearchResponse> {
+  const page = options.page || 1;
+  const onlyAvailable = options.onlyAvailable !== false;
+
   if (parseDirectTvdbIdQuery(query)) {
     const results = await searchTheTvdb(fetchHttp, query).catch(() => []);
     return {
@@ -382,10 +431,59 @@ export async function getAggregatedSearch(
       results,
       currentPage: 1,
       totalPages: 1,
+      onlyAvailable,
+      hasNextPage: false,
+      nextPage: null,
       sourceMode: 'live',
     };
   }
-  return getServerSearch(fetchHttp, query, options.page || 1);
+
+  if (!onlyAvailable) {
+    try {
+      const discoverRes = await getAggregatedDiscoverCatalog(fetchHttp, {
+        search: query,
+        onlyAvailable: false,
+        sort: 'POPULARITY_DESC',
+        page,
+      });
+      const nextPage = discoverRes.hasNextPage
+        ? discoverRes.nextAniListPage || page + 1
+        : null;
+      return {
+        query,
+        results: discoverRes.items.map(mapCatalogItemToSearchResult),
+        currentPage: page,
+        totalPages: nextPage ? Math.max(page + 1, nextPage) : page,
+        onlyAvailable: false,
+        hasNextPage: Boolean(discoverRes.hasNextPage && nextPage),
+        nextPage,
+        sourceMode: 'live',
+      };
+    } catch {
+      if (page > 1) {
+        throw new Error('Não foi possível carregar mais resultados do AniList agora.');
+      }
+      const fallback = await getServerSearch(fetchHttp, query, page);
+      const hasNextPage = fallback.currentPage < fallback.totalPages;
+      return {
+        ...fallback,
+        results: fallback.results.map(annotateAvailableSearchResult),
+        onlyAvailable: false,
+        hasNextPage,
+        nextPage: hasNextPage ? fallback.currentPage + 1 : null,
+      };
+    }
+  }
+
+  const res = await getServerSearch(fetchHttp, query, page);
+  const hasNextPage = res.currentPage < res.totalPages;
+  return {
+    ...res,
+    results: res.results.map(annotateAvailableSearchResult),
+    onlyAvailable: true,
+    hasNextPage,
+    nextPage: hasNextPage ? res.currentPage + 1 : null,
+  };
 }
 
 /**

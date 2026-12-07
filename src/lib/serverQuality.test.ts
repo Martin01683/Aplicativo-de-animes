@@ -9,6 +9,7 @@ import {
   parseHlsMasterMaxHeight,
   setCachedServerQuality,
   snapPixelHeightToStandard,
+  subscribeServerQualityCache,
 } from './serverQuality.ts';
 import type { PlayerOption, ResolvedEmbed } from './types.ts';
 
@@ -153,5 +154,47 @@ describe('server quality probing and PlayerTracksPanel enrichment', () => {
       panel.filters.some((f) => f.id === '1080P'),
       'Mixed 1080p + 720p servers must automatically reveal the 1080p filter chip'
     );
+  });
+
+  it('tracks unavailable server probe failures, notifies subscribers, and clears unavailable when quality resolves', () => {
+    let updates = 0;
+    const unsubscribe = subscribeServerQualityCache(() => {
+      updates += 1;
+    });
+
+    const vidUrl = 'https://sk-boyceta.booonceivu.shop/?id=demo/11';
+    setCachedServerQuality(vidUrl, {
+      unavailable: true,
+      unavailableReason: 'Nenhum vídeo encontrado.',
+    });
+    assert.equal(updates, 1);
+
+    const cached = getCachedServerQuality(vidUrl);
+    assert.equal(cached?.unavailable, true);
+    assert.equal(cached?.unavailableReason, 'Nenhum vídeo encontrado.');
+
+    const opt: PlayerOption = {
+      nume: '3',
+      label: 'Vidstreaming',
+      embedUrl: vidUrl,
+      providerKind: 'vidstreaming',
+      sourceName: 'TopAnimes',
+      audioType: 'LEG',
+    };
+    const enrichedFailed = enrichPlayerOptionWithResolvedMeta(opt, null, cached);
+    assert.equal(enrichedFailed.unavailable, true);
+    assert.equal(enrichedFailed.unavailableReason, 'Nenhum vídeo encontrado.');
+
+    // Once the server recovers and resolves 1080p, unavailable clears automatically
+    setCachedServerQuality(vidUrl, { qualityLabel: '1080p', height: 1080 });
+    const recovered = getCachedServerQuality(vidUrl);
+    assert.equal(recovered?.unavailable, false);
+    assert.equal(recovered?.height, 1080);
+
+    const enrichedOk = enrichPlayerOptionWithResolvedMeta(opt, null, recovered);
+    assert.equal(enrichedOk.unavailable, undefined);
+    assert.equal(enrichedOk.qualityLabel, '1080p');
+
+    unsubscribe();
   });
 });

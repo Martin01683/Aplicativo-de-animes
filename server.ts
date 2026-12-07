@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import type { SnapshotAssetReader } from './src/lib/catalog/serverCatalog.ts';
@@ -34,6 +35,7 @@ import {
   getCachedLanTvDevices,
   getServerCastSessionByToken,
   getServerCastState,
+  handleServerDlnaRenderingControlNotify,
   prepareServerLanLink,
   resolveServerOfflineAsset,
   rewriteM3u8ForServerLanProxy,
@@ -46,6 +48,8 @@ import { buildM3uPlaylist, DEFAULT_BROWSER_UA, sanitizeFilename } from './src/li
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+dotenv.config({ quiet: true });
 
 const PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_STREAM_REFERER = 'https://topanimes.net/';
@@ -537,8 +541,23 @@ async function createAppServer(): Promise<void> {
   });
 
   app.get('/api/tv-cast/state', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ supported: true, state: getServerCastState() });
   });
+
+  app.all(
+    '/api/tv-cast/upnp-event/:token/rc',
+    express.text({ type: '*/*', limit: '256kb' }),
+    (req: Request, res: Response) => {
+      const token = String(req.params.token || '');
+      if (req.method.toUpperCase() === 'NOTIFY') {
+        const body = typeof req.body === 'string' ? req.body : '';
+        const seqHeader = typeof req.headers.seq === 'string' ? req.headers.seq : '';
+        handleServerDlnaRenderingControlNotify(token, body, seqHeader);
+      }
+      res.status(200).end();
+    }
+  );
 
   app.post('/api/tv-cast/start', async (req: Request, res: Response) => {
     const body = (req.body || {}) as {
@@ -1209,17 +1228,30 @@ async function createAppServer(): Promise<void> {
   });
 
   const httpServer = http.createServer(app);
+  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        host: true,
+        port: PORT,
+        allowedHosts: true,
         hmr: !disableHmr,
         ws: disableHmr ? false : { server: httpServer },
       },
       appType: 'custom',
     });
+    viteServer = vite;
+
+    if (!disableHmr) {
+      vite.watcher.on('change', (changedPath: string) => {
+        if (/^\.env(?:\..+)?$/i.test(path.basename(changedPath))) {
+          dotenv.config({ override: true, quiet: true });
+        }
+      });
+    }
 
     if (disableHmr) {
       app.get('/@vite/client', (_req: Request, res: Response) => {
@@ -1282,7 +1314,13 @@ export class ErrorOverlay extends HTMLElement {}
         if (disableHmr) {
           html = html.replace(/<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/i, '');
         }
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
+        res
+          .status(200)
+          .set({
+            'Content-Type': 'text/html',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+          })
+          .end(html);
       } catch (e) {
         vite.ssrFixStacktrace(e as Error);
         next(e);
@@ -1298,6 +1336,29 @@ export class ErrorOverlay extends HTMLElement {}
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Anisync server running on http://0.0.0.0:${PORT}`);
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await viteServer?.close();
+    } catch {
+      // ignore close errors during dev restart
+    }
+    httpServer.closeAllConnections?.();
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.once('SIGINT', () => {
+    void shutdown();
+  });
+  process.once('SIGTERM', () => {
+    void shutdown();
   });
 }
 

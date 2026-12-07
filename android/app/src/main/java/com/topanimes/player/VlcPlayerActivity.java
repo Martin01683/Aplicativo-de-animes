@@ -1049,8 +1049,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void updateHeaderTitles() {
-        titleView.setText(episodeTitle);
-        if (!seriesTitle.isEmpty() && !seriesTitle.equalsIgnoreCase(episodeTitle)) {
+        String headerPrimaryTitle = formatHeaderEpisodeTitle(seriesTitle, episodeTitle, isMovieFlag);
+        titleView.setText(headerPrimaryTitle);
+        if (!seriesTitle.isEmpty() && !seriesTitle.equalsIgnoreCase(headerPrimaryTitle)) {
             seriesTitleView.setText(seriesTitle);
             seriesTitleView.setVisibility(View.VISIBLE);
         } else {
@@ -3249,7 +3250,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
             textCol.addView(metaRow);
 
             TextView epTitleView = new TextView(this);
-            epTitleView.setText(ep.title != null && !ep.title.isEmpty() ? ep.title : "Episódio");
+            String drawerEpTitle = (ep.title != null && !ep.title.isEmpty())
+                ? formatHeaderEpisodeTitle(seriesTitle, ep.title, false)
+                : "Episódio";
+            epTitleView.setText(drawerEpTitle);
             epTitleView.setTextColor(Color.parseColor(isCurrent ? "#FFFFFF" : "#E2E8F0"));
             epTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             epTitleView.setMaxLines(1);
@@ -5068,8 +5072,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private void updateMediaSessionMetadata() {
         if (mediaSession == null) return;
         try {
+            String mediaTitle = formatHeaderEpisodeTitle(seriesTitle, episodeTitle, isMovieFlag);
             MediaMetadata.Builder builder = new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, episodeTitle != null ? episodeTitle : "Episódio");
+                .putString(MediaMetadata.METADATA_KEY_TITLE, mediaTitle);
             if (seriesTitle != null && !seriesTitle.isEmpty()) {
                 builder.putString(MediaMetadata.METADATA_KEY_ARTIST, seriesTitle);
             }
@@ -5609,6 +5614,77 @@ public class VlcPlayerActivity extends AppCompatActivity {
             return badge;
         }
         return badge + " — " + title;
+    }
+
+    private static String normalizeQuotesForPrefixMatch(String value) {
+        if (value == null || value.isEmpty()) return "";
+        return value
+            .replace('\u2018', '\'')
+            .replace('\u2019', '\'')
+            .replace('\u2032', '\'')
+            .replace('`', '\'')
+            .replace('\u00B4', '\'')
+            .replace('\u201C', '"')
+            .replace('\u201D', '"')
+            .replace('\u2033', '"');
+    }
+
+    private static final java.util.regex.Pattern HEADER_AUDIO_SUFFIX_PATTERN =
+        java.util.regex.Pattern.compile(
+            "(?i)(?:\\s*\\(\\s*(?:dublad[oa]|legendad[oa]|dual\\s*[aá]udio|dub|leg)\\s*\\)|\\s*[-–—:|]?\\s*\\b(?:dublad[oa]|legendad[oa]|dual\\s*[aá]udio)\\b)+\\s*$"
+        );
+
+    private static final java.util.regex.Pattern HEADER_EPISODE_MARKER_PATTERN =
+        java.util.regex.Pattern.compile(
+            "(?i)^(?:temporada\\s*\\d+|T\\d+\\s*[·\\-:]\\s*EP|epis[oó]dio|ep\\.?|esp(?:ecial)?\\.?|ova)\\b"
+        );
+
+    /**
+     * Strips a redundant leading series title from the episode header text so that
+     * long anime names (already displayed on the secondary subtitle line) never push
+     * "— Episódio X" past the ellipsis in the top player bar or MediaSession notification.
+     */
+    private static String formatHeaderEpisodeTitle(
+        String rawSeriesTitle,
+        String rawEpisodeTitle,
+        boolean isMovie
+    ) {
+        String eTitle = safeStr(rawEpisodeTitle).replaceAll("\\s+", " ").trim();
+        if (eTitle.isEmpty()) return "Episódio";
+        String sTitle = safeStr(rawSeriesTitle).replaceAll("\\s+", " ").trim();
+        if (isMovie || sTitle.isEmpty()) return eTitle;
+
+        String cleanSeries = HEADER_AUDIO_SUFFIX_PATTERN.matcher(sTitle).replaceAll("").trim();
+        String[] prefixes = cleanSeries.isEmpty() || cleanSeries.equalsIgnoreCase(sTitle)
+            ? new String[] { sTitle }
+            : new String[] { sTitle, cleanSeries };
+
+        String foldedEpisode = normalizeQuotesForPrefixMatch(eTitle);
+        String foldedEpisodeLower = foldedEpisode.toLowerCase(Locale.ROOT);
+
+        for (String prefix : prefixes) {
+            if (prefix.length() < 2) continue;
+            String foldedPrefixLower = normalizeQuotesForPrefixMatch(prefix).toLowerCase(Locale.ROOT);
+            if (!foldedEpisodeLower.startsWith(foldedPrefixLower)) continue;
+            if (eTitle.length() < prefix.length()) continue;
+
+            String tail = eTitle.substring(prefix.length()).trim();
+            if (tail.isEmpty()) return eTitle;
+
+            // Remove optional trailing audio tag or leaked episode digits directly after the series name
+            String tailCleaned = tail
+                .replaceFirst("(?i)^(?:\\(\\s*(?:dublad[oa]|legendad[oa]|dual\\s*[aá]udio|dub|leg)\\s*\\)|(?:dublad[oa]|legendad[oa]|dual\\s*[aá]udio)\\b)\\s*", "")
+                .replaceFirst("^0*\\d{1,4}\\s*(?=[—–\\-:|·])", "")
+                .trim();
+            // Strip leading dash/colon/bullet separator
+            String afterSep = tailCleaned.replaceFirst("^[—–\\-:|·]+\\s*", "").trim();
+            if (!afterSep.equals(tailCleaned)) {
+                if (!afterSep.isEmpty()) return afterSep;
+            } else if (HEADER_EPISODE_MARKER_PATTERN.matcher(tailCleaned).find()) {
+                return tailCleaned;
+            }
+        }
+        return eTitle;
     }
 
     private static String formatEpisodeTitleWithSeries(String rawSeriesTitle, String rawEpisodeTitle) {

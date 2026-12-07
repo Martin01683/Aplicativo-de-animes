@@ -1,4 +1,5 @@
 import { isEpisodeAvailableOnServer } from './episodeAvailability.ts';
+import { formatOfflineBytes } from './offlineDownloadMeta.ts';
 import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads.ts';
 import { isSameEpisodeUrl, resolveSeriesPrevNext } from './nativeVlcPlayer.ts';
 import type {
@@ -18,6 +19,8 @@ export interface CleanServerDisplay {
   providerName: string;
   audioType: ServerAudioBucket;
   qualityLabel?: string;
+  unavailable?: boolean;
+  unavailableReason?: string;
   isOffline: boolean;
   isMultiAudio: boolean;
   isTorrent: boolean;
@@ -412,6 +415,33 @@ export function formatCleanServerOptionDisplay(
       opt.torrentMeta?.resolution || opt.qualityLabel,
       offlineName
     );
+    const offlineMetaParts: string[] = [];
+    const om = opt.offlineMeta;
+    if (om?.sizeBytes && Number.isFinite(om.sizeBytes) && om.sizeBytes > 0) {
+      offlineMetaParts.push(formatOfflineBytes(om.sizeBytes));
+    }
+    if (isMultiAudio && audioLanguages.length > 0) {
+      offlineMetaParts.push(`Áudio ${audioLanguages.slice(0, 3).join(', ')}`);
+    }
+    const originProvider = (om?.originProviderName || '').trim();
+    const originServer = (om?.originServerName || '').trim();
+    const originLabel =
+      originProvider && originServer && originProvider.toLowerCase() !== originServer.toLowerCase()
+        ? `${originProvider} · ${originServer}`
+        : originProvider || originServer || '';
+    if (originLabel) offlineMetaParts.push(originLabel);
+    const formatLabel =
+      om?.format === 'mp4' ? 'MP4' : om?.format === 'hls' ? 'HLS' : '';
+    if (formatLabel) offlineMetaParts.push(formatLabel);
+    const subSummary =
+      (om?.subtitleSummary || '').trim() ||
+      (subtitleLanguages.length === 1
+        ? `Legenda ${subtitleLanguages[0]}`
+        : subtitleLanguages.length > 1
+          ? `Legendas ${subtitleLanguages.slice(0, 3).join(', ')}`
+          : '');
+    if (subSummary) offlineMetaParts.push(subSummary);
+
     return {
       serverName: offlineName,
       providerId,
@@ -423,7 +453,7 @@ export function formatCleanServerOptionDisplay(
       isTorrent: false,
       audioLanguages,
       subtitleLanguages,
-      metaParts,
+      metaParts: offlineMetaParts,
     };
   }
 
@@ -459,10 +489,9 @@ export function formatCleanServerOptionDisplay(
     }
   }
 
-  const qualityLabel = resolveServerButtonQualityLabel(
-    opt.torrentMeta?.resolution || opt.qualityLabel,
-    clean
-  );
+  const qualityLabel = opt.unavailable
+    ? undefined
+    : resolveServerButtonQualityLabel(opt.torrentMeta?.resolution || opt.qualityLabel, clean);
 
   return {
     serverName: clean,
@@ -470,6 +499,10 @@ export function formatCleanServerOptionDisplay(
     providerName,
     audioType,
     ...(qualityLabel ? { qualityLabel } : {}),
+    ...(opt.unavailable ? { unavailable: true } : {}),
+    ...(opt.unavailable && opt.unavailableReason
+      ? { unavailableReason: opt.unavailableReason }
+      : {}),
     isOffline: false,
     isMultiAudio,
     isTorrent,
@@ -801,6 +834,8 @@ export interface AudioServerCardItem {
   isOffline: boolean;
   isTorrent: boolean;
   isMultiAudio: boolean;
+  unavailable?: boolean;
+  unavailableReason?: string;
   singleBadge?: {
     label: string;
     tone: AudioLanguageTone;
@@ -1165,15 +1200,19 @@ export function buildAudioServerPanelModel(params: {
         streamMetaParts.push(display.providerName);
       }
       streamMetaParts.push('Stream');
-      if (resolution) streamMetaParts.push(resolution);
-      if (subtitleCount > 0) {
-        streamMetaParts.push(
-          subtitleCount === 1 ? '1 legenda externa' : `${subtitleCount} legendas`
-        );
-      } else if (display.audioType === 'LEG') {
-        streamMetaParts.push('Legenda embutida');
-      } else if (display.audioType === 'DUB') {
-        streamMetaParts.push('Sem legenda externa');
+      if (display.unavailable) {
+        streamMetaParts.push('Indisponível agora');
+      } else {
+        if (resolution) streamMetaParts.push(resolution);
+        if (subtitleCount > 0) {
+          streamMetaParts.push(
+            subtitleCount === 1 ? '1 legenda externa' : `${subtitleCount} legendas`
+          );
+        } else if (display.audioType === 'LEG') {
+          streamMetaParts.push('Legenda embutida');
+        } else if (display.audioType === 'DUB') {
+          streamMetaParts.push('Sem legenda externa');
+        }
       }
     } else if (display.isOffline) {
       if (resolution) streamMetaParts.push(resolution);
@@ -1199,6 +1238,8 @@ export function buildAudioServerPanelModel(params: {
       isOffline: display.isOffline,
       isTorrent: display.isTorrent,
       isMultiAudio,
+      ...(display.unavailable ? { unavailable: true } : {}),
+      ...(display.unavailableReason ? { unavailableReason: display.unavailableReason } : {}),
       singleBadge,
       resolution,
       resolutionHeight,
@@ -1288,6 +1329,9 @@ export function sortAudioServerCards(
   return [...cards].sort((a, b) => {
     if (a.isOffline !== b.isOffline) {
       return a.isOffline ? -1 : 1;
+    }
+    if (Boolean(a.unavailable) !== Boolean(b.unavailable)) {
+      return a.unavailable ? 1 : -1;
     }
     if (mode === 'seeds') {
       const sa = a.seedHealth?.count ?? -1;

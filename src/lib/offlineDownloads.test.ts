@@ -12,6 +12,7 @@ import {
   computeTotalOfflineBytes,
   formatDownloadSpeed,
   isLocalOfflinePlaybackUrl,
+  normalizeNativeOfflineRecord,
   OFFLINE_LOCAL_SERVER_NUME,
   pickBestOfflineStream,
   SerialDownloadQueue,
@@ -163,6 +164,58 @@ describe('offline video download engine helpers', () => {
     assert.equal(total, 120_000_000);
   });
 
+  it('populates audio and offlineMeta on buildOfflinePlayerOption and preserves metadata across older native APK hydration', () => {
+    const richRecord: OfflineDownloadRecord = {
+      id: 'dl_rich_1',
+      episodeUrl: 'anisync://episode/tvdb/999/s1/e1',
+      canonicalUrl: 'anisync://episode/tvdb/999/s1/e1',
+      title: 'Episódio 1',
+      seriesTitle: 'Solo Leveling',
+      status: 'completed',
+      progress: 100,
+      downloadedBytes: 183_400_000,
+      totalBytes: 183_400_000,
+      sizeBytes: 183_400_000,
+      format: 'mp4',
+      qualityLabel: '1080p (Full HD)',
+      serverLabel: 'TopAnimes [DUB] · KojimaCDN',
+      audioType: 'DUB',
+      sourceName: 'TopAnimes',
+      sourceId: 'topanimes',
+      engine: 'aria2c',
+      storageKind: 'native',
+      playbackUrl: 'http://127.0.0.1:41234/offline/dl_rich_1/video.mp4',
+      subtitles: [],
+      savedAt: 1700000000000,
+    };
+
+    const opt = buildOfflinePlayerOption(richRecord);
+    assert.equal(opt.audioType, 'DUB');
+    assert.equal(opt.offlineMeta?.sizeBytes, 183_400_000);
+    assert.equal(opt.offlineMeta?.originProviderName, 'TopAnimes');
+    assert.equal(opt.offlineMeta?.originServerName, 'KojimaCDN');
+    assert.equal(opt.offlineMeta?.format, 'mp4');
+
+    // Simulate an older APK returning a native record without the new metadata fields
+    const hydrated = normalizeNativeOfflineRecord(
+      {
+        id: 'dl_rich_1',
+        episodeUrl: 'anisync://episode/tvdb/999/s1/e1',
+        title: 'Episódio 1',
+        sizeBytes: 183_400_000,
+        format: 'mp4',
+        qualityLabel: '1080p (Full HD)',
+        serverLabel: 'TopAnimes [DUB] · KojimaCDN',
+        playbackUrl: 'http://127.0.0.1:41234/offline/dl_rich_1/video.mp4',
+      },
+      richRecord
+    );
+    assert.equal(hydrated?.audioType, 'DUB');
+    assert.equal(hydrated?.sourceName, 'TopAnimes');
+    assert.equal(hydrated?.sourceId, 'topanimes');
+    assert.equal(hydrated?.engine, 'aria2c');
+  });
+
   it('wires Android native offline plugin, loopback Range serving, VLC offline playback, and both UI entry points', () => {
     const mainActivity = readRepoFile(
       'android/app/src/main/java/com/topanimes/player/MainActivity.java'
@@ -185,6 +238,17 @@ describe('offline video download engine helpers', () => {
     assert.match(offlinePlugin, /downloadHlsStream/);
     assert.match(offlinePlugin, /findMpegTsSyncOffset/);
     assert.match(offlinePlugin, /findCompletedDownloadForEpisodeUrl/);
+    assert.match(offlinePlugin, /obj\.put\("audioType",\s*req\.audioType\)/);
+    assert.match(offlinePlugin, /obj\.put\("isMultiAudio",\s*req\.isMultiAudio\)/);
+    assert.match(offlinePlugin, /obj\.put\("audioLanguages",/);
+    assert.match(offlinePlugin, /obj\.put\("sourceName",\s*req\.sourceName\)/);
+    assert.match(offlinePlugin, /obj\.put\("sourceId",\s*req\.sourceId\)/);
+    assert.match(offlinePlugin, /rec\.put\("audioType",/);
+    assert.match(offlinePlugin, /rec\.put\("isMultiAudio",/);
+    assert.match(offlinePlugin, /rec\.put\("audioLanguages",/);
+    assert.match(offlinePlugin, /rec\.put\("sourceName",/);
+    assert.match(offlinePlugin, /rec\.put\("sourceId",/);
+    assert.match(offlinePlugin, /rec\.put\("engine",/);
 
     const vlcActivity = readRepoFile(
       'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'

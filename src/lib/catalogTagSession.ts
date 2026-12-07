@@ -12,6 +12,7 @@ export interface CatalogTagSessionState {
   excludedTags: string[];
   minimumTagRank: number;
   tagMinRanks: Record<string, number>;
+  excludeTagMinRanks: Record<string, number>;
 }
 
 const DEFAULT_SESSION: CatalogTagSessionState = {
@@ -21,6 +22,7 @@ const DEFAULT_SESSION: CatalogTagSessionState = {
   excludedTags: [],
   minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
   tagMinRanks: {},
+  excludeTagMinRanks: {},
 };
 
 let memorySession: CatalogTagSessionState | null = null;
@@ -75,6 +77,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
       excludedTags: [],
       minimumTagRank: DEFAULT_ANILIST_MIN_TAG_RANK,
       tagMinRanks: {},
+      excludeTagMinRanks: {},
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -94,6 +97,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
       ? Math.min(100, Math.max(0, Math.round(rawRank)))
       : DEFAULT_ANILIST_MIN_TAG_RANK;
   const tagMinRanks = sanitizeTagMinRanks(obj.tagMinRanks, selectedTags);
+  const excludeTagMinRanks = sanitizeTagMinRanks(obj.excludeTagMinRanks, excludedTags);
 
   return {
     selectedGenres,
@@ -102,6 +106,7 @@ export function sanitizeCatalogTagSession(raw: unknown): CatalogTagSessionState 
     excludedTags,
     minimumTagRank,
     tagMinRanks,
+    excludeTagMinRanks,
   };
 }
 
@@ -112,7 +117,8 @@ export function isCatalogTagSessionEmpty(state: CatalogTagSessionState): boolean
     state.selectedTags.length === 0 &&
     state.excludedTags.length === 0 &&
     state.minimumTagRank === DEFAULT_ANILIST_MIN_TAG_RANK &&
-    Object.keys(state.tagMinRanks || {}).length === 0
+    Object.keys(state.tagMinRanks || {}).length === 0 &&
+    Object.keys(state.excludeTagMinRanks || {}).length === 0
   );
 }
 
@@ -152,6 +158,7 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
           excludedTags: [...parsed.excludedTags],
           minimumTagRank: parsed.minimumTagRank,
           tagMinRanks: { ...parsed.tagMinRanks },
+          excludeTagMinRanks: { ...parsed.excludeTagMinRanks },
         };
       }
       if (!storageWriteFailed) {
@@ -170,11 +177,15 @@ export function loadCatalogTagSession(): CatalogTagSessionState {
     excludedTags: [...base.excludedTags],
     minimumTagRank: base.minimumTagRank,
     tagMinRanks: { ...base.tagMinRanks },
+    excludeTagMinRanks: { ...base.excludeTagMinRanks },
   };
 }
 
 export function saveCatalogTagSession(
-  state: Omit<CatalogTagSessionState, 'tagMinRanks'> & { tagMinRanks?: Record<string, number> }
+  state: Omit<CatalogTagSessionState, 'tagMinRanks' | 'excludeTagMinRanks'> & {
+    tagMinRanks?: Record<string, number>;
+    excludeTagMinRanks?: Record<string, number>;
+  }
 ): void {
   const clean = sanitizeCatalogTagSession(state);
   memorySession = clean;

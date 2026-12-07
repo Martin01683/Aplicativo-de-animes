@@ -325,3 +325,45 @@ export function packTagsIntoRows(
   return rows;
 }
 
+/**
+ * Decides whether a packed tag row should gently distribute leftover horizontal space
+ * across its chips (`flex-auto justify-center`) on both mobile and desktop:
+ * - Solo rows (`row.length < 2`) NEVER stretch.
+ * - Sparse final rows with lots of leftover width (common on wide desktop containers)
+ *   stay naturally left-aligned instead of over-stretching.
+ * - Full multi-tag rows fill cleanly edge-to-edge with label + `%` centered together.
+ */
+export function shouldBalanceTagRow(
+  row: readonly AnimeMediaTag[],
+  containerWidthPx: number,
+  options?: {
+    isLastRow?: boolean;
+    gapPx?: number;
+    measureLabelPx?: (label: string) => number;
+    measureChipWidthPx?: (tag: AnimeMediaTag) => number | undefined;
+  }
+): boolean {
+  if (row.length < 2) return false;
+  if (!Number.isFinite(containerWidthPx) || containerWidthPx <= 0) return false;
+
+  const gapPx = options?.gapPx ?? 6;
+  let naturalWidth = gapPx * (row.length - 1);
+  for (const tag of row) {
+    const exact = options?.measureChipWidthPx?.(tag);
+    naturalWidth +=
+      typeof exact === 'number' && Number.isFinite(exact) && exact > 0
+        ? Math.ceil(exact)
+        : estimateMediaTagChipWidth(tag, options?.measureLabelPx);
+  }
+
+  const leftover = Math.max(0, containerWidthPx - naturalWidth);
+  const fillRatio = naturalWidth / containerWidthPx;
+  const extraPerTag = leftover / row.length;
+
+  if (options?.isLastRow) {
+    return fillRatio >= 0.72 || extraPerTag <= 40;
+  }
+
+  return true;
+}
+

@@ -11,14 +11,9 @@ import { createPortal } from 'react-dom';
 import type Hls from 'hls.js';
 import {
   Calendar,
-  Camera,
   Cast,
-  Check,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   CloudOff,
-  Download,
   FastForward,
   Languages,
   ListVideo,
@@ -27,7 +22,6 @@ import {
   Pause,
   PictureInPicture2,
   Play,
-  Repeat,
   RotateCcw,
   RotateCw,
   Settings,
@@ -52,7 +46,10 @@ import {
   groupEpisodeServersByAudio,
   type AlternateAudioNextEpisode,
 } from '../lib/episodeServers';
+import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 import { PlayerTracksPanel } from './PlayerTracksPanel';
+import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
+import { formatPlayerHeaderTitle } from '../lib/libraryLists';
 import {
   formatEpisodeCardBadge,
   formatEpisodeCardTitle,
@@ -63,7 +60,10 @@ import {
   isEpisodeAvailableOnServer,
 } from '../lib/episodeAvailability';
 import { resolveBufferedEndSec } from '../lib/playerBuffer';
-import { snapPixelHeightToStandard } from '../lib/serverQuality';
+import {
+  parseResolutionHeightFromText,
+  snapPixelHeightToStandard,
+} from '../lib/serverQuality';
 import {
   resolveSeekBaseTimeSec,
   shouldAcceptWebTimeUpdate,
@@ -96,7 +96,6 @@ import {
   isEpisodeMarkedWatched,
   isSameUnifiedEpisode,
   sanitizeVideoScaleMode,
-  VIDEO_SCALE_OPTIONS,
   type VideoScaleMode,
 } from '../lib/playbackProgress';
 import {
@@ -1109,11 +1108,17 @@ export function AnimePlayer({
             if (disposed) return;
             if (data.levels && data.levels.length > 0) {
               const lvls: HlsQualityLevel[] = data.levels
-                .map((lvl, index) => ({
-                  index,
-                  height: lvl.height || 0,
-                  label: lvl.height ? `${lvl.height}p` : `Nível ${index + 1}`,
-                }))
+                .map((lvl, index) => {
+                  const urlHint = Array.isArray(lvl.url) ? lvl.url[0] : lvl.url;
+                  const height =
+                    snapPixelHeightToStandard(lvl.height) ||
+                    parseResolutionHeightFromText(lvl.name || urlHint || '');
+                  return {
+                    index,
+                    height,
+                    label: height > 0 ? `${height}p` : `Nível ${index + 1}`,
+                  };
+                })
                 .sort((a, b) => b.height - a.height);
               setHlsLevels(lvls);
               const highest = lvls[0];
@@ -1419,6 +1424,11 @@ export function AnimePlayer({
     if (!base) return badge;
     return base.toLowerCase().startsWith(badge.toLowerCase()) ? base : `${badge} — ${base}`;
   }, [isMovie, offlineDownload, title]);
+
+  const fullscreenHeaderTitle = useMemo(
+    () => formatPlayerHeaderTitle(effectiveDisplayTitle, seriesTitle, isMovie),
+    [effectiveDisplayTitle, isMovie, seriesTitle]
+  );
 
   const launchNativeVlc = useCallback(
     async (startMs?: number) => {
@@ -2392,7 +2402,14 @@ export function AnimePlayer({
 
   const activeQualityLabel = useMemo(() => {
     if (activeHlsLevel >= 0) {
-      return hlsLevels.find((l) => l.index === activeHlsLevel)?.label || 'HLS';
+      const matched = hlsLevels.find((l) => l.index === activeHlsLevel);
+      if (matched) {
+        const snapped = snapPixelHeightToStandard(matched.height);
+        if (snapped > 0) return `${snapped}p`;
+        if (effectiveDetectedHeight > 0) return `${effectiveDetectedHeight}p`;
+        if (!/^n[ií]vel\s*\d+$/i.test(matched.label)) return matched.label;
+      }
+      return effectiveDetectedHeight > 0 ? `${effectiveDetectedHeight}p` : 'HLS';
     }
     const rawLabel = (activeStream?.label || '').trim();
     if (
@@ -2403,6 +2420,28 @@ export function AnimePlayer({
     }
     return rawLabel || 'Auto';
   }, [activeHlsLevel, activeStream, effectiveDetectedHeight, hlsLevels]);
+
+  const qualityMenuModel = useMemo(
+    () =>
+      buildPlayerQualityMenuModel({
+        hlsLevels,
+        activeHlsLevel,
+        sortedStreams,
+        selectedStreamIdx,
+        useNativeVlc,
+        effectiveDetectedHeight,
+        activeQualityLabel,
+      }),
+    [
+      activeHlsLevel,
+      activeQualityLabel,
+      effectiveDetectedHeight,
+      hlsLevels,
+      selectedStreamIdx,
+      sortedStreams,
+      useNativeVlc,
+    ]
+  );
 
   const groupedServers = useMemo(
     () =>
@@ -2953,11 +2992,14 @@ export function AnimePlayer({
         >
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-white drop-shadow sm:text-base">
-              {effectiveDisplayTitle}
+              {fullscreenHeaderTitle}
             </h2>
-            {seriesTitle && seriesTitle !== effectiveDisplayTitle && (
-              <p className="truncate text-[11px] text-slate-300/80">{seriesTitle}</p>
-            )}
+            {seriesTitle &&
+              seriesTitle.trim().toLowerCase() !== fullscreenHeaderTitle.trim().toLowerCase() && (
+                <p className="line-clamp-2 text-[11px] leading-snug text-slate-300/80 sm:truncate">
+                  {seriesTitle}
+                </p>
+              )}
           </div>
         </div>
       )}
@@ -3471,13 +3513,19 @@ export function AnimePlayer({
 
             <button
               type="button"
+              aria-label={`Qualidade de vídeo (${activeQualityLabel})`}
+              aria-expanded={menuOpen && menuTab === 'quality'}
               onClick={() => {
                 setEpisodesOpen(false);
                 setMenuOpenedFromMain(false);
                 setMenuTab('quality');
                 setMenuOpen((o) => (menuTab === 'quality' ? !o : true));
               }}
-              className="hidden h-8 items-center rounded-md border border-white/15 bg-white/5 px-2 font-mono text-[11px] font-medium tabular-nums text-slate-200 hover:bg-white/15 sm:inline-flex"
+              className={`hidden h-8 items-center rounded-md border px-2 font-mono text-[11px] font-medium tabular-nums transition-colors sm:inline-flex ${
+                menuOpen && menuTab === 'quality'
+                  ? 'border-[#f97316]/60 bg-[#f97316]/15 text-[#fb923c]'
+                  : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/15'
+              }`}
             >
               {activeQualityLabel}
             </button>
@@ -3536,7 +3584,14 @@ export function AnimePlayer({
                 setMenuOpen((o) => (menuTab === 'main' ? !o : true));
               }}
               aria-label="Configurações do player"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-white hover:bg-white/10 sm:h-9 sm:w-9"
+              aria-expanded={
+                menuOpen && (menuTab === 'main' || menuTab === 'speed' || menuTab === 'scale')
+              }
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/10 sm:h-9 sm:w-9 ${
+                menuOpen && (menuTab === 'main' || menuTab === 'speed' || menuTab === 'scale')
+                  ? 'bg-white/10 text-[#fb923c]'
+                  : 'text-white'
+              }`}
             >
               <Settings className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             </button>
@@ -3589,112 +3644,73 @@ export function AnimePlayer({
                                 ? 'flex h-[min(520px,74dvh)] flex-col overflow-hidden'
                                 : 'max-h-[78dvh] overflow-y-auto'
                             }`
-                          : `absolute bottom-11 right-0 z-50 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-white/15 bg-[#151921]/96 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-md ${
+                          : `absolute bottom-11 right-0 z-50 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-white/15 bg-[#151921]/96 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md ${
                               isTracksPanel
                                 ? 'flex h-[min(430px,62vh)] w-[min(400px,calc(100vw-1.5rem))] flex-col overflow-hidden sm:w-[min(430px,calc(100vw-2rem))]'
-                                : 'max-h-[min(440px,62vh)] w-68 overflow-y-auto sm:w-72'
+                                : 'max-h-[min(470px,66vh)] w-[min(320px,calc(100vw-1.5rem))] overflow-y-auto sm:w-[344px]'
                             }`
                       }
                     >
-                      {menuTab === 'main' && (
-                        <div className="space-y-1">
-                          {useMobilePortalSheet && (
-                            <div className="mb-1 flex items-center justify-between border-b border-white/10 pb-2">
-                              <span className="text-sm font-semibold text-white">
-                                Configurações
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => setMenuOpen(false)}
-                                aria-label="Fechar configurações"
-                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
-                              >
-                                <X className="h-4 w-4" />
-                              </button>
-                            </div>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => setMenuTab('quality')}
-                            className="flex min-h-[38px] w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10 sm:hidden"
-                          >
-                            <span>Qualidade</span>
-                            <span className="inline-flex items-center gap-1 font-mono text-slate-400">
-                              {activeQualityLabel}
-                              <ChevronRight className="h-3.5 w-3.5" />
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuOpenedFromMain(true);
-                              setMenuTab('subs');
-                            }}
-                            className="flex min-h-[38px] w-full items-start justify-between gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                          >
-                            <span className="inline-flex shrink-0 items-center gap-2 pt-0.5">
-                              <Languages className="h-3.5 w-3.5 text-slate-400" />
-                              <span>Áudio e Legendas</span>
-                            </span>
-                            <span className="inline-flex min-w-0 items-center gap-1 text-right text-slate-400">
-                              <span className="whitespace-normal break-words text-[11px] leading-snug">
-                                {playerOptions.length > 0 && onSelectServer
-                                  ? `${activeAudioBarLabel} · ${activeServerLabel}`
-                                  : activeAudioBarLabel}
-                              </span>
-                              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                            </span>
-                          </button>
-
-                          {!useNativeVlc && (
-                            <button
-                              type="button"
-                              onClick={() => setMenuTab('speed')}
-                              className="flex min-h-[38px] w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                            >
-                              <span>Velocidade</span>
-                          <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-400">
-                            {speed === 1 ? 'Normal' : `${speed}×`}
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          </span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => setMenuTab('scale')}
-                        className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                      >
-                        <span>Escala de Tela</span>
-                        <span className="inline-flex max-w-[140px] items-center gap-1 truncate text-slate-400">
-                          <span className="truncate">{getVideoScaleLabel(effectiveVideoScale)}</span>
-                          <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                        </span>
-                      </button>
-
-                      <div className="my-1 border-t border-white/10" />
-
-                      {useNativeVlc && nativeResumeMs > 3000 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            void launchNativeVlc(0);
+                      {(menuTab === 'main' ||
+                        menuTab === 'quality' ||
+                        menuTab === 'speed' ||
+                        menuTab === 'scale') && (
+                        <PlayerSettingsMenu
+                          tab={menuTab}
+                          canGoBack={menuOpenedFromMain}
+                          onBackToMain={() => setMenuTab('main')}
+                          onClose={() => setMenuOpen(false)}
+                          onNavigateTab={(next) => {
+                            setMenuOpenedFromMain(true);
+                            setMenuTab(next);
                           }}
-                          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Reiniciar do início</span>
-                        </button>
-                      )}
-
-                      {!useNativeVlc && currentTime > 3 && (
-                        <button
-                          type="button"
-                          onClick={() => {
+                          qualityModel={qualityMenuModel}
+                          activeQualityLabel={activeQualityLabel}
+                          activeAudioBarLabel={activeAudioBarLabel}
+                          activeServerSubtitle={
+                            playerOptions.length > 0 && onSelectServer
+                              ? activeServerLabel
+                              : undefined
+                          }
+                          speed={speed}
+                          speedOptions={SPEED_OPTIONS}
+                          videoScale={effectiveVideoScale}
+                          useNativeVlc={useNativeVlc}
+                          canRestart={
+                            (useNativeVlc && nativeResumeMs > 3000) ||
+                            (!useNativeVlc && currentTime > 3)
+                          }
+                          loop={loop}
+                          isHlsStream={activeStream?.format === 'hls'}
+                          onSelectHlsLevel={(levelIndex) => {
+                            if (hlsRef.current) hlsRef.current.currentLevel = levelIndex;
+                            setActiveHlsLevel(levelIndex);
                             setMenuOpen(false);
+                          }}
+                          onSelectStreamIndex={(idx) => {
+                            const pos = videoRef.current?.currentTime || 0;
+                            if (pos > 1) {
+                              pendingSeekSecRef.current = pos;
+                              autoStartNextRef.current = Boolean(
+                                videoRef.current && !videoRef.current.paused
+                              );
+                            }
+                            setSelectedStreamIdx(idx);
+                            setMenuOpen(false);
+                          }}
+                          onSelectSpeed={(nextSpeed) => {
+                            setSpeed(nextSpeed);
+                            setMenuOpen(false);
+                          }}
+                          onSelectVideoScale={(nextScale) => {
+                            selectVideoScale(nextScale);
+                          }}
+                          onRestart={() => {
+                            setMenuOpen(false);
+                            if (useNativeVlc) {
+                              void launchNativeVlc(0);
+                              return;
+                            }
                             if (videoRef.current) {
                               videoRef.current.currentTime = 0;
                             }
@@ -3708,219 +3724,47 @@ export function AnimePlayer({
                             });
                             onToast('Reprodução reiniciada do início.');
                           }}
-                          className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5 text-slate-400" />
-                          <span>Reiniciar do início</span>
-                        </button>
+                          onToggleLoop={() => setLoop((v) => !v)}
+                          onCaptureFrame={() => {
+                            setMenuOpen(false);
+                            captureFramePng();
+                          }}
+                          onDownloadOrCopyStream={() => {
+                            setMenuOpen(false);
+                            void handleDownloadVideo();
+                          }}
+                        />
                       )}
 
-                      {!useNativeVlc && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setLoop((v) => !v)}
-                            className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <Repeat className="h-3.5 w-3.5 text-slate-400" />
-                              Repetir vídeo
-                            </span>
-                            <span className={loop ? 'font-semibold text-[#f97316]' : 'text-slate-500'}>
-                              {loop ? 'Ligado' : 'Desligado'}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              captureFramePng();
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                          >
-                            <Camera className="h-3.5 w-3.5 text-slate-400" />
-                            <span>Salvar quadro (PNG)</span>
-                          </button>
-                        </>
+                      {(menuTab === 'servers' || menuTab === 'subs') && (
+                        <PlayerTracksPanel
+                          initialSection="audio"
+                          canGoBack={menuOpenedFromMain}
+                          onBackToMain={() => setMenuTab('main')}
+                          onClose={() => setMenuOpen(false)}
+                          groupedServers={groupedServers}
+                          embeddedAudioTracks={embeddedAudioTracks}
+                          activeEmbeddedAudioId={activeEmbeddedAudioId}
+                          activeAudioLabel={activeAudioBarLabel}
+                          activeQualityLabel={activeQualityLabel}
+                          onSelectEmbeddedAudio={handleSelectEmbeddedAudioTrack}
+                          onSelectServer={handleSelectServerFromPlayer}
+                          onSelectServerWithAudio={handleSelectServerWithAudio}
+                          onSelectServerWithSubtitle={handleSelectServerWithSubtitle}
+                          subEntries={subEntries}
+                          activeSubId={activeSubId}
+                          onSelectSubtitle={(subId) => setActiveSubId(subId)}
+                          useNativeVlc={useNativeVlc}
+                          onUploadLocalSubtitle={() => fileInputRef.current?.click()}
+                          capDelay={capDelay}
+                          onChangeCapDelay={(next) => setCapDelay(next)}
+                          capScale={capScale}
+                          onChangeCapScale={(next) => setCapScale(next)}
+                          capColor={capColor}
+                          onChangeCapColor={(hex) => setCapColor(hex)}
+                          colorPresets={COLOR_PRESETS}
+                        />
                       )}
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          void handleDownloadVideo();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                      >
-                        <Download className="h-3.5 w-3.5 text-slate-400" />
-                        <span>
-                          {activeStream?.format === 'hls'
-                            ? 'Copiar URL do stream (.m3u8)'
-                            : 'Baixar vídeo (MP4)'}
-                        </span>
-                      </button>
-                    </div>
-                  )}
-
-                  {menuTab === 'quality' && (
-                    <div className="space-y-1">
-                      <button
-                        type="button"
-                        onClick={() => setMenuTab('main')}
-                        className="mb-1 flex w-full items-center gap-1.5 border-b border-white/10 px-2 pb-2 font-semibold text-white"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                        <span>Qualidade</span>
-                      </button>
-
-                      {hlsLevels.length > 0 && !useNativeVlc ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (hlsRef.current) hlsRef.current.currentLevel = -1;
-                              setActiveHlsLevel(-1);
-                              setMenuOpen(false);
-                            }}
-                            className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                          >
-                            <span>Automático</span>
-                            {activeHlsLevel === -1 && (
-                              <Check className="h-3.5 w-3.5 text-[#f97316]" />
-                            )}
-                          </button>
-                          {hlsLevels.map((lvl) => (
-                            <button
-                              key={lvl.index}
-                              type="button"
-                              onClick={() => {
-                                if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
-                                setActiveHlsLevel(lvl.index);
-                                setMenuOpen(false);
-                              }}
-                              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                            >
-                              <span className="font-mono">{lvl.label}</span>
-                              {activeHlsLevel === lvl.index && (
-                                <Check className="h-3.5 w-3.5 text-[#f97316]" />
-                              )}
-                            </button>
-                          ))}
-                        </>
-                      ) : (
-                        sortedStreams.map((stream, idx) => (
-                          <button
-                            key={stream.url}
-                            type="button"
-                            onClick={() => {
-                              const pos = videoRef.current?.currentTime || 0;
-                              if (pos > 1) {
-                                pendingSeekSecRef.current = pos;
-                                autoStartNextRef.current = Boolean(videoRef.current && !videoRef.current.paused);
-                              }
-                              setSelectedStreamIdx(idx);
-                              setMenuOpen(false);
-                            }}
-                            className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                          >
-                            <span className="font-mono">{stream.label}</span>
-                            {selectedStreamIdx === idx && (
-                              <Check className="h-3.5 w-3.5 text-[#f97316]" />
-                            )}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  )}
-
-                  {(menuTab === 'servers' || menuTab === 'subs') && (
-                    <PlayerTracksPanel
-                      initialSection="audio"
-                      canGoBack={menuOpenedFromMain}
-                      onBackToMain={() => setMenuTab('main')}
-                      onClose={() => setMenuOpen(false)}
-                      groupedServers={groupedServers}
-                      embeddedAudioTracks={embeddedAudioTracks}
-                      activeEmbeddedAudioId={activeEmbeddedAudioId}
-                      activeAudioLabel={activeAudioBarLabel}
-                      activeQualityLabel={activeQualityLabel}
-                      onSelectEmbeddedAudio={handleSelectEmbeddedAudioTrack}
-                      onSelectServer={handleSelectServerFromPlayer}
-                      onSelectServerWithAudio={handleSelectServerWithAudio}
-                      onSelectServerWithSubtitle={handleSelectServerWithSubtitle}
-                      subEntries={subEntries}
-                      activeSubId={activeSubId}
-                      onSelectSubtitle={(subId) => setActiveSubId(subId)}
-                      useNativeVlc={useNativeVlc}
-                      onUploadLocalSubtitle={() => fileInputRef.current?.click()}
-                      capDelay={capDelay}
-                      onChangeCapDelay={(next) => setCapDelay(next)}
-                      capScale={capScale}
-                      onChangeCapScale={(next) => setCapScale(next)}
-                      capColor={capColor}
-                      onChangeCapColor={(hex) => setCapColor(hex)}
-                      colorPresets={COLOR_PRESETS}
-                    />
-                  )}
-
-                  {menuTab === 'scale' && (
-                    <div className="space-y-1">
-                      <button
-                        type="button"
-                        onClick={() => setMenuTab('main')}
-                        className="mb-1 flex w-full items-center gap-1.5 border-b border-white/10 px-2 pb-2 font-semibold text-white"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                        <span>Escala de Tela</span>
-                      </button>
-                      {VIDEO_SCALE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => selectVideoScale(opt.id)}
-                          className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-white/10"
-                        >
-                          <span>{opt.label}</span>
-                          {effectiveVideoScale === opt.id && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {menuTab === 'speed' && (
-                    <div className="space-y-1">
-                      <button
-                        type="button"
-                        onClick={() => setMenuTab('main')}
-                        className="mb-1 flex w-full items-center gap-1.5 border-b border-white/10 px-2 pb-2 font-semibold text-white"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                        <span>Velocidade</span>
-                      </button>
-                      <div className="grid grid-cols-3 gap-1 p-1">
-                        {SPEED_OPTIONS.map((sp) => (
-                          <button
-                            key={sp}
-                            type="button"
-                            onClick={() => {
-                              setSpeed(sp);
-                              setMenuOpen(false);
-                            }}
-                            className={`rounded-md py-1.5 font-mono tabular-nums transition-colors ${
-                              speed === sp
-                                ? 'bg-[#f97316] font-semibold text-[#0d0f12]'
-                                : 'bg-white/5 text-slate-300 hover:bg-white/15'
-                            }`}
-                          >
-                            {sp === 1 ? '1×' : `${sp}×`}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                     </div>
                   </>
                 );

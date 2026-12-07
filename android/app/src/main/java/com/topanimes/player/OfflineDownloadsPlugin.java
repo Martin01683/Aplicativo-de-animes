@@ -228,6 +228,11 @@ public class OfflineDownloadsPlugin extends Plugin {
         final String poster;
         final String qualityLabel;
         final String serverLabel;
+        final String audioType;
+        final boolean isMultiAudio;
+        final List<String> audioLanguages;
+        final String sourceName;
+        final String sourceId;
         final boolean isMovie;
         final int seasonNumber;
         final int episodeNumber;
@@ -249,6 +254,11 @@ public class OfflineDownloadsPlugin extends Plugin {
             String poster,
             String qualityLabel,
             String serverLabel,
+            String audioType,
+            boolean isMultiAudio,
+            List<String> audioLanguages,
+            String sourceName,
+            String sourceId,
             boolean isMovie,
             int seasonNumber,
             int episodeNumber,
@@ -269,6 +279,11 @@ public class OfflineDownloadsPlugin extends Plugin {
             this.poster = poster;
             this.qualityLabel = qualityLabel;
             this.serverLabel = serverLabel;
+            this.audioType = audioType;
+            this.isMultiAudio = isMultiAudio;
+            this.audioLanguages = audioLanguages;
+            this.sourceName = sourceName;
+            this.sourceId = sourceId;
             this.isMovie = isMovie;
             this.seasonNumber = seasonNumber;
             this.episodeNumber = episodeNumber;
@@ -300,11 +315,16 @@ public class OfflineDownloadsPlugin extends Plugin {
         private long lastSampleMs = 0L;
         private long lastSampleBytes = 0L;
         private long smoothedSpeedBps = 0L;
+        private String lastEngine = "";
 
         ProgressEmitter(OfflineDownloadsPlugin plugin, Context ctx, DownloadRequest req) {
             this.plugin = plugin;
             this.ctx = ctx;
             this.req = req;
+        }
+
+        synchronized String getLastEngine() {
+            return lastEngine;
         }
 
         synchronized void emit(
@@ -329,6 +349,9 @@ public class OfflineDownloadsPlugin extends Plugin {
             boolean force
         ) {
             int clamped = Math.max(0, Math.min(99, percent));
+            if (engine != null && !engine.trim().isEmpty()) {
+                lastEngine = engine.trim();
+            }
             long now = SystemClock.elapsedRealtime();
 
             long speedBps = explicitSpeedBps;
@@ -574,6 +597,23 @@ public class OfflineDownloadsPlugin extends Plugin {
         String poster = call.getString("poster", "");
         String qualityLabel = call.getString("qualityLabel", "");
         String serverLabel = call.getString("serverLabel", "");
+        String rawAudioType = call.getString("audioType", "");
+        String audioType = ("DUB".equalsIgnoreCase(rawAudioType) || "LEG".equalsIgnoreCase(rawAudioType))
+            ? rawAudioType.toUpperCase(Locale.ROOT)
+            : "";
+        boolean isMultiAudio = Boolean.TRUE.equals(call.getBoolean("isMultiAudio", false));
+        List<String> audioLanguages = new ArrayList<>();
+        JSArray audioLangArr = call.getArray("audioLanguages");
+        if (audioLangArr != null) {
+            for (int i = 0; i < audioLangArr.length(); i++) {
+                String lang = audioLangArr.optString(i, "").trim();
+                if (!lang.isEmpty() && !audioLanguages.contains(lang)) {
+                    audioLanguages.add(lang);
+                }
+            }
+        }
+        String sourceName = call.getString("sourceName", "");
+        String sourceId = call.getString("sourceId", "");
         boolean isMovie = Boolean.TRUE.equals(call.getBoolean("isMovie", false));
         Integer seasonNumObj = call.getInt("seasonNumber");
         Integer epNumObj = call.getInt("episodeNumber");
@@ -612,6 +652,11 @@ public class OfflineDownloadsPlugin extends Plugin {
             poster != null ? poster : "",
             qualityLabel != null ? qualityLabel : "",
             serverLabel != null ? serverLabel : "",
+            audioType,
+            isMultiAudio,
+            audioLanguages,
+            sourceName != null ? sourceName : "",
+            sourceId != null ? sourceId : "",
             isMovie,
             seasonNumber,
             episodeNumber,
@@ -958,7 +1003,7 @@ public class OfflineDownloadsPlugin extends Plugin {
 
         ProgressEmitter progress = new ProgressEmitter(this, ctx, req);
         try {
-            writeMetaFile(itemDir, buildMetaJson(req, "downloading", "", req.format, 0L, new JSONArray()));
+            writeMetaFile(itemDir, buildMetaJson(req, "downloading", "", req.format, 0L, new JSONArray(), ""));
             progress.emit(0, 0L, 0L, 0, 0, true);
 
             boolean likelyHls = "hls".equalsIgnoreCase(req.format)
@@ -1009,7 +1054,8 @@ public class OfflineDownloadsPlugin extends Plugin {
                 outcome.mediaFile,
                 outcome.format,
                 totalSizeBytes,
-                savedSubtitles
+                savedSubtitles,
+                progress.getLastEngine()
             );
             writeMetaFile(itemDir, completedMeta);
 
@@ -2366,7 +2412,8 @@ public class OfflineDownloadsPlugin extends Plugin {
         String mediaFile,
         String format,
         long sizeBytes,
-        JSONArray subtitles
+        JSONArray subtitles,
+        String engine
     ) {
         JSONObject obj = new JSONObject();
         try {
@@ -2380,6 +2427,18 @@ public class OfflineDownloadsPlugin extends Plugin {
             obj.put("poster", req.poster);
             obj.put("qualityLabel", req.qualityLabel);
             obj.put("serverLabel", req.serverLabel);
+            if (!req.audioType.isEmpty()) obj.put("audioType", req.audioType);
+            if (req.isMultiAudio) obj.put("isMultiAudio", req.isMultiAudio);
+            if (req.audioLanguages != null && !req.audioLanguages.isEmpty()) {
+                JSONArray langArr = new JSONArray();
+                for (String lang : req.audioLanguages) {
+                    if (lang != null && !lang.isEmpty()) langArr.put(lang);
+                }
+                if (langArr.length() > 0) obj.put("audioLanguages", langArr);
+            }
+            if (!req.sourceName.isEmpty()) obj.put("sourceName", req.sourceName);
+            if (!req.sourceId.isEmpty()) obj.put("sourceId", req.sourceId);
+            if (engine != null && !engine.isEmpty()) obj.put("engine", engine);
             obj.put("isMovie", req.isMovie);
             if (req.seasonNumber > 0) obj.put("seasonNumber", req.seasonNumber);
             if (req.episodeNumber > 0) obj.put("episodeNumber", req.episodeNumber);
@@ -2413,6 +2472,24 @@ public class OfflineDownloadsPlugin extends Plugin {
         rec.put("poster", meta.optString("poster", ""));
         rec.put("qualityLabel", meta.optString("qualityLabel", ""));
         rec.put("serverLabel", meta.optString("serverLabel", ""));
+        String audioType = meta.optString("audioType", "");
+        if (!audioType.isEmpty()) rec.put("audioType", audioType);
+        if (meta.optBoolean("isMultiAudio", false)) rec.put("isMultiAudio", true);
+        JSONArray langsMeta = meta.optJSONArray("audioLanguages");
+        if (langsMeta != null && langsMeta.length() > 0) {
+            JSArray langsOut = new JSArray();
+            for (int i = 0; i < langsMeta.length(); i++) {
+                String lang = langsMeta.optString(i, "").trim();
+                if (!lang.isEmpty()) langsOut.put(lang);
+            }
+            if (langsOut.length() > 0) rec.put("audioLanguages", langsOut);
+        }
+        String sourceName = meta.optString("sourceName", "");
+        if (!sourceName.isEmpty()) rec.put("sourceName", sourceName);
+        String sourceId = meta.optString("sourceId", "");
+        if (!sourceId.isEmpty()) rec.put("sourceId", sourceId);
+        String engine = meta.optString("engine", "");
+        if (!engine.isEmpty()) rec.put("engine", engine);
         rec.put("isMovie", meta.optBoolean("isMovie", false));
         if (meta.has("seasonNumber")) rec.put("seasonNumber", meta.optInt("seasonNumber", 0));
         if (meta.has("episodeNumber")) rec.put("episodeNumber", meta.optInt("episodeNumber", 0));

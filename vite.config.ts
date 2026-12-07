@@ -76,7 +76,7 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
           suppressWarnings: true,
         },
@@ -186,6 +186,30 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'reload-on-public-asset-change',
+        apply: 'serve',
+        configureServer(server): void {
+          if (process.env.DISABLE_HMR === 'true') {
+            return;
+          }
+          const publicDir = path.resolve(rootDir, 'public');
+          const triggerReloadIfPublic = (changedPath: string) => {
+            const rel = path.relative(publicDir, path.resolve(changedPath));
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+              return;
+            }
+            const normalizedRel = rel.replace(/\\/g, '/');
+            if (normalizedRel === 'assets/aistudio' || normalizedRel.startsWith('assets/aistudio/')) {
+              return;
+            }
+            server.ws.send({ type: 'full-reload', path: '*' });
+          };
+          server.watcher.on('add', triggerReloadIfPublic);
+          server.watcher.on('change', triggerReloadIfPublic);
+          server.watcher.on('unlink', triggerReloadIfPublic);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -211,11 +235,27 @@ export default defineConfig(() => {
       },
     },
     server: {
+      host: true,
+      port: Number(process.env.PORT) || 3000,
+      allowedHosts: true,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              ignored: [
+                '**/android/**',
+                '**/downloads/**',
+                '**/dev-dist/**',
+                '**/coverage/**',
+                '**/.playwright-cli/**',
+              ],
+              usePolling: process.env.VITE_USE_POLLING === 'true',
+              interval: 150,
+            },
     },
   };
 });

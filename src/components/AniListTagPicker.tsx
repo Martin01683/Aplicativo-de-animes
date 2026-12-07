@@ -9,7 +9,9 @@ import {
 } from 'react';
 import { Check, ChevronDown, Info, Loader2, Minus, Plus, Search, Tag, X } from 'lucide-react';
 import { DEFAULT_ANILIST_MIN_TAG_RANK } from '../lib/catalog/anilistConstants';
+import { registerAndroidBackOverlay } from '../lib/androidBackStack';
 import type { AniListTagItem } from '../lib/types';
+import { SmoothRangeSlider } from './SmoothRangeSlider';
 
 interface AniListTagPickerProps {
   genres: Array<{ value: string; label: string }>;
@@ -307,9 +309,15 @@ export function AniListTagPicker({
       }
     };
 
+    const unregisterAndroidBack = registerAndroidBackOverlay(() => {
+      setOpen(false);
+      return true;
+    });
+
     document.addEventListener('pointerdown', handlePointerDownOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      unregisterAndroidBack();
       if (focusTimer !== null) window.clearTimeout(focusTimer);
       document.removeEventListener('pointerdown', handlePointerDownOutside);
       document.removeEventListener('keydown', handleKeyDown);
@@ -539,19 +547,14 @@ export function AniListTagPicker({
                     <Minus className="h-3.5 w-3.5" />
                   </button>
 
-                  <input
-                    type="range"
+                  <SmoothRangeSlider
                     data-testid="min-tag-rank-slider"
                     min={0}
                     max={100}
                     step={1}
                     value={clampedMinTagRank}
                     aria-label="Porcentagem mínima da tag"
-                    onChange={(e) =>
-                      onChangeMinimumTagRank(
-                        Math.min(100, Math.max(0, Number.parseInt(e.target.value, 10) || 0))
-                      )
-                    }
+                    onValueChange={(nextValue) => onChangeMinimumTagRank(nextValue)}
                     className="h-1.5 w-full cursor-pointer accent-[#f97316]"
                   />
 
@@ -579,8 +582,9 @@ export function AniListTagPicker({
                   data-testid="min-tag-rank-help"
                   className="text-[10.5px] leading-snug text-slate-400"
                 >
-                  Válido para tags selecionadas: define a relevância mínima no AniList —
-                  quanto maior a %, mais forte é o tema no anime.
+                  Válido para tags incluídas: define a relevância mínima no AniList. Tags
+                  excluídas começam em {defaultMinimumTagRank}% por padrão e podem ser
+                  ajustadas no chip (ex.: 0% para bloquear qualquer menção).
                 </p>
               </div>
             )}

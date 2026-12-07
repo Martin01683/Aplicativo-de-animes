@@ -1533,14 +1533,17 @@ export async function dispatchAnisyncApiRequest(
         ? Math.min(100, Math.max(0, Number.parseInt(rawMinTagRank, 10)))
         : undefined;
 
-    let parsedTagMinRanks: Record<string, number> | undefined;
-    const rawTagRanks = (url.searchParams.get('tagRanks') || '').trim();
-    if (rawTagRanks && rawTagRanks.length <= 1024 && tags.length > 0) {
+    const parseTagRanksQueryParam = (
+      rawParam: string,
+      allowedTags: readonly string[]
+    ): Record<string, number> | undefined => {
+      const trimmed = rawParam.trim();
+      if (!trimmed || trimmed.length > 2048 || allowedTags.length === 0) return undefined;
       try {
-        const parsedJson: unknown = JSON.parse(rawTagRanks);
+        const parsedJson: unknown = JSON.parse(trimmed);
         if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
           const canonicalByLower = new Map<string, string>();
-          for (const tag of tags) canonicalByLower.set(tag.toLowerCase(), tag);
+          for (const tag of allowedTags) canonicalByLower.set(tag.toLowerCase(), tag);
           const entries: Array<[string, number]> = [];
           for (const [rawKey, rawVal] of Object.entries(parsedJson as Record<string, unknown>)) {
             if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
@@ -1552,13 +1555,23 @@ export async function dispatchAnisyncApiRequest(
           }
           if (entries.length > 0) {
             entries.sort((a, b) => a[0].localeCompare(b[0]));
-            parsedTagMinRanks = Object.fromEntries(entries);
+            return Object.fromEntries(entries);
           }
         }
       } catch {
-        // Ignore malformed tagRanks query param
+        // Ignore malformed tagRanks/excludeTagRanks query param
       }
-    }
+      return undefined;
+    };
+
+    const parsedTagMinRanks = parseTagRanksQueryParam(
+      url.searchParams.get('tagRanks') || '',
+      tags
+    );
+    const parsedExcludeTagMinRanks = parseTagRanksQueryParam(
+      url.searchParams.get('excludeTagRanks') || '',
+      excludeTags
+    );
 
     const rawSeason = (url.searchParams.get('season') || '').trim().toUpperCase() as AniListSeason;
     const season: AniListSeason | '' = VALID_ANILIST_SEASONS.has(rawSeason) ? rawSeason : '';
@@ -1590,6 +1603,7 @@ export async function dispatchAnisyncApiRequest(
       excludeTags: excludeTags.length > 0 ? excludeTags : undefined,
       minimumTagRank: parsedMinTagRank,
       tagMinRanks: parsedTagMinRanks,
+      excludeTagMinRanks: parsedExcludeTagMinRanks,
       season,
       year,
       format,
@@ -1611,6 +1625,11 @@ export async function dispatchAnisyncApiRequest(
         tagMinRanks: filters.tagMinRanks
           ? Object.fromEntries(
               Object.entries(filters.tagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
+            )
+          : undefined,
+        excludeTagMinRanks: filters.excludeTagMinRanks
+          ? Object.fromEntries(
+              Object.entries(filters.excludeTagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
             )
           : undefined,
       });
@@ -1693,18 +1712,29 @@ export async function dispatchAnisyncApiRequest(
     const query = (url.searchParams.get('q') || '').trim();
     const rawPage = Number.parseInt(url.searchParams.get('page') || '1', 10);
     const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const rawOnlyAvail = (url.searchParams.get('onlyAvailable') ?? '1').trim().toLowerCase();
+    const onlyAvailable = rawOnlyAvail !== '0' && rawOnlyAvail !== 'false';
 
     if (!query) {
       return {
         status: 200,
-        body: { query: '', results: [], currentPage: 1, totalPages: 1, sourceMode: 'live' },
+        body: {
+          query: '',
+          results: [],
+          currentPage: 1,
+          totalPages: 1,
+          onlyAvailable,
+          hasNextPage: false,
+          nextPage: null,
+          sourceMode: 'live',
+        },
       };
     }
     try {
-      const ck = `${query.toLowerCase()}|p:${page}`;
+      const ck = `${query.toLowerCase()}|p:${page}|avail:${onlyAvailable ? '1' : '0'}`;
       const res = await searchPageCache.getOrLoad(
         ck,
-        () => getAggregatedSearch(fetchHttp, query, { page }),
+        () => getAggregatedSearch(fetchHttp, query, { page, onlyAvailable }),
         {
           useCache,
           shouldCache: (val) => val.sourceMode === 'live',
@@ -2288,11 +2318,31 @@ export async function dispatchAnisyncApiRequest(
                 catalogPrefs
               );
               if (!details) return;
+              const resolvedAnimeUrl = !isAnisyncUri(details.url) ? details.url : undefined;
               const latest = pickLatestAnimeEpisode(details.episodes, details.title, details.poster, {
                 audioType: details.audioType,
                 sourceServerName: details.sourceServerName,
               });
-              if (latest) latestByUrl[mediaUri] = latest;
+              if (latest) {
+                latestByUrl[mediaUri] = resolvedAnimeUrl
+                  ? { ...latest, resolvedAnimeUrl }
+                  : latest;
+                return;
+              }
+              if (details.kind === 'movie' && resolvedAnimeUrl) {
+                latestByUrl[mediaUri] = {
+                  episodeUrl: resolvedAnimeUrl,
+                  episodeTitle: details.title,
+                  episodeLabel: 'Filme disponível',
+                  episodeNumber: 1,
+                  totalEpisodesCount: 1,
+                  poster: details.poster,
+                  audioType: details.audioType ?? null,
+                  sourceServerName: details.sourceServerName,
+                  isMovie: true,
+                  resolvedAnimeUrl,
+                };
+              }
               return;
             }
             if (isHinataSoulUrl(mediaUri)) {

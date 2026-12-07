@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Search,
   X,
   Clock,
   Heart,
@@ -11,10 +10,8 @@ import {
   Bell,
   BellOff,
   SlidersHorizontal,
-  Shuffle,
   Sparkles,
   Film,
-  Star,
   Tv,
   ArrowRight,
   Compass,
@@ -26,6 +23,7 @@ import {
 } from '../lib/favoriteAlerts';
 import {
   cleanDisplayTitle,
+  formatHistoryCardTitleAndSubtitle,
   inferAudioTypeFromText,
   type LibraryTabId,
 } from '../lib/libraryLists';
@@ -41,10 +39,7 @@ import {
   isEpisodeMarkedWatched,
   type EpisodeProgressMap,
 } from '../lib/playbackProgress';
-import {
-  fetchSearchSuggestCached,
-  type MediaNavigationSeed,
-} from '../lib/prefetchCache';
+import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import type {
   AudioType,
   CalendarDaySection,
@@ -57,7 +52,6 @@ import type {
   HomeCatalog,
   LiveChartScheduleMode,
   MediaKind,
-  SearchResultItem,
   SliderMovieItem,
   WatchHistoryEntry,
 } from '../lib/types';
@@ -110,13 +104,6 @@ interface CatalogViewProps {
   loading: boolean;
   error: string;
   activeSection: NavSection;
-  searchQuery: string;
-  searchResults: SearchResultItem[] | null;
-  searching: boolean;
-  searchPage: number;
-  searchTotalPages: number;
-  loadingMoreSearch: boolean;
-  loadingRandom: boolean;
   releases: CatalogMediaItem[];
   releasesPage: number;
   releasesTotalPages: number;
@@ -142,10 +129,6 @@ interface CatalogViewProps {
   alerts: FavoriteAlertEntry[];
   baselines?: FavoriteBaselineMap;
   onRetryCatalog: () => void;
-  onSearch: (query: string) => void;
-  onLoadMoreSearch: () => void;
-  onClearSearch: () => void;
-  onOpenRandom: () => void;
   onLoadMoreReleases: () => void;
   onSelectArchiveCategory: (category: CatalogArchiveCategory) => void;
   onLoadMoreArchiveCategory: (category: CatalogArchiveCategory) => void;
@@ -165,7 +148,6 @@ interface CatalogViewProps {
   onPrefetchMoreReleases?: () => void;
   onPrefetchMoreArchive?: (category: CatalogArchiveCategory) => void;
   onPrefetchMoreFiltered?: () => void;
-  onPrefetchMoreSearch?: () => void;
   isHidden?: boolean;
   onToggleFavorite: (item: CatalogMediaItem) => void;
   onToggleMuteFavorite: (animeUrl: string) => void;
@@ -206,19 +188,6 @@ function buildSeedFromCatalogItem(item: CatalogMediaItem): MediaNavigationSeed {
   };
 }
 
-function buildSeedFromSearchItem(item: SearchResultItem): MediaNavigationSeed {
-  return {
-    title: item.title,
-    poster: item.poster,
-    kind: item.kind,
-    audioType: item.audioType,
-    year: item.year,
-    rating: item.rating,
-    sourceServerName: item.sourceServerName,
-    isMovie: item.kind === 'movie',
-  };
-}
-
 const BASE_ARCHIVE_TABS: Array<{ id: CatalogArchiveCategory; label: string }> = [
   { id: 'animes', label: 'Animes' },
   { id: 'movies', label: 'Filmes' },
@@ -229,31 +198,11 @@ const BASE_ARCHIVE_TABS: Array<{ id: CatalogArchiveCategory; label: string }> = 
   { id: 'live-action', label: 'Live Action' },
 ];
 
-function kindDisplayLabel(kind: MediaKind): string {
-  switch (kind) {
-    case 'movie':
-      return 'Filme';
-    case 'series':
-      return 'Série';
-    case 'episode':
-      return 'Episódio';
-    default:
-      return 'Anime';
-  }
-}
-
 export function CatalogView({
   catalog,
   loading,
   error,
   activeSection,
-  searchQuery,
-  searchResults,
-  searching,
-  searchPage,
-  searchTotalPages,
-  loadingMoreSearch,
-  loadingRandom,
   releases,
   releasesPage,
   releasesTotalPages,
@@ -279,10 +228,6 @@ export function CatalogView({
   alerts,
   baselines,
   onRetryCatalog,
-  onSearch,
-  onLoadMoreSearch,
-  onClearSearch,
-  onOpenRandom,
   onLoadMoreReleases,
   onSelectArchiveCategory,
   onLoadMoreArchiveCategory,
@@ -302,7 +247,6 @@ export function CatalogView({
   onPrefetchMoreReleases,
   onPrefetchMoreArchive,
   onPrefetchMoreFiltered,
-  onPrefetchMoreSearch,
   isHidden = false,
   onToggleFavorite,
   onToggleMuteFavorite,
@@ -325,20 +269,13 @@ export function CatalogView({
   watchedEpisodeKeys,
   progressMap,
 }: CatalogViewProps) {
-  const [searchInput, setSearchInput] = useState(searchQuery);
   const [audioFilter, setAudioFilter] = useState<'ALL' | 'DUB' | 'LEG'>(defaultAudioFilter);
   const [glossaryExpanded, setGlossaryExpanded] = useState(false);
   const [catalogMode, setCatalogMode] = useState<'discover' | 'providers'>('discover');
-  const [suggestions, setSuggestions] = useState<SearchResultItem[]>([]);
-  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
-  const [suggestOpen, setSuggestOpen] = useState(false);
   const [openHistoryMenuKey, setOpenHistoryMenuKey] = useState<string | null>(null);
-  const searchBoxRef = useRef<HTMLDivElement>(null);
-  const suggestReqGenRef = useRef(0);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const releasesLoadMoreRef = useRef<HTMLDivElement>(null);
   const catalogLoadMoreRef = useRef<HTMLDivElement>(null);
-  const searchLoadMoreRef = useRef<HTMLDivElement>(null);
 
   const scheduleHoverPrefetch = useCallback(
     (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => {
@@ -384,22 +321,8 @@ export function CatalogView({
   }, [defaultAudioFilter]);
 
   useEffect(() => {
-    setSearchInput(searchQuery);
-  }, [searchQuery]);
-
-  useEffect(() => {
     if (selectedGlossary) setGlossaryExpanded(true);
   }, [selectedGlossary]);
-
-  useEffect(() => {
-    const handleOutside = (e: MouseEvent) => {
-      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
-        setSuggestOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, []);
 
   useEffect(() => {
     if (!openHistoryMenuKey) return;
@@ -419,41 +342,11 @@ export function CatalogView({
     };
   }, [openHistoryMenuKey]);
 
-  useEffect(() => {
-    const trimmed = searchInput.trim();
-    if (!suggestOpen || trimmed.length < 2) {
-      setSuggestions([]);
-      setLoadingSuggestions(false);
-      return;
-    }
-
-    const reqId = ++suggestReqGenRef.current;
-    const timer = window.setTimeout(() => {
-      setLoadingSuggestions(true);
-      fetchSearchSuggestCached(trimmed)
-        .then((data) => {
-          if (suggestReqGenRef.current !== reqId) return;
-          setSuggestions(Array.isArray(data?.results) ? data.results.slice(0, 8) : []);
-        })
-        .catch(() => {
-          if (suggestReqGenRef.current !== reqId) return;
-          setSuggestions([]);
-        })
-        .finally(() => {
-          if (suggestReqGenRef.current === reqId) {
-            setLoadingSuggestions(false);
-          }
-        });
-    }, 190);
-
-    return () => window.clearTimeout(timer);
-  }, [searchInput, suggestOpen]);
-
   // Proactively prefetch the next pagination page when the user scrolls near the bottom
   useEffect(() => {
     if (isHidden || typeof IntersectionObserver === 'undefined') return;
     const target = releasesLoadMoreRef.current;
-    if (!target || activeSection !== 'releases' || searchResults !== null || !onPrefetchMoreReleases) {
+    if (!target || activeSection !== 'releases' || !onPrefetchMoreReleases) {
       return;
     }
     if (releasesPage >= releasesTotalPages) return;
@@ -468,7 +361,7 @@ export function CatalogView({
     );
     observer.observe(target);
     return () => observer.disconnect();
-  }, [activeSection, isHidden, onPrefetchMoreReleases, releasesPage, releasesTotalPages, searchResults]);
+  }, [activeSection, isHidden, onPrefetchMoreReleases, releasesPage, releasesTotalPages]);
 
   const hasActiveFilterForObserver = Boolean(selectedGenre || selectedYear || selectedGlossary);
   const displayedArchiveForObserver = hasActiveFilterForObserver
@@ -478,7 +371,7 @@ export function CatalogView({
   useEffect(() => {
     if (isHidden || typeof IntersectionObserver === 'undefined') return;
     const target = catalogLoadMoreRef.current;
-    if (!target || activeSection !== 'catalog' || searchResults !== null) return;
+    if (!target || activeSection !== 'catalog') return;
     if (displayedArchiveForObserver.currentPage >= displayedArchiveForObserver.totalPages) return;
     const prefetchFn = hasActiveFilterForObserver
       ? onPrefetchMoreFiltered
@@ -506,32 +399,7 @@ export function CatalogView({
     isHidden,
     onPrefetchMoreArchive,
     onPrefetchMoreFiltered,
-    searchResults,
   ]);
-
-  useEffect(() => {
-    if (isHidden || typeof IntersectionObserver === 'undefined') return;
-    const target = searchLoadMoreRef.current;
-    if (!target || searchResults === null || !onPrefetchMoreSearch) return;
-    if (searchPage >= searchTotalPages) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          onPrefetchMoreSearch();
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '480px 0px' }
-    );
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [isHidden, onPrefetchMoreSearch, searchPage, searchResults, searchTotalPages]);
-
-  const handleSearchSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    setSuggestOpen(false);
-    onSearch(searchInput.trim());
-  };
 
   const filterByAudio = (items: CatalogMediaItem[]): CatalogMediaItem[] => {
     if (audioFilter === 'ALL') return items;
@@ -574,7 +442,13 @@ export function CatalogView({
   const renderCard = (
     item: CatalogMediaItem,
     aspect: 'portrait' | 'landscape',
-    progressMeta?: { label?: string; pct?: number; dateLabel?: string; dateTitle?: string },
+    progressMeta?: {
+      label?: string;
+      pct?: number;
+      dateLabel?: string;
+      dateTitle?: string;
+      episodeLabel?: string;
+    },
     historyMenu?: {
       menuKey: string;
       entry: WatchHistoryEntry;
@@ -662,7 +536,19 @@ export function CatalogView({
               priority={priority}
               className="w-full"
             />
-            {displayAudioType && (
+            {item.providerAvailability?.available === false ? (
+              <span
+                className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                  item.providerAvailability.unreleased || item.anilistStatus === 'NOT_YET_RELEASED'
+                    ? 'border-sky-400/40 bg-sky-500/85 text-white'
+                    : 'border-white/15 bg-[#0d0f12]/85 text-slate-300'
+                }`}
+              >
+                {item.providerAvailability.unreleased || item.anilistStatus === 'NOT_YET_RELEASED'
+                  ? 'Em breve'
+                  : 'Indisponível'}
+              </span>
+            ) : displayAudioType ? (
               <span
                 className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
                   displayAudioType === 'DUB'
@@ -672,7 +558,7 @@ export function CatalogView({
               >
                 {displayAudioType}
               </span>
-            )}
+            ) : null}
             {typeof progressMeta?.pct === 'number' && progressMeta.pct > 0 && (
               <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60">
                 <div
@@ -683,9 +569,25 @@ export function CatalogView({
             )}
           </div>
           <div className="flex flex-1 flex-col justify-between p-3">
-            <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]">
-              {displayTitle}
-            </h3>
+            <div className="min-w-0">
+              {progressMeta?.episodeLabel && (
+                <p
+                  data-history-episode-label
+                  title={progressMeta.episodeLabel}
+                  className="mb-1 truncate font-mono text-[11px] font-semibold tracking-wide text-[#fb923c]"
+                >
+                  {progressMeta.episodeLabel}
+                </p>
+              )}
+              <h3
+                title={displayTitle}
+                className={`${
+                  historyMenu ? 'line-clamp-3 sm:line-clamp-2' : 'line-clamp-2'
+                } text-sm font-semibold leading-snug text-white group-hover:text-[#fb923c]`}
+              >
+                {displayTitle}
+              </h3>
+            </div>
             {metaParts.length > 0 && (
               <p
                 title={progressMeta?.dateTitle}
@@ -709,7 +611,7 @@ export function CatalogView({
               }}
               aria-expanded={isHistoryMenuOpen}
               aria-haspopup="menu"
-              aria-label={`Remover ${item.title} do histórico`}
+              aria-label={`Remover ${historyMenu.entry.title || item.title} do histórico`}
               title="Remover do histórico"
               className={`flex h-8 w-8 items-center justify-center rounded-full border transition-colors ${
                 isHistoryMenuOpen
@@ -831,290 +733,9 @@ export function CatalogView({
     : archiveState[archiveCategory];
   const activeGenreLabel = catalogFilters.genres.find((g) => g.slug === selectedGenre)?.label;
 
-  const showSuggestDropdown =
-    suggestOpen && searchInput.trim().length >= 2 && (loadingSuggestions || suggestions.length > 0);
-  const showGlobalSearchBar = activeSection !== 'calendar' || searchResults !== null;
-
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
-      {/* Compact Search Bar (shown outside Calendar so Calendar stays ultra clean) */}
-      {showGlobalSearchBar && (
-        <section className="mb-6">
-          <form onSubmit={handleSearchSubmit} className="flex flex-wrap gap-2 sm:flex-nowrap">
-            <div ref={searchBoxRef} className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-              <input
-                id="catalog-search-input"
-                type="text"
-                autoComplete="off"
-                aria-label="Buscar nos provedores disponíveis"
-                value={searchInput}
-                onFocus={() => {
-                  if (searchInput.trim().length >= 2) setSuggestOpen(true);
-                }}
-                onChange={(e) => {
-                  setSearchInput(e.target.value);
-                  setSuggestOpen(e.target.value.trim().length >= 2);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setSuggestOpen(false);
-                  }
-                }}
-                placeholder="Buscar anime nos provedores..."
-                className="w-full rounded-xl border border-white/12 bg-[#151921] py-2.5 pl-10 pr-9 text-sm text-white placeholder:text-slate-500 focus:border-[#f97316] focus:outline-none"
-              />
-              {(searchInput || searchResults !== null) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchInput('');
-                    setSuggestions([]);
-                    setSuggestOpen(false);
-                    onClearSearch();
-                  }}
-                  aria-label="Limpar busca"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-
-              {showSuggestDropdown && (
-                <div
-                  role="listbox"
-                  aria-label="Sugestões de busca"
-                  className="absolute left-0 right-0 top-full z-30 mt-1.5 overflow-hidden rounded-xl border border-white/15 bg-[#151921] shadow-2xl"
-                >
-                  {loadingSuggestions && suggestions.length === 0 ? (
-                    <div className="flex items-center gap-2 px-3.5 py-3 text-xs text-slate-400">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                      <span>Buscando nos provedores...</span>
-                    </div>
-                  ) : (
-                    <div className="max-h-80 divide-y divide-white/8 overflow-y-auto">
-                      {suggestions.map((item) => {
-                        const suggestSeed = buildSeedFromSearchItem(item);
-                        return (
-                          <button
-                            key={item.url}
-                            type="button"
-                            role="option"
-                            onMouseEnter={() =>
-                              scheduleHoverPrefetch(item.url, item.kind, suggestSeed)
-                            }
-                            onMouseLeave={cancelHoverPrefetch}
-                            onFocus={() =>
-                              triggerImmediatePrefetch(item.url, item.kind, suggestSeed)
-                            }
-                            onTouchStart={() =>
-                              triggerImmediatePrefetch(item.url, item.kind, suggestSeed)
-                            }
-                            onClick={() => {
-                              setSuggestOpen(false);
-                              onOpenItem(item.url, item.kind, suggestSeed);
-                            }}
-                            className="flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-white/5"
-                          >
-                            <MediaPoster
-                              src={item.poster}
-                              alt={cleanDisplayTitle(item.title)}
-                              aspect="portrait"
-                              className="h-12 w-9 shrink-0 rounded border border-white/10"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium text-white">
-                                {cleanDisplayTitle(item.title)}
-                              </p>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                                <span>{kindDisplayLabel(item.kind)}</span>
-                                {(item.audioType ?? inferAudioTypeFromText(item.title)) && (
-                                  <span
-                                    className={
-                                      (item.audioType ?? inferAudioTypeFromText(item.title)) ===
-                                      'DUB'
-                                        ? 'font-semibold text-emerald-400'
-                                        : 'text-slate-300'
-                                    }
-                                  >
-                                    {(item.audioType ?? inferAudioTypeFromText(item.title)) ===
-                                    'DUB'
-                                      ? 'Dublado'
-                                      : 'Legendado'}
-                                  </span>
-                                )}
-                                {item.year && <span className="tabular-nums">{item.year}</span>}
-                                {item.rating && (
-                                  <span className="inline-flex items-center gap-0.5 tabular-nums text-amber-400">
-                                    <Star className="h-3 w-3 fill-amber-400" />
-                                    {item.rating}
-                                  </span>
-                                )}
-                                {item.sourceServerName && (
-                                  <span className="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-slate-300">
-                                    {item.sourceServerName}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSuggestOpen(false);
-                          onSearch(searchInput.trim());
-                        }}
-                        className="flex w-full items-center justify-center gap-1.5 bg-[#0d0f12]/70 px-3.5 py-2.5 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/15"
-                      >
-                        <Search className="h-3.5 w-3.5" />
-                        <span>Ver todos os resultados para &ldquo;{searchInput.trim()}&rdquo;</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="flex w-full gap-2 sm:w-auto">
-              <button
-                type="submit"
-                className="flex-1 shrink-0 rounded-xl bg-[#f97316] px-5 py-2.5 text-sm font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c] sm:flex-initial"
-              >
-                Buscar
-              </button>
-              <button
-                type="button"
-                disabled={loadingRandom}
-                onClick={onOpenRandom}
-                aria-label="Abrir título aleatório"
-                className="inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-[#151921] px-3.5 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 sm:flex-initial"
-              >
-                {loadingRandom ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-[#f97316]" />
-                ) : (
-                  <Shuffle className="h-4 w-4 text-[#f97316]" />
-                )}
-                <span>Aleatório</span>
-              </button>
-            </div>
-          </form>
-        </section>
-      )}
-
-      {/* Search Results View */}
-      {searchResults !== null ? (
-        <section>
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
-            <div>
-              <h1 className="text-xl font-bold text-white">
-                Resultados para &ldquo;{searchQuery}&rdquo;
-              </h1>
-              <p className="mt-0.5 text-xs tabular-nums text-slate-400">
-                {searching
-                  ? 'Consultando provedores disponíveis...'
-                  : `${searchResults.length} título(s) disponível(is)${
-                      searchTotalPages > 1
-                        ? ` · Página ${searchPage} de ${searchTotalPages}`
-                        : ''
-                    }`}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchInput('');
-                onClearSearch();
-              }}
-              className="rounded-lg border border-white/12 bg-[#151921] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
-            >
-              Voltar
-            </button>
-          </div>
-
-          {searching && searchResults.length === 0 ? (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-              {Array.from({ length: 10 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="anisync-shimmer aspect-[2/3] rounded-xl border border-white/8"
-                />
-              ))}
-            </div>
-          ) : searchResults.length === 0 ? (
-            <div className="rounded-xl border border-white/10 bg-[#151921] p-10 text-center">
-              <p className="text-sm text-slate-300">
-                Nenhum título disponível nos provedores para &ldquo;{searchQuery}&rdquo;.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('');
-                  onClearSearch();
-                }}
-                className="mt-4 rounded-lg bg-[#f97316] px-4 py-2 text-xs font-semibold text-[#0d0f12]"
-              >
-                Voltar ao início
-              </button>
-            </div>
-          ) : (
-            <>
-              <div
-                className={`grid grid-cols-2 gap-4 transition-opacity duration-200 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 ${
-                  searching ? 'opacity-60' : 'opacity-100'
-                }`}
-              >
-                {searchResults.map((item, idx) =>
-                  renderCard(
-                    {
-                      id: item.id,
-                      title: item.title,
-                      url: item.url,
-                      kind: item.kind,
-                      poster: item.poster,
-                      audioType: item.audioType,
-                      year: item.year,
-                      rating: item.rating,
-                      sourceServerName: item.sourceServerName,
-                    },
-                    'portrait',
-                    undefined,
-                    undefined,
-                    false,
-                    idx < 5
-                  )
-                )}
-              </div>
-
-              {searchPage < searchTotalPages && (
-                <div ref={searchLoadMoreRef} className="mt-7 flex justify-center">
-                  <button
-                    type="button"
-                    disabled={loadingMoreSearch}
-                    onMouseEnter={() => onPrefetchMoreSearch?.()}
-                    onFocus={() => onPrefetchMoreSearch?.()}
-                    onTouchStart={() => onPrefetchMoreSearch?.()}
-                    onClick={onLoadMoreSearch}
-                    className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-[#151921] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:border-[#f97316]/60 disabled:opacity-50"
-                  >
-                    {loadingMoreSearch ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-[#f97316]" />
-                    ) : (
-                      <ChevronDown className="h-4 w-4 text-[#f97316]" />
-                    )}
-                    <span>
-                      {loadingMoreSearch
-                        ? 'Carregando resultados...'
-                        : `Carregar mais (página ${searchPage + 1} de ${searchTotalPages})`}
-                    </span>
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-        </section>
-      ) : activeSection === 'calendar' ? (
+      {activeSection === 'calendar' ? (
         /* LiveChart.me Weekly Anime Schedule */
         <LiveChartCalendar
           days={weeklyCalendarDays}
@@ -1177,10 +798,11 @@ export function CatalogView({
               hasIncompleteResume && dur > 0 ? Math.min(99, (pos / dur) * 100) : undefined;
             const watchedDateLabel = formatHistoryWatchedDate(entry.watchedAt) || undefined;
             const watchedDateTitle = formatHistoryWatchedDateTime(entry.watchedAt) || undefined;
+            const historyDisplay = formatHistoryCardTitleAndSubtitle(entry);
             return renderCard(
               {
                 id: entry.url,
-                title: entry.title,
+                title: historyDisplay.cardTitle,
                 url: entry.url,
                 kind: entry.kind,
                 poster: entry.poster,
@@ -1192,6 +814,7 @@ export function CatalogView({
                 pct: progressPct,
                 dateLabel: watchedDateLabel,
                 dateTitle: watchedDateTitle,
+                episodeLabel: historyDisplay.episodeLabel,
               },
               {
                 menuKey: `hist-${entry.url}`,
@@ -1201,6 +824,7 @@ export function CatalogView({
               false,
               idx < 4,
               {
+                title: entry.title,
                 seriesTitle: entry.seriesTitle,
                 seriesUrl: entry.seriesUrl,
                 backdrop: entry.poster,
@@ -1259,10 +883,11 @@ export function CatalogView({
                       const pct = dur > 0 ? Math.min(99, (pos / dur) * 100) : 15;
                       const watchedDateLabel = formatHistoryWatchedDate(entry.watchedAt) || undefined;
                       const watchedDateTitle = formatHistoryWatchedDateTime(entry.watchedAt) || undefined;
+                      const historyDisplay = formatHistoryCardTitleAndSubtitle(entry);
                       return renderCard(
                         {
                           id: `cw-${entry.url}`,
-                          title: entry.title,
+                          title: historyDisplay.cardTitle,
                           url: entry.url,
                           kind: entry.kind,
                           poster: entry.poster,
@@ -1274,6 +899,7 @@ export function CatalogView({
                           pct,
                           dateLabel: watchedDateLabel,
                           dateTitle: watchedDateTitle,
+                          episodeLabel: historyDisplay.episodeLabel,
                         },
                         {
                           menuKey: `cw-${entry.url}`,
@@ -1283,6 +909,7 @@ export function CatalogView({
                         false,
                         idx < 4,
                         {
+                          title: entry.title,
                           seriesTitle: entry.seriesTitle,
                           seriesUrl: entry.seriesUrl,
                           backdrop: entry.poster,

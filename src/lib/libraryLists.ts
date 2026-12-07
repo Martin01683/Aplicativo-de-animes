@@ -5,6 +5,10 @@ import {
   extractSeasonNumberFromTextOrUrl,
   normalizeTopAnimesUrl,
 } from './favoriteAlerts';
+import {
+  resolveOfflineDownloadMeta,
+  summarizeOfflineGroupAudio,
+} from './offlineDownloadMeta';
 import type { OfflineDownloadRecord } from './offlineDownloads';
 import {
   getEpisodeIdentityKeys,
@@ -70,6 +74,7 @@ export interface OfflineDownloadSeasonGroup {
   episodes: OfflineDownloadRecord[];
   episodeIds: string[];
   totalBytes: number;
+  audioSummary?: string | null;
 }
 
 export interface OfflineDownloadAnimeGroup {
@@ -85,6 +90,7 @@ export interface OfflineDownloadAnimeGroup {
   totalCount: number;
   totalBytes: number;
   latestSavedAt: number;
+  audioSummary?: string | null;
 }
 
 export interface GroupedOfflineDownloadsResult {
@@ -293,8 +299,9 @@ export function filterOfflineDownloadsResult(
   if (!needle) return model;
 
   const matchesRecord = (rec: OfflineDownloadRecord): boolean => {
+    const meta = resolveOfflineDownloadMeta(rec);
     const hay = normalizeSearchFold(
-      `${rec.seriesTitle || ''} ${rec.title || ''} ${rec.episodeLabel || ''} ${rec.qualityLabel || ''}`
+      `${rec.seriesTitle || ''} ${rec.title || ''} ${rec.episodeLabel || ''} ${rec.qualityLabel || ''} ${meta.searchText}`
     );
     return hay.includes(needle);
   };
@@ -329,6 +336,7 @@ export function filterOfflineDownloadsResult(
         episodes: matchedEpisodes,
         episodeIds: matchedEpisodes.map((ep) => ep.id),
         totalBytes: seasonBytes,
+        audioSummary: summarizeOfflineGroupAudio(matchedEpisodes),
       });
     }
 
@@ -342,6 +350,7 @@ export function filterOfflineDownloadsResult(
       allIds,
       totalCount: allIds.length,
       totalBytes: groupBytes,
+      audioSummary: summarizeOfflineGroupAudio(matchedSeasons.flatMap((s) => s.episodes)),
     });
     completedCount += allIds.length;
     totalCompletedBytes += groupBytes;
@@ -379,6 +388,62 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function normalizeQuotesForPrefixMatch(value: string): string {
+  return String(value || '')
+    .replace(/[\u2018\u2019\u2032`´]/g, "'")
+    .replace(/[\u201C\u201D\u2033]/g, '"');
+}
+
+const EPISODE_MARKER_LOOKAHEAD_PATTERN =
+  '(?:temporada\\s*\\d+|T\\d+\\s*[·\\-:]\\s*EP|epis[oó]dio|ep\\.?|esp(?:ecial)?\\.?|ova)\\b';
+
+function stripRedundantSeriesPrefixFromTitle(
+  rawTitle: string,
+  candidatePrefixes: Array<string | null | undefined>
+): string {
+  const source = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!source) return '';
+  const quoteFoldedSource = normalizeQuotesForPrefixMatch(source);
+  const normSource = normalizeSearchFold(quoteFoldedSource);
+
+  const prefixes = candidatePrefixes
+    .map((s) => String(s || '').replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 2);
+
+  for (const prefix of prefixes) {
+    const quoteFoldedPrefix = normalizeQuotesForPrefixMatch(prefix);
+    // Strip leading series name + optional trailing duplicate episode digits + separator (—, -, :) or space before episode token
+    const exactPrefixRe = new RegExp(
+      `^${escapeRegExp(quoteFoldedPrefix)}(?:\\s+0*\\d{1,4})?(?:\\s*[—–\\-:|·]+\\s*|\\s+(?=${EPISODE_MARKER_LOOKAHEAD_PATTERN})|$)`,
+      'i'
+    );
+    const exactMatch = quoteFoldedSource.match(exactPrefixRe);
+    if (exactMatch) {
+      return source.slice(exactMatch[0].length).trim();
+    }
+
+    const normPrefix = normalizeSearchFold(quoteFoldedPrefix);
+    if (normPrefix && normSource.startsWith(normPrefix)) {
+      if (normSource === normPrefix) {
+        return '';
+      }
+      // Fall back to stripping up to the first em-dash/dash separator or episode marker when diacritics differ
+      const sepMatch = source.match(/^[^—–]+?[—–]\s*(.+)$/);
+      if (sepMatch?.[1]) {
+        return sepMatch[1].trim();
+      }
+      const markerMatch = source.match(
+        new RegExp(`\\s+(${EPISODE_MARKER_LOOKAHEAD_PATTERN}.*)$`, 'i')
+      );
+      if (markerMatch?.[1]) {
+        return markerMatch[1].trim();
+      }
+    }
+  }
+
+  return source;
+}
+
 /**
  * Formats a concise, non-redundant episode subtitle for "Em andamento" / continue-watching cards
  * so long series names are never repeated and episode numbers/titles are never truncated away.
@@ -388,43 +453,17 @@ export function formatContinueWatchingSubtitle(
   displaySeriesTitle?: string
 ): string {
   const cleanTitle = cleanDisplayTitle(entry.title);
-  const candidates = [
+  const remainder = stripRedundantSeriesPrefixFromTitle(cleanTitle, [
     displaySeriesTitle,
     cleanDisplayTitle(entry.seriesTitle),
     cleanDisplayTitle(getHistoryEntrySeriesName(entry)),
-  ]
-    .map((s) => (s || '').trim())
-    .filter((s) => s.length >= 2);
+  ]);
 
-  let remainder = cleanTitle;
-  for (const prefix of candidates) {
-    // Strip leading series name + optional trailing duplicate episode digits + separator (—, -, :)
-    const exactPrefixRe = new RegExp(
-      `^${escapeRegExp(prefix)}(?:\\s+0*\\d{1,4})?\\s*(?:[—–\\-:|·]+\\s*|$)`,
-      'i'
-    );
-    const stripped = remainder.replace(exactPrefixRe, '').trim();
-    if (stripped !== remainder) {
-      remainder = stripped;
-      break;
-    }
-    const normRemainder = normalizeSearchFold(remainder);
-    const normPrefix = normalizeSearchFold(prefix);
-    if (normPrefix && normRemainder.startsWith(normPrefix)) {
-      // Fall back to stripping up to the first em-dash/dash separator when diacritics/punctuation differ
-      const sepMatch = remainder.match(/^[^—–]+?[—–]\s*(.+)$/);
-      if (sepMatch?.[1]) {
-        remainder = sepMatch[1].trim();
-        break;
-      }
-      if (normRemainder === normPrefix) {
-        remainder = '';
-        break;
-      }
-    }
-  }
-
-  if (remainder && remainder.toLowerCase() !== (displaySeriesTitle || '').trim().toLowerCase()) {
+  const normalizedDisplaySeries = normalizeSearchFold(
+    normalizeQuotesForPrefixMatch(displaySeriesTitle || '')
+  );
+  const normalizedRemainder = normalizeSearchFold(normalizeQuotesForPrefixMatch(remainder));
+  if (remainder && normalizedRemainder !== normalizedDisplaySeries) {
     return remainder;
   }
 
@@ -450,6 +489,64 @@ export function formatContinueWatchingSubtitle(
   }
 
   return cleanTitle || 'Episódio';
+}
+
+/**
+ * Formats the primary header line in the fullscreen player so a long series title
+ * (already shown on the secondary line) is never repeated before "— Episódio X",
+ * ensuring episode numbers are never truncated away.
+ */
+export function formatPlayerHeaderTitle(
+  displayTitle: string,
+  seriesTitle?: string | null,
+  isMovie = false
+): string {
+  const trimmedTitle = String(displayTitle || '').replace(/\s+/g, ' ').trim() || 'Episódio';
+  const trimmedSeries = String(seriesTitle || '').replace(/\s+/g, ' ').trim();
+  if (isMovie || !trimmedSeries) {
+    return trimmedTitle;
+  }
+
+  const stripped = stripRedundantSeriesPrefixFromTitle(trimmedTitle, [
+    trimmedSeries,
+    cleanDisplayTitle(trimmedSeries),
+  ]);
+  if (stripped) {
+    return stripped;
+  }
+
+  const cleanedTitle = cleanDisplayTitle(trimmedTitle);
+  const strippedCleaned = stripRedundantSeriesPrefixFromTitle(cleanedTitle, [
+    trimmedSeries,
+    cleanDisplayTitle(trimmedSeries),
+  ]);
+  return strippedCleaned || trimmedTitle;
+}
+
+/**
+ * Splits a WatchHistoryEntry into a clean series title and a non-redundant episode label
+ * so History and Continue Watching cards never lose episode numbers when anime titles are long.
+ */
+export function formatHistoryCardTitleAndSubtitle(
+  entry: Pick<WatchHistoryEntry, 'url' | 'title' | 'seriesTitle' | 'seasonNumber' | 'episodeNumber' | 'kind'>
+): { cardTitle: string; episodeLabel?: string } {
+  const isMovie = entry.kind === 'movie' || /\/filmes\//i.test(entry.url || '');
+  if (isMovie) {
+    return {
+      cardTitle: cleanDisplayTitle(entry.title || entry.seriesTitle) || 'Filme',
+      episodeLabel: undefined,
+    };
+  }
+
+  const seriesName = getHistoryEntrySeriesName(entry);
+  const cardTitle = cleanDisplayTitle(seriesName || entry.title) || 'Anime';
+  const episodeSubtitle = formatContinueWatchingSubtitle(entry, cardTitle);
+  const normalizedCard = normalizeSearchFold(normalizeQuotesForPrefixMatch(cardTitle));
+  const normalizedEpisode = normalizeSearchFold(normalizeQuotesForPrefixMatch(episodeSubtitle));
+  const episodeLabel =
+    episodeSubtitle && normalizedEpisode !== normalizedCard ? episodeSubtitle : undefined;
+
+  return { cardTitle, episodeLabel };
 }
 
 export function inferAudioTypeFromText(rawTitle?: string | null): CatalogMediaItem['audioType'] {
@@ -1025,8 +1122,28 @@ export function buildPendingListItems(params: {
     const favNormUrl = normalizeTopAnimesUrl(fav.url);
     const baseline = baselines[favNormUrl] || baselines[fav.url];
     const isMovie = fav.kind === 'movie' || /\/filmes\//i.test(fav.url);
+    const hasPlayableBaseline = Boolean(
+      baseline &&
+        !baseline.awaitingAvailability &&
+        (Boolean(baseline.lastEpisodeUrl) ||
+          (typeof baseline.totalEpisodesCount === 'number' && baseline.totalEpisodesCount > 0))
+    );
+    const isCurrentlyUnavailable = Boolean(
+      fav.providerAvailability?.available === false ||
+        fav.providerAvailability?.unreleased === true ||
+        fav.anilistStatus === 'NOT_YET_RELEASED' ||
+        baseline?.awaitingAvailability === true
+    );
 
     if (isMovie) {
+      if (
+        isCurrentlyUnavailable &&
+        !hasPlayableBaseline &&
+        !stats.hasCompletedMovie &&
+        stats.completedCount === 0
+      ) {
+        continue;
+      }
       const movieWatched =
         stats.hasCompletedMovie ||
         stats.completedCount > 0 ||
@@ -1072,12 +1189,11 @@ export function buildPendingListItems(params: {
       }
     }
 
-    const isUnreleased =
-      (fav.anilistStatus === 'NOT_YET_RELEASED' || fav.providerAvailability?.unreleased === true) &&
-      !baseline &&
-      !signal &&
-      !(typeof fav.episodesCount === 'number' && fav.episodesCount > 0);
-    if (isUnreleased) continue;
+    const hasConfirmedPlayableSignal =
+      hasPlayableBaseline || Boolean(signal) || stats.completedCount > 0;
+    if (isCurrentlyUnavailable && !hasConfirmedPlayableSignal) {
+      continue;
+    }
 
     const baselineEpNum =
       baseline?.lastEpisodeNumber !== null && baseline?.lastEpisodeNumber !== undefined
@@ -1129,6 +1245,7 @@ export function buildPendingListItems(params: {
     const adjustedBaselineTotal =
       baselineTotal > 0 ? baselineTotal + extraEpsAboveBaseline : 0;
     const favEpisodesTotal =
+      !isCurrentlyUnavailable &&
       typeof fav.episodesCount === 'number' &&
       fav.episodesCount > 0 &&
       (fav.anilistStatus === 'FINISHED' ||
@@ -1525,6 +1642,7 @@ export function groupOfflineDownloadsByAnime(
         ...season,
         episodes: sortedEpisodes,
         episodeIds: sortedEpisodes.map((ep) => ep.id),
+        audioSummary: summarizeOfflineGroupAudio(sortedEpisodes),
       };
     });
 
@@ -1537,6 +1655,7 @@ export function groupOfflineDownloadsByAnime(
 
     const allIds = seasons.flatMap((s) => s.episodeIds);
     const totalBytes = seasons.reduce((acc, s) => acc + s.totalBytes, 0);
+    const allGroupEpisodes = seasons.flatMap((s) => s.episodes);
 
     completedGroups.push({
       seriesKey: bucket.seriesKey,
@@ -1551,6 +1670,7 @@ export function groupOfflineDownloadsByAnime(
       totalCount: allIds.length,
       totalBytes,
       latestSavedAt: bucket.latestSavedAt,
+      audioSummary: summarizeOfflineGroupAudio(allGroupEpisodes),
     });
   }
 

@@ -44,6 +44,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -989,6 +990,11 @@ public class TvCastService extends Service {
                     if (dlna.syncVolumeFromTv(false)) {
                         dlnaNeedsPostPlayVolumeResync = false;
                     }
+                    final DlnaController subscribedDlna = dlna;
+                    ExecutorService subExec = proxyExecutor;
+                    if (subExec != null && !subExec.isShutdown()) {
+                        subExec.execute(() -> subscribedDlna.ensureRenderingControlSubscription(gen, true));
+                    }
                     startPollingLoop(gen);
                     updateNotification();
                     publishCurrentState();
@@ -1870,6 +1876,14 @@ public class TvCastService extends Service {
             if (parts.length < 2) return;
             String method = parts[0].toUpperCase(Locale.ROOT);
             String target = parts[1];
+            if (target.startsWith("http://") || target.startsWith("https://")) {
+                try {
+                    URL absTarget = new URL(target);
+                    target = absTarget.getFile();
+                    if (target == null || target.isEmpty()) target = "/";
+                } catch (Exception ignored) {
+                }
+            }
 
             Map<String, String> reqHeaders = new HashMap<>();
             String headerLine;
@@ -1905,6 +1919,10 @@ public class TvCastService extends Service {
                 : ensureLanProxyBaseUrl();
 
             String relPath = pathOnly.substring(expectedPrefix.length());
+            if ("NOTIFY".equals(method) && "upnp-event/rc".equals(relPath)) {
+                handleLanRenderingControlNotify(sock, in, out, reqHeaders);
+                return;
+            }
             if ("subtitle.vtt".equals(relPath)) {
                 serveLanSubtitle(out, method, activeSubtitleSourceUrl, false, 0L);
                 return;
@@ -2845,6 +2863,122 @@ public class TvCastService extends Service {
         out.flush();
     }
 
+    private void handleLanRenderingControlNotify(
+        Socket sock,
+        InputStream in,
+        OutputStream out,
+        Map<String, String> reqHeaders
+    ) throws IOException {
+        String expect = reqHeaders.get("expect");
+        if (expect != null && expect.toLowerCase(Locale.ROOT).contains("100-continue")) {
+            out.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        }
+        String body = readLanHttpRequestBody(sock, in, reqHeaders, 256 * 1024);
+        out.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        if (!sessionActive || body == null || body.trim().isEmpty()) return;
+        TvCastProtocol.RenderingControlEvent ev = TvCastProtocol.parseDlnaRenderingControlLastChange(body);
+        if (!ev.hasAny()) return;
+
+        long seq = -1L;
+        String rawSeq = reqHeaders.get("seq");
+        if (rawSeq != null && !rawSeq.trim().isEmpty()) {
+            try {
+                seq = Long.parseLong(rawSeq.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        boolean isInitialSeq = (seq == 0L);
+
+        DlnaController dc;
+        synchronized (sessionLock) {
+            dc = dlnaController;
+        }
+        if (dc != null) {
+            dc.handleGenaRenderingControlEvent(ev, isInitialSeq);
+        }
+    }
+
+    private static String readLanHttpRequestBody(
+        Socket sock,
+        InputStream in,
+        Map<String, String> reqHeaders,
+        int maxBytes
+    ) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(2048);
+        String te = reqHeaders.get("transfer-encoding");
+        if (te != null && te.toLowerCase(Locale.ROOT).contains("chunked")) {
+            int total = 0;
+            while (total < maxBytes) {
+                String sizeLine = LocalProxyPlugin.readLine(in);
+                if (sizeLine == null) break;
+                String cleanSize = sizeLine.trim();
+                int semi = cleanSize.indexOf(';');
+                if (semi >= 0) cleanSize = cleanSize.substring(0, semi).trim();
+                if (cleanSize.isEmpty()) continue;
+                int chunkLen;
+                try {
+                    chunkLen = Integer.parseInt(cleanSize, 16);
+                } catch (NumberFormatException e) {
+                    break;
+                }
+                if (chunkLen <= 0) {
+                    String trailer;
+                    while ((trailer = LocalProxyPlugin.readLine(in)) != null && !trailer.isEmpty()) {
+                        // consume trailers
+                    }
+                    break;
+                }
+                int remaining = chunkLen;
+                byte[] buf = new byte[Math.min(4096, Math.max(256, remaining))];
+                while (remaining > 0) {
+                    int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                    if (n == -1) break;
+                    int canWrite = Math.min(n, maxBytes - total);
+                    if (canWrite > 0) {
+                        baos.write(buf, 0, canWrite);
+                        total += canWrite;
+                    }
+                    remaining -= n;
+                }
+                LocalProxyPlugin.readLine(in); // trailing CRLF after chunk
+            }
+            return baos.toString(StandardCharsets.UTF_8.name());
+        }
+
+        String clRaw = reqHeaders.get("content-length");
+        if (clRaw != null && !clRaw.trim().isEmpty()) {
+            try {
+                int remaining = Math.min(maxBytes, Math.max(0, Integer.parseInt(clRaw.trim())));
+                byte[] buf = new byte[Math.min(4096, Math.max(256, remaining))];
+                while (remaining > 0) {
+                    int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                    if (n == -1) break;
+                    baos.write(buf, 0, n);
+                    remaining -= n;
+                }
+                return baos.toString(StandardCharsets.UTF_8.name());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        try {
+            sock.setSoTimeout(800);
+            byte[] buf = new byte[4096];
+            int total = 0;
+            while (total < maxBytes) {
+                int n = in.read(buf, 0, Math.min(buf.length, maxBytes - total));
+                if (n == -1) break;
+                baos.write(buf, 0, n);
+                total += n;
+            }
+        } catch (SocketTimeoutException ignored) {
+        }
+        return baos.toString(StandardCharsets.UTF_8.name());
+    }
+
     private Network findLanNetwork() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -3518,6 +3652,15 @@ public class TvCastService extends Service {
         private final TvCastProtocol.CastDevice device;
         private volatile String avTransportUrl;
         private volatile String renderingControlUrl;
+        private final Object genaSubLock = new Object();
+        private volatile String avTransportEventSubUrl;
+        private volatile String renderingControlEventSubUrl;
+        private volatile String genaSid = "";
+        private volatile long genaRenewAtMs = 0L;
+        private volatile long genaLastAttemptAtMs = 0L;
+        private volatile double lastPolledGetVolume = -1.0;
+        private volatile double lastGenaVolume = -1.0;
+        private volatile long lastGenaEventAtMs = 0L;
         private volatile boolean mediaLoadCompleted = false;
         private boolean sawPlaying = false;
         private int pollCount = 0;
@@ -3531,6 +3674,198 @@ public class TvCastService extends Service {
             this.device = device;
             this.avTransportUrl = device.avTransportControlUrl != null ? device.avTransportControlUrl : "";
             this.renderingControlUrl = device.renderingControlUrl != null ? device.renderingControlUrl : "";
+            this.avTransportEventSubUrl = device.avTransportEventSubUrl != null ? device.avTransportEventSubUrl : "";
+            this.renderingControlEventSubUrl = device.renderingControlEventSubUrl != null ? device.renderingControlEventSubUrl : "";
+        }
+
+        private boolean isGenaSubscriptionActive() {
+            return (genaSid != null && !genaSid.isEmpty()) || lastGenaEventAtMs > 0L;
+        }
+
+        void handleGenaRenderingControlEvent(TvCastProtocol.RenderingControlEvent ev, boolean isInitialSeq) {
+            if (ev == null || !ev.hasAny()) return;
+            long nowMs = System.currentTimeMillis();
+            boolean allowZero = !isInitialSeq || (mediaLoadCompleted && (sawPlaying || pollCount >= 3));
+            boolean changed = false;
+
+            if (ev.volume >= 0.0) {
+                boolean effectiveMuted = ev.muted != null ? ev.muted : (ev.volume <= 0.001);
+                if (!allowZero && (ev.volume <= 0.001 || effectiveMuted)) {
+                    dlnaNeedsPostPlayVolumeResync = true;
+                    return;
+                }
+                boolean recentAppSetMismatch =
+                    (nowMs - lastVolumeSetAtMs) < 350L && Math.abs(ev.volume - volume) > 0.005;
+                if (!recentAppSetMismatch) {
+                    lastGenaVolume = ev.volume;
+                    lastGenaEventAtMs = nowMs;
+                    if (!volumeSynced || Math.abs(volume - ev.volume) > 0.004 || muted != effectiveMuted) {
+                        changed = true;
+                    }
+                    volume = ev.volume;
+                    muted = effectiveMuted;
+                    volumeSynced = true;
+                    dlnaNeedsPostPlayVolumeResync = false;
+                }
+            } else if (ev.muted != null && volumeSynced && (nowMs - lastVolumeSetAtMs) >= 350L) {
+                lastGenaEventAtMs = nowMs;
+                if (muted != ev.muted) {
+                    muted = ev.muted;
+                    changed = true;
+                }
+            }
+
+            if (changed) {
+                publishCurrentState();
+            }
+        }
+
+        void ensureRenderingControlSubscription(int gen, boolean force) {
+            synchronized (genaSubLock) {
+                if (gen != castSessionGen.get() || !sessionActive) return;
+                long nowMs = System.currentTimeMillis();
+                String currentSid = genaSid;
+                if (currentSid != null && !currentSid.isEmpty()) {
+                    if (!force && nowMs < genaRenewAtMs) return;
+                } else {
+                    if (!force && (nowMs - genaLastAttemptAtMs) < 15_000L) return;
+                }
+                genaLastAttemptAtMs = nowMs;
+
+                if ((renderingControlEventSubUrl == null || renderingControlEventSubUrl.isEmpty())
+                    && device.locationUrl != null
+                    && !device.locationUrl.isEmpty()) {
+                    refreshControlUrlsFromLocation(true);
+                }
+                String subUrl = renderingControlEventSubUrl;
+                if (subUrl == null || subUrl.isEmpty()) return;
+
+                String lanBase = ensureLanProxyBaseUrl();
+                if (lanBase.isEmpty() || lanSecretToken.isEmpty()) return;
+                String callbackUrl = lanBase + "/cast/" + lanSecretToken + "/upnp-event/rc";
+
+                if (currentSid != null && !currentSid.isEmpty()) {
+                    Map<String, String> renewResp = sendGenaRequest("SUBSCRIBE", subUrl, null, currentSid, 300);
+                    if (renewResp != null) {
+                        int sec = TvCastProtocol.parseUpnpGenaTimeoutSeconds(renewResp.get("timeout"));
+                        genaRenewAtMs = System.currentTimeMillis() + Math.max(45_000L, sec * 650L);
+                        return;
+                    }
+                    genaSid = "";
+                    genaRenewAtMs = 0L;
+                }
+
+                Map<String, String> subResp = sendGenaRequest("SUBSCRIBE", subUrl, callbackUrl, null, 300);
+                if (subResp != null) {
+                    String newSid = subResp.get("sid");
+                    if (newSid != null && !newSid.isEmpty()) {
+                        genaSid = newSid;
+                        int sec = TvCastProtocol.parseUpnpGenaTimeoutSeconds(subResp.get("timeout"));
+                        genaRenewAtMs = System.currentTimeMillis() + Math.max(45_000L, sec * 650L);
+                        Log.i(TAG, "Subscribed to DLNA RenderingControl GENA events (" + newSid + ")");
+                    }
+                }
+            }
+        }
+
+        void unsubscribeRenderingControlQuietly() {
+            String sid = genaSid;
+            String subUrl = renderingControlEventSubUrl;
+            genaSid = "";
+            genaRenewAtMs = 0L;
+            if (sid == null || sid.isEmpty() || subUrl == null || subUrl.isEmpty()) return;
+            try {
+                sendGenaRequest("UNSUBSCRIBE", subUrl, null, sid, 0);
+            } catch (Exception ignored) {
+            }
+        }
+
+        private Map<String, String> sendGenaRequest(
+            String method,
+            String eventSubUrl,
+            String callbackUrl,
+            String sid,
+            int timeoutSec
+        ) {
+            Socket sock = null;
+            try {
+                URL url = new URL(eventSubUrl);
+                String host = url.getHost();
+                int port = url.getPort() > 0 ? url.getPort() : 80;
+                String pathAndQuery = url.getFile();
+                if (pathAndQuery == null || pathAndQuery.isEmpty()) {
+                    pathAndQuery = "/";
+                }
+                String hostHeader = (port == 80) ? host : (host + ":" + port);
+
+                Network lanNet = findLanNetwork();
+                if (lanNet != null) {
+                    try {
+                        sock = lanNet.getSocketFactory().createSocket();
+                        sock.connect(new InetSocketAddress(host, port), 2500);
+                    } catch (Exception e) {
+                        if (sock != null) {
+                            try {
+                                sock.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        sock = null;
+                    }
+                }
+                if (sock == null) {
+                    sock = new Socket();
+                    sock.connect(new InetSocketAddress(host, port), 2500);
+                }
+                sock.setSoTimeout(2500);
+
+                StringBuilder req = new StringBuilder(256);
+                req.append(method).append(' ').append(pathAndQuery).append(" HTTP/1.1\r\n");
+                req.append("HOST: ").append(hostHeader).append("\r\n");
+                if (sid != null && !sid.isEmpty()) {
+                    req.append("SID: ").append(sid).append("\r\n");
+                } else if (callbackUrl != null && !callbackUrl.isEmpty()) {
+                    req.append("CALLBACK: <").append(callbackUrl).append(">\r\n");
+                    req.append("NT: upnp:event\r\n");
+                }
+                if (timeoutSec > 0) {
+                    req.append("TIMEOUT: Second-").append(timeoutSec).append("\r\n");
+                }
+                req.append("Content-Length: 0\r\n");
+                req.append("Connection: close\r\n\r\n");
+
+                OutputStream out = sock.getOutputStream();
+                out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                InputStream in = new BufferedInputStream(sock.getInputStream());
+                String statusLine = LocalProxyPlugin.readLine(in);
+                if (statusLine == null || !statusLine.matches("^HTTP/\\S+\\s+2\\d\\d\\b.*")) {
+                    return null;
+                }
+                Map<String, String> headers = new HashMap<>();
+                String line;
+                while ((line = LocalProxyPlugin.readLine(in)) != null && !line.isEmpty()) {
+                    int idx = line.indexOf(':');
+                    if (idx > 0) {
+                        headers.put(
+                            line.substring(0, idx).trim().toLowerCase(Locale.ROOT),
+                            line.substring(idx + 1).trim()
+                        );
+                    }
+                }
+                return headers;
+            } catch (Exception e) {
+                Log.d(TAG, "DLNA GENA " + method + " failed: " + e.getMessage());
+                return null;
+            } finally {
+                if (sock != null) {
+                    try {
+                        sock.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
         }
 
         private void setUriAndPlayWithMetadata(String mediaUrl, String metadata) throws IOException {
@@ -3852,11 +4187,23 @@ public class TvCastService extends Service {
             }
 
             if (parsedVol >= 0.0) {
+                double prevPolled = lastPolledGetVolume;
+                lastPolledGetVolume = parsedVol;
                 boolean effectiveMuted = parsedMute != null ? parsedMute : (parsedVol <= 0.001);
                 if (!allowZeroAsSynced && (parsedVol <= 0.001 || effectiveMuted)) {
                     // LG webOS DMR commonly reports 0/muted while idle or transitioning before PLAYING.
                     // Wait until playback opens instead of prematurely showing the TV as muted.
                     dlnaNeedsPostPlayVolumeResync = true;
+                    return false;
+                }
+                if (!TvCastProtocol.shouldAcceptPolledDlnaVolume(
+                    parsedVol,
+                    prevPolled,
+                    lastGenaVolume,
+                    lastGenaEventAtMs,
+                    isGenaSubscriptionActive(),
+                    System.currentTimeMillis()
+                )) {
                     return false;
                 }
                 volume = parsedVol;
@@ -3866,7 +4213,7 @@ public class TvCastService extends Service {
                 return true;
             }
 
-            if (volumeSynced && parsedMute != null) {
+            if (volumeSynced && parsedMute != null && (!isGenaSubscriptionActive() || (System.currentTimeMillis() - lastGenaEventAtMs) >= 2500L)) {
                 muted = parsedMute;
             }
             return false;
@@ -3875,6 +4222,8 @@ public class TvCastService extends Service {
         void setVolume(double level) throws IOException {
             if (renderingControlUrl == null || renderingControlUrl.isEmpty()) return;
             int volInt = (int) Math.round(Math.max(0.0, Math.min(1.0, level)) * 100.0);
+            lastPolledGetVolume = volInt / 100.0;
+            lastGenaVolume = -1.0;
             if (volInt > 0 && muted) {
                 try {
                     Map<String, String> unmuteArgs = new LinkedHashMap<>();
@@ -3893,6 +4242,7 @@ public class TvCastService extends Service {
         }
 
         void stopQuietly() {
+            unsubscribeRenderingControlQuietly();
             try {
                 sendSoap(
                     avTransportUrl,
@@ -3948,6 +4298,12 @@ public class TvCastService extends Service {
                     }
                     if (!refreshed.renderingControlUrl.isEmpty()) {
                         renderingControlUrl = refreshed.renderingControlUrl;
+                    }
+                    if (!refreshed.avTransportEventSubUrl.isEmpty()) {
+                        avTransportEventSubUrl = refreshed.avTransportEventSubUrl;
+                    }
+                    if (!refreshed.renderingControlEventSubUrl.isEmpty()) {
+                        renderingControlEventSubUrl = refreshed.renderingControlEventSubUrl;
                     }
                     Log.i(TAG, "Refreshed DLNA control URLs from " + device.locationUrl);
                 }
@@ -4012,6 +4368,9 @@ public class TvCastService extends Service {
                 consecutivePollFailures++;
                 if (consecutivePollFailures >= 4) {
                     refreshControlUrlsFromLocation(false);
+                }
+                if ((System.currentTimeMillis() - lastVolumeSetAtMs) >= 1200L && syncVolumeFromTv()) {
+                    publishCurrentState();
                 }
                 return;
             }
@@ -4162,6 +4521,15 @@ public class TvCastService extends Service {
                     syncVolumeFromTv();
                 }
             }
+            long subNow = System.currentTimeMillis();
+            boolean subDue = (!genaSid.isEmpty() && subNow >= genaRenewAtMs)
+                || (genaSid.isEmpty() && (subNow - genaLastAttemptAtMs) >= 15_000L);
+            if (subDue) {
+                ExecutorService subExec = proxyExecutor;
+                if (subExec != null && !subExec.isShutdown()) {
+                    subExec.execute(() -> ensureRenderingControlSubscription(gen, false));
+                }
+            }
             persistProgressIfNeeded(false, false);
             updateNotification();
             publishCurrentState();
@@ -4205,11 +4573,13 @@ public class TvCastService extends Service {
                     conn = openLanHttpConnection(controlUrl);
                     conn.setConnectTimeout(connectTimeoutMs);
                     conn.setReadTimeout(readTimeoutMs);
+                    conn.setUseCaches(false);
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
                     if (forceConnectionClose || attempt > 1) {
                         conn.setRequestProperty("Connection", "close");
                     }
+                    conn.setRequestProperty("Cache-Control", "no-cache");
                     conn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"");
                     conn.setRequestProperty("SOAPACTION", "\"" + serviceType + "#" + action + "\"");
                     conn.setFixedLengthStreamingMode(payload.length);
@@ -4902,7 +5272,9 @@ public class TvCastService extends Service {
                 protocol,
                 d.optString("avTransportControlUrl", ""),
                 d.optString("renderingControlUrl", ""),
-                d.optString("locationUrl", "")
+                d.optString("locationUrl", ""),
+                d.optString("avTransportEventSubUrl", ""),
+                d.optString("renderingControlEventSubUrl", "")
             );
         } catch (Exception e) {
             return null;

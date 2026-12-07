@@ -26,7 +26,8 @@ export type ResolvedFavoriteMetadataPatch = Pick<
   | 'episodesTotalCount'
   | 'episodes'
   | 'catalogSource'
->;
+> &
+  Partial<Pick<AnimeDetails, 'url' | 'kind' | 'audioType' | 'sourceServerName' | 'status'>>;
 
 export function getGeneralInfoPrioritySignature(
   overrides?: MetadataPriorityOverrides | null,
@@ -154,16 +155,72 @@ export function applyResolvedMetadataToFavorite(
   const availableEpisodes = Array.isArray(details.episodes)
     ? details.episodes.filter((ep) => ep.availableOnServer !== false)
     : [];
+  const resolvedUrl = details.url || favorite.url;
+  const isResolvedMovieAvailable =
+    (details.kind || favorite.kind) === 'movie' &&
+    typeof details.url === 'string' &&
+    details.url.length > 0 &&
+    !isAnisyncUri(details.url);
+  const hasPlayableProviderMedia = availableEpisodes.length > 0 || isResolvedMovieAvailable;
+  const isUnplayableCatalogOnly =
+    !hasPlayableProviderMedia &&
+    (isAnisyncUri(resolvedUrl) ||
+      favorite.providerAvailability?.available === false ||
+      (Array.isArray(details.episodes) && details.episodes.length > 0 && availableEpisodes.length === 0));
+
   const episodesFromList =
     availableEpisodes.length > 0
       ? availableEpisodes.length
-      : Array.isArray(details.episodes) && details.episodes.length > 0
+      : !isUnplayableCatalogOnly && Array.isArray(details.episodes) && details.episodes.length > 0
         ? details.episodes.length
         : undefined;
-  const nextEpisodesCount =
-    availableEpisodes.length > 0
+  const nextEpisodesCount = hasPlayableProviderMedia
+    ? availableEpisodes.length > 0
       ? availableEpisodes.length
+      : favorite.episodesCount
+    : isUnplayableCatalogOnly
+      ? undefined
       : (parsedTotal ?? episodesFromList ?? favorite.episodesCount);
+
+  const nextAudioType = details.audioType ?? favorite.audioType ?? null;
+  const nextSourceServerName = details.sourceServerName || favorite.sourceServerName;
+
+  let nextProviderAvailability = favorite.providerAvailability;
+  if (hasPlayableProviderMedia && (favorite.providerAvailability?.available === false || favorite.providerAvailability?.unreleased)) {
+    const existingAvail = favorite.providerAvailability;
+    const providerNames = Array.from(
+      new Set([
+        ...(existingAvail?.providerNames || []),
+        ...(nextSourceServerName ? [nextSourceServerName] : []),
+      ])
+    );
+    nextProviderAvailability = {
+      available: true,
+      unreleased: false,
+      hasDub: existingAvail?.hasDub || nextAudioType === 'DUB',
+      hasLeg: existingAvail?.hasLeg || nextAudioType !== 'DUB',
+      ...(existingAvail?.legUrl ? { legUrl: existingAvail.legUrl } : {}),
+      ...(existingAvail?.dubUrl ? { dubUrl: existingAvail.dubUrl } : {}),
+      providerNames,
+    };
+  } else if (isUnplayableCatalogOnly && !favorite.providerAvailability) {
+    nextProviderAvailability = {
+      available: false,
+      hasLeg: false,
+      hasDub: false,
+      providerNames: [],
+      ...(details.status === 'NOT_YET_RELEASED' || favorite.anilistStatus === 'NOT_YET_RELEASED'
+        ? { unreleased: true }
+        : {}),
+    };
+  }
+
+  const providerAvailabilityEqual =
+    favorite.providerAvailability === nextProviderAvailability ||
+    (favorite.providerAvailability?.available === nextProviderAvailability?.available &&
+      favorite.providerAvailability?.unreleased === nextProviderAvailability?.unreleased &&
+      favorite.providerAvailability?.hasDub === nextProviderAvailability?.hasDub &&
+      favorite.providerAvailability?.hasLeg === nextProviderAvailability?.hasLeg);
 
   const unchanged =
     favorite.title === nextTitle &&
@@ -171,6 +228,9 @@ export function applyResolvedMetadataToFavorite(
     favorite.year === nextYear &&
     favorite.rating === nextRating &&
     favorite.episodesCount === nextEpisodesCount &&
+    favorite.audioType === nextAudioType &&
+    favorite.sourceServerName === nextSourceServerName &&
+    providerAvailabilityEqual &&
     favorite.providerTitle === preservedProviderTitle &&
     favorite.providerPoster === preservedProviderPoster &&
     favorite.metadataPriorityKey === currentSignature &&
@@ -180,18 +240,26 @@ export function applyResolvedMetadataToFavorite(
     return favorite;
   }
 
-  return {
+  const updated: CatalogMediaItem = {
     ...favorite,
     title: nextTitle,
     poster: nextPoster,
+    audioType: nextAudioType,
     ...(nextYear ? { year: nextYear } : {}),
     ...(nextRating ? { rating: nextRating } : {}),
     ...(nextExternalIds ? { externalIds: nextExternalIds } : {}),
-    ...(nextEpisodesCount !== undefined ? { episodesCount: nextEpisodesCount } : {}),
+    ...(nextSourceServerName ? { sourceServerName: nextSourceServerName } : {}),
+    ...(nextProviderAvailability ? { providerAvailability: nextProviderAvailability } : {}),
     ...(preservedProviderTitle ? { providerTitle: preservedProviderTitle } : {}),
     ...(preservedProviderPoster ? { providerPoster: preservedProviderPoster } : {}),
     metadataPriorityKey: currentSignature,
   };
+  if (nextEpisodesCount !== undefined) {
+    updated.episodesCount = nextEpisodesCount;
+  } else {
+    delete updated.episodesCount;
+  }
+  return updated;
 }
 
 export function restoreProviderMetadataForFavorite(
