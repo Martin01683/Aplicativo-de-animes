@@ -167,6 +167,26 @@ describe('App resilience, backup, changelog, and updater enhancements', () => {
     const res404 = await resilient('https://ok.example.com/missing');
     assert.equal(res404.status, 404);
     assert.equal(attemptCount - before404, 1);
+
+    // 5. livechart.me manages its own 429 rate-limiter and must never be retried blindly inside hostResilience
+    let liveChartAttempts = 0;
+    const liveChartResilient = createResilientHttpFetcher(
+      async (url) => {
+        liveChartAttempts += 1;
+        return { status: 429, ok: false, finalUrl: url, body: '429 Too Many Requests' };
+      },
+      {
+        tracker: new HostFailureTracker(60_000, () => clock),
+        maxAttempts: 2,
+        initialDelayMs: 200,
+        sleep: async () => {},
+        random: () => 0,
+        now: () => clock,
+      }
+    );
+    const lc429 = await liveChartResilient('https://www.livechart.me/anime/12611/schedules');
+    assert.equal(lc429.status, 429);
+    assert.equal(liveChartAttempts, 1, 'livechart.me 429 must be delegated to liveChartRequestLimiter');
   });
 
   it('exports, parses, validates, merges, and replaces JSON user backups cleanly', () => {
