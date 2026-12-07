@@ -13,8 +13,24 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
+import dotenv from 'dotenv';
 
-const publicPort = Number(process.env.PORT) || 3000;
+const envFile = path.resolve('.env');
+
+/**
+ * PORT as .env sets it. Only PORT is read here: loading the whole file into this process would hand
+ * its values to every restarted server, where dotenv never overrides them, so later edits would be lost.
+ */
+function portFromEnvFile() {
+  try {
+    return dotenv.parse(fs.readFileSync(envFile)).PORT;
+  } catch {
+    return undefined;
+  }
+}
+
+// The shell's PORT wins over the one in .env, as it does for server.ts's own settings.
+const publicPort = Number(process.env.PORT ?? portFromEnvFile()) || 3000;
 const RETRY_MS = 100;
 
 function findFreePort() {
@@ -88,7 +104,6 @@ const tsx = spawn(
 process.stdin.pipe(tsx.stdin, { end: false });
 tsx.stdin.on('error', () => {});
 
-const envFile = path.resolve('.env');
 fs.watchFile(envFile, { interval: 300 }, (current, previous) => {
   if (current.mtimeMs === previous.mtimeMs && current.ino === previous.ino) return;
   console.log('[dev] .env mudou: reiniciando o servidor...');
