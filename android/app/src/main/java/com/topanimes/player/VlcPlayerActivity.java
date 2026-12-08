@@ -4014,7 +4014,8 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
             prepareAndPlayCurrentStream();
         }
-        closeSettingsMenu();
+        // A choice keeps the menu open, with the choice checked: its X or a tap outside closes it.
+        refreshOpenSettingsMenu();
     }
 
     @Override
@@ -4023,7 +4024,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         if (mediaPlayer != null) {
             mediaPlayer.setRate(currentSpeed);
         }
-        closeSettingsMenu();
+        refreshOpenSettingsMenu();
     }
 
     @Override
@@ -4050,9 +4051,8 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         if (option == null) return;
         clearMenuPendingSelection();
         if (!option.nume.equals(selectedServerNume)) {
+            // The panel stays open, like the web's: it shows the new server once it loads.
             switchServerInFullscreen(option);
-            // Like the web (AnimePlayer handleSelectServerFromPlayer): picking a server closes the menu.
-            closeSettingsMenu();
         }
         requestMenuStatePublish();
         refreshOpenSettingsMenu();
@@ -4065,7 +4065,6 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         menuPendingSelection = new PlayerMenuSnapshot.Pending(option.nume, audioChipId, audioLanguageKey);
         if (!option.nume.equals(selectedServerNume)) {
             switchServerInFullscreen(option);
-            closeSettingsMenu();
         }
         requestMenuStatePublish();
         refreshOpenSettingsMenu();
@@ -4093,7 +4092,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
 
     @Override
     public void pickLocalSubtitle() {
-        closeSettingsMenu();
+        // The menu is still open on return, with the file's subtitle in the list, like the web's.
         subtitleFilePicker.launch(new String[] { "*/*" });
     }
 

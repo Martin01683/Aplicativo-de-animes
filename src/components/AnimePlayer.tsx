@@ -1366,7 +1366,6 @@ export function AnimePlayer({
       savePrefs({ volume, muted, capScale, capColor, videoScale: sanitized });
       onChangeVideoScale?.(sanitized);
       void setNativeVlcVideoScale(sanitized);
-      setMenuOpen(false);
       onToast(`Escala de tela: ${getVideoScaleLabel(sanitized)}`);
     },
     [capColor, capScale, muted, onChangeVideoScale, onToast, volume]
@@ -2475,8 +2474,8 @@ export function AnimePlayer({
         pendingSeekSecRef.current = pos;
       }
       autoStartNextRef.current = true;
+      // The panel stays open and shows the new server once it loads.
       onSelectServer?.(nume);
-      setMenuOpen(false);
     },
     [onSelectServer]
   );
@@ -3627,10 +3626,11 @@ export function AnimePlayer({
                             (useNativeVlc && nativeResumeMs > 3000) ||
                             (!useNativeVlc && currentTime > 3)
                           }
+                          // A choice keeps the menu open, with the choice marked: its X or a
+                          // click on the video closes it, as on the Android player.
                           onSelectHlsLevel={(levelIndex) => {
                             if (hlsRef.current) hlsRef.current.currentLevel = levelIndex;
                             setActiveHlsLevel(levelIndex);
-                            setMenuOpen(false);
                           }}
                           onSelectStreamIndex={(idx) => {
                             const pos = videoRef.current?.currentTime || 0;
@@ -3641,11 +3641,9 @@ export function AnimePlayer({
                               );
                             }
                             setSelectedStreamIdx(idx);
-                            setMenuOpen(false);
                           }}
                           onSelectSpeed={(nextSpeed) => {
                             setSpeed(nextSpeed);
-                            setMenuOpen(false);
                           }}
                           onSelectVideoScale={(nextScale) => {
                             selectVideoScale(nextScale);

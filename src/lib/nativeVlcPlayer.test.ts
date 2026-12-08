@@ -518,6 +518,33 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(rendererJava, /PlayerMenuComposer\.scrollHint\(/);
   });
 
+  it('keeps the menu open after a choice: the X, a tap outside or an action closes it', () => {
+    const body = (name: string) =>
+      activityJava.match(new RegExp(`public void ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    for (const choice of [
+      'selectStream',
+      'selectSpeed',
+      'selectScale',
+      'selectServer',
+      'selectServerWithAudio',
+      'selectAudioTrack',
+      'selectSubtitleTrack',
+      'selectAudioOutput',
+      'pickLocalSubtitle',
+    ]) {
+      assert.ok(body(choice), `missing ${choice}`);
+      assert.doesNotMatch(body(choice), /closeSettingsMenu\(\)/, choice);
+    }
+    // The open list shows the new choice checked.
+    assert.match(body('selectStream'), /refreshOpenSettingsMenu\(\);/);
+    assert.match(body('selectSpeed'), /refreshOpenSettingsMenu\(\);/);
+    // A tap on the video around the menu closes it, and so does its X.
+    assert.match(activityJava, /settingsOverlay\.setOnClickListener\(v -> closeSettingsMenu\(\)\);/);
+    assert.match(body('closeMenu'), /closeSettingsMenu\(\);/);
+    // Going back to the start is an action, not a setting: it still closes the menu.
+    assert.match(body('restartFromBeginning'), /closeSettingsMenu\(\);/);
+  });
+
   it('keeps the scroll bar beside the list, never over its cards, like the web', () => {
     const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
     // The bar is drawn at the list's edge, over its end padding, not over the content.
