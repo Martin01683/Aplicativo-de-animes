@@ -434,11 +434,16 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
   it('turns the subtitles button into the web Áudio e legendas button', () => {
     assert.match(layoutXml, /android:id="@\+id\/vlc_btn_tracks"[\s\S]*?android:contentDescription="Áudio e legendas"/);
     assert.match(layoutXml, /@drawable\/ic_player_languages/);
-    assert.match(activityJava, /screenWidthDp >= 640/);
-    assert.match(activityJava, /btnTracks\.setVisibility\(ultraNarrow \? View\.GONE : View\.VISIBLE\)/);
+    // Which buttons fit, and so which cards the gear leaves out, is decided in PlayerBarButtons.
+    assert.match(activityJava, /PlayerBarButtons\.showsTracksLabel\(/);
+    assert.match(
+      activityJava,
+      /btnTracks\.setVisibility\(PlayerBarButtons\.showsTracks\(widthDp\) \? View\.VISIBLE : View\.GONE\)/,
+    );
     // The short audio label comes from the menu model, like the web's activeAudioBarLabel.
     assert.match(activityJava, /private void updateTracksButton\(\)/);
     assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModelToDraw\(\), /);
+    assert.match(activityJava, /btnTracks\.setTooltipText\(PlayerMenuComposer\.barTooltip\(label\)\)/);
   });
 
   it('publishes the menu state again when JavaScript sends servers, even with none new', () => {

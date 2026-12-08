@@ -171,18 +171,23 @@ final class PlayerMenuRenderer {
     void showMain(PlayerMenuComposer.MainView view) {
         begin("main", "Configurações", null);
         LinearLayout cards = column(6);
-        cards.addView(navCard(
-            R.drawable.ic_menu_sliders, ORANGE_400, 0x24F97316,
-            "Qualidade", view.qualitySummary,
-            pill(view.qualityLabel, PILL_ORANGE, 11f, mono),
-            () -> actions.openScreen("quality")
-        ));
-        cards.addView(navCard(
-            R.drawable.ic_menu_languages, SKY_400, 0x240EA5E9,
-            "Áudio e Legendas", view.audioSummary,
-            pill(view.audioLabel.toUpperCase(PT_BR), audioColors(view.audioTone), 10.5f, mono),
-            () -> actions.openScreen("tracks:audio")
-        ));
+        // A choice with its own button on the bar is not repeated here (PlayerBarButtons).
+        if (view.showQualityCard) {
+            cards.addView(navCard(
+                R.drawable.ic_menu_sliders, ORANGE_400, 0x24F97316,
+                "Qualidade", view.qualitySummary,
+                pill(view.qualityLabel, PILL_ORANGE, 11f, mono),
+                () -> actions.openScreen("quality")
+            ));
+        }
+        if (view.showTracksCard) {
+            cards.addView(navCard(
+                R.drawable.ic_menu_languages, SKY_400, 0x240EA5E9,
+                "Áudio e Legendas", view.audioSummary,
+                pill(view.audioLabel.toUpperCase(PT_BR), audioColors(view.audioTone), 10.5f, mono),
+                () -> actions.openScreen("tracks:audio")
+            ));
+        }
         cards.addView(navCard(
             R.drawable.ic_menu_gauge, SLATE_300, 0x0FFFFFFF,
             "Velocidade", "",

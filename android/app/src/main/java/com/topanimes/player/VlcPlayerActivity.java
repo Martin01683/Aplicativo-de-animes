@@ -1175,7 +1175,9 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         snapshot.scaleLabel = currentScaleIdx >= 0 && currentScaleIdx < SCALE_LABELS.length ? SCALE_LABELS[currentScaleIdx] : "";
         snapshot.positionMs = lastKnownPositionMs;
         snapshot.audioOutputMode = audioOutputMode;
-        snapshot.landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        Configuration config = getResources().getConfiguration();
+        snapshot.landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        snapshot.screenWidthDp = config.screenWidthDp;
         return snapshot;
     }
 
@@ -5106,15 +5108,15 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     // Responsive & Lifecycle Helpers
     // -------------------------------------------------------------------------
 
+    /** The bar's buttons for the width; the gear leaves out the cards of the buttons shown (PlayerBarButtons). */
     private void adjustResponsiveHud() {
-        Configuration cfg = getResources().getConfiguration();
-        boolean compact = cfg.screenWidthDp < 540;
-        boolean ultraNarrow = cfg.screenWidthDp < 430;
-        btnRew5.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnFwd5.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnQuality.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnEpisodesLabel.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnTracks.setVisibility(ultraNarrow ? View.GONE : View.VISIBLE);
+        int widthDp = getResources().getConfiguration().screenWidthDp;
+        int roomy = PlayerBarButtons.showsQuality(widthDp) ? View.VISIBLE : View.GONE;
+        btnRew5.setVisibility(roomy);
+        btnFwd5.setVisibility(roomy);
+        btnQuality.setVisibility(roomy);
+        btnEpisodesLabel.setVisibility(roomy);
+        btnTracks.setVisibility(PlayerBarButtons.showsTracks(widthDp) ? View.VISIBLE : View.GONE);
         updateTracksButton();
     }
 
@@ -5129,7 +5131,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
      */
     private void updateTracksButton(PlayerMenuSnapshot snapshot) {
         if (btnTracks == null || btnTracksIcon == null || btnTracksLabel == null) return;
-        boolean wide = getResources().getConfiguration().screenWidthDp >= 640;
+        boolean wide = PlayerBarButtons.showsTracksLabel(getResources().getConfiguration().screenWidthDp);
         boolean open = settingsOverlay != null
             && settingsOverlay.getVisibility() == View.VISIBLE
             && "tracks".equals(settingsTab);
@@ -5138,8 +5140,13 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         String label = PlayerMenuComposer.barLabel(menuModelToDraw(), snapshot);
         btnTracksIcon.setImageTintList(ColorStateList.valueOf(color));
         btnTracksLabel.setTextColor(color);
-        if (!label.contentEquals(btnTracksLabel.getText())) btnTracksLabel.setText(label);
-        btnTracks.setTooltipText("Áudio e legendas (" + label + ")");
+        if (!label.contentEquals(btnTracksLabel.getText())) {
+            btnTracksLabel.setText(label);
+            // Like the web: the short audio label in monospace, the button's name in the normal font.
+            boolean name = PlayerMenuComposer.TRACKS_BUTTON_NAME.equals(label);
+            btnTracksLabel.setTypeface(name ? Typeface.DEFAULT : Typeface.MONOSPACE, Typeface.BOLD);
+        }
+        btnTracks.setTooltipText(PlayerMenuComposer.barTooltip(label));
 
         String chipState = (wide ? "wide" : "narrow") + "/" + (open ? "open" : "closed");
         if (chipState.equals(btnTracksChipState)) return;

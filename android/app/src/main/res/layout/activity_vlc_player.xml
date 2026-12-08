@@ -481,7 +481,7 @@
                         android:textSize="11sp"
                         android:textStyle="bold" />
 
-                    <!-- "Áudio e legendas", like the web's (AnimePlayer.tsx): the short audio label shows from 640 dp. -->
+                    <!-- "Áudio e legendas", like the web's (AnimePlayer.tsx): from 640 dp the short audio label (monospace, set in code) or this name. -->
                     <LinearLayout
                         android:id="@+id/vlc_btn_tracks"
                         android:layout_width="wrap_content"
@@ -509,11 +509,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="4dp"
-                            android:fontFamily="monospace"
                             android:importantForAccessibility="no"
                             android:letterSpacing="-0.025"
                             android:maxLines="1"
-                            android:text="Áudio"
+                            android:text="Áudio e legendas"
                             android:textColor="#E2E8F0"
                             android:textSize="11sp"
                             android:textStyle="bold"

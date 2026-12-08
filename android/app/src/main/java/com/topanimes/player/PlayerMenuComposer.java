@@ -17,6 +17,8 @@ final class PlayerMenuComposer {
 
     static final String TONE_SLATE = "slate";
     static final String AUDIO_LABEL_FALLBACK = "Áudio";
+    /** The bar button's name (its content description), shown on it when the audio is not known. */
+    static final String TRACKS_BUTTON_NAME = "Áudio e legendas";
     static final String NO_SUBTITLE_LABEL = "Sem legenda";
     static final String DEFAULT_SORT_MODE = "quality-desc";
 
@@ -99,6 +101,10 @@ final class PlayerMenuComposer {
         final boolean scaleChanged;
         final boolean showRestart;
         final boolean landscape;
+        /** False when the bar has a Qualidade button, so the gear does not repeat it. */
+        final boolean showQualityCard;
+        /** False when the bar has an "Áudio e legendas" button, so the gear does not repeat it. */
+        final boolean showTracksCard;
 
         MainView(
             String qualitySummary,
@@ -111,7 +117,9 @@ final class PlayerMenuComposer {
             String scaleLabel,
             boolean scaleChanged,
             boolean showRestart,
-            boolean landscape
+            boolean landscape,
+            boolean showQualityCard,
+            boolean showTracksCard
         ) {
             this.qualitySummary = qualitySummary;
             this.qualityLabel = qualityLabel;
@@ -124,6 +132,8 @@ final class PlayerMenuComposer {
             this.scaleChanged = scaleChanged;
             this.showRestart = showRestart;
             this.landscape = landscape;
+            this.showQualityCard = showQualityCard;
+            this.showTracksCard = showTracksCard;
         }
     }
 
@@ -235,7 +245,9 @@ final class PlayerMenuComposer {
             scaleLabel(m, s),
             s.scaleIndex != 0,
             s.positionMs > 3000L,
-            s.landscape
+            s.landscape,
+            !PlayerBarButtons.showsQuality(s.screenWidthDp),
+            !PlayerBarButtons.showsTracks(s.screenWidthDp)
         );
     }
 
@@ -278,9 +290,20 @@ final class PlayerMenuComposer {
         );
     }
 
-    /** Short audio label on the bar button: the web's compact label, or "Áudio". */
+    /**
+     * The text on the bar button: the web's short audio label (DUB, LEG, PT-BR...), or the button's
+     * name when the audio is not known. The label depends on the server and the audio track only,
+     * so it stays while a new subtitle or quality waits for its model instead of blinking.
+     */
     static String barLabel(PlayerMenuModel m, PlayerMenuSnapshot s) {
-        return isCurrent(m, s) && !m.main.audioLabel.isEmpty() ? m.main.audioLabel : AUDIO_LABEL_FALLBACK;
+        boolean sameAudio = builtForActiveServer(m, s) && m.builtFor.audioTrackId == s.activeAudioTrackId;
+        String label = sameAudio ? m.main.audioLabel : "";
+        return label.isEmpty() || label.equals(AUDIO_LABEL_FALLBACK) ? TRACKS_BUTTON_NAME : label;
+    }
+
+    /** The bar button's tooltip: "Áudio e legendas (DUB)", or just the name when that is the label. */
+    static String barTooltip(String barLabel) {
+        return TRACKS_BUTTON_NAME.equals(barLabel) ? TRACKS_BUTTON_NAME : TRACKS_BUTTON_NAME + " (" + barLabel + ")";
     }
 
     static AudioTabView audioTab(PlayerMenuModel m, PlayerMenuSnapshot s, PlayerMenuUiState ui) {

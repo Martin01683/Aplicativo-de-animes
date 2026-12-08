@@ -118,7 +118,7 @@ public class PlayerMenuComposerTest {
         assertTrue(subs.priority.isEmpty());
         assertEquals(4, subs.others.get(0).trackId);
         assertTrue(subs.offActive);
-        assertEquals("Áudio", PlayerMenuComposer.barLabel(null, s));
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(null, s));
     }
 
     @Test
@@ -184,14 +184,73 @@ public class PlayerMenuComposerTest {
     @Test
     public void activeTextsFallBackToSimpleWhenActiveIdsChanged() {
         PlayerMenuSnapshot s = judas();
-        assertEquals("PT", PlayerMenuComposer.barLabel(m(), s));
         assertEquals(m().activeStrip.serverLabel, PlayerMenuComposer.strip(m(), s).server);
         s.activeSubtitleTrackId = -1;
-        assertEquals("Áudio", PlayerMenuComposer.barLabel(m(), s));
         PlayerMenuComposer.StripView simple = PlayerMenuComposer.strip(m(), s);
         assertEquals("torrent:judas:1", simple.server);
         assertEquals("Português (Brasil)", simple.audio);
         assertEquals("Sem legenda", simple.subtitle);
+    }
+
+    @Test
+    public void barLabelKeepsTheShortAudioLabelWhileServerAndAudioStayTheSame() {
+        PlayerMenuSnapshot s = judas();
+        assertEquals("PT", PlayerMenuComposer.barLabel(m(), s));
+        // A new subtitle or quality does not change the audio: no blink to the long name.
+        s.activeSubtitleTrackId = -1;
+        s.streams.add(new PlayerMenuSnapshot.Stream("720p", "https://x/720.m3u8"));
+        s.activeStreamIndex = 1;
+        assertEquals("PT", PlayerMenuComposer.barLabel(m(), s));
+        s.activeAudioTrackId = 1;
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(m(), s));
+    }
+
+    @Test
+    public void barLabelIsTheButtonNameWithoutAModelForTheActiveServer() {
+        PlayerMenuSnapshot s = judas();
+        s.activeServerNume = "hinata:LEG:1";
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(m(), s));
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(null, judas()));
+    }
+
+    @Test
+    public void barLabelIsTheButtonNameWhenTheWebDoesNotKnowTheAudioEither() {
+        // The web's compact label is "Áudio" when the audio is unknown; the button says what it opens.
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(withMainAudioLabel("Áudio"), judas()));
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(withMainAudioLabel(""), judas()));
+    }
+
+    static PlayerMenuModel withMainAudioLabel(String label) {
+        try {
+            org.json.JSONObject json = new org.json.JSONObject(PlayerMenuModelTest.readResource("player-menu-model.json"));
+            json.getJSONObject("main").put("audioLabel", label);
+            return PlayerMenuModel.parse(EP, 7L, json.toString());
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void barTooltipNamesThePanelAndTheShortLabelWhenThereIsOne() {
+        assertEquals("Áudio e legendas (PT)", PlayerMenuComposer.barTooltip("PT"));
+        assertEquals("Áudio e legendas", PlayerMenuComposer.barTooltip("Áudio e legendas"));
+    }
+
+    @Test
+    public void gearLeavesOutTheCardsWhoseButtonsAreOnTheBar() {
+        PlayerMenuSnapshot s = judas();
+        s.screenWidthDp = 800;
+        PlayerMenuComposer.MainView wide = PlayerMenuComposer.main(m(), s);
+        assertFalse(wide.showQualityCard);
+        assertFalse(wide.showTracksCard);
+        s.screenWidthDp = 500;
+        PlayerMenuComposer.MainView middle = PlayerMenuComposer.main(m(), s);
+        assertTrue(middle.showQualityCard);
+        assertFalse(middle.showTracksCard);
+        s.screenWidthDp = 400;
+        PlayerMenuComposer.MainView narrow = PlayerMenuComposer.main(m(), s);
+        assertTrue(narrow.showQualityCard);
+        assertTrue(narrow.showTracksCard);
     }
 
     @Test

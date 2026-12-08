@@ -90,6 +90,8 @@ final class PlayerMenuSnapshot {
     long positionMs;
     String audioOutputMode = "";
     boolean landscape;
+    /** The screen width in dp, for {@link PlayerBarButtons}; 0 when not known. */
+    int screenWidthDp;
 
     JSONObject toStateJson(long revision) throws JSONException {
         JSONObject json = new JSONObject();
