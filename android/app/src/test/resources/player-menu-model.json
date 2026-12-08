@@ -320,14 +320,14 @@
       "filters": [
         {
           "id": "PT",
-          "label": "PT-BR",
+          "label": "Dublado",
           "count": 3,
           "group": "language",
           "matchCategory": "language"
         },
         {
           "id": "JP",
-          "label": "Japonês",
+          "label": "Legendado",
           "count": 5,
           "group": "language",
           "matchCategory": "language"

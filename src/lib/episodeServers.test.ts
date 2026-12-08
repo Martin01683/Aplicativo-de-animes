@@ -15,7 +15,10 @@ import {
   sortAudioServerCards,
   toggleTrackFilterSelection,
   formatCleanServerOptionDisplay,
+  formatAudioBarButtonLabel,
+  formatAudioBarButtonTitle,
   formatCompactAudioBarLabel,
+  GENERIC_AUDIO_BAR_LABEL,
   groupEpisodeServersByAudio,
   inferEpisodeAudioFromMetadata,
   inferPlayerOptionAudioType,
@@ -487,6 +490,16 @@ test('formatCompactAudioBarLabel returns concise non-overflowing bar labels', ()
   assert.equal(formatCompactAudioBarLabel({ activeServerAudio: 'MULTI' }), 'MULTI');
 });
 
+test('the bar button names the panel when the audio is unknown', () => {
+  assert.equal(GENERIC_AUDIO_BAR_LABEL, 'Áudio');
+  assert.equal(formatCompactAudioBarLabel({}), GENERIC_AUDIO_BAR_LABEL);
+  assert.equal(formatAudioBarButtonLabel('Áudio'), 'Áudio e legendas');
+  assert.equal(formatAudioBarButtonLabel('DUB'), 'DUB');
+  assert.equal(formatAudioBarButtonLabel('PT-BR'), 'PT-BR');
+  assert.equal(formatAudioBarButtonTitle('Áudio'), 'Áudio e legendas');
+  assert.equal(formatAudioBarButtonTitle('LEG'), 'Áudio e legendas (LEG)');
+});
+
 test('resolveAudioAwareSeriesNavigation detects end of DUB with LEG continuation and follows mid-episode audio switch', () => {
   const dubTrack: AnimeAudioTrackData = {
     audioType: 'DUB',
@@ -615,7 +628,7 @@ test('buildAudioServerPanelModel builds per-server cards, filter chips, and inli
   assert.equal(model.hasMultipleResolutions, true);
   assert.deepEqual(
     model.filters.map((f) => f.label),
-    ['Todos', 'PT-BR', 'Japonês', 'Inglês', '1080p', 'Torrent']
+    ['Todos', 'Dublado', 'Legendado', 'Inglês', '1080p', 'Torrent']
   );
 
   // Active KojimaCDN DUB card receives concrete activeQualityLabel and stream subtitle status

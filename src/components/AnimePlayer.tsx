@@ -41,6 +41,8 @@ import type {
   SubtitleTrack,
 } from '../lib/types';
 import {
+  formatAudioBarButtonLabel,
+  formatAudioBarButtonTitle,
   formatCompactAudioBarLabel,
   formatLanguageShortCode,
   groupEpisodeServersByAudio,
@@ -3538,7 +3540,7 @@ export function AnimePlayer({
               }}
               aria-label="Áudio e legendas"
               aria-expanded={menuOpen && (menuTab === 'subs' || menuTab === 'servers')}
-              title={`Áudio e legendas (${activeAudioBarLabel})`}
+              title={formatAudioBarButtonTitle(activeAudioBarLabel)}
               className={`relative inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11px] font-semibold transition-colors hover:bg-white/10 sm:h-8 sm:border sm:border-white/15 sm:bg-white/5 sm:px-2 sm:hover:bg-white/15 ${
                 menuOpen && (menuTab === 'subs' || menuTab === 'servers')
                   ? 'text-[#fb923c] sm:border-[#f97316]/60 sm:bg-[#f97316]/15'
@@ -3548,8 +3550,12 @@ export function AnimePlayer({
               }`}
             >
               <Languages className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
-              <span className="hidden whitespace-nowrap font-mono text-[11px] tracking-tight sm:inline">
-                {activeAudioBarLabel}
+              <span
+                className={`hidden whitespace-nowrap text-[11px] tracking-tight sm:inline ${
+                  formatAudioBarButtonLabel(activeAudioBarLabel) === activeAudioBarLabel ? 'font-mono' : ''
+                }`}
+              >
+                {formatAudioBarButtonLabel(activeAudioBarLabel)}
               </span>
             </button>
 

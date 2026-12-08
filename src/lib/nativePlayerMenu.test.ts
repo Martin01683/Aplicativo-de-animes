@@ -149,6 +149,7 @@ describe('buildNativePlayerMenuModel', () => {
       ['1080P', 'quality', 'resolution'],
       ['TORRENT', 'source', 'source'],
     ]);
+    expect(m.audio.filterSet.filters.slice(0, 2).map((f) => f.label)).toEqual(['Dublado', 'Legendado']);
     expect(m.audio.sortIsDropdown).toBe(true);
   });
 

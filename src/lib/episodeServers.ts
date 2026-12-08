@@ -1305,7 +1305,11 @@ export function buildAudioServerPanelModel(params: {
     };
   });
 
-  // Dynamic filter chips: Todos, languages (PT-BR, Japonês, Inglês...), 1080p (if mixed), Torrent (if mixed), Multi-áudio (if present)
+  // Dynamic filter chips: Todos, Dublado, Legendado, other languages (Inglês...), 1080p (if mixed),
+  // Torrent (if mixed), Multi-áudio (if present). The PT key holds the dubbed servers and the
+  // Portuguese tracks, the JP key the subtitled servers and the Japanese tracks, so they are named
+  // "Dublado" and "Legendado": a subtitled server also has Portuguese subtitles.
+  const audioFilterLabels: Record<string, string> = { PT: 'Dublado', JP: 'Legendado' };
   const preferredOrder = ['PT', 'JP', 'EN', 'ES', 'FR', 'DE', 'IT', 'KO', 'ZH', 'RU'];
   const langCounts = new Map<string, { label: string; count: number }>();
   let multiCount = 0;
@@ -1331,7 +1335,7 @@ export function buildAudioServerPanelModel(params: {
         existing.count += 1;
       } else {
         const bucket = normalizeAudioFilterBucket(key);
-        langCounts.set(key, { label: bucket.shortChipLabel, count: 1 });
+        langCounts.set(key, { label: audioFilterLabels[key] ?? bucket.shortChipLabel, count: 1 });
       }
     }
   }
@@ -1870,6 +1874,27 @@ export function groupEpisodeServersByAudio(
   };
 }
 
+/** What {@link formatCompactAudioBarLabel} returns when the active audio is not known. */
+export const GENERIC_AUDIO_BAR_LABEL = 'Áudio';
+
+const AUDIO_BAR_BUTTON_NAME = 'Áudio e legendas';
+
+/**
+ * The text on the bar button that opens the audio and subtitles panel: the short audio label when
+ * the audio is known (DUB, LEG, PT-BR...), otherwise the panel's name, so the button says that
+ * subtitles are chosen there too.
+ */
+export function formatAudioBarButtonLabel(compactLabel: string): string {
+  return compactLabel === GENERIC_AUDIO_BAR_LABEL ? AUDIO_BAR_BUTTON_NAME : compactLabel;
+}
+
+/** The bar button's tooltip: "Áudio e legendas (DUB)", or just the name when the audio is not known. */
+export function formatAudioBarButtonTitle(compactLabel: string): string {
+  return compactLabel === GENERIC_AUDIO_BAR_LABEL
+    ? AUDIO_BAR_BUTTON_NAME
+    : `${AUDIO_BAR_BUTTON_NAME} (${compactLabel})`;
+}
+
 /**
  * Formats a compact, readable label for the player control bar audio/subtitle button
  * (e.g. 'PT-BR', 'JP', 'DUB', 'LEG', 'MULTI') without ever clipping or wrapping.
@@ -1893,7 +1918,7 @@ export function formatCompactAudioBarLabel(params: {
   if (activeServerAudio === 'DUB') return 'DUB';
   if (activeServerAudio === 'LEG') return 'LEG';
   if (activeServerAudio === 'MULTI') return 'MULTI';
-  return 'Áudio';
+  return GENERIC_AUDIO_BAR_LABEL;
 }
 
 export interface AlternateAudioNextEpisode {
