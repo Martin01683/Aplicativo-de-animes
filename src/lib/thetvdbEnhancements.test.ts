@@ -465,6 +465,72 @@ describe('TheTVDB and TheXEM metadata enhancements', () => {
     assert.equal(eps[1].numberLabel, 'ESP 1');
   });
 
+  it('loads the episode guide of a TheTVDB series that has no slug yet through its numeric ID', async () => {
+    // New series live at /series/{id} until TheTVDB gives them a slug.
+    const seriesHtml = `
+      <html><body>
+        <h1>おじさんはカワイイものがお好き。</h1>
+        <div class="change_translation_text" data-language="eng" data-title="Uncle's Obsession with Cute Things">
+          <p>A middle-aged office worker hides his love of cute things.</p>
+        </div>
+        <ul id="series_basic_info">
+          <li><strong>TheTVDB.com Series ID</strong><span>480889</span></li>
+          <li><strong>Status</strong><span>Continuing</span></li>
+          <li><strong>First Aired</strong><span>October 4, 2026</span></li>
+          <li><strong>Original Country</strong><span>Japan</span></li>
+          <li><strong>Original Language</strong><span>Japanese</span></li>
+        </ul>
+        <a href="/series/480889/allseasons/official">All Seasons</a>
+        <a href="/series/480889/episodes/11907556">Episode 1</a>
+      </body></html>`;
+    const allSeasonsHtml = Array.from({ length: 12 }, (_, idx) => {
+      const episode = idx + 1;
+      // Weekly from October 4, 2026, written the way TheTVDB does ("October 4, 2026")
+      const airDate = new Date(Date.UTC(2026, 9, 4 + idx * 7)).toLocaleDateString('en-US', {
+        month: 'long',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      });
+      return `
+        <li class="list-group-item">
+          <h4><span class="episode-label">S01E${String(episode).padStart(2, '0')}</span><a href="/series/480889/episodes/${12000000 + episode}">Episode ${episode}</a></h4>
+          <ul class="list-inline"><li>${airDate}</li></ul>
+        </li>`;
+    }).join('');
+
+    const requestedUrls: string[] = [];
+    const mockFetcher: HttpFetcher = async (url) => {
+      requestedUrls.push(url);
+      if (url === 'https://www.thetvdb.com/dereferrer/series/480889') {
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: 'https://www.thetvdb.com/series/480889',
+          body: seriesHtml,
+        };
+      }
+      if (url === 'https://www.thetvdb.com/series/480889/allseasons/official') {
+        return { status: 200, ok: true, finalUrl: url, body: allSeasonsHtml };
+      }
+      return { status: 404, ok: false, finalUrl: url, body: '' };
+    };
+
+    const details = await fetchTheTvdbDetails(mockFetcher, 480889, {
+      mediaType: 'anime',
+      includeEpisodes: true,
+      skipEpisodePageHydration: true,
+    });
+
+    assert.ok(details);
+    assert.equal(details.externalIds?.tvdbSlug, undefined);
+    assert.ok(requestedUrls.includes('https://www.thetvdb.com/series/480889/allseasons/official'));
+    const regularEpisodes = details.episodes.filter((ep) => ep.seasonNumber === 1);
+    assert.equal(regularEpisodes.length, 12);
+    assert.equal(regularEpisodes[11].episodeNumber, 12);
+    assert.equal(regularEpisodes[11].url, 'anisync://episode/anime/thetvdb/480889/s1/e12');
+  });
+
   it('rejects mismatched preloaded TheTVDB profiles while accepting legitimate title variants', () => {
     const frierenPreload: PreloadedTvdbProfile = {
       bestMatch: {

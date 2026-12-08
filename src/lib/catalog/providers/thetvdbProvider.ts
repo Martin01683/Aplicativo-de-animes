@@ -2235,11 +2235,13 @@ export async function fetchTheTvdbDetails(
       ? translateSynopsisToPtBr(fetchHttp, details.synopsis).catch(() => null)
       : Promise.resolve(null);
 
-  // Load full official episodes guide for series/anime when requested
+  // Load full official episodes guide for series/anime when requested. Series TheTVDB has not
+  // given a slug yet (usually new ones, still airing) are served under their numeric ID.
+  const episodesGuideKey = details.externalIds?.tvdbSlug || String(resolvedTvdbId);
   const episodesPromise =
-    details.kind !== 'movie' && includeEpisodes && details.externalIds?.tvdbSlug
+    details.kind !== 'movie' && includeEpisodes
       ? fetchHttp(
-          `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(details.externalIds.tvdbSlug)}/allseasons/official`,
+          `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(episodesGuideKey)}/allseasons/official`,
           {
             referer: finalUrl,
             timeoutMs: 15000,
