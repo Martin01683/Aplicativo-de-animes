@@ -362,6 +362,8 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     private boolean autoPlayNextEpisode = false;
 
     private static final int MAX_RETRIES_PER_SERVER = 1;
+    /** A server picked in the menu whose page fails is tried once more after this. */
+    private static final long MANUAL_SWITCH_RETRY_MS = 500L;
     private static final long LOAD_WATCHDOG_TIMEOUT_MS = 12000L;
     private static final long INTERACTIVE_SEEK_COALESCE_MS = 280L;
     static final long ACTIVE_SEEK_MIN_SETTLE_MS = 220L;
@@ -2402,6 +2404,19 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         List<TopAnimesEpisodeResolver.ServerOption> candidates,
         long resumePositionMs
     ) {
+        triggerBestServerFailover(candidates, resumePositionMs, inferServerAudioTag(selectedServerNume));
+    }
+
+    /**
+     * Probes the candidates and plays the best: first the ones with preferredAudioTag's audio (DUB,
+     * LEG; empty for any), then quality, provider and the list's order.
+     */
+    private void triggerBestServerFailover(
+        List<TopAnimesEpisodeResolver.ServerOption> candidates,
+        long resumePositionMs,
+        String preferredAudioTag
+    ) {
+        final String currentAudioTag = preferredAudioTag == null ? "" : preferredAudioTag;
         clearMenuPendingSelection();
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
@@ -2431,7 +2446,6 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         stopMediaPlayerAsync(true, null);
 
         bgExecutor.execute(() -> {
-            String currentAudioTag = inferServerAudioTag(selectedServerNume);
             CompletionService<ProbeOutcome> ecs = new ExecutorCompletionService<>(bgExecutor);
             List<Future<ProbeOutcome>> futures = new ArrayList<>();
             for (int i = 0; i < candidates.size(); i++) {
@@ -5025,47 +5039,85 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                 });
                 return;
             }
-            TopAnimesEpisodeResolver.ResolvedEmbedData resolved =
-                TopAnimesEpisodeResolver.resolveEmbedWithFallback(
-                    getApplicationContext(),
-                    opt.embedUrl,
-                    referer
-                );
-            uiHandler.post(() -> {
-                if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
-                if (!resolved.ok || resolved.streams.isEmpty()) {
-                    loadingEpisode = false;
-                    playbackFailed = true;
-                    hideLoading();
-                    errorText.setText(
-                        !resolved.errorMessage.isEmpty()
-                            ? resolved.errorMessage
-                            : "Servidor indisponível no momento."
-                    );
-                    errorOverlay.setVisibility(View.VISIBLE);
+            resolveManualSwitch(opt, gen, resumePos, true);
+        });
+    }
+
+    /**
+     * Resolves the server picked in the menu and plays it. The site's error is often passing (an
+     * HTTP 403 that the next request does not get), so a failure is tried once more after
+     * MANUAL_SWITCH_RETRY_MS before failManualSwitch looks for another server. Runs off the UI thread.
+     */
+    private void resolveManualSwitch(
+        TopAnimesEpisodeResolver.ServerOption opt,
+        int gen,
+        long resumePos,
+        boolean mayRetry
+    ) {
+        TopAnimesEpisodeResolver.ResolvedEmbedData resolved =
+            TopAnimesEpisodeResolver.resolveEmbedWithFallback(
+                getApplicationContext(),
+                opt.embedUrl,
+                referer
+            );
+        uiHandler.post(() -> {
+            if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+            if (!resolved.ok || resolved.streams.isEmpty()) {
+                if (mayRetry) {
+                    uiHandler.postDelayed(() -> {
+                        if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+                        bgExecutor.execute(() -> resolveManualSwitch(opt, gen, resumePos, false));
+                    }, MANUAL_SWITCH_RETRY_MS);
                     return;
                 }
-                selectedServerNume = opt.nume;
-                referer = resolved.referer;
-                preferDirect = resolved.preferDirect;
-                triedAlternateTransport = false;
-                useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
-                pendingSeekMs = resumePos;
-                castSubtitleSelectionIdx = -2;
-                streams.clear();
-                for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
-                    streams.add(new StreamItem(sc.label, sc.url));
-                }
-                currentStreamIdx = 0;
-                subtitles.clear();
-                for (TopAnimesEpisodeResolver.SubtitleCandidate sub : resolved.subtitles) {
-                    subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
-                }
-                updateQualityLabel();
-                refreshOpenSettingsMenu();
-                prepareAndPlayCurrentStream();
-            });
+                failManualSwitch(opt, resumePos, resolved.errorMessage);
+                return;
+            }
+            selectedServerNume = opt.nume;
+            referer = resolved.referer;
+            preferDirect = resolved.preferDirect;
+            triedAlternateTransport = false;
+            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
+            pendingSeekMs = resumePos;
+            castSubtitleSelectionIdx = -2;
+            streams.clear();
+            for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
+                streams.add(new StreamItem(sc.label, sc.url));
+            }
+            currentStreamIdx = 0;
+            subtitles.clear();
+            for (TopAnimesEpisodeResolver.SubtitleCandidate sub : resolved.subtitles) {
+                subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
+            }
+            updateQualityLabel();
+            refreshOpenSettingsMenu();
+            prepareAndPlayCurrentStream();
         });
+    }
+
+    /**
+     * The server picked in the menu failed twice: it is marked as failed and the player looks for
+     * another, as when playback fails, preferring the picked server's audio (who asked for a
+     * subtitled one stays on subtitled). The error shows only when no server is left.
+     */
+    private void failManualSwitch(TopAnimesEpisodeResolver.ServerOption opt, long resumePos, String errorMessage) {
+        failedServerNumes.add(opt.nume);
+        List<TopAnimesEpisodeResolver.ServerOption> remaining = new ArrayList<>();
+        for (TopAnimesEpisodeResolver.ServerOption other : serverOptions) {
+            if (other != null && !failedServerNumes.contains(other.nume)) remaining.add(other);
+        }
+        if (!remaining.isEmpty()) {
+            Toast.makeText(this, opt.label + " indisponível agora. Procurando outro servidor.", Toast.LENGTH_SHORT).show();
+            triggerBestServerFailover(remaining, resumePos, inferServerOptionAudioTag(opt));
+            return;
+        }
+        clearMenuPendingSelection();
+        loadingEpisode = false;
+        playbackFailed = true;
+        hideLoading();
+        errorText.setText(errorMessage != null && !errorMessage.isEmpty() ? errorMessage : "Servidor indisponível no momento.");
+        errorOverlay.setVisibility(View.VISIBLE);
+        requestMenuStatePublish();
     }
 
     private void addSettingsRow(String title, String trailing, boolean active, View.OnClickListener listener) {

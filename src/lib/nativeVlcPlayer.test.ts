@@ -461,6 +461,28 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(activityJava, /btnTracks\.setTooltipText\(PlayerMenuComposer\.barTooltip\(label\)\)/);
   });
 
+  it('looks for another server by itself when the server picked in the menu fails', () => {
+    // The picked server's page can fail (an HTTP 403 that the next request does not get): it is
+    // tried once more after half a second, then marked as failed and replaced like a failure
+    // during playback, preferring the picked server's audio. The error shows only with none left.
+    const failed =
+      activityJava.match(/private void failManualSwitch\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.ok(failed, 'missing failManualSwitch');
+    assert.match(activityJava, /MANUAL_SWITCH_RETRY_MS = 500L/);
+    assert.match(activityJava, /resolveManualSwitch\(opt, gen, resumePos, false\)/);
+    assert.match(failed, /failedServerNumes\.add\(opt\.nume\)/);
+    assert.match(failed, /" indisponível agora\. Procurando outro servidor\."/);
+    assert.match(
+      failed,
+      /triggerBestServerFailover\(remaining, resumePos, inferServerOptionAudioTag\(opt\)\)/
+    );
+    assert.match(failed, /if \(!remaining\.isEmpty\(\)\) \{[\s\S]*?return;\s*\}\s*clearMenuPendingSelection\(\);/);
+    assert.match(
+      activityJava,
+      /private void triggerBestServerFailover\(\s*List<TopAnimesEpisodeResolver\.ServerOption> candidates,\s*long resumePositionMs,\s*String preferredAudioTag\s*\)/
+    );
+  });
+
   it('publishes the menu state again when JavaScript sends servers, even with none new', () => {
     // JavaScript may have learned more about servers it had already sent (audio, torrents):
     // a fresh state, not deduped, makes it build the menus again with that.
