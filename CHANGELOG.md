@@ -2,6 +2,12 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.59] — 2026-12-08
+
+### Correções
+- Mantém a previsão do próximo episódio quando o TheTVDB não lista episódios (`940080a`)
+- Carrega a lista de episódios do TheTVDB para séries ainda sem slug (`504795d`)
+
 ## [v1.0.58] — 2026-12-08
 
 ### Correções
