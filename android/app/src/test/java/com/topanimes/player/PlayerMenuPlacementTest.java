@@ -29,4 +29,12 @@ public class PlayerMenuPlacementTest {
         assertEquals(336, p.widthDp);
         assertEquals(600, p.maxHeightDp);
     }
+
+    @Test
+    public void topInsetCapsTheBottomSheetAtItsMaxHeight() {
+        // 800 - 600 (75%) - 12 (bottom margin): the sheet can't grow past 75% of the screen.
+        assertEquals(188, PlayerMenuPlacement.compute(360, 800).topInsetDp());
+        // The side panel takes the full height, with the usual margin on top.
+        assertEquals(8, PlayerMenuPlacement.compute(800, 360).topInsetDp());
+    }
 }

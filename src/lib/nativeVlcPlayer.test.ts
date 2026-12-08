@@ -392,18 +392,17 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(loadEpMatch[0], /streamPreparedWallMs = 0L;/);
   });
 
-  it('keeps Legendas and Qualidade on dedicated bottom-bar buttons without duplicating them inside the gear menu', () => {
-    assert.doesNotMatch(activityJava, /Legendas & Áudio/);
+  it('draws the gear, quality, speed and scale screens with PlayerMenuRenderer', () => {
     assert.match(activityJava, /btnQuality\.setOnClickListener\(v -> openSettingsMenu\("quality"\)\)/);
-    assert.match(activityJava, /btnTracks\.setOnClickListener\(v -> openSettingsMenu\("subs"\)\)/);
-    assert.doesNotMatch(activityJava, /addSettingsRow\("Qualidade"/);
-    assert.doesNotMatch(activityJava, /addSettingsRow\("Legendas"/);
+    assert.doesNotMatch(activityJava, /"(main|speed|scale|quality)"\.equals\(tab\)/);
+    assert.doesNotMatch(activityJava, /addSettingsRow\("(Servidor|Velocidade|Áudio|Escala de Tela)"/);
+    assert.match(activityJava, /menuRenderer\.showMain\(/);
+    assert.match(activityJava, /menuRenderer\.showQuality\(/);
+    assert.match(activityJava, /menuRenderer\.applyPlacement\(PlayerMenuPlacement\.compute\(/);
     assert.match(
       activityJava,
-      /addSettingsRow\("Áudio",\s*getActiveAudioSummary\(\),\s*false,\s*v\s*->\s*renderSettingsTab\("audio"\)\)/
+      /public void onConfigurationChanged\(Configuration newConfig\) \{(?:(?!\n {4}\})[\s\S])*refreshOpenSettingsMenu\(\);/
     );
-    assert.match(activityJava, /if\s*\("subs"\.equals\(tab\)\)[\s\S]*?settingsHeaderTitle\.setText\("Legendas"\)/);
-    assert.match(activityJava, /if\s*\("audio"\.equals\(tab\)\)[\s\S]*?settingsHeaderTitle\.setText\("Áudio"\)/);
   });
 
   it('labels subtitle/audio tracks with language instead of raw LibVLC "Track N"', () => {

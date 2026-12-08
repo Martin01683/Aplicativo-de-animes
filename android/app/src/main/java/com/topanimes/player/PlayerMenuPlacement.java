@@ -14,12 +14,14 @@ final class PlayerMenuPlacement {
     final int widthDp;
     final int maxHeightDp;
     final int marginDp;
+    private final int screenHeightDp;
 
-    private PlayerMenuPlacement(boolean sidePanel, int widthDp, int maxHeightDp, int marginDp) {
+    private PlayerMenuPlacement(boolean sidePanel, int widthDp, int maxHeightDp, int marginDp, int screenHeightDp) {
         this.sidePanel = sidePanel;
         this.widthDp = widthDp;
         this.maxHeightDp = maxHeightDp;
         this.marginDp = marginDp;
+        this.screenHeightDp = screenHeightDp;
     }
 
     static PlayerMenuPlacement compute(int screenWidthDp, int screenHeightDp) {
@@ -27,10 +29,19 @@ final class PlayerMenuPlacement {
         int height = Math.max(0, screenHeightDp);
         if (width > height) {
             int margin = 8;
-            return new PlayerMenuPlacement(true, Math.min(420, width * 3 / 5), Math.max(0, height - 2 * margin), margin);
+            return new PlayerMenuPlacement(true, Math.min(420, width * 3 / 5), Math.max(0, height - 2 * margin), margin, height);
         }
         int margin = 12;
-        return new PlayerMenuPlacement(false, Math.max(0, width - 2 * margin), height * 3 / 4, margin);
+        return new PlayerMenuPlacement(false, Math.max(0, width - 2 * margin), height * 3 / 4, margin, height);
+    }
+
+    /**
+     * Space above the panel. The bottom sheet's top margin is what keeps it within maxHeightDp
+     * while its height follows the content.
+     */
+    int topInsetDp() {
+        if (sidePanel) return marginDp;
+        return Math.max(marginDp, screenHeightDp - maxHeightDp - marginDp);
     }
 
     /** Height left for the scrolling list under the fixed first row. */

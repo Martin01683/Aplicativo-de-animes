@@ -89,7 +89,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class VlcPlayerActivity extends AppCompatActivity {
+public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuActions {
     private static final String TAG = "TopAnimesLibVLC";
     private static volatile WeakReference<VlcPlayerActivity> activeInstance = new WeakReference<>(null);
     private static final String DEFAULT_UA =
@@ -256,7 +256,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private FrameLayout settingsOverlay;
     private LinearLayout settingsHeader;
     private TextView settingsHeaderTitle;
-    private View settingsHeaderDivider;
     private LinearLayout settingsItems;
 
     private FrameLayout episodesOverlay;
@@ -413,6 +412,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private PlayerMenuSnapshot.Pending menuPendingSelection = null;
     private final Runnable publishMenuStateRunnable = this::publishMenuStateNow;
     private String settingsTab = "main";
+    /** The open screen was reached from the gear menu, so it has a back arrow. */
+    private boolean settingsFromGear = false;
+    private PlayerMenuRenderer menuRenderer;
 
     private boolean isActivityStarted = false;
     private boolean isActivityResumed = false;
@@ -610,16 +612,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     return;
                 }
                 if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                    if ("cast_quality".equals(settingsTab)
-                        || "cast_subs".equals(settingsTab)
-                        || "cast_audio".equals(settingsTab)
-                        || "cast_scale".equals(settingsTab)) {
-                        renderSettingsTab("cast");
-                    } else if (!"main".equals(settingsTab)) {
-                        renderSettingsTab("main");
-                    } else {
-                        closeSettingsMenu();
-                    }
+                    menuRenderer.goBack();
                     return;
                 }
                 finishWithAction("closed");
@@ -683,8 +676,19 @@ public class VlcPlayerActivity extends AppCompatActivity {
         settingsOverlay = findViewById(R.id.vlc_settings_overlay);
         settingsHeader = findViewById(R.id.vlc_settings_header);
         settingsHeaderTitle = findViewById(R.id.vlc_settings_header_title);
-        settingsHeaderDivider = findViewById(R.id.vlc_settings_header_divider);
         settingsItems = findViewById(R.id.vlc_settings_items);
+        menuRenderer = new PlayerMenuRenderer(
+            this,
+            findViewById(R.id.vlc_settings_card),
+            settingsHeader,
+            findViewById(R.id.vlc_settings_back),
+            settingsHeaderTitle,
+            findViewById(R.id.vlc_settings_header_tabs),
+            findViewById(R.id.vlc_settings_close),
+            findViewById(R.id.vlc_settings_scroll),
+            settingsItems,
+            this
+        );
 
         episodesOverlay = findViewById(R.id.vlc_episodes_overlay);
         episodesDrawer = findViewById(R.id.vlc_episodes_drawer);
@@ -985,10 +989,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void onServerOptionsUpdated() {
-        if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE
-            && ("main".equals(settingsTab) || "servers".equals(settingsTab)
-                || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab))) {
-            renderSettingsTab(settingsTab);
+        if ("main".equals(settingsTab) || "servers".equals(settingsTab)
+            || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab)) {
+            refreshOpenSettingsMenu();
         }
         if (playbackFailed && !loadingEpisode) {
             List<TopAnimesEpisodeResolver.ServerOption> untried = new ArrayList<>();
@@ -1192,6 +1195,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         menuModel = model;
         menuModelRevision = model.revision;
         applyMenuPendingSelection(model);
+        refreshOpenSettingsMenu();
     }
 
     /** Selects the audio asked for with a server switch once the model for that server knows the track. */
@@ -2739,18 +2743,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
         findViewById(R.id.vlc_settings_card).setOnClickListener(v -> {
             // Consume clicks inside card
         });
-        settingsHeader.setOnClickListener(v -> {
-            if ("cast_quality".equals(settingsTab)
-                || "cast_subs".equals(settingsTab)
-                || "cast_audio".equals(settingsTab)
-                || "cast_scale".equals(settingsTab)) {
-                renderSettingsTab("cast");
-            } else if ("quality".equals(settingsTab) || "subs".equals(settingsTab) || "cast".equals(settingsTab)) {
-                closeSettingsMenu();
-            } else {
-                renderSettingsTab("main");
-            }
-        });
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -3817,18 +3809,200 @@ public class VlcPlayerActivity extends AppCompatActivity {
     // In-Overlay Dark Settings Menu (matches Web Settings Popover)
     // -------------------------------------------------------------------------
 
+    /** Opens the menu from the bar (gear, quality, subtitles, TV): its first screen has no back arrow. */
     private void openSettingsMenu(String tab) {
         closeEpisodesDrawer();
         uiHandler.removeCallbacks(hideControlsRunnable);
         setControlsVisible(true);
         settingsOverlay.setVisibility(View.VISIBLE);
-        renderSettingsTab(tab);
+        settingsFromGear = false;
+        showSettingsScreen(tab);
     }
 
     private void closeSettingsMenu() {
         stopCastDiscoveryIfRunning();
         settingsOverlay.setVisibility(View.GONE);
+        menuRenderer.onMenuClosed();
         scheduleControlsAutoHide();
+    }
+
+    /** Places the menu for the current screen size and draws the screen asked for. */
+    private void showSettingsScreen(String tab) {
+        settingsTab = tab == null || tab.isEmpty() ? "main" : tab;
+        Configuration config = getResources().getConfiguration();
+        menuRenderer.applyPlacement(PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp), false);
+        PlayerMenuSnapshot snapshot = buildMenuSnapshot();
+        switch (settingsTab) {
+            case "main":
+                menuRenderer.showMain(PlayerMenuComposer.main(menuModel, snapshot));
+                break;
+            case "quality":
+                menuRenderer.showQuality(PlayerMenuComposer.quality(menuModel, snapshot), settingsFromGear);
+                break;
+            case "speed":
+                menuRenderer.showSpeed(SPEED_OPTIONS, currentSpeed, settingsFromGear);
+                break;
+            case "scale":
+                menuRenderer.showScale(menuScaleModes(), currentScaleIdx, settingsFromGear);
+                break;
+            case "tracks:audio":
+                // Until the "Áudio e Legendas" panel is drawn, its tabs open today's lists.
+                renderSettingsTab("servers");
+                break;
+            case "tracks:subs":
+                renderSettingsTab("subs");
+                break;
+            default:
+                renderSettingsTab(settingsTab);
+                break;
+        }
+    }
+
+    /** Redraws the open menu: a new model, a rotation or a choice made in it. */
+    private void refreshOpenSettingsMenu() {
+        if (settingsOverlay == null || menuRenderer == null || settingsOverlay.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        showSettingsScreen(settingsTab);
+    }
+
+    /** The model's scale modes (with the web's descriptions), or SCALE_LABELS without one. */
+    private List<PlayerMenuModel.ScaleMode> menuScaleModes() {
+        List<PlayerMenuModel.ScaleMode> modes = new ArrayList<>();
+        if (menuModel != null) {
+            for (PlayerMenuModel.ScaleMode mode : menuModel.scaleModes) {
+                if (mode.index >= 0 && mode.index < SCALE_OPTIONS.length) modes.add(mode);
+            }
+        }
+        if (modes.isEmpty()) {
+            for (int i = 0; i < SCALE_LABELS.length; i++) {
+                modes.add(new PlayerMenuModel.ScaleMode(SCALE_IDS[i], i, SCALE_LABELS[i], ""));
+            }
+        }
+        return modes;
+    }
+
+    private TopAnimesEpisodeResolver.ServerOption findServerOption(String nume) {
+        if (nume == null || nume.isEmpty()) return null;
+        for (TopAnimesEpisodeResolver.ServerOption option : serverOptions) {
+            if (option != null && nume.equals(option.nume)) return option;
+        }
+        return null;
+    }
+
+    // --- PlayerMenuActions: what a tap in the menus asks for ---
+
+    @Override
+    public void openScreen(String screen) {
+        if (screen == null || screen.isEmpty()) return;
+        settingsFromGear = !"main".equals(screen);
+        showSettingsScreen(screen);
+    }
+
+    @Override
+    public void closeMenu() {
+        closeSettingsMenu();
+    }
+
+    @Override
+    public void selectStream(int index) {
+        if (index < 0 || index >= streams.size()) return;
+        if (index != currentStreamIdx) {
+            currentStreamIdx = index;
+            pendingSeekMs = Math.max(0L, lastKnownPositionMs);
+            triedAlternateTransport = false;
+            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
+            prepareAndPlayCurrentStream();
+        }
+        closeSettingsMenu();
+    }
+
+    @Override
+    public void selectSpeed(float speed) {
+        currentSpeed = speed;
+        if (mediaPlayer != null) {
+            mediaPlayer.setRate(currentSpeed);
+        }
+        closeSettingsMenu();
+    }
+
+    @Override
+    public void selectScale(int index) {
+        if (index < 0 || index >= SCALE_OPTIONS.length) return;
+        currentScaleIdx = index;
+        saveVideoScalePreference(this, scaleIndexToId(index));
+        if (mediaPlayer != null) {
+            mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
+        }
+        Toast.makeText(this, SCALE_LABELS[currentScaleIdx], Toast.LENGTH_SHORT).show();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void restartFromBeginning() {
+        closeSettingsMenu();
+        seekByMs(-captureCurrentPositionMs(), "Início");
+    }
+
+    @Override
+    public void selectServer(String nume) {
+        TopAnimesEpisodeResolver.ServerOption option = findServerOption(nume);
+        if (option == null) return;
+        clearMenuPendingSelection();
+        if (!option.nume.equals(selectedServerNume)) {
+            switchServerInFullscreen(option);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectServerWithAudio(String nume, String audioChipId, String audioLanguageKey) {
+        TopAnimesEpisodeResolver.ServerOption option = findServerOption(nume);
+        if (option == null) return;
+        menuPendingSelection = new PlayerMenuSnapshot.Pending(option.nume, audioChipId, audioLanguageKey);
+        if (!option.nume.equals(selectedServerNume)) {
+            switchServerInFullscreen(option);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectAudioTrack(int trackId) {
+        preferredAudioTrackId = trackId;
+        if (mediaPlayer != null && mediaPlayer.getAudioTrack() != trackId) {
+            mediaPlayer.setAudioTrack(trackId);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectSubtitleTrack(int trackId) {
+        userDisabledSubtitles = trackId == -1;
+        if (mediaPlayer != null) {
+            mediaPlayer.setSpuTrack(trackId);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void pickLocalSubtitle() {
+        closeSettingsMenu();
+        subtitleFilePicker.launch(new String[] { "*/*" });
+    }
+
+    @Override
+    public void selectAudioOutput(String modeId, String modeLabel) {
+        applyAudioOutputMode(modeId, modeLabel);
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void onMenuUiChanged() {
+        refreshOpenSettingsMenu();
     }
 
     private void updateCastButtonVisual() {
@@ -4072,51 +4246,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
         });
     }
 
+    /**
+     * Screens PlayerMenuRenderer does not draw yet: Transmitir para TV and, until the "Áudio e
+     * Legendas" panel, the server and track lists.
+     */
     private void renderSettingsTab(String tab) {
         settingsTab = tab;
-        settingsItems.removeAllViews();
-
-        if ("main".equals(tab)) {
-            settingsHeader.setVisibility(View.GONE);
-            settingsHeaderDivider.setVisibility(View.GONE);
-
-            if (!serverOptions.isEmpty()) {
-                String srvLabel = "Automático";
-                for (TopAnimesEpisodeResolver.ServerOption o : serverOptions) {
-                    if (o.nume.equals(selectedServerNume)) {
-                        srvLabel = o.label;
-                        break;
-                    }
-                }
-                addSettingsRow("Servidor", srvLabel, false, v -> renderSettingsTab("servers"));
-            }
-
-            String speedLabel = currentSpeed == 1.0f ? "Normal" : (currentSpeed + "×");
-            addSettingsRow("Velocidade", speedLabel, false, v -> renderSettingsTab("speed"));
-
-            addSettingsRow("Áudio", getActiveAudioSummary(), false, v -> renderSettingsTab("audio"));
-            addSettingsRow("Escala de Tela", SCALE_LABELS[currentScaleIdx], false, v -> renderSettingsTab("scale"));
-
-            View div = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
-            );
-            dlp.topMargin = dp(4);
-            dlp.bottomMargin = dp(4);
-            div.setLayoutParams(dlp);
-            div.setBackgroundColor(Color.parseColor("#1AFFFFFF"));
-            settingsItems.addView(div);
-
-            addSettingsRow("Girar Tela", isLandscape() ? "Paisagem" : "Retrato", false, v -> {
-                toggleOrientation();
-                renderSettingsTab("main");
-            });
-            return;
-        }
-
-        settingsHeader.setVisibility(View.VISIBLE);
-        settingsHeaderDivider.setVisibility(View.VISIBLE);
+        boolean castSubTab = "cast_quality".equals(tab)
+            || "cast_subs".equals(tab)
+            || "cast_audio".equals(tab)
+            || "cast_scale".equals(tab);
+        String backTarget = castSubTab ? "cast" : ("cast".equals(tab) || !settingsFromGear ? null : "main");
+        menuRenderer.showLegacy(tab, backTarget);
 
         if ("cast".equals(tab)) {
             settingsHeaderTitle.setText("Transmitir para TV");
@@ -4518,29 +4659,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
             return;
         }
 
-        if ("quality".equals(tab)) {
-            settingsHeaderTitle.setText("Qualidade");
-            for (int i = 0; i < streams.size(); i++) {
-                final int idx = i;
-                addSettingsRow(
-                    streams.get(i).label,
-                    idx == currentStreamIdx ? "✓" : "",
-                    idx == currentStreamIdx,
-                    v -> {
-                        if (idx != currentStreamIdx) {
-                            currentStreamIdx = idx;
-                            pendingSeekMs = Math.max(0L, lastKnownPositionMs);
-                            triedAlternateTransport = false;
-                            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
-                            prepareAndPlayCurrentStream();
-                        }
-                        renderSettingsTab("quality");
-                    }
-                );
-            }
-            return;
-        }
-
         if ("servers".equals(tab)) {
             settingsHeaderTitle.setText("Servidores");
             for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
@@ -4550,40 +4668,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         switchServerInFullscreen(opt);
                     }
                     renderSettingsTab("servers");
-                });
-            }
-            return;
-        }
-
-        if ("speed".equals(tab)) {
-            settingsHeaderTitle.setText("Velocidade");
-            for (float sp : SPEED_OPTIONS) {
-                boolean active = Math.abs(sp - currentSpeed) < 0.01f;
-                String lbl = sp == 1.0f ? "Normal (1×)" : (sp + "×");
-                addSettingsRow(lbl, active ? "✓" : "", active, v -> {
-                    currentSpeed = sp;
-                    if (mediaPlayer != null) {
-                        mediaPlayer.setRate(currentSpeed);
-                    }
-                    renderSettingsTab("speed");
-                });
-            }
-            return;
-        }
-
-        if ("scale".equals(tab)) {
-            settingsHeaderTitle.setText("Escala de Tela");
-            for (int i = 0; i < SCALE_OPTIONS.length; i++) {
-                final int idx = i;
-                boolean active = idx == currentScaleIdx;
-                addSettingsRow(SCALE_LABELS[i], active ? "✓" : "", active, v -> {
-                    currentScaleIdx = idx;
-                    saveVideoScalePreference(this, scaleIndexToId(idx));
-                    if (mediaPlayer != null) {
-                        mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
-                    }
-                    Toast.makeText(this, SCALE_LABELS[currentScaleIdx], Toast.LENGTH_SHORT).show();
-                    renderSettingsTab("scale");
                 });
             }
             return;
@@ -4696,15 +4780,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         }
         Toast.makeText(this, "Saída de áudio: " + modeLabel, Toast.LENGTH_SHORT).show();
-    }
-
-    private String getActiveAudioSummary() {
-        if (mediaPlayer == null) return "Padrão";
-        int activeAudio = mediaPlayer.getAudioTrack();
-        if (activeAudio == -1) return "Mudo";
-        MediaPlayer.TrackDescription[] tracks = mediaPlayer.getAudioTracks();
-        String name = buildTrackLabels(tracks, true).get(activeAudio);
-        return name != null && !name.isEmpty() ? name : "Padrão";
     }
 
     private static final Locale PT_BR = Locale.forLanguageTag("pt-BR");
@@ -5086,6 +5161,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
             mediaPlayer.updateVideoSurfaces();
         }
+        refreshOpenSettingsMenu();
     }
 
     @Override
@@ -5100,7 +5176,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
     }
 
-    private void toggleOrientation() {
+    @Override
+    public void toggleOrientation() {
         if (isLandscape()) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         } else {
