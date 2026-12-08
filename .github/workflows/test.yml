@@ -53,6 +53,9 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '26'
+          # Sem o campo packageManager no package.json, o setup-node não liga o cache
+          # do npm sozinho: pedimos explicitamente (chave = hash do package-lock.json).
+          cache: npm
 
       - name: Install npm dependencies
         run: npm install
@@ -91,6 +94,9 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: '26'
+          # Sem o campo packageManager no package.json, o setup-node não liga o cache
+          # do npm sozinho: pedimos explicitamente (chave = hash do package-lock.json).
+          cache: npm
 
       - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v6
