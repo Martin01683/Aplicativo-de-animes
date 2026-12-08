@@ -73,6 +73,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -398,6 +399,19 @@ public class VlcPlayerActivity extends AppCompatActivity {
     // SPU ES id reported by the next MediaPlayer.Event.ESAdded of type Text.
     private final java.util.ArrayDeque<String> pendingSlaveSubtitleLabels = new java.util.ArrayDeque<>();
     private final Map<Integer, String> slaveSubtitleLabelsById = new HashMap<>();
+    /** Label of a subtitle the person loads from a file; the menus also read it as "local". */
+    private static final String LOCAL_SUBTITLE_LABEL = "Legenda local";
+    // Menus built by JavaScript with the web rules (src/lib/nativePlayerMenu.ts): Java publishes
+    // what it has (requestMenuStatePublish) and keeps the newest model for this episode.
+    private static final long MENU_STATE_PUBLISH_DELAY_MS = 150L;
+    private PlayerMenuModel menuModel = null;
+    private long menuModelRevision = 0L;
+    private long menuStateRevision = 0L;
+    private String lastPublishedMenuState = "";
+    private boolean menuStatePublishScheduled = false;
+    /** Audio asked for when switching server from an audio chip; only for that server. */
+    private PlayerMenuSnapshot.Pending menuPendingSelection = null;
+    private final Runnable publishMenuStateRunnable = this::publishMenuStateNow;
     private String settingsTab = "main";
 
     private boolean isActivityStarted = false;
@@ -572,7 +586,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 localSubtitleUri = uri;
                 userDisabledSubtitles = false;
                 if (mediaPlayer != null && isActivityStarted && subtitlesAttached) {
-                    attachSubtitleSlave(uri, true, "Legenda local");
+                    attachSubtitleSlave(uri, true, LOCAL_SUBTITLE_LABEL);
                 }
                 Toast.makeText(this, "Legenda local carregada no LibVLC.", Toast.LENGTH_SHORT).show();
             }
@@ -987,6 +1001,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 triggerBestServerFailover(untried, Math.max(pendingSeekMs, lastKnownPositionMs));
             }
         }
+        requestMenuStatePublish();
     }
 
     private void hydrateMissingServerOptionsInBackground() {
@@ -1046,6 +1061,161 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (mergeServerOptionsFromJson(optionsJson)) {
             onServerOptionsUpdated();
         }
+    }
+
+    // --- Menus built by JavaScript (src/lib/nativePlayerMenu.ts) ---
+
+    /** Publishes the menu state soon; requests within 150 ms go out as one. */
+    private void requestMenuStatePublish() {
+        if (menuStatePublishScheduled) return;
+        menuStatePublishScheduled = true;
+        uiHandler.postDelayed(publishMenuStateRunnable, MENU_STATE_PUBLISH_DELAY_MS);
+    }
+
+    /** Sends the state to JavaScript when it changed since the last one sent; each send is a new revision. */
+    private void publishMenuStateNow() {
+        menuStatePublishScheduled = false;
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            JSONObject state = buildMenuSnapshot().toStateJson(0L);
+            state.remove("revision");
+            String key = state.toString();
+            if (key.equals(lastPublishedMenuState)) return;
+            lastPublishedMenuState = key;
+            menuStateRevision++;
+            state.put("revision", menuStateRevision);
+            NativeVlcPlayerPlugin.notifyMenuState(state);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed publishing menu state", e);
+        }
+    }
+
+    /** What the player has and plays now, for the menus. Tracks only once playback started. */
+    private PlayerMenuSnapshot buildMenuSnapshot() {
+        PlayerMenuSnapshot snapshot = new PlayerMenuSnapshot();
+        snapshot.episodeUrl = episodeUrl;
+        for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
+            snapshot.servers.add(new PlayerMenuSnapshot.Server(opt.nume, opt.label, opt.embedUrl, opt.providerKind));
+        }
+        snapshot.activeServerNume = selectedServerNume;
+        List<String> failed = new ArrayList<>(failedServerNumes);
+        Collections.sort(failed);
+        snapshot.failedServerNumes = failed;
+        for (StreamItem stream : streams) {
+            snapshot.streams.add(new PlayerMenuSnapshot.Stream(stream.label, stream.url));
+        }
+        snapshot.activeStreamIndex = currentStreamIdx;
+        snapshot.tracksReady = hasPlaybackStartedForStream;
+        if (hasPlaybackStartedForStream && mediaPlayer != null) {
+            try {
+                snapshot.detectedHeight = readDetectedVideoHeight();
+                Map<Integer, IMedia.Track> mediaTracks = readMediaTracks();
+                MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
+                Map<Integer, String> audioLabels = buildTrackLabels(audioTracks, true, mediaTracks);
+                for (MediaPlayer.TrackDescription t : audioTracks == null ? new MediaPlayer.TrackDescription[0] : audioTracks) {
+                    if (t == null) continue;
+                    snapshot.audioTracks.add(new PlayerMenuSnapshot.Track(
+                        t.id, audioLabels.get(t.id), trackLanguage(mediaTracks.get(t.id)), "", false
+                    ));
+                }
+                snapshot.activeAudioTrackId = mediaPlayer.getAudioTrack();
+                MediaPlayer.TrackDescription[] spuTracks = mediaPlayer.getSpuTracks();
+                Map<Integer, String> spuLabels = buildTrackLabels(spuTracks, false, mediaTracks);
+                for (MediaPlayer.TrackDescription t : spuTracks == null ? new MediaPlayer.TrackDescription[0] : spuTracks) {
+                    if (t == null) continue;
+                    String sourceLabel = slaveSubtitleLabelsById.get(t.id);
+                    snapshot.subtitleTracks.add(new PlayerMenuSnapshot.Track(
+                        t.id,
+                        spuLabels.get(t.id),
+                        trackLanguage(mediaTracks.get(t.id)),
+                        sourceLabel,
+                        LOCAL_SUBTITLE_LABEL.equals(sourceLabel)
+                    ));
+                }
+                snapshot.activeSubtitleTrackId = mediaPlayer.getSpuTrack();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed reading tracks for the menus", e);
+            }
+        }
+        snapshot.pendingSelection = menuPendingSelection;
+        snapshot.speed = currentSpeed;
+        snapshot.scaleIndex = currentScaleIdx;
+        snapshot.scaleLabel = currentScaleIdx >= 0 && currentScaleIdx < SCALE_LABELS.length ? SCALE_LABELS[currentScaleIdx] : "";
+        snapshot.positionMs = lastKnownPositionMs;
+        snapshot.audioOutputMode = audioOutputMode;
+        snapshot.landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        return snapshot;
+    }
+
+    private static String trackLanguage(IMedia.Track track) {
+        return track != null && track.language != null ? track.language.trim() : "";
+    }
+
+    private int readDetectedVideoHeight() {
+        if (mediaPlayer == null) return 0;
+        try {
+            IMedia.VideoTrack track = mediaPlayer.getCurrentVideoTrack();
+            return track != null ? Math.max(0, track.height) : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Receives the menu model JavaScript built for a published state. Like
+     * mergeExternalServerOptions: false when no player is open. The JSON is read off the UI thread.
+     */
+    public static boolean applyExternalMenuModel(String targetEpisodeUrl, long revision, String modelJson) {
+        VlcPlayerActivity active = activeInstance.get();
+        if (active == null || active.isFinishing() || active.isDestroyed()) {
+            return false;
+        }
+        if (modelJson == null || modelJson.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            active.bgExecutor.execute(() -> {
+                PlayerMenuModel model = PlayerMenuModel.parse(targetEpisodeUrl, revision, modelJson);
+                if (model == null) return;
+                active.uiHandler.post(() -> active.applyExternalMenuModelOnUi(model));
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return false;
+        }
+        return true;
+    }
+
+    private void applyExternalMenuModelOnUi(PlayerMenuModel model) {
+        if (isFinishing() || isDestroyed() || model == null) return;
+        boolean sameEpisode = isSameEpisodeUrl(episodeUrl, model.episodeUrl);
+        if (!PlayerMenuComposer.acceptsModel(sameEpisode, menuModelRevision, model.revision)) return;
+        menuModel = model;
+        menuModelRevision = model.revision;
+        applyMenuPendingSelection(model);
+    }
+
+    /** Selects the audio asked for with a server switch once the model for that server knows the track. */
+    private void applyMenuPendingSelection(PlayerMenuModel model) {
+        PlayerMenuSnapshot.Pending pending = menuPendingSelection;
+        if (pending == null || model.applySelection == null) return;
+        if (!pending.serverNume.equals(selectedServerNume) || !model.builtFor.serverNume.equals(selectedServerNume)) return;
+        Integer trackId = model.applySelection.audioTrackId;
+        if (trackId != null && mediaPlayer != null) {
+            preferredAudioTrackId = trackId;
+            try {
+                if (mediaPlayer.getAudioTrack() != trackId) {
+                    mediaPlayer.setAudioTrack(trackId);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed selecting the audio track asked for in the menu", e);
+            }
+        }
+        clearMenuPendingSelection();
+        requestMenuStatePublish();
+    }
+
+    private void clearMenuPendingSelection() {
+        menuPendingSelection = null;
     }
 
     private void updateHeaderTitles() {
@@ -1333,12 +1503,20 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     final int esId = event.getEsChangedID();
                     uiHandler.post(() -> {
                         if (eventSession != activePlaybackSessionGen) return;
-                        if (esType != IMedia.Track.Type.Text) return;
-                        if (slaveSubtitleLabelsById.containsKey(esId)) return;
-                        String label = pendingSlaveSubtitleLabels.pollFirst();
-                        if (label != null) {
-                            slaveSubtitleLabelsById.put(esId, label);
+                        if (esType == IMedia.Track.Type.Text && !slaveSubtitleLabelsById.containsKey(esId)) {
+                            String label = pendingSlaveSubtitleLabels.pollFirst();
+                            if (label != null) {
+                                slaveSubtitleLabelsById.put(esId, label);
+                            }
                         }
+                        requestMenuStatePublish();
+                    });
+                    break;
+                case MediaPlayer.Event.ESDeleted:
+                case MediaPlayer.Event.ESSelected:
+                    uiHandler.post(() -> {
+                        if (eventSession != activePlaybackSessionGen) return;
+                        requestMenuStatePublish();
                     });
                     break;
                 case MediaPlayer.Event.Opening:
@@ -1426,6 +1604,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         syncPlayerPlaybackParametersIfNeeded();
                         if (!subtitlesAttached) {
                             subtitlesAttached = true;
+                            requestMenuStatePublish();
                             uiHandler.postDelayed(() -> {
                                 if (!isFinishing() && !isDestroyed()
                                     && isActivityStarted && !isStoppingOrDetaching
@@ -1863,6 +2042,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private void markPlaybackStartedForStream() {
         if (hasPlaybackStartedForStream) return;
         hasPlaybackStartedForStream = true;
+        requestMenuStatePublish();
         retriedFreshServerEmbeds = false;
         playbackFailed = false;
         loadingEpisode = false;
@@ -2011,6 +2191,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         slaveSubtitleLabelsById.clear();
         updateEpisodeNavButtons();
         updateMediaSessionMetadata();
+        requestMenuStatePublish();
         updateMediaSessionPlaybackState(
             pauseAfterFirstFrame ? PlaybackState.STATE_PAUSED : PlaybackState.STATE_BUFFERING
         );
@@ -2183,6 +2364,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         List<TopAnimesEpisodeResolver.ServerOption> candidates,
         long resumePositionMs
     ) {
+        clearMenuPendingSelection();
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
         ++pendingPrepareGen;
@@ -2358,7 +2540,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     private void downloadAndAttachSubtitles(final long expectedSession) {
         if (localSubtitleUri != null && mediaPlayer != null && isActivityStarted) {
-            attachSubtitleSlave(localSubtitleUri, !userDisabledSubtitles, "Legenda local");
+            attachSubtitleSlave(localSubtitleUri, !userDisabledSubtitles, LOCAL_SUBTITLE_LABEL);
         }
         if (subtitles.isEmpty()) return;
 
@@ -3301,6 +3483,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress) {
+        clearMenuPendingSelection();
+        menuModel = null;
+        menuModelRevision = 0L;
         OfflineDownloadsPlugin.OfflinePlaybackInfo offlineHit =
             OfflineDownloadsPlugin.findCompletedDownloadForEpisodeUrl(this, rawTargetUrl);
         if (offlineHit != null && offlineHit.playbackUrl != null && !offlineHit.playbackUrl.isEmpty()) {
@@ -4608,10 +4793,11 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     /** Builds user-facing labels (keyed by ES id) for every track in the list. */
     private Map<Integer, String> buildTrackLabels(MediaPlayer.TrackDescription[] tracks, boolean audio) {
-        Map<Integer, String> labels = new LinkedHashMap<>();
-        if (tracks == null) return labels;
+        return buildTrackLabels(tracks, audio, tracks == null ? null : readMediaTracks());
+    }
 
-        // LibVLC media tracks carry the raw language code/description for embedded streams.
+    /** LibVLC media tracks (keyed by ES id): raw language code and description of each stream. */
+    private Map<Integer, IMedia.Track> readMediaTracks() {
         Map<Integer, IMedia.Track> mediaTracks = new HashMap<>();
         IMedia media = mediaPlayer != null ? mediaPlayer.getMedia() : null;
         if (media != null) {
@@ -4627,6 +4813,17 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 media.release();
             }
         }
+        return mediaTracks;
+    }
+
+    private Map<Integer, String> buildTrackLabels(
+        MediaPlayer.TrackDescription[] tracks,
+        boolean audio,
+        Map<Integer, IMedia.Track> mediaTracks
+    ) {
+        Map<Integer, String> labels = new LinkedHashMap<>();
+        if (tracks == null) return labels;
+        if (mediaTracks == null) mediaTracks = new HashMap<>();
 
         int position = 0;
         Map<String, Integer> seen = new HashMap<>();

@@ -14,6 +14,7 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
@@ -44,6 +45,17 @@ public class NativeVlcPlayerPlugin extends Plugin {
         data.put("title", title != null ? title : "");
         data.put("isMovie", isMovie);
         plugin.notifyListeners("episodeChanged", data);
+    }
+
+    /** Publishes what the native player has now (src/lib/nativePlayerMenu.ts, NativeMenuState). */
+    static void notifyMenuState(JSONObject state) {
+        NativeVlcPlayerPlugin plugin = activePluginRef.get();
+        if (plugin == null || state == null) return;
+        try {
+            plugin.notifyListeners("menuState", new JSObject(state.toString()));
+        } catch (JSONException ignored) {
+            // A state the snapshot wrote is always valid JSON.
+        }
     }
 
     private static long readLongParam(PluginCall call, String key, long defaultValue) {
@@ -155,6 +167,21 @@ public class NativeVlcPlayerPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("updated", merged);
+        call.resolve(ret);
+    }
+
+    /** The menu model JavaScript built for a published state (same episode and revision). */
+    @PluginMethod
+    public void updateMenuModel(PluginCall call) {
+        String episodeUrl = call.getString("episodeUrl", "");
+        long revision = readLongParam(call, "revision", -1L);
+        JSObject model = call.getObject("model");
+        boolean accepted = false;
+        if (model != null && revision >= 0L) {
+            accepted = VlcPlayerActivity.applyExternalMenuModel(episodeUrl, revision, model.toString());
+        }
+        JSObject ret = new JSObject();
+        ret.put("accepted", accepted);
         call.resolve(ret);
     }
 
