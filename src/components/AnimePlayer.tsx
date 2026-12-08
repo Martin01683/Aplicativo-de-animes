@@ -51,6 +51,7 @@ import {
 } from '../lib/episodeServers';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 import { PlayerTracksPanel } from './PlayerTracksPanel';
+import { NativePlayerStartCard } from './NativePlayerStartCard';
 import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
 import { formatPlayerHeaderTitle } from '../lib/libraryLists';
 import {
@@ -2854,41 +2855,44 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x); the computer's mouse goes to the shortcuts */}
-      <div
-        ref={gestureSurfaceRef}
-        data-testid="player-gesture-surface"
-        className="absolute inset-0 z-20 touch-manipulation"
-        onPointerDown={(e) => {
-          if (isShortcutMouse(e)) return;
-          stagePointerDownRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
-          startHoldSpeed();
-        }}
-        onPointerUp={(e) => {
-          if (isShortcutMouse(e)) return;
-          const down = stagePointerDownRef.current;
-          stagePointerDownRef.current = null;
-          if (
-            down &&
-            down.pointerId === e.pointerId &&
-            Math.hypot(e.clientX - down.x, e.clientY - down.y) > 20
-          ) {
+      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x); the computer's mouse goes to the shortcuts.
+          Not in the Android app: there the cover only has the start buttons. */}
+      {!useNativeVlc && (
+        <div
+          ref={gestureSurfaceRef}
+          data-testid="player-gesture-surface"
+          className="absolute inset-0 z-20 touch-manipulation"
+          onPointerDown={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+            startHoldSpeed();
+          }}
+          onPointerUp={(e) => {
+            if (isShortcutMouse(e)) return;
+            const down = stagePointerDownRef.current;
+            stagePointerDownRef.current = null;
+            if (
+              down &&
+              down.pointerId === e.pointerId &&
+              Math.hypot(e.clientX - down.x, e.clientY - down.y) > 20
+            ) {
+              cancelHoldSpeed();
+              return;
+            }
+            handleStageTap(e.clientX, e.pointerType);
+          }}
+          onPointerCancel={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = null;
             cancelHoldSpeed();
-            return;
-          }
-          handleStageTap(e.clientX, e.pointerType);
-        }}
-        onPointerCancel={(e) => {
-          if (isShortcutMouse(e)) return;
-          stagePointerDownRef.current = null;
-          cancelHoldSpeed();
-        }}
-        onPointerLeave={(e) => {
-          if (isShortcutMouse(e)) return;
-          stagePointerDownRef.current = null;
-          cancelHoldSpeed();
-        }}
-      />
+          }}
+          onPointerLeave={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = null;
+            cancelHoldSpeed();
+          }}
+        />
+      )}
 
       {/* Hidden local subtitle file picker */}
       <input
@@ -2977,7 +2981,8 @@ export function AnimePlayer({
       )}
 
       {/* Center Play Button when Paused (hidden during seek-only double-tap feedback) */}
-      {!playing &&
+      {!useNativeVlc &&
+        !playing &&
         !effectiveErrorMsg &&
         !waiting &&
         !loadingEpisode &&
@@ -2995,6 +3000,17 @@ export function AnimePlayer({
             <Play className="ml-1 h-6 w-6 fill-current sm:h-8 sm:w-8" />
           </button>
         )}
+
+      {/* Android app: the cover with the start buttons; nothing opens the native player by itself */}
+      {useNativeVlc && !effectiveErrorMsg && !loadingEpisode && !nativeLaunching && (
+        <NativePlayerStartCard
+          resumeSec={nativeResumeMs / 1000}
+          durationSec={nativeDurationMs / 1000}
+          canPlay={sortedStreams.length > 0}
+          onPlay={() => void launchNativeVlc()}
+          onPlayFromStart={() => void launchNativeVlc(0)}
+        />
+      )}
 
       {/* Playback Error State */}
       {effectiveErrorMsg && !loadingEpisode && (
@@ -3176,7 +3192,9 @@ export function AnimePlayer({
           );
         })()}
 
-      {/* Bottom Controls HUD (outer gradient is pointer-events-none so it never blocks the center play button on mobile) */}
+      {/* Bottom Controls HUD (outer gradient is pointer-events-none so it never blocks the center play button on mobile).
+          Not in the Android app, whose native player has its own controls and menus. */}
+      {!useNativeVlc && (
       <div
         className={`pointer-events-none absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/95 via-black/65 to-transparent px-3 pb-2 pt-8 transition-opacity duration-200 sm:px-4 sm:pb-3 sm:pt-10 ${
           hudMode !== 'hidden' ? 'opacity-100' : 'opacity-0'
@@ -3698,6 +3716,7 @@ export function AnimePlayer({
         </div>
         </div>
       </div>
+      )}
 
       {/* In-Player Fullscreen Episode Selector Drawer (stays inside stageRef so fullscreen never exits) */}
       {episodesOpen && (
