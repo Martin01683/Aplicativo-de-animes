@@ -43,8 +43,8 @@ desses menus devem valer nos dois lados sem reescrever nada.
   e funcionam bem com o celular deitado, que é como o player abre.
 - As regras (nomes de servidor, etiquetas de áudio, selos de qualidade, filtros, ordem, tipos de
   legenda) ficam só no JavaScript.
-- O player continua funcionando sem o JavaScript: se o modelo não chegar, aparecem os menus de
-  hoje.
+- Uma interface só: os menus de hoje saem do código. O player continua funcionando sem o
+  JavaScript: o menu novo aparece numa versão simples, com o que o próprio player sabe.
 - Pesar pouco no celular: nenhuma página web nova dentro do player.
 
 ## O que entra
@@ -99,7 +99,8 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
   transação), e a lista inteira de episódios da série já vai por ele.
 - Comportamentos do player nativo protegidos por testes continuam iguais: seek, superfície do
   vídeo, tela apagada, rótulos das faixas.
-- Se o JavaScript não responder, aparecem os menus de hoje.
+- Se o JavaScript não responder, o menu novo funciona na versão simples, com tudo o que os
+  menus de hoje mostram.
 
 ## Abordagens
 
@@ -153,16 +154,22 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
    estado que gerou o modelo e o modelo. Vai direto para a tela aberta, como
    `mergeExternalServerOptions` faz hoje, sem passar pelo Intent. O JavaScript manda os
    servidores (como hoje) antes do modelo que os cita.
-4. **Quando o Java usa cada modelo.**
-   - Descarta modelo de outro episódio, que não consiga ler ou mais antigo que o último que
-     desenhou. Se o menu estiver aberto, redesenha com o modelo novo.
-   - Enquanto o modelo de um estado novo não chega, continua desenhando o último do mesmo
-     episódio, sem piscar para os menus de hoje.
-   - Os menus de hoje aparecem enquanto nenhum modelo do episódio chegou, e também quando um
-     estado novo fica mais de 2 s sem resposta (o JavaScript pode ter parado), até voltar a
-     chegar modelo.
-   - Toque num item vindo de modelo antigo: antes de agir, o Java confere se o servidor ou a
-     faixa ainda existe; se não existe, ignora o toque.
+4. **Como o Java junta o modelo com o que ele sabe.** Não há espera nem troca de interface.
+   - O que existe e o que está ativo vêm sempre do Java, que é quem está tocando: servidores,
+     qualidades, faixas e quais estão ativos. O modelo só acrescenta detalhes aos itens que
+     conhece, achados pelo `nume` do servidor, pelo índice da stream e pelo id da faixa.
+   - Item que o Java tem e o modelo ainda não conhece aparece na versão simples (nome e marca de
+     ativo), no fim da lista. Item do modelo que aponta para servidor ou faixa que o Java não tem
+     mais não aparece.
+   - Sem modelo do episódio aberto (nos primeiros instantes, logo depois de trocar de episódio
+     ou se o JavaScript falhar), tudo aparece na versão simples: cartões com o nome, sem selos,
+     etiquetas coloridas, filtros, ordenação nem chips de áudio de outros servidores. É o mesmo
+     conteúdo que os menus de hoje mostram, no desenho novo.
+   - Textos que dependem do que está ativo (faixa "Ativo", resumos da engrenagem) vêm no modelo
+     junto com os ids ativos para os quais foram montados. Se o ativo mudou desde então, o Java
+     mostra a versão simples desses textos até chegar o modelo novo.
+   - O Java descarta modelo de outro episódio, que não consiga ler ou mais antigo que o último
+     que recebeu. Se o menu estiver aberto, redesenha com o modelo novo.
    - Essa regra fica numa classe Java simples, com teste JUnit em `android/app/src/test`.
 
 ### Regras que hoje estão dentro dos componentes
@@ -208,7 +215,9 @@ clique)") ficam escritos no Java.
   "3 filtros") é a única regra pequena copiada para o Java.
 - Ações: trocar servidor, qualidade, áudio e legenda continuam como hoje. O Java guarda a
   seleção pendente e a manda no estado.
-- Os menus de hoje, mantidos como reserva, nos casos do item 4 acima.
+- A versão simples de cada item, com os dados que o Java já tem (item 4).
+- Os menus de hoje de Servidor, Áudio, Legendas, Qualidade, Velocidade e Escala saem do código.
+  A aba "Transmitir para TV" continua como está até o segundo projeto.
 
 ### Telas
 
@@ -257,8 +266,8 @@ clique)") ficam escritos no Java.
 - Os ícones em vetor (os da web vêm do lucide).
 - Margens, largura exata do painel e espaçamentos, dentro das metas de Telas.
 - Como o menu de filtro abre (dentro do painel ou numa janela por cima) e as animações.
-- Quando reenviar o estado (por exemplo, juntar mudanças seguidas num envio só) e o tempo de
-  espera antes de voltar aos menus de hoje (2 s é o ponto de partida).
+- Quando reenviar o estado (por exemplo, juntar mudanças seguidas num envio só).
+- Como a versão simples mostra cada item, desde que use os mesmos cartões do desenho novo.
 
 ## Como saber que funcionou
 
@@ -266,11 +275,11 @@ clique)") ficam escritos no Java.
   filtros, rótulos e ordens que a web mostra; a seleção pendente resolve o id certo; o
   `fallbackAudio` de um episódio aberto pela gaveta sai igual ao da página do episódio; o
   resultado é JSON puro.
-- JUnit: a regra do item 4 (descartar, manter o último, voltar aos menus de hoje depois de 2 s
-  sem resposta, ignorar toque em item que sumiu).
+- JUnit: a regra do item 4 (item sem detalhe aparece simples e no fim; item que aponta para o
+  que sumiu não aparece; o ativo vem do Java; textos de ativo ficam simples quando o ativo
+  mudou; modelo antigo ou de outro episódio é descartado).
 - Guarda estática, no estilo de `androidBuildGuard.test.ts`: as chaves que o Java lê existem no
-  tipo TypeScript do modelo, e os nomes do evento e do método batem nos dois lados. Outra
-  confirma que os menus de hoje continuam sendo usados quando não há modelo.
+  tipo TypeScript do modelo, e os nomes do evento e do método batem nos dois lados.
 - O teste da linha 395 atualizado para a estrutura nova; os demais testes do player nativo
   passando.
 - O APK compila (`./gradlew assembleDebug`).
@@ -279,3 +288,4 @@ clique)") ficam escritos no Java.
   aparecem sem rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de
   áudio e por uma legenda de outro servidor; trocar de episódio dentro do player e ver o menu
   atualizado. Depois, "Girar Tela" com o menu aberto e repetir em pé.
+- No APK de debug, uma opção que ignora o modelo, para conferir a versão simples no celular.
