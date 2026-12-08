@@ -11,6 +11,10 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -245,7 +249,13 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     private TextView btnEpisodesLabel;
     private ImageButton btnNextEp;
     private TextView btnQuality;
-    private ImageButton btnTracks;
+    private LinearLayout btnTracks;
+    private ImageView btnTracksIcon;
+    private TextView btnTracksLabel;
+    /** The borderless ripple from the layout, for the button without its chip (below 640 dp). */
+    private Drawable btnTracksNarrowBackground;
+    /** The chip state last drawn on btnTracks ("wide/open"), so a new state is the only redraw. */
+    private String btnTracksChipState = "";
     private ImageButton btnSettings;
     private ImageButton btnFullscreen;
     private ImageButton btnCast;
@@ -669,6 +679,9 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         btnNextEp = findViewById(R.id.vlc_btn_next_ep);
         btnQuality = findViewById(R.id.vlc_btn_quality);
         btnTracks = findViewById(R.id.vlc_btn_tracks);
+        btnTracksIcon = findViewById(R.id.vlc_btn_tracks_icon);
+        btnTracksLabel = findViewById(R.id.vlc_btn_tracks_label);
+        btnTracksNarrowBackground = btnTracks.getBackground();
         btnSettings = findViewById(R.id.vlc_btn_settings);
         btnFullscreen = findViewById(R.id.vlc_btn_fullscreen);
         btnCast = findViewById(R.id.vlc_btn_cast);
@@ -1083,7 +1096,9 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         menuStatePublishScheduled = false;
         if (isFinishing() || isDestroyed()) return;
         try {
-            JSONObject state = buildMenuSnapshot().toStateJson(0L);
+            PlayerMenuSnapshot snapshot = buildMenuSnapshot();
+            updateTracksButton(snapshot);
+            JSONObject state = snapshot.toStateJson(0L);
             state.remove("revision");
             String key = state.toString();
             if (key.equals(lastPublishedMenuState)) return;
@@ -1199,6 +1214,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         menuModelRevision = model.revision;
         applyMenuPendingSelection(model);
         refreshOpenSettingsMenu();
+        updateTracksButton();
     }
 
     /** Selects the audio asked for with a server switch once the model for that server knows the track. */
@@ -3827,6 +3843,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         settingsOverlay.setVisibility(View.GONE);
         menuRenderer.onMenuClosed();
         menuUiState.reset();
+        updateTracksButton();
         scheduleControlsAutoHide();
     }
 
@@ -3874,6 +3891,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                 renderSettingsTab(settingsTab);
                 break;
         }
+        updateTracksButton(snapshot);
     }
 
     /** Redraws the open menu: a new model, a rotation or a choice made in it. */
@@ -5063,6 +5081,61 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         btnQuality.setVisibility(compact ? View.GONE : View.VISIBLE);
         btnEpisodesLabel.setVisibility(compact ? View.GONE : View.VISIBLE);
         btnTracks.setVisibility(ultraNarrow ? View.GONE : View.VISIBLE);
+        updateTracksButton();
+    }
+
+    /** The bar's "Áudio e legendas" button after a model, a published state or the menu opening or closing. */
+    private void updateTracksButton() {
+        updateTracksButton(buildMenuSnapshot());
+    }
+
+    /**
+     * Like the web's button (AnimePlayer.tsx): from 640 dp a chip with the short audio label;
+     * orange with subtitles on; highlighted while the "Áudio e Legendas" panel is open.
+     */
+    private void updateTracksButton(PlayerMenuSnapshot snapshot) {
+        if (btnTracks == null || btnTracksIcon == null || btnTracksLabel == null) return;
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 640;
+        boolean open = settingsOverlay != null
+            && settingsOverlay.getVisibility() == View.VISIBLE
+            && "tracks".equals(settingsTab);
+        boolean subtitlesOn = snapshot.activeSubtitleTrackId != -1;
+        int color = open ? 0xFFFB923C : subtitlesOn ? 0xFFF97316 : 0xFFE2E8F0;
+        String label = PlayerMenuComposer.barLabel(menuModel, snapshot);
+        btnTracksIcon.setImageTintList(ColorStateList.valueOf(color));
+        btnTracksLabel.setTextColor(color);
+        if (!label.contentEquals(btnTracksLabel.getText())) btnTracksLabel.setText(label);
+        btnTracks.setTooltipText("Áudio e legendas (" + label + ")");
+
+        String chipState = (wide ? "wide" : "narrow") + "/" + (open ? "open" : "closed");
+        if (chipState.equals(btnTracksChipState)) return;
+        btnTracksChipState = chipState;
+        btnTracksLabel.setVisibility(wide ? View.VISIBLE : View.GONE);
+        int padding = dp(wide ? 8 : 7);
+        btnTracks.setPaddingRelative(padding, 0, padding, 0);
+        if (!wide) {
+            // The web only colors the icon below 640 px; the chip and its border start there.
+            btnTracks.setBackground(btnTracksNarrowBackground);
+            return;
+        }
+        btnTracks.setBackground(tracksButtonChip(open ? 0x26F97316 : 0x0DFFFFFF, open ? 0x99F97316 : 0x26FFFFFF));
+    }
+
+    /** The wide button's chip: 28 dp tall like the quality chip beside it, inside the 34 dp touch area. */
+    private Drawable tracksButtonChip(int fill, int border) {
+        GradientDrawable chip = new GradientDrawable();
+        chip.setCornerRadius(dp(8));
+        chip.setColor(fill);
+        chip.setStroke(Math.max(1, dp(1)), border);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setCornerRadius(dp(8));
+        mask.setColor(Color.WHITE);
+        int inset = dp(3);
+        return new RippleDrawable(
+            ColorStateList.valueOf(0x1FFFFFFF),
+            new InsetDrawable(chip, 0, inset, 0, inset),
+            new InsetDrawable(mask, 0, inset, 0, inset)
+        );
     }
 
     @Override

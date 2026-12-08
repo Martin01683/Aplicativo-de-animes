@@ -301,6 +301,10 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/PlayerMenuRenderer.java'),
     'utf-8'
   );
+  const layoutXml = readFileSync(
+    resolve(ROOT, 'android/app/src/main/res/layout/activity_vlc_player.xml'),
+    'utf-8'
+  );
 
   it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
@@ -424,6 +428,16 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
   it('redraws an open menu through refreshOpenSettingsMenu after a server switch', () => {
     // renderSettingsTab only draws the TV screens now; the gear and the panel would come up empty.
     assert.doesNotMatch(activityJava, /VISIBLE\) \{\s*renderSettingsTab\(settingsTab\);/);
+  });
+
+  it('turns the subtitles button into the web Áudio e legendas button', () => {
+    assert.match(layoutXml, /android:id="@\+id\/vlc_btn_tracks"[\s\S]*?android:contentDescription="Áudio e legendas"/);
+    assert.match(layoutXml, /@drawable\/ic_player_languages/);
+    assert.match(activityJava, /screenWidthDp >= 640/);
+    assert.match(activityJava, /btnTracks\.setVisibility\(ultraNarrow \? View\.GONE : View\.VISIBLE\)/);
+    // The short audio label comes from the menu model, like the web's activeAudioBarLabel.
+    assert.match(activityJava, /private void updateTracksButton\(\)/);
+    assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModel, /);
   });
 
   it('labels subtitle/audio tracks with language instead of raw LibVLC "Track N"', () => {
