@@ -79,6 +79,9 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
 
 **Escala de Tela**: cada modo com a descrição da web.
 
+**Botão "Áudio e legendas" na barra**, no lugar do botão de legendas, igual ao da web (detalhes
+em Telas).
+
 ## Fora do escopo
 
 - A aba "Transmitir para TV" dentro do player. Fica para um segundo projeto, depois deste.
@@ -86,7 +89,8 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
   existiram no Android; é outro recurso.
 - Ações que a web tem e o player nativo não: repetir vídeo, salvar quadro, baixar ou copiar o
   stream.
-- Barra inferior, gaveta de episódios e gestos: sem mudança.
+- Barra inferior, gaveta de episódios e gestos: sem mudança, fora o botão de legendas, que vira
+  o "Áudio e legendas" da web.
 - A regra de áudio do failover (`inferServerOptionAudioTag`) fica como está.
 - O painel da web com o celular deitado em tela cheia. A medição em Telas mostra que lá a lista
   também some; é outra tarefa.
@@ -165,9 +169,10 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
      ou se o JavaScript falhar), tudo aparece na versão simples: cartões com o nome, sem selos,
      etiquetas coloridas, filtros, ordenação nem chips de áudio de outros servidores. É o mesmo
      conteúdo que os menus de hoje mostram, no desenho novo.
-   - Textos que dependem do que está ativo (faixa "Ativo", resumos da engrenagem) vêm no modelo
-     junto com os ids ativos para os quais foram montados. Se o ativo mudou desde então, o Java
-     mostra a versão simples desses textos até chegar o modelo novo.
+   - Textos que dependem do que está ativo (faixa "Ativo", resumos da engrenagem, etiqueta do
+     botão da barra) vêm no modelo junto com os ids ativos para os quais foram montados. Se o
+     ativo mudou desde então, o Java mostra a versão simples desses textos até chegar o modelo
+     novo.
    - O Java descarta modelo de outro episódio, que não consiga ler ou mais antigo que o último
      que recebeu. Se o menu estiver aberto, redesenha com o modelo novo.
    - Essa regra fica numa classe Java simples, com teste JUnit em `android/app/src/test`.
@@ -187,8 +192,8 @@ clique)") ficam escritos no Java.
 
 - Textos e etiquetas já formatados, com a cor dada por nome (`emerald`, `sky`, `amber`, `rose`,
   `violet`, `slate`).
-- Menu principal: resumo e etiqueta de Qualidade e de Áudio e Legendas; modos de escala com id,
-  nome e descrição.
+- Menu principal: resumo e etiqueta de Qualidade e de Áudio e Legendas (a mesma etiqueta curta
+  vai no botão da barra); modos de escala com id, nome e descrição.
 - Qualidade: opções com índice da stream, rótulo, selo e se está ativa; e se é qualidade única.
 - Áudio: cartões completos (com `filterKeys`); filtros com contagem e a categoria de cada um; a
   ordem dos cartões já calculada para cada modo de ordenação; se mostra o filtro, se mostra a
@@ -241,7 +246,13 @@ clique)") ficam escritos no Java.
   orientação.
 - Vindo da engrenagem, o painel tem seta de voltar; aberto pelos botões da barra, não tem, como
   na web.
-- O botão de qualidade da barra abre Qualidade; o de legendas abre o painel na aba Legendas.
+- O botão de legendas da barra (`vlc_btn_tracks`) vira o "Áudio e legendas" da web: ícone de
+  idiomas e, com a tela a partir de 640 dp de largura, a etiqueta curta do áudio ativo ao lado
+  (PT-BR, JP, DUB, LEG, MULTI; "Áudio" na versão simples). Abre o painel na aba Áudio. Fica
+  laranja quando há legenda ligada e destacado enquanto o painel está aberto, como na web.
+- Abaixo de 430 dp de largura (celular em pé), esse botão continua escondido como hoje, porque a
+  barra não tem espaço; o painel continua na engrenagem.
+- O botão de qualidade da barra abre Qualidade.
 - Cores e medidas seguem a web: cartão `#11151E`, cartão ativo `#161B26` com borda `#F97316`,
   bordas brancas a 9%, texto secundário `#94A3B8`, laranjas `#F97316`, `#FB923C` e `#FDBA74`.
 
@@ -250,9 +261,9 @@ clique)") ficam escritos no Java.
 - O menu da engrenagem passa a ter Qualidade e Áudio e Legendas, como na web; os botões da barra
   continuam como atalhos. O teste de 29/11 que proíbe isso (`src/lib/nativeVlcPlayer.test.ts:395`)
   muda junto.
-- Na web, a barra tem um botão só, "Áudio e legendas", que mostra a etiqueta de áudio e abre o
-  painel na aba Áudio (`AnimePlayer.tsx:3533`). No Android o botão da barra é de legendas (ícone
-  de legenda, `vlc_btn_tracks`) e continua abrindo na aba Legendas.
+- O botão da barra fica igual ao "Áudio e legendas" da web (`AnimePlayer.tsx:3533`), que abre
+  na aba Áudio. O mesmo teste de 29/11 exige que o botão do Android abra em Legendas
+  (`src/lib/nativeVlcPlayer.test.ts:398`) e também muda.
 - Compilação: este ambiente tem JDK 21 e acesso aos servidores do Android SDK e do Gradle. O SDK
   é instalado aqui para compilar o APK e para o hook de pre-push, que bloqueia push com mudança
   em `android/` sem SDK.
@@ -284,8 +295,9 @@ clique)") ficam escritos no Java.
   passando.
 - O APK compila (`./gradlew assembleDebug`).
 - No celular, com o APK de debug, deitado: um episódio com vários servidores (DUB, LEG,
-  multi-áudio, torrent); a lista aparece ao abrir o painel; os quatro cartões da engrenagem
-  aparecem sem rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de
-  áudio e por uma legenda de outro servidor; trocar de episódio dentro do player e ver o menu
-  atualizado. Depois, "Girar Tela" com o menu aberto e repetir em pé.
+  multi-áudio, torrent); o botão "Áudio e legendas" da barra mostra a etiqueta do áudio e abre
+  na aba Áudio; a lista aparece ao abrir o painel; os quatro cartões da engrenagem aparecem sem
+  rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de áudio e por uma
+  legenda de outro servidor; trocar de episódio dentro do player e ver o menu atualizado.
+  Depois, "Girar Tela" com o menu aberto e repetir em pé.
 - No APK de debug, uma opção que ignora o modelo, para conferir a versão simples no celular.
