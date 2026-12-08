@@ -306,6 +306,10 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     'utf-8'
   );
   const gradle = readFileSync(resolve(ROOT, 'android/app/build.gradle'), 'utf-8');
+  const scrollbarXml = readFileSync(
+    resolve(ROOT, 'android/app/src/main/res/drawable/bg_player_menu_scrollbar.xml'),
+    'utf-8'
+  );
 
   it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
@@ -477,6 +481,19 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.ok(scroll, 'missing vlc_settings_scroll');
     assert.doesNotMatch(scroll, /android:scrollbars="none"/);
     assert.match(scroll, /android:requiresFadingEdge="vertical"/);
+    // The scroll bar stays on screen in every menu, a little brighter than before.
+    assert.match(scroll, /android:fadeScrollbars="false"/);
+    assert.match(scrollbarXml, /android:color="#66FFFFFF"/);
+    // The web's line, fixed right under the list of the "Áudio e Legendas" panel.
+    const hint =
+      layoutXml.match(
+        /<\/ScrollView>\s*(?:<!--[\s\S]*?-->\s*)?<TextView\s+android:id="@\+id\/vlc_settings_scroll_hint"[^>]*>/
+      )?.[0] ?? '';
+    assert.ok(hint, 'missing vlc_settings_scroll_hint right under the list');
+    assert.match(hint, /android:textSize="11sp"/);
+    assert.match(hint, /android:textColor="#64748B"/);
+    assert.match(hint, /android:gravity="center"/);
+    assert.match(rendererJava, /PlayerMenuComposer\.scrollHint\(/);
   });
 
   it('offers the simple-menu switch only in debuggable builds', () => {

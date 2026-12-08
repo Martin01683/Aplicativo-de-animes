@@ -231,6 +231,16 @@ public class PlayerMenuComposerTest {
     }
 
     @Test
+    public void scrollHintCountsWhatTheListShowsLikeTheWebsLine() {
+        assertEquals("6 servidores disponíveis · Role para ver mais", PlayerMenuComposer.scrollHint(true, 6));
+        assertEquals("1 servidor disponível · Role para ver mais", PlayerMenuComposer.scrollHint(true, 1));
+        assertEquals("12 legendas disponíveis · Role para ver mais", PlayerMenuComposer.scrollHint(false, 12));
+        assertEquals("1 legenda disponível · Role para ver mais", PlayerMenuComposer.scrollHint(false, 1));
+        // Nothing to count (the video's own tracks, a filter with no match): the scroll bar is the sign.
+        assertEquals("", PlayerMenuComposer.scrollHint(true, 0));
+    }
+
+    @Test
     public void barTooltipNamesThePanelAndTheShortLabelWhenThereIsOne() {
         assertEquals("Áudio e legendas (PT)", PlayerMenuComposer.barTooltip("PT"));
         assertEquals("Áudio e legendas", PlayerMenuComposer.barTooltip("Áudio e legendas"));

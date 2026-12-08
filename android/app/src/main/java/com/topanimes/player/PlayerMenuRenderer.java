@@ -93,6 +93,10 @@ final class PlayerMenuRenderer {
     private final ImageButton close;
     private final ScrollView scroll;
     private final LinearLayout items;
+    /** The panel's "N servidores disponíveis · Role para ver mais", under its list. */
+    private final TextView scrollHint;
+    /** What scrollHint says when the list does not fit; empty on the other screens. */
+    private String scrollHintText = "";
     private final PlayerMenuActions actions;
     private final float density;
     private final Typeface semibold;
@@ -124,6 +128,9 @@ final class PlayerMenuRenderer {
         this.close = close;
         this.scroll = scroll;
         this.items = items;
+        this.scrollHint = card.findViewById(R.id.vlc_settings_scroll_hint);
+        // The panel's height depends on the screen, so whether its list fits is measured.
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> v.post(this::updateScrollHint));
         this.actions = actions;
         this.density = activity.getResources().getDisplayMetrics().density;
         this.medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
@@ -329,6 +336,22 @@ final class PlayerMenuRenderer {
         } else {
             drawSubtitleTab(subs, ui);
         }
+        // Like the web's line: what the list shows after the filters.
+        scrollHintText = PlayerMenuComposer.scrollHint(
+            audioTab,
+            audioTab ? audio.cards.size() : subs.priority.size() + subs.others.size()
+        );
+        updateScrollHint();
+    }
+
+    /** Shows the panel's line while its list does not fit, with the count of the list drawn. */
+    private void updateScrollHint() {
+        View content = scroll.getChildAt(0);
+        int room = scroll.getHeight() - scroll.getPaddingTop() - scroll.getPaddingBottom();
+        boolean show = !scrollHintText.isEmpty() && content != null && room > 0 && content.getHeight() > room;
+        if (show && !scrollHintText.contentEquals(scrollHint.getText())) scrollHint.setText(scrollHintText);
+        int visibility = show ? View.VISIBLE : View.GONE;
+        if (scrollHint.getVisibility() != visibility) scrollHint.setVisibility(visibility);
     }
 
     /**
@@ -353,6 +376,12 @@ final class PlayerMenuRenderer {
     /** The next screen shown starts at the top. */
     void onMenuClosed() {
         shownScreen = null;
+        hideScrollHint();
+    }
+
+    private void hideScrollHint() {
+        scrollHintText = "";
+        scrollHint.setVisibility(View.GONE);
     }
 
     // --- pieces ---
@@ -374,6 +403,8 @@ final class PlayerMenuRenderer {
         backScreen = backTarget;
         back.setVisibility(backTarget != null ? View.VISIBLE : View.GONE);
         items.removeAllViews();
+        // The panel keeps its line while it redraws (it is checked again after the layout).
+        if (!screen.startsWith("tracks")) hideScrollHint();
         if (!screen.equals(shownScreen)) scroll.scrollTo(0, 0);
         shownScreen = screen;
     }

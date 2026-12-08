@@ -301,6 +301,19 @@ final class PlayerMenuComposer {
         return label.isEmpty() || label.equals(AUDIO_LABEL_FALLBACK) ? TRACKS_BUTTON_NAME : label;
     }
 
+    /**
+     * The line under the "Áudio e Legendas" panel's list when it does not fit, like the web's:
+     * "6 servidores disponíveis · Role para ver mais". count is what the list shows after the
+     * filters; with nothing to count the line is empty and the scroll bar is the only sign.
+     */
+    static String scrollHint(boolean audioTab, int count) {
+        if (count <= 0) return "";
+        String what = audioTab
+            ? (count == 1 ? "servidor disponível" : "servidores disponíveis")
+            : (count == 1 ? "legenda disponível" : "legendas disponíveis");
+        return count + " " + what + " · Role para ver mais";
+    }
+
     /** The bar button's tooltip: "Áudio e legendas (DUB)", or just the name when that is the label. */
     static String barTooltip(String barLabel) {
         return TRACKS_BUTTON_NAME.equals(barLabel) ? TRACKS_BUTTON_NAME : TRACKS_BUTTON_NAME + " (" + barLabel + ")";
