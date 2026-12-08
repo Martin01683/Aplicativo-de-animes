@@ -53,6 +53,36 @@ describe('nativePlayerMenuStore', () => {
     expect(resolveNativeMenuInput(stateFor(EP1)).options.map((o) => o.nume)).toEqual(['a', 'm', 'h']);
   });
 
+  it('fills in what a later copy of a known server adds, like the web merge', () => {
+    // The multi-audio lookup sends servers JavaScript already had, now with their audio data.
+    const torrent: PlayerOption = {
+      nume: 't',
+      label: '[Judas] Frieren - 28',
+      embedUrl: 'magnet:?xt=urn:btih:judas',
+      providerKind: 'torrent',
+      sourceKind: 'torrent',
+    };
+    rememberNativeMenuLaunch({ episodeUrl: EP1, options: [{ ...mixdrop, audioType: 'DUB' }, torrent] }, { fallbackAudio: 'DUB' });
+    rememberNativeMenuServers(EP1, [
+      {
+        ...torrent,
+        isMultiAudio: true,
+        audioTracks: [
+          { id: 'pt-BR', label: 'Português (BR)', language: 'pt-BR' },
+          { id: 'ja', label: 'Japonês', language: 'ja' },
+        ],
+        torrentMeta: { resolution: '1080p', seeders: 12 },
+      },
+      { ...mixdrop, audioType: 'LEG' },
+    ]);
+    const [first, second, ...rest] = resolveNativeMenuInput(stateFor(EP1)).options;
+    expect(rest).toEqual([]);
+    expect(second).toMatchObject({ nume: 't', isMultiAudio: true, torrentMeta: { resolution: '1080p', seeders: 12 } });
+    expect(second.audioTracks?.map((t) => t.id)).toEqual(['pt-BR', 'ja']);
+    // What the first copy already said stays, as on the web.
+    expect(first).toMatchObject({ nume: 'm', audioType: 'DUB' });
+  });
+
   it('uses the launch fallback for the opened episode and the series rule for drawer episodes', () => {
     rememberNativeMenuLaunch(
       { episodeUrl: EP1, options: [], episodes: [ep(EP1, 'DUB'), ep(EP2, 'LEG'), ep(EP3)] },

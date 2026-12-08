@@ -1,4 +1,4 @@
-import { canonicalizeServerOptionKey, resolveEpisodeFallbackAudio } from './episodeServers';
+import { mergeEpisodeServerOptionsAndReports, resolveEpisodeFallbackAudio } from './episodeServers';
 import { canonicalEpisodeKey } from './favoriteAlerts';
 import type { NativeMenuBuildInput, NativeMenuState } from './nativePlayerMenu';
 import type { NativeVlcPlayOptions } from './nativeVlcPlayer';
@@ -29,14 +29,9 @@ let launch: LaunchRecord | null = null;
 function rememberServers(episodeKey: string, options: readonly PlayerOption[]): void {
   if (!episodeKey) return;
   const known = serversByEpisode.get(episodeKey) ?? [];
-  const seen = new Set(known.map((o) => canonicalizeServerOptionKey(o)));
-  const next = [...known];
-  for (const option of options) {
-    const key = canonicalizeServerOptionKey(option);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    next.push(option);
-  }
+  // The web's own join: a server already known keeps what it said and gains what a later copy
+  // adds (audio, multi-audio tracks, torrent and quality data), like the episode page does.
+  const next = mergeEpisodeServerOptionsAndReports(known, [], options, []).options;
   serversByEpisode.delete(episodeKey);
   serversByEpisode.set(episodeKey, next);
   while (serversByEpisode.size > MAX_REMEMBERED_EPISODES) {

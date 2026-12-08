@@ -441,6 +441,28 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModelToDraw\(\), /);
   });
 
+  it('publishes the menu state again when JavaScript sends servers, even with none new', () => {
+    // JavaScript may have learned more about servers it had already sent (audio, torrents):
+    // a fresh state, not deduped, makes it build the menus again with that.
+    const body = activityJava.match(/private void mergeExternalServerOptionsOnUi\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(body, /onServerOptionsUpdated\(\);\s*\}\s*[\s\S]*lastPublishedMenuState = "";\s*requestMenuStatePublish\(\);\s*\}$/);
+  });
+
+  it('reads LibVLC tracks for the menus only while the player is not stopping', () => {
+    // The async stop holds LibVLC's input lock: a track read on the UI thread would wait for it.
+    const snapshot = activityJava.match(/private PlayerMenuSnapshot buildMenuSnapshot\(\)[\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(snapshot, /hasPlaybackStartedForStream && mediaPlayer != null && !isStoppingOrDetaching/);
+    const pending = activityJava.match(/private void applyMenuPendingSelection\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(pending, /if \(isStoppingOrDetaching\) return;/);
+  });
+
+  it('shows that the menu scrolls, as the web hint "Role para ver mais" does', () => {
+    const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
+    assert.ok(scroll, 'missing vlc_settings_scroll');
+    assert.doesNotMatch(scroll, /android:scrollbars="none"/);
+    assert.match(scroll, /android:requiresFadingEdge="vertical"/);
+  });
+
   it('offers the simple-menu switch only in debuggable builds', () => {
     assert.match(activityJava, /FLAG_DEBUGGABLE[\s\S]{0,400}ignoreMenuModelForDebug/);
     assert.match(gradle, /applicationIdSuffix "\.debug"/);

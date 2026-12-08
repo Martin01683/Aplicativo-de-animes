@@ -1086,6 +1086,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         if (mergeServerOptionsFromJson(optionsJson)) {
             onServerOptionsUpdated();
         }
+        // JavaScript may know more about servers it had already sent (audio, multi-audio, torrent
+        // data): a new state, even an unchanged one, makes it build the menus again with that.
+        lastPublishedMenuState = "";
+        requestMenuStatePublish();
     }
 
     // --- Menus built by JavaScript (src/lib/nativePlayerMenu.ts) ---
@@ -1132,8 +1136,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             snapshot.streams.add(new PlayerMenuSnapshot.Stream(stream.label, stream.url));
         }
         snapshot.activeStreamIndex = currentStreamIdx;
-        snapshot.tracksReady = hasPlaybackStartedForStream;
-        if (hasPlaybackStartedForStream && mediaPlayer != null) {
+        // While an async stop runs, LibVLC holds its input lock: a track read here would wait for it.
+        boolean tracksReadable = hasPlaybackStartedForStream && mediaPlayer != null && !isStoppingOrDetaching;
+        snapshot.tracksReady = tracksReadable;
+        if (tracksReadable) {
             try {
                 snapshot.detectedHeight = readDetectedVideoHeight();
                 Map<Integer, IMedia.Track> mediaTracks = readMediaTracks();
@@ -1227,6 +1233,8 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     private void applyMenuPendingSelection(PlayerMenuModel model) {
         PlayerMenuSnapshot.Pending pending = menuPendingSelection;
         if (pending == null || model.applySelection == null) return;
+        // Not while an async stop holds LibVLC; the choice waits for the model after it.
+        if (isStoppingOrDetaching) return;
         if (!pending.serverNume.equals(selectedServerNume) || !model.builtFor.serverNume.equals(selectedServerNume)) return;
         Integer trackId = model.applySelection.audioTrackId;
         if (trackId != null && mediaPlayer != null) {

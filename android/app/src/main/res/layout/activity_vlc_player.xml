@@ -640,11 +640,16 @@
                     app:tint="#94A3B8" />
             </LinearLayout>
 
+            <!-- The fading edge and the scroll bar show there is more, like the web's "Role para ver mais". -->
             <ScrollView
                 android:id="@+id/vlc_settings_scroll"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:scrollbars="none">
+                android:fadingEdgeLength="32dp"
+                android:requiresFadingEdge="vertical"
+                android:scrollbarSize="3dp"
+                android:scrollbarThumbVertical="@drawable/bg_player_menu_scrollbar"
+                android:scrollbars="vertical">
 
                 <LinearLayout
                     android:id="@+id/vlc_settings_items"

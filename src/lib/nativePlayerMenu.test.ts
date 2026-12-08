@@ -170,6 +170,48 @@ describe('buildNativePlayerMenuModel', () => {
     expect(onJudas.main.audioLabel).toBe('PT');
   });
 
+  it('treats a single LibVLC audio track like the web: labels, cards and filters as with no tracks', () => {
+    // The web hands its menus embedded tracks only when there are two or more
+    // (AnimePlayer.tsx embeddedAudioTracks); one track must not replace the server's audio.
+    const sameAsWeb = (m: NativeMenuModel) => ({
+      main: m.main,
+      activeStrip: m.activeStrip,
+      quality: m.quality,
+      subtitles: m.subtitles,
+      audio: {
+        totalCount: m.audio.totalCount,
+        order: m.audio.order,
+        filterSet: m.audio.filterSet,
+        showFilter: m.audio.showFilter,
+        showSort: m.audio.showSort,
+        sortIsDropdown: m.audio.sortIsDropdown,
+        sortModes: m.audio.sortModes,
+        cards: m.audio.cards.map((c) => ({
+          ...c,
+          chips: c.chips.map((chip) => ({ id: chip.id, label: chip.label, tone: chip.tone })),
+        })),
+      },
+    });
+    for (const activeServerNume of ['topanimes:DUB:1', 'torrent:judas:1']) {
+      const withoutTracks = sameAsWeb(buildNativePlayerMenuModel(input({ activeServerNume, tracksReady: true })));
+      for (const single of [
+        track(0, 'Faixa 1 · idioma não informado', ''),
+        track(1, 'Indefinido', 'und'),
+        track(2, 'Inglês', 'eng'),
+        track(3, 'Japonês', 'jpn'),
+      ]) {
+        const m = buildNativePlayerMenuModel(
+          input({ activeServerNume, tracksReady: true, audioTracks: [single], activeAudioTrackId: single.id })
+        );
+        expect(sameAsWeb(m), `${activeServerNume} with ${single.label}`).toEqual(withoutTracks);
+      }
+    }
+    const onDub = buildNativePlayerMenuModel(
+      input({ activeServerNume: 'topanimes:DUB:1', tracksReady: true, audioTracks: [track(1, 'Indefinido', 'und')], activeAudioTrackId: 1 })
+    );
+    expect(onDub.main.audioLabel).toBe('DUB');
+  });
+
   it('lists the playing server subtitles with LibVLC ids, signs first inside Portuguese', () => {
     const m = buildNativePlayerMenuModel(
       input({

@@ -339,6 +339,11 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
     language: normalizeTrackLanguage(t.language),
   }));
   const activeAudioTrack = audioTracks.find((t) => t.id === String(state.activeAudioTrackId)) ?? null;
+  // Like the web (AnimePlayer.tsx embeddedAudioTracks), the panel and the labels only see the
+  // tracks when there are two or more: a lone track would replace the server's audio badge.
+  // Chip actions, the pending choice and the plain track list still use every track.
+  const embeddedAudioTracks = audioTracks.length > 1 ? audioTracks : [];
+  const activeEmbeddedTrack = embeddedAudioTracks.length > 0 ? activeAudioTrack : null;
 
   const subtitleSources = activeOption?.directSubtitles ?? [];
   const subtitleTracks = state.subtitleTracks.map((t) => {
@@ -375,8 +380,8 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
 
   const panel = buildAudioServerPanelModel({
     groupedServers: grouped,
-    embeddedAudioTracks: audioTracks,
-    activeEmbeddedAudioId: activeAudioTrack?.id ?? null,
+    embeddedAudioTracks,
+    activeEmbeddedAudioId: activeEmbeddedTrack?.id ?? null,
     activeQualityLabel: qualityLabel,
     activeSubtitlesCount: subtitleTracks.length,
   });
@@ -387,7 +392,7 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
   });
 
   const audioLabel = formatCompactAudioBarLabel({
-    activeEmbeddedTrack: activeAudioTrack,
+    activeEmbeddedTrack,
     activeServerAudio: grouped.activeAudio,
   });
   const activeSummary = buildActiveTrackContextSummary({
