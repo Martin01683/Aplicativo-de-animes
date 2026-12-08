@@ -35,16 +35,13 @@ vi.mock('../lib/prefetchCache', async (importOriginal) => {
   };
 });
 
+const lastPlayerProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+
 vi.mock('./AnimePlayer', () => ({
-  AnimePlayer: ({ onStartOfflineDownload }: { onStartOfflineDownload?: () => void }) => (
-    <div data-testid="mock-player">
-      {onStartOfflineDownload && (
-        <button type="button" onClick={onStartOfflineDownload}>
-          Player Download
-        </button>
-      )}
-    </div>
-  ),
+  AnimePlayer: (props: Record<string, unknown>) => {
+    lastPlayerProps.current = props;
+    return <div data-testid="mock-player" />;
+  },
 }));
 
 const sampleEpisode: EpisodeDetails = {
@@ -183,6 +180,9 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
     await user.click(screen.getByRole('button', { name: /Iniciar download/i }));
 
     expect(onStartOfflineDownload).toHaveBeenCalledTimes(1);
+    // Downloading lives on the episode and anime pages: the player gets no download action.
+    expect(lastPlayerProps.current).not.toBeNull();
+    expect(lastPlayerProps.current).not.toHaveProperty('onStartOfflineDownload');
     expect(onStartOfflineDownload).toHaveBeenCalledWith(
       expect.objectContaining({
         episodeUrl: sampleEpisode.url,

@@ -49,7 +49,6 @@ import {
   matchPendingAudioTrack,
   type AlternateAudioNextEpisode,
 } from '../lib/episodeServers';
-import { formatActiveServerLabel } from '../lib/playerMenuText';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 import { PlayerTracksPanel } from './PlayerTracksPanel';
 import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
@@ -193,7 +192,6 @@ interface AnimePlayerProps {
     }
   ) => void;
   offlineDownload?: OfflineDownloadRecord;
-  onStartOfflineDownload?: () => void;
   onRegisterCastHelpers?: (
     helpers: {
       pauseLocal: () => void;
@@ -340,7 +338,6 @@ export function AnimePlayer({
   castState,
   onOpenTvCast,
   offlineDownload,
-  onStartOfflineDownload,
   onRegisterCastHelpers,
   onToast,
 }: AnimePlayerProps) {
@@ -460,7 +457,6 @@ export function AnimePlayer({
   const [muted, setMuted] = useState(initialPrefs.muted);
   const [speed, setSpeed] = useState(1);
   const [holdSpeedActive, setHoldSpeedActive] = useState(false);
-  const [loop, setLoop] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [seekOnlyHudActive, setSeekOnlyHudActive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1004,10 +1000,8 @@ export function AnimePlayer({
   const disposedEffectRef = useRef(false);
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
-  const loopRef = useRef(loop);
   volumeRef.current = volume;
   mutedRef.current = muted;
-  loopRef.current = loop;
 
   // Initialize Video + HLS (Web player only; Android APK delegates to embedded LibVLC)
   useEffect(() => {
@@ -1058,7 +1052,6 @@ export function AnimePlayer({
 
     video.volume = volumeRef.current;
     video.muted = mutedRef.current;
-    video.loop = loopRef.current;
     video.playbackRate = 1;
     if (useCorsAttr) {
       video.crossOrigin = 'anonymous';
@@ -1222,10 +1215,6 @@ export function AnimePlayer({
     video.volume = volume;
     video.muted = muted;
   }, [volume, muted]);
-
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.loop = loop;
-  }, [loop]);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = speed;
@@ -2017,50 +2006,6 @@ export function AnimePlayer({
     }
   }, [onToast, title]);
 
-  const handleDownloadVideo = useCallback(async () => {
-    if (onStartOfflineDownload) {
-      if (offlineDownload?.status === 'completed') {
-        onToast('Este episódio já está salvo no dispositivo para assistir offline.');
-        return;
-      }
-      if (offlineDownload?.status === 'resolving' || offlineDownload?.status === 'downloading') {
-        onToast(`Download em andamento (${offlineDownload.progress}%).`);
-        return;
-      }
-      onStartOfflineDownload();
-      return;
-    }
-    if (!activeStream) return;
-    if (activeStream.format === 'hls') {
-      try {
-        await navigator.clipboard.writeText(activeStream.url);
-        onToast('Link HLS (.m3u8) copiado para a área de transferência.');
-      } catch {
-        onToast('Streams HLS usam o link direto para download externo.');
-      }
-      return;
-    }
-    const a = document.createElement('a');
-    a.href = preferDirect ? activeStream.url : `${proxiedStreamUrl}&download=1`;
-    if (preferDirect) {
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-    }
-    const cleanName = title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 48) || 'episodio';
-    a.download = `${cleanName}.mp4`;
-    a.click();
-    onToast('Iniciando download do vídeo MP4...');
-  }, [
-    activeStream,
-    offlineDownload?.progress,
-    offlineDownload?.status,
-    onStartOfflineDownload,
-    onToast,
-    preferDirect,
-    proxiedStreamUrl,
-    title,
-  ]);
-
   const loadLocalSubtitleFile = useCallback(
     async (file: File) => {
       if (!/\.(srt|vtt|ass|ssa)$/i.test(file.name)) {
@@ -2578,18 +2523,6 @@ export function AnimePlayer({
         activeServerAudio: groupedServers.activeAudio,
       }),
     [activeEmbeddedAudioTrack, groupedServers.activeAudio]
-  );
-
-  const activeServerLabel = useMemo(
-    () =>
-      formatActiveServerLabel(
-        {
-          activeServerName: groupedServers.activeServerName,
-          activeProviderName: groupedServers.activeProviderName,
-        },
-        selectedServerOption?.label
-      ),
-    [groupedServers.activeProviderName, groupedServers.activeServerName, selectedServerOption?.label]
   );
 
   const displayCurrentSec = useNativeVlc ? nativeResumeMs / 1000 : currentTime;
@@ -3669,12 +3602,6 @@ export function AnimePlayer({
                           }}
                           qualityModel={qualityMenuModel}
                           activeQualityLabel={activeQualityLabel}
-                          activeAudioBarLabel={activeAudioBarLabel}
-                          activeServerSubtitle={
-                            playerOptions.length > 0 && onSelectServer
-                              ? activeServerLabel
-                              : undefined
-                          }
                           speed={speed}
                           speedOptions={PLAYER_SPEED_OPTIONS}
                           videoScale={effectiveVideoScale}
@@ -3683,8 +3610,6 @@ export function AnimePlayer({
                             (useNativeVlc && nativeResumeMs > 3000) ||
                             (!useNativeVlc && currentTime > 3)
                           }
-                          loop={loop}
-                          isHlsStream={activeStream?.format === 'hls'}
                           onSelectHlsLevel={(levelIndex) => {
                             if (hlsRef.current) hlsRef.current.currentLevel = levelIndex;
                             setActiveHlsLevel(levelIndex);
@@ -3727,14 +3652,9 @@ export function AnimePlayer({
                             });
                             onToast('Reprodução reiniciada do início.');
                           }}
-                          onToggleLoop={() => setLoop((v) => !v)}
                           onCaptureFrame={() => {
                             setMenuOpen(false);
                             captureFramePng();
-                          }}
-                          onDownloadOrCopyStream={() => {
-                            setMenuOpen(false);
-                            void handleDownloadVideo();
                           }}
                         />
                       )}

@@ -6,18 +6,16 @@ import { PLAYER_SPEED_OPTIONS } from '../lib/playerSpeeds';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 
 describe('PlayerSettingsMenu', () => {
-  it('renders modern main settings header, visible Qualidade row on desktop, clean audio summary, and loop switch', async () => {
+  it('keeps in the gear only what the bar has no button for, without repeat or download', async () => {
     const user = userEvent.setup();
     const onNavigateTab = vi.fn();
-    const onToggleLoop = vi.fn();
-    const onClose = vi.fn();
 
     render(
       <PlayerSettingsMenu
         tab="main"
         canGoBack={false}
         onBackToMain={vi.fn()}
-        onClose={onClose}
+        onClose={vi.fn()}
         onNavigateTab={onNavigateTab}
         qualityModel={buildPlayerQualityMenuModel({
           hlsLevels: [{ index: 0, height: 0, label: 'Nível 1' }],
@@ -29,50 +27,110 @@ describe('PlayerSettingsMenu', () => {
           activeQualityLabel: '1080p',
         })}
         activeQualityLabel="1080p"
-        activeAudioBarLabel="LEG"
-        activeServerSubtitle="TopAnimes · KojimaCDN"
         speed={1}
         speedOptions={[0.5, 0.75, 1, 1.25, 1.5, 2]}
         videoScale="best-fit"
         useNativeVlc={false}
         canRestart={true}
-        loop={false}
-        isHlsStream={true}
         onSelectHlsLevel={vi.fn()}
         onSelectStreamIndex={vi.fn()}
         onSelectSpeed={vi.fn()}
         onSelectVideoScale={vi.fn()}
         onRestart={vi.fn()}
-        onToggleLoop={onToggleLoop}
         onCaptureFrame={vi.fn()}
-        onDownloadOrCopyStream={vi.fn()}
       />
     );
 
-    // Header + close button always visible (desktop & mobile)
     expect(screen.getByText('Configurações')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Fechar configurações/i })).toBeInTheDocument();
 
-    // Qualidade row is NOT hidden on desktop (no sm:hidden)
+    // The bar shows its quality chip from 640 px on (sm): the card only shows below that.
     const qualityBtn = screen.getByRole('button', { name: /Qualidade/i });
-    expect(qualityBtn.className).not.toContain('sm:hidden');
+    expect(qualityBtn).toHaveClass('sm:hidden');
     expect(qualityBtn).toHaveTextContent('1080p');
     await user.click(qualityBtn);
     expect(onNavigateTab).toHaveBeenCalledWith('quality');
 
-    // Áudio e Legendas shows clean subtitle + compact badge
-    const audioBtn = screen.getByRole('button', { name: /Áudio e Legendas/i });
-    expect(audioBtn).toHaveTextContent('TopAnimes · KojimaCDN');
-    expect(audioBtn).toHaveTextContent('LEG');
+    // The bar always has the "Áudio e legendas" button.
+    expect(screen.queryByRole('button', { name: /Áudio e Legendas/i })).not.toBeInTheDocument();
 
-    // Repetir vídeo uses a switch control
-    const loopSwitch = screen.getByRole('switch', { name: /Repetir vídeo/i });
-    expect(loopSwitch).toHaveAttribute('aria-checked', 'false');
-    await user.click(loopSwitch);
-    expect(onToggleLoop).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /Velocidade/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Escala de Tela/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Reiniciar do início/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Salvar quadro/i })).toBeInTheDocument();
 
-    // Copy stream URL button present for HLS
-    expect(screen.getByRole('button', { name: /Copiar URL do stream/i })).toBeInTheDocument();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Repetir vídeo/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Copiar URL do stream/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Baixar vídeo/i)).not.toBeInTheDocument();
+  });
+
+  it('drops the actions block when it would be empty', () => {
+    const { container, rerender } = render(
+      <PlayerSettingsMenu
+        tab="main"
+        canGoBack={false}
+        onBackToMain={vi.fn()}
+        onClose={vi.fn()}
+        onNavigateTab={vi.fn()}
+        qualityModel={buildPlayerQualityMenuModel({
+          hlsLevels: [],
+          activeHlsLevel: -1,
+          sortedStreams: [{ label: '1080p', height: 1080, url: 'https://ex/v.mp4', format: 'mp4' }],
+          selectedStreamIdx: 0,
+          useNativeVlc: true,
+          effectiveDetectedHeight: 1080,
+          activeQualityLabel: '1080p',
+        })}
+        activeQualityLabel="1080p"
+        speed={1}
+        speedOptions={[1]}
+        videoScale="best-fit"
+        useNativeVlc={true}
+        canRestart={false}
+        onSelectHlsLevel={vi.fn()}
+        onSelectStreamIndex={vi.fn()}
+        onSelectSpeed={vi.fn()}
+        onSelectVideoScale={vi.fn()}
+        onRestart={vi.fn()}
+        onCaptureFrame={vi.fn()}
+      />
+    );
+    expect(container.querySelector('[data-player-settings-actions]')).toBeNull();
+
+    rerender(
+      <PlayerSettingsMenu
+        tab="main"
+        canGoBack={false}
+        onBackToMain={vi.fn()}
+        onClose={vi.fn()}
+        onNavigateTab={vi.fn()}
+        qualityModel={buildPlayerQualityMenuModel({
+          hlsLevels: [],
+          activeHlsLevel: -1,
+          sortedStreams: [{ label: '1080p', height: 1080, url: 'https://ex/v.mp4', format: 'mp4' }],
+          selectedStreamIdx: 0,
+          useNativeVlc: true,
+          effectiveDetectedHeight: 1080,
+          activeQualityLabel: '1080p',
+        })}
+        activeQualityLabel="1080p"
+        speed={1}
+        speedOptions={[1]}
+        videoScale="best-fit"
+        useNativeVlc={true}
+        canRestart={true}
+        onSelectHlsLevel={vi.fn()}
+        onSelectStreamIndex={vi.fn()}
+        onSelectSpeed={vi.fn()}
+        onSelectVideoScale={vi.fn()}
+        onRestart={vi.fn()}
+        onCaptureFrame={vi.fn()}
+      />
+    );
+    expect(container.querySelector('[data-player-settings-actions]')).toHaveTextContent(
+      'Reiniciar do início'
+    );
   });
 
   it('shows clean single-quality 1080p card without Nível 1 and hides back arrow when opened directly', () => {
@@ -93,23 +151,17 @@ describe('PlayerSettingsMenu', () => {
           activeQualityLabel: '1080p',
         })}
         activeQualityLabel="1080p"
-        activeAudioBarLabel="LEG"
-        activeServerSubtitle="TopAnimes · KojimaCDN"
         speed={1}
         speedOptions={[0.5, 0.75, 1, 1.25, 1.5, 2]}
         videoScale="best-fit"
         useNativeVlc={false}
         canRestart={false}
-        loop={false}
-        isHlsStream={true}
         onSelectHlsLevel={vi.fn()}
         onSelectStreamIndex={vi.fn()}
         onSelectSpeed={vi.fn()}
         onSelectVideoScale={vi.fn()}
         onRestart={vi.fn()}
-        onToggleLoop={vi.fn()}
         onCaptureFrame={vi.fn()}
-        onDownloadOrCopyStream={vi.fn()}
       />
     );
 
@@ -145,23 +197,17 @@ describe('PlayerSettingsMenu', () => {
         activeQualityLabel: '1080p',
       }),
       activeQualityLabel: '1080p',
-      activeAudioBarLabel: 'LEG',
-      activeServerSubtitle: 'TopAnimes · KojimaCDN',
       speed: 1,
       speedOptions: [0.5, 0.75, 1, 1.25, 1.5, 2],
       videoScale: 'best-fit' as const,
       useNativeVlc: false,
       canRestart: false,
-      loop: false,
-      isHlsStream: true,
       onSelectHlsLevel,
       onSelectStreamIndex: vi.fn(),
       onSelectSpeed,
       onSelectVideoScale,
       onRestart: vi.fn(),
-      onToggleLoop: vi.fn(),
       onCaptureFrame: vi.fn(),
-      onDownloadOrCopyStream: vi.fn(),
     };
 
     const { rerender } = render(<PlayerSettingsMenu {...baseProps} tab="quality" />);
@@ -198,22 +244,17 @@ describe('PlayerSettingsMenu', () => {
           activeQualityLabel: '1080p',
         })}
         activeQualityLabel="1080p"
-        activeAudioBarLabel="LEG"
         speed={1}
         speedOptions={PLAYER_SPEED_OPTIONS}
         videoScale="best-fit"
         useNativeVlc={false}
         canRestart={false}
-        loop={false}
-        isHlsStream={false}
         onSelectHlsLevel={vi.fn()}
         onSelectStreamIndex={vi.fn()}
         onSelectSpeed={onSelectSpeed}
         onSelectVideoScale={vi.fn()}
         onRestart={vi.fn()}
-        onToggleLoop={vi.fn()}
         onCaptureFrame={vi.fn()}
-        onDownloadOrCopyStream={vi.fn()}
       />
     );
     const ten = screen.getByRole('button', { name: '10×' });
