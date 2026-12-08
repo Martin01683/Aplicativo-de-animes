@@ -196,6 +196,21 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
     );
   });
 
+  it('shows the computer shortcuts under the servers instead of the old one-line hint', () => {
+    render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('heading', { name: 'Atalhos do player' })).toBeInTheDocument();
+    expect(screen.queryByText(/Gestos & Atalhos/)).not.toBeInTheDocument();
+  });
+
   it('shows loading indicators for genres, synopsis, tags, and servers while episode data is still loading', () => {
     const emptyEpisode: EpisodeDetails = {
       ...sampleEpisode,

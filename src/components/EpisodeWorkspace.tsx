@@ -13,7 +13,6 @@ import {
   Film,
   HardDrive,
   Heart,
-  Keyboard,
   Languages,
   Layers,
   Loader2,
@@ -56,7 +55,6 @@ import {
 import { extractEpisodeNumber, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
 import {
   findUpcomingNextEpisode,
-  isDesktopShortcutsEnabled,
   isSameEpisodeUrl,
   resolveSeriesEpisodesForEpisode,
   type NativeVlcPlayResult,
@@ -140,6 +138,7 @@ import {
   type DownloadOptionsSelection,
 } from './DownloadOptionsModal';
 import { MediaTagsSection } from './MediaTagsSection';
+import { detectPlayerHintVariant, PlayerGesturesHint } from './PlayerGesturesHint';
 
 interface EpisodeWorkspaceProps {
   episode: EpisodeDetails;
@@ -274,7 +273,7 @@ export function EpisodeWorkspace({
   onLoadingStateChange,
   metadataPriorityKey = '',
 }: EpisodeWorkspaceProps) {
-  const desktopShortcutsEnabled = isDesktopShortcutsEnabled();
+  const [gesturesHintVariant] = useState(detectPlayerHintVariant);
   const [confirmDeleteOffline, setConfirmDeleteOffline] = useState(false);
   const [downloadPickerOpen, setDownloadPickerOpen] = useState(false);
   const [serverAudioFilter, setServerAudioFilter] = useState<'ALL' | ServerAudioBucket>('ALL');
@@ -3878,18 +3877,7 @@ export function EpisodeWorkspace({
             )}
           </div>
 
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-white/8 bg-[#0d0f12] px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-400">
-            <Keyboard className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#f97316]" />
-            {desktopShortcutsEnabled ? (
-              <span>
-                <strong className="text-slate-200">Gestos &amp; Atalhos:</strong> toque duplo nas laterais para ±5s, segure na tela ou Espaço para 2×, botão <strong className="text-slate-200">+{skipIntroSeconds}s</strong> pula abertura, e arraste arquivos <span className="font-mono">.ass/.srt/.vtt</span> para carregar legendas locais.
-              </span>
-            ) : (
-              <span>
-                <strong className="text-slate-200">Gestos:</strong> deslize esq./dir. para brilho e volume · toque duplo ±5s · segure 2×.
-              </span>
-            )}
-          </div>
+          <PlayerGesturesHint variant={gesturesHintVariant} className="mt-4" />
         </section>
       </div>
 
