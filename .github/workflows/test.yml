@@ -141,6 +141,22 @@ jobs:
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: npm run apk:sync
 
+      # Testes Java do app (JUnit na JVM, sem emulador): os mesmos que o pre-push roda
+      # quando a máquina tem o Android SDK. Rodam antes de a chave de assinatura existir.
+      - name: Run Android unit tests (JUnit)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Upload Android unit test report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-unit-test-report
+          path: android/app/build/reports/tests/testDebugUnitTest
+          retention-days: 7
+
       - name: Prepare release signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
