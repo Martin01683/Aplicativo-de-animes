@@ -112,7 +112,7 @@ jobs:
 
       - name: Cache compiled Android aria2c binaries (keyed by latest stable tag)
         id: cache-aria2
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: android/app/src/main/jniLibs
           key: aria2-android-${{ steps.resolve-engines.outputs.aria2_tag }}-${{ hashFiles('scripts/build-aria2-android.sh') }}

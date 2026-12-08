@@ -30,6 +30,17 @@ def hasReleaseKeystore = releaseKeystorePath != null && !releaseKeystorePath.tri
 def appVersionCode = (System.getenv('APP_VERSION_CODE') ?: '1').toInteger()
 def appVersionName = System.getenv('APP_VERSION_NAME') ?: '1.0'
 
+// Versões vindas de variables.gradle, declaradas aqui de forma explícita: a busca
+// implícita dessas propriedades (como "$androidxCoreVersion") está obsoleta no Gradle 9.6+.
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxActivityVersion = rootProject.ext.androidxActivityVersion
+def androidxCoreVersion = rootProject.ext.androidxCoreVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+def junitVersion = rootProject.ext.junitVersion
+def androidxJunitVersion = rootProject.ext.androidxJunitVersion
+def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+
 android {
     namespace = "com.topanimes.player"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -102,7 +113,6 @@ dependencies {
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
-    implementation project(':capacitor-cordova-android-plugins')
 }
 
 apply from: 'capacitor.build.gradle'
