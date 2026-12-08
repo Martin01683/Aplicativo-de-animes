@@ -1,6 +1,6 @@
 # Menus novos no player do Android
 
-Data: 2026-12-08 · Status: aguardando aprovação (revisado depois da verificação de 08/12)
+Data: 2026-12-08 · Status: aprovado em 08/12
 
 ## Por quê
 
@@ -73,7 +73,8 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
   cartão Offline vem primeiro.
 - Legendas: filtro; grupo do português primeiro e depois as demais; selos de tipo (Completa,
   Placas / Sinais, SDH) e de formato (ASS, SRT, VTT); linha de detalhe; item "Desativadas".
-  Tocar numa legenda de outro servidor troca de servidor e já seleciona essa legenda.
+  Como na web, a lista mostra as legendas do servidor que está tocando (o
+  `buildSubtitlePanelModel` não lista legendas de outros servidores).
 - No fim de cada aba ficam os itens que só o Android tem: "Saída de áudio" em Áudio e "Carregar
   legenda local" em Legendas.
 
@@ -137,9 +138,11 @@ em Telas).
    - qualidades do servidor ativo (rótulos), a ativa e a altura detectada do vídeo;
    - faixas de áudio e de legenda do LibVLC, sem a faixa "Desativar", e quais estão ativas. Cada
      faixa leva id, o rótulo que o Java mostra hoje, o código de idioma quando o LibVLC informa,
-     o formato e se é legenda local;
-   - a seleção pendente: o idioma de áudio ou a legenda pedidos ao trocar de servidor. Ela vale
-     só para o servidor pedido; se o failover trocar para outro, o Java a descarta.
+     o rótulo original da legenda externa e se é legenda local. O formato (ASS, SRT, VTT) não vem
+     do Java, que não o conhece de um jeito confiável: como na web, sai dos dados de legenda do
+     servidor, achados por esse rótulo;
+   - a seleção pendente: o idioma de áudio pedido ao trocar de servidor por um chip de áudio.
+     Ela vale só para o servidor pedido; se o failover trocar para outro, o Java a descarta.
 2. **JavaScript: módulo novo** (por exemplo `src/lib/nativePlayerMenu.ts`). Ele guarda os
    servidores de cada episódio e o `fallbackAudio` do episódio (o mesmo que o `AnimePlayer`
    recebe). Entram os servidores do episódio aberto por `playWithNativeVlc`, os que hoje vão por
@@ -202,9 +205,8 @@ clique)") ficam escritos no Java.
   ou trocar pedindo um idioma de áudio. As faixas de áudio do LibVLC entram como as faixas
   embutidas da web (`embeddedAudioTracks` em `buildAudioServerPanelModel`), inclusive na lista
   simples que aparece quando não há cartões.
-- Legendas: itens do português e demais, item "Desativadas", filtros com categoria e, para cada
-  item, o que fazer ao tocar: selecionar a faixa do LibVLC pelo id, ou trocar para o servidor X
-  pedindo a legenda Y.
+- Legendas: itens do português e demais, filtros com categoria e, para cada item, o id da faixa
+  do LibVLC a selecionar. O item "Desativadas" é desenhado pelo Java.
 - Seleção a aplicar: quando o estado traz uma seleção pendente e as faixas do novo servidor já
   chegaram, o modelo diz qual id selecionar. O Java aplica uma vez e limpa a pendência. A
   comparação de idiomas fica no JavaScript.
@@ -297,7 +299,7 @@ clique)") ficam escritos no Java.
 - No celular, com o APK de debug, deitado: um episódio com vários servidores (DUB, LEG,
   multi-áudio, torrent); o botão "Áudio e legendas" da barra mostra a etiqueta do áudio e abre
   na aba Áudio; a lista aparece ao abrir o painel; os quatro cartões da engrenagem aparecem sem
-  rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de áudio e por uma
-  legenda de outro servidor; trocar de episódio dentro do player e ver o menu atualizado.
+  rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de áudio; trocar
+  de episódio dentro do player e ver o menu atualizado.
   Depois, "Girar Tela" com o menu aberto e repetir em pé.
 - No APK de debug, uma opção que ignora o modelo, para conferir a versão simples no celular.
