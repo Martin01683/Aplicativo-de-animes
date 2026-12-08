@@ -2674,6 +2674,7 @@ export function EpisodeWorkspace({
             playerOptions={playableOptions}
             selectedServerNume={selectedOption?.nume}
             fallbackAudio={episodeFallbackAudio}
+            seriesAudioType={effectiveSeriesAudioType}
             streams={hasResolvedStreams ? resolved.streams : []}
             referer={resolved?.referer || 'https://topanimes.net/'}
             preferDirect={resolved?.preferDirect}

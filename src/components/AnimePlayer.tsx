@@ -140,6 +140,8 @@ interface AnimePlayerProps {
   playerOptions?: PlayerOption[];
   selectedServerNume?: string;
   fallbackAudio?: AudioType;
+  /** Series audio type, used by the native player menus for episodes opened from its drawer. */
+  seriesAudioType?: AudioType | null;
   streams: StreamQuality[];
   referer: string;
   preferDirect?: boolean;
@@ -300,6 +302,7 @@ export function AnimePlayer({
   playerOptions = [],
   selectedServerNume,
   fallbackAudio,
+  seriesAudioType,
   streams,
   referer,
   preferDirect = false,
@@ -1486,32 +1489,35 @@ export function AnimePlayer({
             }
           }
         }
-        const res = await playWithNativeVlc({
-          title: effectiveDisplayTitle,
-          episodeUrl,
-          seriesUrl,
-          seriesTitle,
-          poster,
-          isMovie,
-          streams: sortedStreams,
-          subtitles,
-          episodes: playableSeriesEpisodes,
-          watchedUrls: Array.from(nativeWatchedUrlSet),
-          options: playerOptions,
-          selectedServerNume,
-          referer: referer || 'https://topanimes.net/',
-          preferDirect,
-          startPositionMs: targetStartMs,
-          forceStartPosition: explicitStart || targetStartMs < 2000,
-          streamIndex: selectedStreamIdx,
-          videoScale: effectiveVideoScale,
-          hasPrev,
-          hasNext,
-          prevUrl,
-          nextUrl,
-          skipIntroSeconds,
-          autoPlayNextEpisode,
-        });
+        const res = await playWithNativeVlc(
+          {
+            title: effectiveDisplayTitle,
+            episodeUrl,
+            seriesUrl,
+            seriesTitle,
+            poster,
+            isMovie,
+            streams: sortedStreams,
+            subtitles,
+            episodes: playableSeriesEpisodes,
+            watchedUrls: Array.from(nativeWatchedUrlSet),
+            options: playerOptions,
+            selectedServerNume,
+            referer: referer || 'https://topanimes.net/',
+            preferDirect,
+            startPositionMs: targetStartMs,
+            forceStartPosition: explicitStart || targetStartMs < 2000,
+            streamIndex: selectedStreamIdx,
+            videoScale: effectiveVideoScale,
+            hasPrev,
+            hasNext,
+            prevUrl,
+            nextUrl,
+            skipIntroSeconds,
+            autoPlayNextEpisode,
+          },
+          { fallbackAudio, seriesAudioType }
+        );
 
         if (typeof res?.streamIndex === 'number' && sortedStreams[res.streamIndex]) {
           setSelectedStreamIdx(res.streamIndex);
@@ -1580,6 +1586,7 @@ export function AnimePlayer({
       autoPlayNextEpisode,
       effectiveDisplayTitle,
       effectiveVideoScale,
+      fallbackAudio,
       episodeNumber,
       episodeUrl,
       hasNext,
@@ -1603,6 +1610,7 @@ export function AnimePlayer({
       selectedServerNume,
       selectedStreamIdx,
       playableSeriesEpisodes,
+      seriesAudioType,
       seriesTitle,
       seriesUrl,
       showUpcomingBanner,

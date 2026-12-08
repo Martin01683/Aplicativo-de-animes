@@ -1,6 +1,13 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { isEpisodeAvailableOnServer } from './episodeAvailability';
 import { canonicalEpisodeKey as canonicalKey } from './favoriteAlerts';
+import { buildNativePlayerMenuModel, type NativeMenuModel, type NativeMenuState } from './nativePlayerMenu';
+import {
+  rememberNativeMenuLaunch,
+  rememberNativeMenuServers,
+  resolveNativeMenuInput,
+  type NativeMenuLaunchContext,
+} from './nativePlayerMenuStore';
 import type { VideoScaleMode } from './playbackProgress';
 import type {
   AnimeAudioTrackData,
@@ -79,9 +86,18 @@ export interface NativeVlcPlayerPlugin {
   }): Promise<{ updated: boolean }>;
   consumePendingSession(): Promise<{ session: NativeVlcPlayResult | null }>;
   clearEpisodeProgress(options: { clearAll?: boolean; urls?: string[] }): Promise<void>;
+  updateMenuModel(options: {
+    episodeUrl: string;
+    revision: number;
+    model: NativeMenuModel;
+  }): Promise<{ accepted: boolean }>;
   addListener(
     eventName: 'episodeChanged',
     listenerFunc: (event: NativeVlcEpisodeChangedEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'menuState',
+    listenerFunc: (state: NativeMenuState) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -240,8 +256,10 @@ export function resolveSeriesEpisodesForEpisode(
 }
 
 export async function playWithNativeVlc(
-  options: NativeVlcPlayOptions
+  options: NativeVlcPlayOptions,
+  menuContext?: NativeMenuLaunchContext
 ): Promise<NativeVlcPlayResult> {
+  rememberNativeMenuLaunch(options, menuContext ?? {});
   return NativeVlcPlayer.play(options);
 }
 
@@ -259,6 +277,7 @@ export async function updateNativeVlcServerOptions(
   options: readonly PlayerOption[]
 ): Promise<boolean> {
   if (!isAndroidNativeVlcSupported() || !episodeUrl || !options.length) return false;
+  rememberNativeMenuServers(episodeUrl, options);
   try {
     const res = await NativeVlcPlayer.updateServerOptions({ episodeUrl, options });
     return Boolean(res?.updated);
@@ -275,6 +294,33 @@ export async function addNativeVlcEpisodeChangedListener(
   }
   try {
     const handle = await NativeVlcPlayer.addListener('episodeChanged', listener);
+    return () => handle.remove();
+  } catch {
+    return async () => {};
+  }
+}
+
+/**
+ * Answers every menu state the native player publishes with the menu model built by the web rules.
+ * Returns the function that stops listening.
+ */
+export async function startNativePlayerMenuBridge(): Promise<() => Promise<void>> {
+  if (!isAndroidNativeVlcSupported()) {
+    return async () => {};
+  }
+  try {
+    const handle = await NativeVlcPlayer.addListener('menuState', (state) => {
+      let model: NativeMenuModel;
+      try {
+        model = buildNativePlayerMenuModel(resolveNativeMenuInput(state));
+      } catch (error) {
+        console.warn('[nativePlayerMenu]', error);
+        return;
+      }
+      NativeVlcPlayer.updateMenuModel({ episodeUrl: state.episodeUrl, revision: state.revision, model }).catch(
+        (error: unknown) => console.warn('[nativePlayerMenu]', error)
+      );
+    });
     return () => handle.remove();
   } catch {
     return async () => {};

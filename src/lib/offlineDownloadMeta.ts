@@ -1,5 +1,8 @@
 import type { AudioType, PlayerOption, StreamFormat } from './types.ts';
 
+/** Server id of the local copy of a downloaded episode. */
+export const OFFLINE_LOCAL_SERVER_NUME = 'offline-local';
+
 export type OfflineAudioBucket = 'DUB' | 'LEG' | 'MULTI' | null;
 export type DownloadQualityPreset = 'best' | 1080 | 720 | 480;
 

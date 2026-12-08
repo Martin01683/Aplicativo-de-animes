@@ -117,6 +117,7 @@ import {
   isSameEpisodeUrl,
   resolveSeriesEpisodesForEpisode,
   setNativeVlcVideoScale,
+  startNativePlayerMenuBridge,
   updateNativeVlcServerOptions,
   type NativeVlcPlayResult,
 } from './lib/nativeVlcPlayer';
@@ -3168,6 +3169,14 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let removeListener: (() => Promise<void>) | null = null;
+    let stopMenuBridge: (() => Promise<void>) | null = null;
+    void startNativePlayerMenuBridge().then((stop) => {
+      if (!active) {
+        void stop();
+      } else {
+        stopMenuBridge = stop;
+      }
+    });
     void addNativeVlcEpisodeChangedListener((event) => {
       if (!active || !event?.episodeUrl) return;
       const targetUrl = event.episodeUrl;
@@ -3261,6 +3270,9 @@ export default function App() {
       active = false;
       if (removeListener) {
         void removeListener();
+      }
+      if (stopMenuBridge) {
+        void stopMenuBridge();
       }
     };
   }, [resolveKnownEpisodeMeta]);

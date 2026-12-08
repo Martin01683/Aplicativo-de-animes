@@ -14,6 +14,7 @@ import {
   resolveEmbedCachedGlobal,
 } from './prefetchCache.ts';
 import {
+  OFFLINE_LOCAL_SERVER_NUME,
   extractOfflineMetadataFromOption,
   resolveOfflineDownloadMeta,
 } from './offlineDownloadMeta.ts';
@@ -29,7 +30,7 @@ import type {
   SubtitleTrack,
 } from './types.ts';
 
-export const OFFLINE_LOCAL_SERVER_NUME = 'offline-local';
+export { OFFLINE_LOCAL_SERVER_NUME };
 const OFFLINE_INDEX_STORAGE_KEY = 'anisync:offline-downloads:v1';
 const WEB_IDB_NAME = 'anisync_offline_videos_v1';
 const WEB_IDB_STORE = 'blobs';

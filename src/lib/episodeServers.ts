@@ -1,6 +1,7 @@
 import { isEpisodeAvailableOnServer } from './episodeAvailability.ts';
-import { formatOfflineBytes } from './offlineDownloadMeta.ts';
-import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads.ts';
+// The offline server id comes from offlineDownloadMeta (types only): importing offlineDownloads here
+// would load its side effects and close an import cycle through nativeVlcPlayer and apiClient.
+import { OFFLINE_LOCAL_SERVER_NUME, formatOfflineBytes } from './offlineDownloadMeta.ts';
 import { isSameEpisodeUrl, resolveSeriesPrevNext } from './nativeVlcPlayer.ts';
 import { formatServerLabel } from './serverLabel.ts';
 import type {
