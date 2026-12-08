@@ -2,6 +2,14 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.58] — 2026-12-08
+
+### Correções
+- Npm run dev volta a iniciar no Windows (`8c6d711`)
+
+### Melhorias e Manutenção
+- Roda os testes do launcher também no Windows (`de894ce`)
+
 ## [v1.0.57] — 2026-12-07
 
 ### Novidades
