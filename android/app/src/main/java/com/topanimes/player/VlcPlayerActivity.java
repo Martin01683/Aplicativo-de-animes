@@ -2767,9 +2767,9 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             // Consume clicks inside drawer
         });
 
-        btnQuality.setOnClickListener(v -> openSettingsMenu("quality"));
-        btnTracks.setOnClickListener(v -> openSettingsMenu("tracks:audio"));
-        btnSettings.setOnClickListener(v -> openSettingsMenu("main"));
+        btnQuality.setOnClickListener(v -> toggleSettingsMenu("quality"));
+        btnTracks.setOnClickListener(v -> toggleSettingsMenu("tracks:audio"));
+        btnSettings.setOnClickListener(v -> toggleSettingsMenu("main"));
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             btnSettings.setOnLongClickListener(v -> {
                 ignoreMenuModelForDebug = !ignoreMenuModelForDebug;
@@ -3866,6 +3866,16 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         showSettingsScreen(tab);
     }
 
+    /** A bar button, like the web's: it closes the menu when its own menu is open, otherwise opens it. */
+    private void toggleSettingsMenu(String tab) {
+        boolean open = settingsOverlay.getVisibility() == View.VISIBLE;
+        if (PlayerBarButtons.tapClosesMenu(tab, open, settingsTab)) {
+            closeSettingsMenu();
+        } else {
+            openSettingsMenu(tab);
+        }
+    }
+
     private void closeSettingsMenu() {
         stopCastDiscoveryIfRunning();
         settingsOverlay.setVisibility(View.GONE);
@@ -3888,7 +3898,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         settingsTab = screen;
         boolean tracksPanel = "tracks".equals(settingsTab);
         Configuration config = getResources().getConfiguration();
-        menuRenderer.applyPlacement(PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp), tracksPanel);
+        menuRenderer.applyPlacement(PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp, tracksPanel));
         PlayerMenuSnapshot snapshot = buildMenuSnapshot();
         switch (settingsTab) {
             case "main":

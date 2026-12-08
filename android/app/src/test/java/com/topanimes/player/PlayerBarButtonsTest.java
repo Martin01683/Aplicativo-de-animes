@@ -26,6 +26,19 @@ public class PlayerBarButtonsTest {
     }
 
     @Test
+    public void aBarButtonClosesItsOwnOpenMenuAndOpensItOtherwiseLikeTheWeb() {
+        assertTrue(PlayerBarButtons.tapClosesMenu("main", true, "main"));
+        assertTrue(PlayerBarButtons.tapClosesMenu("quality", true, "quality"));
+        // The panel's button closes it on either tab.
+        assertTrue(PlayerBarButtons.tapClosesMenu("tracks:audio", true, "tracks"));
+        // Another menu is open: the button opens its own (the gear goes back to its first screen).
+        assertFalse(PlayerBarButtons.tapClosesMenu("main", true, "speed"));
+        assertFalse(PlayerBarButtons.tapClosesMenu("tracks:audio", true, "main"));
+        assertFalse(PlayerBarButtons.tapClosesMenu("quality", true, "tracks"));
+        assertFalse(PlayerBarButtons.tapClosesMenu("main", false, "main"));
+    }
+
+    @Test
     public void anUnknownWidthShowsNoButtonSoTheGearKeepsEverything() {
         assertFalse(PlayerBarButtons.showsQuality(0));
         assertFalse(PlayerBarButtons.showsTracks(0));

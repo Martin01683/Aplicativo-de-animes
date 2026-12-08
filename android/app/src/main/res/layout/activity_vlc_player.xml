@@ -560,22 +560,25 @@
             app:tint="#0D0F12" />
     </RelativeLayout>
 
-    <!-- In-Player Dark Settings Menu Overlay (PlayerMenuRenderer draws it like the web menus) -->
+    <!-- The menus' layer (PlayerMenuRenderer draws them like the web's). Like the web in full screen it
+         does not dim the video, and it stops above the bar's button row (PlayerMenuRenderer.applyPlacement
+         sets that margin) so the buttons stay visible and usable; a tap on it closes the menu. -->
     <FrameLayout
         android:id="@+id/vlc_settings_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#66000000"
+        android:layout_marginBottom="44dp"
         android:clickable="true"
         android:focusable="true"
         android:visibility="gone">
 
-        <!-- PlayerMenuRenderer.applyPlacement sets size, gravity and margins (side panel or bottom sheet). -->
+        <!-- PlayerMenuRenderer.applyPlacement sets size, gravity and margins (PlayerMenuPlacement). -->
         <LinearLayout
             android:id="@+id/vlc_settings_card"
-            android:layout_width="420dp"
+            android:layout_width="344dp"
             android:layout_height="wrap_content"
-            android:layout_gravity="end|center_vertical"
+            android:layout_gravity="bottom|end"
+            android:layout_marginBottom="8dp"
             android:background="@drawable/bg_player_menu_panel"
             android:clickable="true"
             android:elevation="12dp"

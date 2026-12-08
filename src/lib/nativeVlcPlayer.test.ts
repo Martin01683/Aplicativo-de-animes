@@ -402,7 +402,7 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
   });
 
   it('draws the gear, quality, speed and scale screens with PlayerMenuRenderer', () => {
-    assert.match(activityJava, /btnQuality\.setOnClickListener\(v -> openSettingsMenu\("quality"\)\)/);
+    assert.match(activityJava, /btnQuality\.setOnClickListener\(v -> toggleSettingsMenu\("quality"\)\)/);
     assert.doesNotMatch(activityJava, /"(main|speed|scale|quality)"\.equals\(tab\)/);
     assert.doesNotMatch(activityJava, /addSettingsRow\("(Servidor|Velocidade|Áudio|Escala de Tela)"/);
     assert.match(activityJava, /menuRenderer\.showMain\(/);
@@ -422,8 +422,19 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(rendererJava, /"Carregar legenda local \(\.srt \/ \.vtt \/ \.ass\)"/);
     assert.match(rendererJava, /"Combinar filtros"/);
     assert.match(activityJava, /menuUiState\.reset\(\)/);
-    assert.match(activityJava, /btnTracks\.setOnClickListener\(v -> openSettingsMenu\("tracks:audio"\)\)/);
+    assert.match(activityJava, /btnTracks\.setOnClickListener\(v -> toggleSettingsMenu\("tracks:audio"\)\)/);
     assert.doesNotMatch(activityJava, /"(servers|subs|audio)"\.equals\(tab\)/);
+  });
+
+  it('keeps the bar buttons visible and working under an open menu, like the web in full screen', () => {
+    // The menu layer stops above the button row and does not dim the video.
+    const overlay = layoutXml.match(/<FrameLayout\s+android:id="@\+id\/vlc_settings_overlay"[^>]*>/)?.[0] ?? '';
+    assert.ok(overlay, 'missing vlc_settings_overlay');
+    assert.doesNotMatch(overlay, /android:background=/);
+    assert.match(rendererJava, /bottomMargin = dp\(PlayerMenuPlacement\.BAR_ROW_DP\)/);
+    // Each bar button opens its menu, or closes it when it is the one open.
+    assert.match(activityJava, /btnSettings\.setOnClickListener\(v -> toggleSettingsMenu\("main"\)\)/);
+    assert.match(activityJava, /PlayerBarButtons\.tapClosesMenu\(/);
   });
 
   it('redraws an open menu through refreshOpenSettingsMenu after a server switch', () => {

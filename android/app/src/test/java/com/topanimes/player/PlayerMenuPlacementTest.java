@@ -9,32 +9,83 @@ import org.junit.Test;
 public class PlayerMenuPlacementTest {
 
     @Test
-    public void landscapePhoneGetsFullHeightSidePanel() {
-        PlayerMenuPlacement p = PlayerMenuPlacement.compute(800, 360);
-        assertTrue(p.sidePanel);
+    public void menusSit52dpAboveTheBottomOfTheScreenOverTheBarButtons() {
+        // The menu layer stops above the bar's button row; the menus keep a gap above it.
+        assertEquals(52, PlayerMenuPlacement.BAR_ROW_DP + PlayerMenuPlacement.GAP_DP);
+    }
+
+    @Test
+    public void landscapePhoneMenuIsTheWebs344dpOnTheRightAsTallAsTheSpaceAboveTheBar() {
+        PlayerMenuPlacement p = PlayerMenuPlacement.compute(800, 360, false);
+        assertTrue(p.alignRight);
+        assertFalse(p.fixedHeight);
+        assertEquals(344, p.widthDp);
+        assertEquals(8, p.marginDp);
+        // 360 - 52 (bar and gap) - 8 (top).
+        assertEquals(300, p.maxHeightDp);
+        assertEquals(8, p.topInsetDp());
+    }
+
+    @Test
+    public void landscapePhoneTracksPanelKeepsItsWidthWithAFixedHeight() {
+        PlayerMenuPlacement p = PlayerMenuPlacement.compute(800, 360, true);
+        assertTrue(p.alignRight);
+        assertTrue(p.fixedHeight);
         assertEquals(420, p.widthDp);
-        assertEquals(344, p.maxHeightDp);
-        assertTrue(p.tracksScrollAreaDp() >= 280);
+        assertEquals(300, p.maxHeightDp);
+        assertEquals(8, p.topInsetDp());
+        assertEquals(384, PlayerMenuPlacement.compute(640, 360, true).widthDp);
     }
 
     @Test
-    public void narrowLandscapePhoneCapsWidthAtSixtyPercent() {
-        assertEquals(384, PlayerMenuPlacement.compute(640, 360).widthDp);
+    public void tabletTracksPanelStopsAtTheWebs430dp() {
+        PlayerMenuPlacement panel = PlayerMenuPlacement.compute(1280, 800, true);
+        assertEquals(420, panel.widthDp);
+        assertEquals(430, panel.maxHeightDp);
+        // 800 - 44 (bar row) - 430 - 8 (gap): the panel sits right above the bar.
+        assertEquals(318, panel.topInsetDp());
+        PlayerMenuPlacement menu = PlayerMenuPlacement.compute(1280, 800, false);
+        assertEquals(344, menu.widthDp);
+        assertEquals(740, menu.maxHeightDp);
     }
 
     @Test
-    public void portraitPhoneGetsBottomSheet() {
-        PlayerMenuPlacement p = PlayerMenuPlacement.compute(360, 800);
-        assertFalse(p.sidePanel);
-        assertEquals(336, p.widthDp);
-        assertEquals(600, p.maxHeightDp);
+    public void portraitPhoneGetsTheWidthOfTheScreenUpTo75Percent() {
+        PlayerMenuPlacement menu = PlayerMenuPlacement.compute(360, 800, false);
+        assertFalse(menu.alignRight);
+        assertFalse(menu.fixedHeight);
+        assertEquals(336, menu.widthDp);
+        assertEquals(12, menu.marginDp);
+        assertEquals(600, menu.maxHeightDp);
+        // 800 - 44 - 600 - 8: the menu cannot grow past 75% of the screen.
+        assertEquals(148, menu.topInsetDp());
+        PlayerMenuPlacement panel = PlayerMenuPlacement.compute(360, 800, true);
+        assertTrue(panel.fixedHeight);
+        assertEquals(336, panel.widthDp);
+        assertEquals(600, panel.maxHeightDp);
     }
 
     @Test
-    public void topInsetCapsTheBottomSheetAtItsMaxHeight() {
-        // 800 - 600 (75%) - 12 (bottom margin): the sheet can't grow past 75% of the screen.
-        assertEquals(188, PlayerMenuPlacement.compute(360, 800).topInsetDp());
-        // The side panel takes the full height, with the usual margin on top.
-        assertEquals(8, PlayerMenuPlacement.compute(800, 360).topInsetDp());
+    public void aTabletStandingUpGetsTheWebsMenuNotAGiantSheet() {
+        // Like the web, the side of the web's sm breakpoint (640) decides, not the orientation.
+        PlayerMenuPlacement menu = PlayerMenuPlacement.compute(800, 1280, false);
+        assertTrue(menu.alignRight);
+        assertEquals(344, menu.widthDp);
+        PlayerMenuPlacement panel = PlayerMenuPlacement.compute(800, 1280, true);
+        assertEquals(420, panel.widthDp);
+        assertEquals(430, panel.maxHeightDp);
+        // A narrow landscape screen gets the full-width sheet.
+        PlayerMenuPlacement narrow = PlayerMenuPlacement.compute(600, 360, false);
+        assertFalse(narrow.alignRight);
+        assertEquals(576, narrow.widthDp);
+        assertEquals(270, narrow.maxHeightDp);
+    }
+
+    @Test
+    public void anUnknownScreenSizeGivesNoNegativeSizes() {
+        PlayerMenuPlacement p = PlayerMenuPlacement.compute(0, 0, true);
+        assertEquals(0, p.widthDp);
+        assertEquals(0, p.maxHeightDp);
+        assertTrue(p.topInsetDp() >= p.marginDp);
     }
 }

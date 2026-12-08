@@ -139,32 +139,37 @@ final class PlayerMenuRenderer {
     }
 
     /**
-     * Side panel with the full height when the screen is wider than tall; otherwise a bottom
-     * sheet as tall as its content, up to placement.maxHeightDp. The "Áudio e Legendas" panel
-     * always takes the full height and scrolls under its fixed first row.
+     * Places the menu like the web's in full screen (PlayerMenuPlacement): its layer stops above
+     * the bar's button row, so the buttons stay visible and usable, and the menu sits on the right
+     * or across the width. A menu is as tall as its content up to placement.maxHeightDp; the
+     * "Áudio e Legendas" panel is always that tall and scrolls under its fixed first row.
      */
-    void applyPlacement(PlayerMenuPlacement placement, boolean tracksPanel) {
+    void applyPlacement(PlayerMenuPlacement placement) {
+        View layer = (View) card.getParent();
+        ViewGroup.MarginLayoutParams layerParams = (ViewGroup.MarginLayoutParams) layer.getLayoutParams();
+        if (layerParams.bottomMargin != dp(PlayerMenuPlacement.BAR_ROW_DP)) {
+            layerParams.bottomMargin = dp(PlayerMenuPlacement.BAR_ROW_DP);
+            layer.setLayoutParams(layerParams);
+        }
+
         ViewGroup.LayoutParams current = card.getLayoutParams();
         FrameLayout.LayoutParams lp = current instanceof FrameLayout.LayoutParams
             ? (FrameLayout.LayoutParams) current
             : new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         int margin = dp(placement.marginDp);
         lp.width = dp(placement.widthDp);
-        lp.height = placement.sidePanel || tracksPanel
-            ? ViewGroup.LayoutParams.MATCH_PARENT
-            : ViewGroup.LayoutParams.WRAP_CONTENT;
-        lp.gravity = placement.sidePanel
-            ? Gravity.END | Gravity.CENTER_VERTICAL
-            : Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        lp.height = placement.fixedHeight ? dp(placement.maxHeightDp) : ViewGroup.LayoutParams.WRAP_CONTENT;
+        lp.gravity = Gravity.BOTTOM | (placement.alignRight ? Gravity.END : Gravity.CENTER_HORIZONTAL);
         lp.setMarginStart(margin);
         lp.setMarginEnd(margin);
+        // Above a menu that follows its content: what keeps it within maxHeightDp.
         lp.topMargin = dp(placement.topInsetDp());
-        lp.bottomMargin = margin;
+        lp.bottomMargin = dp(PlayerMenuPlacement.GAP_DP);
         card.setLayoutParams(lp);
 
         LinearLayout.LayoutParams scrollParams = (LinearLayout.LayoutParams) scroll.getLayoutParams();
-        scrollParams.height = tracksPanel ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT;
-        scrollParams.weight = tracksPanel ? 1f : 0f;
+        scrollParams.height = placement.fixedHeight ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT;
+        scrollParams.weight = placement.fixedHeight ? 1f : 0f;
         scroll.setLayoutParams(scrollParams);
     }
 

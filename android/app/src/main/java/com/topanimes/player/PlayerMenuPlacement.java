@@ -1,51 +1,72 @@
 package com.topanimes.player;
 
 /**
- * Where the menus sit. Landscape (wider than tall): a panel on the right with the full height,
- * 8 dp margins and width min(420 dp, 60% of the screen). Portrait: a panel at the bottom, full
- * width minus 12 dp on each side, up to 75% of the screen height.
+ * Where the menus sit, like the web's menu in full screen (AnimePlayer.tsx): above the bar's
+ * buttons, which stay visible and usable while a menu is open. The menu layer stops above the
+ * button row and the menus keep a gap over it: 52 dp from the bottom of the screen.
+ *
+ * <p>From the web's sm breakpoint (640 dp wide) the menus are on the right: 344 dp wide (the web's
+ * sm:w-[344px]) and as tall as their content, up to the top; the "Áudio e Legendas" panel is
+ * min(420 dp, 60%) wide with a fixed height of min(430 dp, that space). Narrower (a phone standing
+ * up) they take the screen's width minus 12 dp on each side, as tall as their content up to 75% of
+ * the screen; the panel always at that height, so it does not jump between its tabs.
  */
 final class PlayerMenuPlacement {
-    /** Fixed first row of the "Áudio e legendas" panel (back, tabs, close). */
-    static final int TRACKS_HEADER_DP = 44;
-    static final int TRACKS_SPACING_DP = 12;
+    /** The bar's button row: 34 dp buttons over the bar's 10 dp bottom padding. */
+    static final int BAR_ROW_DP = 44;
+    /** Between a menu and the button row. */
+    static final int GAP_DP = 8;
+    /** From this width the menus are on the right, like the web's from its sm breakpoint. */
+    static final int RIGHT_SIDE_MIN_WIDTH_DP = 640;
+    static final int MENU_WIDTH_DP = 344;
+    static final int TRACKS_MAX_WIDTH_DP = 420;
+    static final int TRACKS_MAX_HEIGHT_DP = 430;
 
-    final boolean sidePanel;
+    /** On the right of the screen; otherwise across its width. */
+    final boolean alignRight;
+    /** The "Áudio e Legendas" panel: always maxHeightDp tall, its list scrolls under the first row. */
+    final boolean fixedHeight;
     final int widthDp;
     final int maxHeightDp;
+    /** Margin on the sides and, at least, on top. */
     final int marginDp;
-    private final int screenHeightDp;
+    private final int layerHeightDp;
 
-    private PlayerMenuPlacement(boolean sidePanel, int widthDp, int maxHeightDp, int marginDp, int screenHeightDp) {
-        this.sidePanel = sidePanel;
+    private PlayerMenuPlacement(
+        boolean alignRight, boolean fixedHeight, int widthDp, int maxHeightDp, int marginDp, int layerHeightDp
+    ) {
+        this.alignRight = alignRight;
+        this.fixedHeight = fixedHeight;
         this.widthDp = widthDp;
         this.maxHeightDp = maxHeightDp;
         this.marginDp = marginDp;
-        this.screenHeightDp = screenHeightDp;
+        this.layerHeightDp = layerHeightDp;
     }
 
-    static PlayerMenuPlacement compute(int screenWidthDp, int screenHeightDp) {
+    static PlayerMenuPlacement compute(int screenWidthDp, int screenHeightDp, boolean tracksPanel) {
         int width = Math.max(0, screenWidthDp);
         int height = Math.max(0, screenHeightDp);
-        if (width > height) {
+        int layerHeight = Math.max(0, height - BAR_ROW_DP);
+        if (width >= RIGHT_SIDE_MIN_WIDTH_DP) {
             int margin = 8;
-            return new PlayerMenuPlacement(true, Math.min(420, width * 3 / 5), Math.max(0, height - 2 * margin), margin, height);
+            int space = Math.max(0, layerHeight - GAP_DP - margin);
+            return tracksPanel
+                ? new PlayerMenuPlacement(true, true, Math.min(TRACKS_MAX_WIDTH_DP, width * 3 / 5),
+                    Math.min(TRACKS_MAX_HEIGHT_DP, space), margin, layerHeight)
+                : new PlayerMenuPlacement(true, false, Math.min(MENU_WIDTH_DP, Math.max(0, width - 2 * margin)),
+                    space, margin, layerHeight);
         }
         int margin = 12;
-        return new PlayerMenuPlacement(false, Math.max(0, width - 2 * margin), height * 3 / 4, margin, height);
+        int space = Math.max(0, layerHeight - GAP_DP - margin);
+        return new PlayerMenuPlacement(false, tracksPanel, Math.max(0, width - 2 * margin),
+            Math.min(height * 3 / 4, space), margin, layerHeight);
     }
 
     /**
-     * Space above the panel. The bottom sheet's top margin is what keeps it within maxHeightDp
-     * while its height follows the content.
+     * Space above the menu in its layer. It keeps the menu within maxHeightDp while its height
+     * follows the content, and gives the panel exactly maxHeightDp.
      */
     int topInsetDp() {
-        if (sidePanel) return marginDp;
-        return Math.max(marginDp, screenHeightDp - maxHeightDp - marginDp);
-    }
-
-    /** Height left for the scrolling list under the fixed first row. */
-    int tracksScrollAreaDp() {
-        return Math.max(0, maxHeightDp - TRACKS_HEADER_DP - TRACKS_SPACING_DP);
+        return Math.max(marginDp, layerHeightDp - GAP_DP - maxHeightDp);
     }
 }

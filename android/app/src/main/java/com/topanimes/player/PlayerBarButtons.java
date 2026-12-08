@@ -27,4 +27,16 @@ final class PlayerBarButtons {
     static boolean showsTracksLabel(int screenWidthDp) {
         return screenWidthDp >= TRACKS_LABEL_MIN_DP;
     }
+
+    /**
+     * A bar button's tap, like the web's: it closes the menu when that button's own menu is open
+     * (the gear its first screen, the "Áudio e legendas" button its panel on either tab) and opens
+     * its menu otherwise. screen is what the button opens ("main", "quality", "tracks:audio");
+     * openScreen is the screen shown ("tracks" for the panel).
+     */
+    static boolean tapClosesMenu(String screen, boolean menuOpen, String openScreen) {
+        if (!menuOpen || screen == null) return false;
+        String own = screen.startsWith("tracks:") ? "tracks" : screen;
+        return own.equals(openScreen);
+    }
 }
