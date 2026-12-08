@@ -64,6 +64,7 @@ import {
   isEpisodeAvailableOnServer,
 } from '../lib/episodeAvailability';
 import { resolveBufferedEndSec } from '../lib/playerBuffer';
+import { PLAYER_SPEED_OPTIONS } from '../lib/playerSpeeds';
 import {
   parseResolutionHeightFromText,
   snapPixelHeightToStandard,
@@ -234,7 +235,6 @@ interface LoadedSubtitleEntry {
 type SettingsTab = 'main' | 'quality' | 'speed' | 'subs' | 'servers' | 'scale';
 
 const PREFS_KEY = 'topanimes:player:v1';
-const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
 const COLOR_PRESETS = ['#ffff00', '#ffffff', '#00ffff', '#7cfc00', '#ff7ad9', '#ffa500'];
 const FRAME_STEP = 1 / 23.976;
 
@@ -3676,7 +3676,7 @@ export function AnimePlayer({
                               : undefined
                           }
                           speed={speed}
-                          speedOptions={SPEED_OPTIONS}
+                          speedOptions={PLAYER_SPEED_OPTIONS}
                           videoScale={effectiveVideoScale}
                           useNativeVlc={useNativeVlc}
                           canRestart={

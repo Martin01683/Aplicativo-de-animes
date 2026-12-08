@@ -99,7 +99,6 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     private static volatile WeakReference<VlcPlayerActivity> activeInstance = new WeakReference<>(null);
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-    private static final float[] SPEED_OPTIONS = new float[] { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
     private static final MediaPlayer.ScaleType[] SCALE_OPTIONS = new MediaPlayer.ScaleType[] {
         MediaPlayer.ScaleType.SURFACE_BEST_FIT,
         MediaPlayer.ScaleType.SURFACE_FIT_SCREEN,
@@ -3897,7 +3896,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                 menuRenderer.showQuality(PlayerMenuComposer.quality(menuModelToDraw(), snapshot), settingsFromGear);
                 break;
             case "speed":
-                menuRenderer.showSpeed(SPEED_OPTIONS, currentSpeed, settingsFromGear);
+                menuRenderer.showSpeed(PlayerSpeeds.OPTIONS, currentSpeed, settingsFromGear);
                 break;
             case "scale":
                 menuRenderer.showScale(menuScaleModes(), currentScaleIdx, settingsFromGear);

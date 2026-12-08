@@ -230,7 +230,7 @@ final class PlayerMenuRenderer {
 
     void showSpeed(float[] options, float current, boolean canGoBack) {
         begin("speed", "Velocidade", canGoBack ? "main" : null);
-        final int columns = 3;
+        final int columns = PlayerSpeeds.COLUMNS;
         LinearLayout grid = column(6);
         LinearLayout line = null;
         for (int i = 0; i < options.length; i++) {

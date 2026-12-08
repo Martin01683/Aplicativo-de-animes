@@ -2,6 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
+import { PLAYER_SPEED_OPTIONS } from '../lib/playerSpeeds';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 
 describe('PlayerSettingsMenu', () => {
@@ -175,5 +176,50 @@ describe('PlayerSettingsMenu', () => {
     rerender(<PlayerSettingsMenu {...baseProps} tab="scale" />);
     await user.click(screen.getByRole('button', { name: /Preencher/i }));
     expect(onSelectVideoScale).toHaveBeenCalledWith('fill');
+  });
+
+  it('lays out the speeds up to 10× in four columns', async () => {
+    const user = userEvent.setup();
+    const onSelectSpeed = vi.fn();
+    render(
+      <PlayerSettingsMenu
+        tab="speed"
+        canGoBack
+        onBackToMain={vi.fn()}
+        onClose={vi.fn()}
+        onNavigateTab={vi.fn()}
+        qualityModel={buildPlayerQualityMenuModel({
+          hlsLevels: [],
+          activeHlsLevel: -1,
+          sortedStreams: [{ label: '1080p', height: 1080, url: 'https://ex/v.mp4', format: 'mp4' }],
+          selectedStreamIdx: 0,
+          useNativeVlc: false,
+          effectiveDetectedHeight: 1080,
+          activeQualityLabel: '1080p',
+        })}
+        activeQualityLabel="1080p"
+        activeAudioBarLabel="LEG"
+        speed={1}
+        speedOptions={PLAYER_SPEED_OPTIONS}
+        videoScale="best-fit"
+        useNativeVlc={false}
+        canRestart={false}
+        loop={false}
+        isHlsStream={false}
+        onSelectHlsLevel={vi.fn()}
+        onSelectStreamIndex={vi.fn()}
+        onSelectSpeed={onSelectSpeed}
+        onSelectVideoScale={vi.fn()}
+        onRestart={vi.fn()}
+        onToggleLoop={vi.fn()}
+        onCaptureFrame={vi.fn()}
+        onDownloadOrCopyStream={vi.fn()}
+      />
+    );
+    const ten = screen.getByRole('button', { name: '10×' });
+    expect(ten.parentElement).toHaveClass('grid-cols-4');
+    expect(screen.getAllByRole('button', { name: /×/ })).toHaveLength(18);
+    await user.click(ten);
+    expect(onSelectSpeed).toHaveBeenCalledWith(10);
   });
 });
