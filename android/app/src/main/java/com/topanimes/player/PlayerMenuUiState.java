@@ -29,4 +29,32 @@ final class PlayerMenuUiState {
         expandedCards.clear();
         openMenu = null;
     }
+
+    /** The sort button without a list: highest quality first, or lowest first. */
+    void toggleSortDirection() {
+        sortMode = "quality-asc".equals(sortMode) ? "quality-desc" : "quality-asc";
+    }
+
+    /**
+     * The web's toggleTrackFilterSelection: "ALL" clears; a quick pick keeps only the tapped
+     * filter, or clears it when it was the only one; with "Combinar filtros" a tap adds or removes.
+     */
+    static void toggleFilter(List<String> selected, String id, boolean combine) {
+        if ("ALL".equals(id)) {
+            selected.clear();
+            return;
+        }
+        if (!combine) {
+            boolean onlyThis = selected.size() == 1 && selected.get(0).equals(id);
+            selected.clear();
+            if (!onlyThis) selected.add(id);
+            return;
+        }
+        if (!selected.remove(id)) selected.add(id);
+    }
+
+    /** The web's collapseTrackFilterSelectionForSingleMode: turning "Combinar filtros" off keeps the last one. */
+    static void keepLastFilter(List<String> selected) {
+        while (selected.size() > 1) selected.remove(0);
+    }
 }

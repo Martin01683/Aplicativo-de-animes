@@ -277,4 +277,14 @@ public class PlayerMenuComposerTest {
         assertEquals("1080p", simple.qualityLabel);
         assertEquals("", simple.qualitySummary);
     }
+
+    @Test
+    public void audioTabCarriesTheModelSortModesForTheSortMenu() {
+        PlayerMenuComposer.AudioTabView audio = PlayerMenuComposer.audioTab(m(), judas(), new PlayerMenuUiState());
+        List<String> ids = new ArrayList<>();
+        for (PlayerMenuModel.SortMode mode : audio.sortModes) ids.add(mode.id);
+        assertEquals(Arrays.asList("quality-desc", "quality-asc", "seeds"), ids);
+        assertEquals("Mais seeds", audio.sortModes.get(2).label);
+        assertTrue(PlayerMenuComposer.audioTab(null, judas(), new PlayerMenuUiState()).sortModes.isEmpty());
+    }
 }

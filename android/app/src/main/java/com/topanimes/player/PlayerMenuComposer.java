@@ -151,6 +151,8 @@ final class PlayerMenuComposer {
         final String sortMode;
         final String filterButtonLabel;
         final PlayerMenuModel.FilterSet filterSet;
+        /** The sort menu's modes (label and description); empty without a model. */
+        final List<PlayerMenuModel.SortMode> sortModes;
 
         AudioTabView(
             int totalCount,
@@ -161,7 +163,8 @@ final class PlayerMenuComposer {
             boolean sortIsDropdown,
             String sortMode,
             String filterButtonLabel,
-            PlayerMenuModel.FilterSet filterSet
+            PlayerMenuModel.FilterSet filterSet,
+            List<PlayerMenuModel.SortMode> sortModes
         ) {
             this.totalCount = totalCount;
             this.cards = cards;
@@ -172,6 +175,7 @@ final class PlayerMenuComposer {
             this.sortMode = sortMode;
             this.filterButtonLabel = filterButtonLabel;
             this.filterSet = filterSet;
+            this.sortModes = sortModes;
         }
     }
 
@@ -295,7 +299,8 @@ final class PlayerMenuComposer {
                 false,
                 DEFAULT_SORT_MODE,
                 formatFilterButtonLabel(ui.audioFilters, Collections.<PlayerMenuModel.Filter>emptyList()),
-                PlayerMenuModel.FilterSet.EMPTY
+                PlayerMenuModel.FilterSet.EMPTY,
+                Collections.<PlayerMenuModel.SortMode>emptyList()
             );
         }
 
@@ -343,7 +348,8 @@ final class PlayerMenuComposer {
             m.audio.sortIsDropdown,
             sortMode,
             formatFilterButtonLabel(ui.audioFilters, filterSet.filters),
-            filterSet
+            filterSet,
+            m.audio.sortModes
         );
     }
 

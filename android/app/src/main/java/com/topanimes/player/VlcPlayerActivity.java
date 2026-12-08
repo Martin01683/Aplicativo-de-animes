@@ -411,10 +411,13 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     /** Audio asked for when switching server from an audio chip; only for that server. */
     private PlayerMenuSnapshot.Pending menuPendingSelection = null;
     private final Runnable publishMenuStateRunnable = this::publishMenuStateNow;
+    /** The open menu screen; "tracks" is the "Áudio e Legendas" panel (its tab is in menuUiState). */
     private String settingsTab = "main";
     /** The open screen was reached from the gear menu, so it has a back arrow. */
     private boolean settingsFromGear = false;
     private PlayerMenuRenderer menuRenderer;
+    /** Tab, filters, sort and expanded cards of the panel; reset when the panel closes, as on the web. */
+    private final PlayerMenuUiState menuUiState = new PlayerMenuUiState();
 
     private boolean isActivityStarted = false;
     private boolean isActivityResumed = false;
@@ -989,7 +992,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     }
 
     private void onServerOptionsUpdated() {
-        if ("main".equals(settingsTab) || "servers".equals(settingsTab)
+        if ("main".equals(settingsTab) || "tracks".equals(settingsTab)
             || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab)) {
             refreshOpenSettingsMenu();
         }
@@ -2734,7 +2737,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         });
 
         btnQuality.setOnClickListener(v -> openSettingsMenu("quality"));
-        btnTracks.setOnClickListener(v -> openSettingsMenu("subs"));
+        btnTracks.setOnClickListener(v -> openSettingsMenu("tracks:audio"));
         btnSettings.setOnClickListener(v -> openSettingsMenu("main"));
         if (btnCast != null) {
             btnCast.setOnClickListener(v -> openCastMenu());
@@ -3823,14 +3826,24 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         stopCastDiscoveryIfRunning();
         settingsOverlay.setVisibility(View.GONE);
         menuRenderer.onMenuClosed();
+        menuUiState.reset();
         scheduleControlsAutoHide();
     }
 
-    /** Places the menu for the current screen size and draws the screen asked for. */
+    /**
+     * Places the menu for the current screen size and draws the screen asked for.
+     * "tracks:audio" and "tracks:subs" open the "Áudio e Legendas" panel on that tab.
+     */
     private void showSettingsScreen(String tab) {
-        settingsTab = tab == null || tab.isEmpty() ? "main" : tab;
+        String screen = tab == null || tab.isEmpty() ? "main" : tab;
+        if (screen.startsWith("tracks:")) {
+            menuUiState.tab = "tracks:subs".equals(screen) ? "subs" : "audio";
+            screen = "tracks";
+        }
+        settingsTab = screen;
+        boolean tracksPanel = "tracks".equals(settingsTab);
         Configuration config = getResources().getConfiguration();
-        menuRenderer.applyPlacement(PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp), false);
+        menuRenderer.applyPlacement(PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp), tracksPanel);
         PlayerMenuSnapshot snapshot = buildMenuSnapshot();
         switch (settingsTab) {
             case "main":
@@ -3845,12 +3858,17 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             case "scale":
                 menuRenderer.showScale(menuScaleModes(), currentScaleIdx, settingsFromGear);
                 break;
-            case "tracks:audio":
-                // Until the "Áudio e Legendas" panel is drawn, its tabs open today's lists.
-                renderSettingsTab("servers");
-                break;
-            case "tracks:subs":
-                renderSettingsTab("subs");
+            case "tracks":
+                menuRenderer.showTracks(
+                    PlayerMenuComposer.audioTab(menuModel, snapshot, menuUiState),
+                    PlayerMenuComposer.subtitleTab(menuModel, snapshot, menuUiState),
+                    PlayerMenuComposer.strip(menuModel, snapshot),
+                    menuUiState,
+                    settingsFromGear,
+                    AUDIO_OUTPUT_IDS,
+                    AUDIO_OUTPUT_LABELS,
+                    audioOutputMode
+                );
                 break;
             default:
                 renderSettingsTab(settingsTab);
@@ -3895,6 +3913,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     @Override
     public void openScreen(String screen) {
         if (screen == null || screen.isEmpty()) return;
+        if ("tracks".equals(settingsTab) && !screen.startsWith("tracks")) {
+            // Leaving the panel (back to the gear) closes it, as on the web.
+            menuUiState.reset();
+        }
         settingsFromGear = !"main".equals(screen);
         showSettingsScreen(screen);
     }
@@ -3951,6 +3973,8 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         clearMenuPendingSelection();
         if (!option.nume.equals(selectedServerNume)) {
             switchServerInFullscreen(option);
+            // Like the web (AnimePlayer handleSelectServerFromPlayer): picking a server closes the menu.
+            closeSettingsMenu();
         }
         requestMenuStatePublish();
         refreshOpenSettingsMenu();
@@ -3963,6 +3987,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         menuPendingSelection = new PlayerMenuSnapshot.Pending(option.nume, audioChipId, audioLanguageKey);
         if (!option.nume.equals(selectedServerNume)) {
             switchServerInFullscreen(option);
+            closeSettingsMenu();
         }
         requestMenuStatePublish();
         refreshOpenSettingsMenu();
@@ -4658,110 +4683,6 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             }
             return;
         }
-
-        if ("servers".equals(tab)) {
-            settingsHeaderTitle.setText("Servidores");
-            for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
-                boolean active = opt.nume.equals(selectedServerNume);
-                addSettingsRow(opt.label, active ? "✓" : "", active, v -> {
-                    if (!active) {
-                        switchServerInFullscreen(opt);
-                    }
-                    renderSettingsTab("servers");
-                });
-            }
-            return;
-        }
-
-        if ("subs".equals(tab)) {
-            settingsHeaderTitle.setText("Legendas");
-            if (mediaPlayer != null) {
-                MediaPlayer.TrackDescription[] spuTracks = mediaPlayer.getSpuTracks();
-                if (spuTracks != null && spuTracks.length > 0) {
-                    int activeSpu = mediaPlayer.getSpuTrack();
-                    Map<Integer, String> spuLabels = buildTrackLabels(spuTracks, false);
-                    for (MediaPlayer.TrackDescription t : spuTracks) {
-                        boolean active = t.id == activeSpu;
-                        String name = spuLabels.get(t.id);
-                        addSettingsRow(name, active ? "✓" : "", active, v -> {
-                            userDisabledSubtitles = (t.id == -1);
-                            if (mediaPlayer != null) mediaPlayer.setSpuTrack(t.id);
-                            renderSettingsTab("subs");
-                        });
-                    }
-                } else {
-                    addSettingsRow("Nenhuma faixa de legenda", "", false, v -> {});
-                }
-            } else {
-                addSettingsRow("Nenhuma faixa de legenda", "", false, v -> {});
-            }
-            addSettingsRow("Carregar legenda local (.srt / .vtt / .ass)", "", false, v -> {
-                closeSettingsMenu();
-                subtitleFilePicker.launch(new String[] { "*/*" });
-            });
-            return;
-        }
-
-        if ("audio".equals(tab)) {
-            settingsHeaderTitle.setText("Áudio");
-            if (mediaPlayer != null) {
-                MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
-                if (audioTracks != null && audioTracks.length > 0) {
-                    int activeAudio = mediaPlayer.getAudioTrack();
-                    Map<Integer, String> audioLabels = buildTrackLabels(audioTracks, true);
-                    for (MediaPlayer.TrackDescription t : audioTracks) {
-                        boolean active = t.id == activeAudio;
-                        String name = audioLabels.get(t.id);
-                        addSettingsRow(name, active ? "✓" : "", active, v -> {
-                            preferredAudioTrackId = t.id;
-                            if (mediaPlayer != null && mediaPlayer.getAudioTrack() != t.id) {
-                                mediaPlayer.setAudioTrack(t.id);
-                            }
-                            renderSettingsTab("audio");
-                        });
-                    }
-                } else {
-                    addSettingsRow("Faixa padrão", "✓", true, v -> renderSettingsTab("audio"));
-                }
-            } else {
-                addSettingsRow("Nenhuma faixa de áudio", "", false, v -> {});
-            }
-
-            View div = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
-            );
-            dlp.topMargin = dp(6);
-            dlp.bottomMargin = dp(6);
-            div.setLayoutParams(dlp);
-            div.setBackgroundColor(Color.parseColor("#1AFFFFFF"));
-            settingsItems.addView(div);
-
-            TextView sectionHeader = new TextView(this);
-            sectionHeader.setText("SAÍDA DE ÁUDIO");
-            sectionHeader.setTextColor(Color.parseColor("#94A3B8"));
-            sectionHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-            sectionHeader.setTypeface(null, Typeface.BOLD);
-            LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            shlp.leftMargin = dp(4);
-            shlp.bottomMargin = dp(6);
-            sectionHeader.setLayoutParams(shlp);
-            settingsItems.addView(sectionHeader);
-
-            for (int i = 0; i < AUDIO_OUTPUT_IDS.length; i++) {
-                final String modeId = AUDIO_OUTPUT_IDS[i];
-                final String modeLabel = AUDIO_OUTPUT_LABELS[i];
-                boolean active = modeId.equals(audioOutputMode);
-                addSettingsRow(modeLabel, active ? "✓" : "", active, v -> {
-                    applyAudioOutputMode(modeId, modeLabel);
-                    renderSettingsTab("audio");
-                });
-            }
-        }
     }
 
     private void applyAudioOutputMode(String modeId, String modeLabel) {
@@ -4866,11 +4787,6 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         return display.substring(0, 1).toUpperCase(PT_BR) + display.substring(1);
     }
 
-    /** Builds user-facing labels (keyed by ES id) for every track in the list. */
-    private Map<Integer, String> buildTrackLabels(MediaPlayer.TrackDescription[] tracks, boolean audio) {
-        return buildTrackLabels(tracks, audio, tracks == null ? null : readMediaTracks());
-    }
-
     /** LibVLC media tracks (keyed by ES id): raw language code and description of each stream. */
     private Map<Integer, IMedia.Track> readMediaTracks() {
         Map<Integer, IMedia.Track> mediaTracks = new HashMap<>();
@@ -4891,6 +4807,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         return mediaTracks;
     }
 
+    /** Builds user-facing labels (keyed by ES id) for every track in the list. */
     private Map<Integer, String> buildTrackLabels(
         MediaPlayer.TrackDescription[] tracks,
         boolean audio,
@@ -5039,9 +4956,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                         subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
                     }
                     updateQualityLabel();
-                    if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                        renderSettingsTab(settingsTab);
-                    }
+                    refreshOpenSettingsMenu();
                     prepareAndPlayCurrentStream();
                 });
                 return;
@@ -5083,9 +4998,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                     subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
                 }
                 updateQualityLabel();
-                if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                    renderSettingsTab(settingsTab);
-                }
+                refreshOpenSettingsMenu();
                 prepareAndPlayCurrentStream();
             });
         });

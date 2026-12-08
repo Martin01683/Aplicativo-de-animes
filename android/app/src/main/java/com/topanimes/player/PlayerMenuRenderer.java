@@ -9,7 +9,12 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -20,13 +25,15 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Draws the player menus with the web player's look (src/components/PlayerSettingsMenu.tsx):
- * the gear's cards, Qualidade, Velocidade and Escala de Tela. It holds no rules: the Activity
- * hands it what to show (PlayerMenuComposer) and every tap goes back through PlayerMenuActions.
+ * Draws the player menus with the web player's look: the gear's cards, Qualidade, Velocidade and
+ * Escala de Tela (src/components/PlayerSettingsMenu.tsx) and the "Áudio e Legendas" panel
+ * (src/components/PlayerTracksPanel.tsx). It holds no rules: the Activity hands it what to show
+ * (PlayerMenuComposer) and every tap goes back through PlayerMenuActions.
  */
 final class PlayerMenuRenderer {
     private static final int CARD = 0xFF11151E;
@@ -56,6 +63,26 @@ final class PlayerMenuRenderer {
     private static final int[] AUDIO_SKY = { 0xFF7DD3FC, 0x590EA5E9, 0x260EA5E9 };
     private static final int[] AUDIO_AMBER = { 0xFFFDE68A, 0x59F59E0B, 0x26F59E0B };
     private static final int[] AUDIO_NEUTRAL = { SLATE_300, 0x26FFFFFF, 0x0FFFFFFF };
+    // The panel's badges (getBadgeToneClasses): the -500 color at 40% for the border, 12% behind.
+    private static final int[] TONE_EMERALD = { 0xFF34D399, 0x6610B981, 0x1F10B981 };
+    private static final int[] TONE_SKY = { SKY_400, 0x660EA5E9, 0x1F0EA5E9 };
+    private static final int[] TONE_AMBER = { 0xFFFCD34D, 0x66F59E0B, 0x1FF59E0B };
+    private static final int[] TONE_ROSE = { 0xFFFDA4AF, 0x66F43F5E, 0x1FF43F5E };
+    private static final int[] TONE_VIOLET = { 0xFFC4B5FD, 0x668B5CF6, 0x1F8B5CF6 };
+    private static final int[] TONE_NEUTRAL = { SLATE_300, 0x26FFFFFF, 0x0FFFFFFF };
+    private static final int[] BADGE_TORRENT = { 0xFFD8B4FE, 0x73A855F7, 0x26A855F7 };
+    private static final int[] BADGE_UNAVAILABLE = { 0xFFFDA4AF, 0x59F43F5E, 0x1FF43F5E };
+    private static final int[] BADGE_FORMAT = { SLATE_300, 0x26FFFFFF, 0x0DFFFFFF };
+    private static final int MENU_BACKGROUND = 0xFF121620;
+    private static final int MENU_BORDER = 0x26FFFFFF; // white 15%
+    private static final int BUTTON_BORDER = 0x1FFFFFFF; // white 12%
+    private static final int ORANGE_TINT = 0x1FF97316; // orange 12%
+    private static final int ORANGE_SELECTED = 0x24F97316; // orange 14%
+    private static final int CHIP_BACKGROUND = 0xFF0D1118;
+    private static final int FOOTER_BUTTON = 0xFF0D1016;
+    private static final char NO_BREAK = '\u00A0';
+    /** Audio chips shown before "+N áudios", as on the web. */
+    private static final int VISIBLE_CHIPS = 3;
 
     private final Activity activity;
     private final View card;
@@ -71,6 +98,7 @@ final class PlayerMenuRenderer {
     private final Typeface semibold;
     private final Typeface medium;
     private final Typeface mono;
+    private final Typeface monoRegular;
     /** Where the back arrow and the system back go; null closes the menu. */
     private String backScreen;
     private String shownScreen;
@@ -103,6 +131,7 @@ final class PlayerMenuRenderer {
             ? Typeface.create(Typeface.DEFAULT, 600, false)
             : medium;
         this.mono = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
+        this.monoRegular = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL);
         back.setOnClickListener(v -> {
             if (backScreen != null) actions.openScreen(backScreen);
         });
@@ -242,6 +271,54 @@ final class PlayerMenuRenderer {
             list.addView(option);
         }
         items.addView(list);
+    }
+
+    /**
+     * The "Áudio e Legendas" panel. Only its first row stays put: back (when it was opened from
+     * the gear), the Áudio and Legendas tabs, and close. The "Ativo" strip, the filter and sort
+     * row, the list and the Android-only items at the end scroll together. The audio outputs
+     * (AUDIO_OUTPUT_IDS and AUDIO_OUTPUT_LABELS) belong to the Activity, which passes them in.
+     */
+    void showTracks(
+        PlayerMenuComposer.AudioTabView audio,
+        PlayerMenuComposer.SubtitleTabView subs,
+        PlayerMenuComposer.StripView strip,
+        PlayerMenuUiState ui,
+        boolean canGoBack,
+        String[] outputIds,
+        String[] outputLabels,
+        String activeOutput
+    ) {
+        boolean audioTab = !"subs".equals(ui.tab);
+        prepare(audioTab ? "tracks:audio" : "tracks:subs", canGoBack ? "main" : null);
+        back.setContentDescription("Voltar para configurações");
+        close.setContentDescription("Fechar painel");
+        title.setVisibility(View.GONE);
+        headerTabs.setVisibility(View.VISIBLE);
+        headerTabs.setBackground(surface(ON_ORANGE, 0x1AFFFFFF, 12, false));
+        headerTabs.setPadding(dp(3), dp(3), dp(3), dp(3));
+        headerTabs.setDividerDrawable(gap(4));
+        headerTabs.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
+        LinearLayout.LayoutParams tabsParams = (LinearLayout.LayoutParams) headerTabs.getLayoutParams();
+        tabsParams.setMarginStart(dp(canGoBack ? 4 : 0));
+        tabsParams.setMarginEnd(dp(6));
+        headerTabs.setLayoutParams(tabsParams);
+        headerTabs.addView(
+            tab(ui, "audio", audioTab, audio.totalCount > 0 ? "Áudio (" + audio.totalCount + ")" : "Áudio"),
+            fill()
+        );
+        headerTabs.addView(
+            tab(ui, "subs", !audioTab, subs.totalCount > 0 ? "Legendas (" + subs.totalCount + ")" : "Legendas"),
+            fill()
+        );
+
+        View active = activeStrip(strip, ui);
+        if (active != null) addSection(active);
+        if (audioTab) {
+            drawAudioTab(audio, ui, outputIds, outputLabels, activeOutput);
+        } else {
+            drawSubtitleTab(subs, ui);
+        }
     }
 
     /**
@@ -412,6 +489,877 @@ final class PlayerMenuRenderer {
         return Float.toString(speed) + "×";
     }
 
+    // --- the "Áudio e Legendas" panel ---
+
+    private TextView tab(PlayerMenuUiState ui, String id, boolean selected, String label) {
+        TextView tab = text(label, 13f, selected ? ON_ORANGE : SLATE_200, semibold, 1);
+        tab.setGravity(Gravity.CENTER);
+        tab.setPadding(dp(6), 0, dp(6), 0);
+        tab.setBackground(surface(selected ? ORANGE : Color.TRANSPARENT, 0, 8, !selected));
+        tab.setSelected(selected);
+        tab.setOnClickListener(v -> {
+            if (selected && ui.openMenu == null) return;
+            ui.tab = id;
+            ui.openMenu = null;
+            actions.onMenuUiChanged();
+        });
+        return tab;
+    }
+
+    /** "Ativo: servidor · áudio · Leg: legenda"; empty parts of the simple version are left out. */
+    private View activeStrip(PlayerMenuComposer.StripView strip, PlayerMenuUiState ui) {
+        List<String> parts = new ArrayList<>();
+        if (!strip.server.isEmpty()) parts.add(strip.server);
+        if (!strip.audio.isEmpty()) parts.add(strip.audio);
+        if (!strip.subtitle.isEmpty()) parts.add("Leg: " + strip.subtitle);
+        if (parts.isEmpty()) return null;
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setPadding(dp(10), dp(6), dp(10), dp(6));
+        box.setBackground(surface(0x12F97316, 0x4DF97316, 8, false));
+        LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(dp(12), dp(12));
+        playParams.topMargin = dp(2);
+        box.addView(icon(R.drawable.ic_menu_play, ORANGE), playParams);
+        SpannableStringBuilder line = new SpannableStringBuilder();
+        appendStyled(line, "Ativo:", ORANGE_400, semibold);
+        line.append(' ').append(TextUtils.join(" · ", parts));
+        LinearLayout.LayoutParams textParams = weighted();
+        textParams.setMarginStart(dp(6));
+        box.addView(text(line, 11.5f, SLATE_200, Typeface.DEFAULT, 4), textParams);
+        closesMenu(box, ui);
+        return box;
+    }
+
+    private void drawAudioTab(
+        PlayerMenuComposer.AudioTabView audio,
+        PlayerMenuUiState ui,
+        String[] outputIds,
+        String[] outputLabels,
+        String activeOutput
+    ) {
+        boolean filterOpen = audio.showFilter && "audio-filter".equals(ui.openMenu);
+        boolean sortOpen = audio.showSort && audio.sortIsDropdown && "audio-sort".equals(ui.openMenu);
+        if (!filterOpen && !sortOpen) ui.openMenu = null;
+        if (audio.showFilter || audio.showSort) {
+            LinearLayout toolbar = toolbar(ui);
+            if (audio.showFilter) {
+                addFilterButtons(toolbar, audio.filterButtonLabel, ui.audioFilters, filterOpen, "audio-filter", "Limpar filtros de áudio", ui);
+            }
+            toolbar.addView(new View(activity), weighted());
+            if (audio.showSort) {
+                LinearLayout.LayoutParams sortParams = wrap();
+                sortParams.setMarginStart(dp(8));
+                toolbar.addView(sortButton(audio, ui, sortOpen), sortParams);
+            }
+            addSection(toolbar);
+        }
+
+        LinearLayout list = column(8);
+        if (!audio.cards.isEmpty()) {
+            for (PlayerMenuComposer.CardView card : audio.cards) list.addView(audioCard(card, ui));
+        } else if (!ui.audioFilters.isEmpty() && audio.totalCount > 0) {
+            list.addView(noMatch("Nenhum servidor corresponde aos filtros selecionados.", ui.audioFilters));
+        } else if (!audio.embeddedTracks.isEmpty()) {
+            LinearLayout tracks = column(6);
+            for (PlayerMenuComposer.ChipView track : audio.embeddedTracks) tracks.addView(trackRow(track));
+            list.addView(tracks);
+        } else {
+            list.addView(note("Áudio padrão do vídeo."));
+        }
+        addAudioOutputs(list, outputIds, outputLabels, activeOutput);
+
+        View menu = null;
+        if (filterOpen) menu = filterMenu(audio.filterSet, ui.audioFilters, ui.audioCombine, true, ui);
+        if (sortOpen) menu = sortMenu(audio.sortModes, audio.sortMode, ui);
+        addSection(withMenu(list, menu, sortOpen, sortOpen ? 225 : 235, ui));
+    }
+
+    private void drawSubtitleTab(PlayerMenuComposer.SubtitleTabView subs, PlayerMenuUiState ui) {
+        boolean filterOpen = subs.showFilter && "sub-filter".equals(ui.openMenu);
+        if (!filterOpen) ui.openMenu = null;
+        if (subs.showFilter) {
+            LinearLayout toolbar = toolbar(ui);
+            addFilterButtons(toolbar, subs.filterButtonLabel, ui.subFilters, filterOpen, "sub-filter", "Limpar filtros de legendas", ui);
+            addSection(toolbar);
+        }
+
+        LinearLayout list = column(8);
+        list.addView(subtitlesOffRow(subs.offActive));
+        int visible = subs.priority.size() + subs.others.size();
+        if (ui.subFilters.isEmpty() && !subs.priority.isEmpty() && !subs.others.isEmpty()) {
+            list.addView(sectionLabel("Seu idioma (prioridade)", 4));
+            for (PlayerMenuComposer.SubtitleView sub : subs.priority) list.addView(subtitleCard(sub));
+            list.addView(sectionLabel("Outros idiomas (" + subs.others.size() + ")", 8));
+            for (PlayerMenuComposer.SubtitleView sub : subs.others) list.addView(subtitleCard(sub));
+        } else if (visible > 0) {
+            for (PlayerMenuComposer.SubtitleView sub : subs.priority) list.addView(subtitleCard(sub));
+            for (PlayerMenuComposer.SubtitleView sub : subs.others) list.addView(subtitleCard(sub));
+        } else if (!ui.subFilters.isEmpty() && subs.totalCount > 0) {
+            list.addView(noMatch("Nenhuma legenda corresponde aos filtros selecionados.", ui.subFilters));
+        }
+        if (subs.totalCount == 0) {
+            TextView none = text("Nenhuma faixa de legenda separada disponível neste servidor.", 11.5f, SLATE_500, Typeface.DEFAULT, 3);
+            none.setPadding(dp(4), dp(2), dp(4), 0);
+            list.addView(none);
+        }
+        list.addView(line(0x1AFFFFFF), lineParams(4));
+        list.addView(localSubtitleButton());
+
+        View menu = filterOpen ? filterMenu(subs.filterSet, ui.subFilters, ui.subCombine, false, ui) : null;
+        addSection(withMenu(list, menu, false, 235, ui));
+    }
+
+    private LinearLayout toolbar(PlayerMenuUiState ui) {
+        LinearLayout toolbar = new LinearLayout(activity);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        closesMenu(toolbar, ui);
+        return toolbar;
+    }
+
+    private void addFilterButtons(
+        LinearLayout toolbar,
+        String label,
+        List<String> selected,
+        boolean open,
+        String menuId,
+        String clearDescription,
+        PlayerMenuUiState ui
+    ) {
+        boolean filtered = !selected.isEmpty();
+        LinearLayout button = toolbarButton(R.drawable.ic_menu_filter, label, filtered || open, true, open);
+        button.setOnClickListener(v -> {
+            ui.openMenu = open ? null : menuId;
+            actions.onMenuUiChanged();
+        });
+        toolbar.addView(button, wrap());
+        if (!filtered) return;
+        FrameLayout clear = new FrameLayout(activity);
+        clear.setBackground(surface(CARD, BUTTON_BORDER, 8, true));
+        clear.setContentDescription(clearDescription);
+        clear.addView(icon(R.drawable.ic_player_close, SLATE_400), new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
+        clear.setOnClickListener(v -> {
+            selected.clear();
+            actions.onMenuUiChanged();
+        });
+        LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(dp(28), dp(28));
+        clearParams.setMarginStart(dp(6));
+        toolbar.addView(clear, clearParams);
+    }
+
+    private LinearLayout toolbarButton(int iconRes, String label, boolean highlighted, boolean chevron, boolean open) {
+        int color = highlighted ? ORANGE_400 : SLATE_200;
+        LinearLayout button = new LinearLayout(activity);
+        button.setOrientation(LinearLayout.HORIZONTAL);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        button.setMinimumHeight(dp(32));
+        button.setPadding(dp(10), dp(4), dp(10), dp(4));
+        button.setBackground(highlighted ? surface(ORANGE_TINT, ORANGE, 8, true) : surface(CARD, BUTTON_BORDER, 8, true));
+        button.addView(icon(iconRes, color), new LinearLayout.LayoutParams(dp(14), dp(14)));
+        TextView text = text(label, 11.5f, color, highlighted ? semibold : medium, 1);
+        text.setMaxWidth(dp(170));
+        LinearLayout.LayoutParams textParams = wrap();
+        textParams.setMarginStart(dp(6));
+        button.addView(text, textParams);
+        if (chevron) {
+            ImageView arrow = icon(R.drawable.ic_menu_chevron_down, color);
+            arrow.setRotation(open ? 180f : 0f);
+            LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(14), dp(14));
+            arrowParams.setMarginStart(dp(6));
+            button.addView(arrow, arrowParams);
+        }
+        return button;
+    }
+
+    private View sortButton(PlayerMenuComposer.AudioTabView audio, PlayerMenuUiState ui, boolean open) {
+        String mode = audio.sortMode;
+        int iconRes = "quality-asc".equals(mode)
+            ? R.drawable.ic_menu_sort_asc
+            : "seeds".equals(mode) ? R.drawable.ic_menu_arrow_up_down : R.drawable.ic_menu_sort_desc;
+        boolean highlighted = !PlayerMenuComposer.DEFAULT_SORT_MODE.equals(mode) || open;
+        LinearLayout button = toolbarButton(iconRes, sortModeLabel(audio.sortModes, mode), highlighted, audio.sortIsDropdown, open);
+        button.setContentDescription(sortDescription(mode, audio.sortIsDropdown));
+        button.setOnClickListener(v -> {
+            if (audio.sortIsDropdown) {
+                ui.openMenu = open ? null : "audio-sort";
+            } else {
+                ui.openMenu = null;
+                ui.toggleSortDirection();
+            }
+            actions.onMenuUiChanged();
+        });
+        return button;
+    }
+
+    private static String sortModeLabel(List<PlayerMenuModel.SortMode> modes, String id) {
+        for (PlayerMenuModel.SortMode mode : modes) {
+            if (mode.id.equals(id)) return mode.label;
+        }
+        return modes.isEmpty() ? "" : modes.get(0).label;
+    }
+
+    /** What TalkBack says for the sort button (the web's getSortLabel, with "toque" for "clique"). */
+    private static String sortDescription(String mode, boolean dropdown) {
+        if (!dropdown) {
+            return "quality-asc".equals(mode)
+                ? "Ordenado por menor qualidade (crescente) — toque para maior qualidade"
+                : "Ordenado por maior qualidade (decrescente) — toque para menor qualidade";
+        }
+        if ("quality-asc".equals(mode)) return "Ordenado por menor qualidade — toque para alterar";
+        if ("seeds".equals(mode)) return "Ordenado por mais seeds — toque para alterar";
+        return "Ordenado por maior qualidade — toque para alterar";
+    }
+
+    /**
+     * The list with the open filter or sort menu over its top. A tap beside the menu only closes
+     * it: nothing under it is chosen by accident.
+     */
+    private View withMenu(LinearLayout list, View menu, boolean alignEnd, int widthDp, PlayerMenuUiState ui) {
+        if (menu == null) return list;
+        FrameLayout stack = new FrameLayout(activity);
+        stack.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        View outside = new View(activity);
+        outside.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        closesMenu(outside, ui);
+        stack.addView(outside, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        stack.addView(menu, new FrameLayout.LayoutParams(
+            dp(widthDp),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | (alignEnd ? Gravity.END : Gravity.START)
+        ));
+        return stack;
+    }
+
+    /** While a filter or sort menu is open, a tap on this view only closes the menu. */
+    private void closesMenu(View view, PlayerMenuUiState ui) {
+        if (ui.openMenu == null) return;
+        view.setOnClickListener(v -> {
+            ui.openMenu = null;
+            actions.onMenuUiChanged();
+        });
+    }
+
+    private LinearLayout menuBox(int paddingDp) {
+        LinearLayout menu = new LinearLayout(activity);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(dp(paddingDp), dp(paddingDp), dp(paddingDp), dp(paddingDp));
+        menu.setBackground(surface(MENU_BACKGROUND, MENU_BORDER, 12, false));
+        menu.setClipToOutline(true);
+        menu.setElevation(dp(12));
+        // A tap inside the menu, between its options, never reaches the list under it.
+        menu.setClickable(true);
+        return menu;
+    }
+
+    /**
+     * The web's filter menu: "Combinar filtros" with its switch on top, "Todos" and then the
+     * filters by group, and "Limpar"/"Concluir" while combining. A quick pick closes the menu.
+     */
+    private View filterMenu(
+        PlayerMenuModel.FilterSet filterSet,
+        List<String> selected,
+        boolean combine,
+        boolean audioTab,
+        PlayerMenuUiState ui
+    ) {
+        LinearLayout menu = menuBox(0);
+        LinearLayout head = new LinearLayout(activity);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text("Combinar filtros", 11.5f, WHITE, semibold, 1));
+        texts.addView(
+            text(combine ? "Vários filtros juntos" : "Seleção rápida (1 toque)", 10.5f, SLATE_400, Typeface.DEFAULT, 1),
+            topMargin(2)
+        );
+        head.addView(texts, weighted());
+        View toggle = combineSwitch(combine);
+        toggle.setContentDescription(audioTab ? "Combinar filtros de áudio" : "Combinar filtros de legendas");
+        toggle.setOnClickListener(v -> {
+            if (audioTab) {
+                ui.audioCombine = !combine;
+            } else {
+                ui.subCombine = !combine;
+            }
+            if (combine) PlayerMenuUiState.keepLastFilter(selected);
+            actions.onMenuUiChanged();
+        });
+        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(dp(36), dp(20));
+        toggleParams.setMarginStart(dp(8));
+        head.addView(toggle, toggleParams);
+        menu.addView(head, matchWidth());
+        menu.addView(line(0x1AFFFFFF), lineParams(0));
+
+        LinearLayout options = new LinearLayout(activity);
+        options.setOrientation(LinearLayout.VERTICAL);
+        options.setPadding(dp(6), dp(6), dp(6), dp(6));
+        if (filterSet.allChip != null) {
+            options.addView(filterOption(filterSet.allChip, selected.isEmpty(), selected, combine, ui), matchWidth());
+        }
+        String group = null;
+        LinearLayout groupBox = null;
+        for (PlayerMenuModel.Filter filter : filterSet.filters) {
+            if (groupBox == null || !filter.group.equals(group)) {
+                group = filter.group;
+                if (options.getChildCount() > 0) options.addView(line(0x14FFFFFF), lineParams(6));
+                groupBox = column(2);
+                String groupTitle = filterGroupLabel(group);
+                if (!groupTitle.isEmpty()) {
+                    TextView label = text(groupTitle.toUpperCase(PT_BR), 10f, SLATE_500, semibold, 1);
+                    label.setLetterSpacing(0.05f);
+                    label.setPadding(dp(10), 0, dp(10), dp(2));
+                    groupBox.addView(label);
+                }
+                LinearLayout.LayoutParams groupParams = matchWidth();
+                groupParams.topMargin = options.getChildCount() > 0 ? dp(6) : 0;
+                options.addView(groupBox, groupParams);
+            }
+            groupBox.addView(filterOption(filter, selected.contains(filter.id), selected, combine, ui));
+        }
+        menu.addView(options, matchWidth());
+
+        if (combine) {
+            menu.addView(line(0x1AFFFFFF), lineParams(0));
+            LinearLayout footer = new LinearLayout(activity);
+            footer.setOrientation(LinearLayout.HORIZONTAL);
+            footer.setGravity(Gravity.CENTER_VERTICAL);
+            footer.setPadding(dp(10), dp(6), dp(10), dp(6));
+            TextView clear = text("Limpar", 11f, SLATE_400, medium, 1);
+            clear.setPadding(dp(8), dp(4), dp(8), dp(4));
+            clear.setBackground(surface(Color.TRANSPARENT, 0, 6, true));
+            if (selected.isEmpty()) {
+                clear.setEnabled(false);
+                clear.setAlpha(0.4f);
+            } else {
+                clear.setOnClickListener(v -> {
+                    selected.clear();
+                    actions.onMenuUiChanged();
+                });
+            }
+            footer.addView(clear, wrap());
+            footer.addView(new View(activity), weighted());
+            TextView done = text("Concluir", 11f, ON_ORANGE, semibold, 1);
+            done.setPadding(dp(10), dp(4), dp(10), dp(4));
+            done.setBackground(surface(ORANGE, 0, 6, true));
+            done.setOnClickListener(v -> {
+                ui.openMenu = null;
+                actions.onMenuUiChanged();
+            });
+            footer.addView(done, wrap());
+            menu.addView(footer, matchWidth());
+        }
+        return menu;
+    }
+
+    /** The group titles of the filter menu (groupTrackFilterChipsByCategory on the web). */
+    private static String filterGroupLabel(String group) {
+        switch (group == null ? "" : group) {
+            case "language":
+                return "Idioma";
+            case "quality":
+                return "Qualidade";
+            case "source":
+                return "Fonte";
+            case "type":
+                return "Tipo";
+            default:
+                return "";
+        }
+    }
+
+    private View filterOption(
+        PlayerMenuModel.Filter filter,
+        boolean selected,
+        List<String> selection,
+        boolean combine,
+        PlayerMenuUiState ui
+    ) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(34));
+        row.setPadding(dp(10), dp(6), dp(10), dp(6));
+        row.setBackground(surface(selected ? ORANGE_SELECTED : Color.TRANSPARENT, 0, 8, true));
+        row.setSelected(selected);
+        String id = filter.id;
+        if (combine && !"ALL".equals(id)) {
+            FrameLayout box = new FrameLayout(activity);
+            box.setBackground(surface(selected ? ORANGE : Color.TRANSPARENT, selected ? ORANGE : 0x40FFFFFF, 4, false));
+            if (selected) {
+                box.addView(icon(R.drawable.ic_menu_check, ON_ORANGE), new FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER));
+            }
+            row.addView(box, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        } else {
+            ImageView mark = icon(R.drawable.ic_menu_check, ORANGE);
+            mark.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+            row.addView(mark, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        }
+        LinearLayout.LayoutParams labelParams = weighted();
+        labelParams.setMarginStart(dp(8));
+        row.addView(text(filter.label, 12f, selected ? ORANGE_400 : SLATE_200, selected ? semibold : medium, 1), labelParams);
+        TextView count = text(String.valueOf(filter.count), 11f, SLATE_400, Typeface.DEFAULT, 1);
+        count.setFontFeatureSettings("tnum");
+        LinearLayout.LayoutParams countParams = wrap();
+        countParams.setMarginStart(dp(8));
+        row.addView(count, countParams);
+        row.setOnClickListener(v -> {
+            PlayerMenuUiState.toggleFilter(selection, id, combine);
+            if (!combine || "ALL".equals(id)) ui.openMenu = null;
+            actions.onMenuUiChanged();
+        });
+        return row;
+    }
+
+    private View combineSwitch(boolean on) {
+        FrameLayout track = new FrameLayout(activity);
+        track.setBackground(surface(on ? ORANGE : 0x1AFFFFFF, on ? ORANGE : 0x26FFFFFF, 10, false));
+        View knob = new View(activity);
+        knob.setBackground(oval(WHITE));
+        FrameLayout.LayoutParams knobParams = new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER_VERTICAL | Gravity.START);
+        knobParams.setMarginStart(dp(on ? 19 : 3));
+        track.addView(knob, knobParams);
+        track.setSelected(on);
+        return track;
+    }
+
+    private View sortMenu(List<PlayerMenuModel.SortMode> modes, String current, PlayerMenuUiState ui) {
+        LinearLayout menu = menuBox(6);
+        for (PlayerMenuModel.SortMode mode : modes) {
+            boolean selected = mode.id.equals(current);
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            row.setBackground(surface(selected ? ORANGE_SELECTED : Color.TRANSPARENT, 0, 8, true));
+            row.setSelected(selected);
+            LinearLayout texts = new LinearLayout(activity);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.addView(text(mode.label, 12f, selected ? ORANGE_400 : SLATE_200, semibold, 1));
+            if (!mode.description.isEmpty()) {
+                texts.addView(text(mode.description, 10.5f, SLATE_400, Typeface.DEFAULT, 2), topMargin(2));
+            }
+            row.addView(texts, weighted());
+            if (selected) {
+                LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(14), dp(14));
+                markParams.setMarginStart(dp(8));
+                markParams.topMargin = dp(2);
+                row.addView(icon(R.drawable.ic_menu_check, ORANGE), markParams);
+            }
+            String id = mode.id;
+            row.setOnClickListener(v -> {
+                ui.sortMode = id;
+                ui.openMenu = null;
+                actions.onMenuUiChanged();
+            });
+            menu.addView(row, matchWidth());
+        }
+        return menu;
+    }
+
+    private View audioCard(PlayerMenuComposer.CardView view, PlayerMenuUiState ui) {
+        PlayerMenuModel.Card card = view.card;
+        if ((card != null && card.isTorrent) || !view.chips.isEmpty()) return audioCardWithChips(view, ui);
+        boolean dim = card != null && card.unavailable && !view.active;
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(54));
+        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        if (view.active) {
+            row.setBackground(surface(CARD_ACTIVE, ORANGE, 12, false));
+        } else if (dim) {
+            row.setBackground(surface(0xFF0F131B, 0x12FFFFFF, 12, true));
+            row.setAlpha(0.8f);
+        } else {
+            row.setBackground(surface(CARD, BORDER, 12, true));
+        }
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        PlayerMenuFlowLayout titleLine = new PlayerMenuFlowLayout(activity, dp(6), dp(4));
+        titleLine.addView(text(view.title, 13f, WHITE, semibold, 3));
+        if (card != null && card.singleBadge != null && !card.singleBadge.label.isEmpty()) {
+            titleLine.addView(pill(card.singleBadge.label, toneColors(card.singleBadge.tone), 10.5f, medium));
+        }
+        if (dim) titleLine.addView(pill("Indisponível", BADGE_UNAVAILABLE, 10f, medium));
+        texts.addView(titleLine, matchWidth());
+        if (card != null && !card.metaLine.isEmpty()) {
+            texts.addView(text(card.metaLine, 11.5f, SLATE_400, Typeface.DEFAULT, 3), topMargin(4));
+        }
+        row.addView(texts, weighted());
+        row.setSelected(view.active);
+        if (view.active) {
+            row.addView(check(), checkParams());
+        } else {
+            // An unavailable server stays tappable, as on the web: the tap tries it.
+            row.setOnClickListener(v -> run(view.action));
+            if (dim) {
+                row.setTooltipText(card.unavailableReason.isEmpty() ? "Servidor indisponível neste episódio" : card.unavailableReason);
+            }
+        }
+        return row;
+    }
+
+    /** Torrent cards and cards with audio choices: details on top, then the chips. */
+    private View audioCardWithChips(PlayerMenuComposer.CardView view, PlayerMenuUiState ui) {
+        PlayerMenuModel.Card card = view.card;
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(10), dp(14), dp(10));
+        box.setBackground(surface(view.active ? CARD_ACTIVE : CARD, view.active ? ORANGE : BORDER, 12, false));
+        box.setSelected(view.active);
+
+        LinearLayout head = new LinearLayout(activity);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text(view.title, 13f, WHITE, semibold, 3));
+        if (card != null && card.isTorrent) {
+            texts.addView(torrentLine(card), matchWidthTop(6));
+        } else if (card != null && !card.metaLine.isEmpty()) {
+            texts.addView(text(card.metaLine, 11.5f, SLATE_400, Typeface.DEFAULT, 3), topMargin(4));
+        }
+        head.addView(texts, weighted());
+        if (view.active && view.chips.isEmpty()) {
+            LinearLayout.LayoutParams markParams = checkParams();
+            markParams.topMargin = dp(2);
+            head.addView(check(), markParams);
+        }
+        if (!view.active) {
+            head.setBackground(surface(Color.TRANSPARENT, 0, 8, true));
+            head.setOnClickListener(v -> run(view.action));
+        }
+        box.addView(head, matchWidth());
+
+        if (view.chips.isEmpty()) return box;
+        boolean several = view.chips.size() > 1;
+        if (several) {
+            box.addView(line(0x12FFFFFF), lineParams(10));
+            box.addView(text("Escolha o áudio (1 clique):", 11f, SLATE_400, Typeface.DEFAULT, 1), matchWidthTop(8));
+        }
+        boolean expanded = ui.expandedCards.contains(view.nume);
+        int hidden = Math.max(0, view.chips.size() - VISIBLE_CHIPS);
+        List<PlayerMenuComposer.ChipView> shown = expanded || hidden == 0
+            ? view.chips
+            : view.chips.subList(0, VISIBLE_CHIPS);
+        PlayerMenuFlowLayout chips = new PlayerMenuFlowLayout(activity, dp(6), dp(6));
+        for (PlayerMenuComposer.ChipView chip : shown) chips.addView(audioChip(chip));
+        if (hidden > 0) {
+            TextView more = text(expanded ? "Menos" : "+" + hidden + " áudios", 12f, SLATE_300, medium, 1);
+            more.setGravity(Gravity.CENTER_VERTICAL);
+            more.setMinHeight(dp(32));
+            more.setPadding(dp(10), dp(4), dp(10), dp(4));
+            more.setBackground(surface(0x0AFFFFFF, 0x26FFFFFF, 8, true));
+            String nume = view.nume;
+            more.setOnClickListener(v -> {
+                if (!ui.expandedCards.remove(nume)) ui.expandedCards.add(nume);
+                actions.onMenuUiChanged();
+            });
+            chips.addView(more);
+        }
+        box.addView(chips, matchWidthTop(several ? 6 : 8));
+        return box;
+    }
+
+    /**
+     * "Torrent", size and quality, seed health in color, then the rest. Like the web's flex-wrap,
+     * a line breaks between the parts, never inside one ("3 legendas" stays together).
+     */
+    private View torrentLine(PlayerMenuModel.Card card) {
+        LinearLayout line = new LinearLayout(activity);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.addView(pill("Torrent", BADGE_TORRENT, 10.5f, medium), wrap());
+        SpannableStringBuilder meta = new SpannableStringBuilder();
+        if (!card.torrentMetaBeforeSeeds.isEmpty()) meta.append(joinUnbroken(card.torrentMetaBeforeSeeds));
+        if (card.seedHealth != null) {
+            String status = card.seedHealth.status;
+            boolean healthy = "healthy".equals(status);
+            if (meta.length() > 0) meta.append("  ");
+            int dotStart = meta.length();
+            meta.append("●");
+            meta.setSpan(new ForegroundColorSpan(healthy ? 0xFF34D399 : 0xFFFBBF24), dotStart, meta.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            meta.setSpan(new RelativeSizeSpan(0.6f), dotStart, meta.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            meta.append(NO_BREAK);
+            appendStyled(meta, unbroken(card.seedHealth.label), healthy ? 0xFF34D399 : 0xFFFCD34D, "slow".equals(status) ? semibold : medium);
+        }
+        if (!card.torrentMetaAfterSeeds.isEmpty()) {
+            if (meta.length() > 0) meta.append("  ");
+            meta.append("·").append(NO_BREAK).append(joinUnbroken(card.torrentMetaAfterSeeds));
+        }
+        if (meta.length() > 0) {
+            TextView text = text(meta, 11.5f, SLATE_400, Typeface.DEFAULT, 3);
+            text.setFontFeatureSettings("tnum");
+            LinearLayout.LayoutParams textParams = weighted();
+            textParams.setMarginStart(dp(8));
+            textParams.topMargin = dp(1);
+            line.addView(text, textParams);
+        }
+        return line;
+    }
+
+    private View audioChip(PlayerMenuComposer.ChipView chip) {
+        boolean tappable = chip.action != null && !"none".equals(chip.action.kind);
+        LinearLayout view = new LinearLayout(activity);
+        view.setOrientation(LinearLayout.HORIZONTAL);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        view.setMinimumHeight(dp(32));
+        view.setPadding(dp(10), dp(4), dp(10), dp(4));
+        view.setBackground(chip.active
+            ? surface(ORANGE, ORANGE, 8, tappable)
+            : surface(CHIP_BACKGROUND, BUTTON_BORDER, 8, tappable));
+        if (chip.active) {
+            view.addView(icon(R.drawable.ic_menu_check, ON_ORANGE), new LinearLayout.LayoutParams(dp(14), dp(14)));
+        } else {
+            View dot = new View(activity);
+            dot.setBackground(oval(dotColor(chip.tone)));
+            view.addView(dot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        }
+        LinearLayout.LayoutParams labelParams = wrap();
+        labelParams.setMarginStart(dp(6));
+        view.addView(text(chip.label, 12f, chip.active ? ON_ORANGE : SLATE_200, chip.active ? semibold : medium, 2), labelParams);
+        view.setSelected(chip.active);
+        if (tappable) view.setOnClickListener(v -> run(chip.action));
+        return view;
+    }
+
+    /** One of the playing server's tracks, when there are no server cards. */
+    private View trackRow(PlayerMenuComposer.ChipView track) {
+        LinearLayout row = listRow(track.active, 46);
+        row.addView(text(track.label, 13f, track.active ? WHITE : SLATE_200, semibold, 3), weighted());
+        if (track.active) row.addView(check(), checkParams());
+        row.setOnClickListener(v -> run(track.action));
+        return row;
+    }
+
+    private View subtitlesOffRow(boolean active) {
+        LinearLayout row = listRow(active, 46);
+        row.addView(text("Desativadas", 13f, active ? WHITE : SLATE_200, semibold, 1), weighted());
+        LinearLayout.LayoutParams noneParams = wrap();
+        noneParams.setMarginStart(dp(8));
+        row.addView(text(PlayerMenuComposer.NO_SUBTITLE_LABEL, 11.5f, SLATE_400, Typeface.DEFAULT, 1), noneParams);
+        if (active) row.addView(check(), checkParams());
+        row.setOnClickListener(v -> actions.selectSubtitleTrack(-1));
+        return row;
+    }
+
+    private View subtitleCard(PlayerMenuComposer.SubtitleView sub) {
+        LinearLayout row = listRow(sub.active, 52);
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        PlayerMenuFlowLayout titleLine = new PlayerMenuFlowLayout(activity, dp(6), dp(4));
+        titleLine.addView(text(sub.title, 13f, WHITE, semibold, 3));
+        PlayerMenuModel.SubtitleItem item = sub.item;
+        if (item != null && !item.kindBadgeLabel.isEmpty()) {
+            titleLine.addView(pill(item.kindBadgeLabel, kindColors(item.kind), 10.5f, medium));
+        }
+        if (item != null && !item.formatBadge.isEmpty()) {
+            TextView format = pill(item.formatBadge, BADGE_FORMAT, 10f, monoRegular);
+            format.setPadding(dp(6), dp(2), dp(6), dp(2));
+            titleLine.addView(format);
+        }
+        texts.addView(titleLine, matchWidth());
+        if (item != null && !item.detailLine.isEmpty()) {
+            texts.addView(text(item.detailLine, 11.5f, SLATE_400, Typeface.DEFAULT, 3), topMargin(4));
+        }
+        row.addView(texts, weighted());
+        if (sub.active) row.addView(check(), checkParams());
+        int trackId = sub.trackId;
+        row.setOnClickListener(v -> actions.selectSubtitleTrack(trackId));
+        return row;
+    }
+
+    /** A tappable card of the panel's lists, outlined in orange when it is the active one. */
+    private LinearLayout listRow(boolean active, int minHeightDp) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(minHeightDp));
+        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        row.setBackground(surface(active ? CARD_ACTIVE : CARD, active ? ORANGE : BORDER, 12, true));
+        row.setSelected(active);
+        return row;
+    }
+
+    private View noMatch(String message, List<String> filters) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.setBackground(surface(CARD, 0x14FFFFFF, 12, false));
+        box.addView(text(message, 12f, SLATE_400, Typeface.DEFAULT, 3));
+        TextView clear = text("Limpar filtros", 11.5f, ORANGE_400, semibold, 1);
+        clear.setGravity(Gravity.CENTER_VERTICAL);
+        clear.setMinHeight(dp(30));
+        clear.setPadding(dp(10), dp(4), dp(10), dp(4));
+        clear.setBackground(surface(0x1AF97316, 0x80F97316, 8, true));
+        clear.setOnClickListener(v -> {
+            filters.clear();
+            actions.onMenuUiChanged();
+        });
+        box.addView(clear, topMargin(8));
+        return box;
+    }
+
+    private View note(String message) {
+        TextView note = text(message, 12f, SLATE_400, Typeface.DEFAULT, 3);
+        note.setPadding(dp(14), dp(12), dp(14), dp(12));
+        note.setBackground(surface(CARD, 0x12FFFFFF, 12, false));
+        return note;
+    }
+
+    /** Android only: the LibVLC audio output, at the end of the Áudio tab. */
+    private void addAudioOutputs(LinearLayout list, String[] ids, String[] labels, String active) {
+        if (ids == null || labels == null || ids.length == 0) return;
+        list.addView(line(0x1AFFFFFF), lineParams(4));
+        list.addView(sectionLabel("SAÍDA DE ÁUDIO", 2));
+        LinearLayout options = column(6);
+        for (int i = 0; i < ids.length && i < labels.length; i++) {
+            String id = ids[i];
+            String label = labels[i];
+            boolean on = id.equals(active);
+            LinearLayout row = listRow(on, 40);
+            row.setPadding(dp(12), dp(8), dp(12), dp(8));
+            row.addView(text(label, 12.5f, on ? WHITE : SLATE_200, on ? semibold : medium, 1), weighted());
+            if (on) row.addView(check(), checkParams());
+            row.setOnClickListener(v -> actions.selectAudioOutput(id, label));
+            options.addView(row);
+        }
+        list.addView(options);
+    }
+
+    /** Android only: a subtitle file from the phone, at the end of the Legendas tab. */
+    private View localSubtitleButton() {
+        LinearLayout button = new LinearLayout(activity);
+        button.setOrientation(LinearLayout.HORIZONTAL);
+        button.setGravity(Gravity.CENTER);
+        button.setMinimumHeight(dp(38));
+        button.setPadding(dp(12), dp(6), dp(12), dp(6));
+        button.setBackground(surface(FOOTER_BUTTON, BUTTON_BORDER, 12, true));
+        button.addView(icon(R.drawable.ic_menu_upload, ORANGE), new LinearLayout.LayoutParams(dp(14), dp(14)));
+        LinearLayout.LayoutParams labelParams = wrap();
+        labelParams.setMarginStart(dp(6));
+        button.addView(text("Carregar legenda local (.srt / .vtt / .ass)", 12f, SLATE_200, medium, 2), labelParams);
+        button.setOnClickListener(v -> actions.pickLocalSubtitle());
+        return button;
+    }
+
+    private TextView sectionLabel(String value, int topPaddingDp) {
+        TextView label = text(value.toUpperCase(PT_BR), 10.5f, SLATE_400, semibold, 1);
+        label.setLetterSpacing(0.05f);
+        label.setPadding(dp(2), dp(topPaddingDp), dp(2), 0);
+        return label;
+    }
+
+    /** What a card, chip or track asks for when tapped. */
+    private void run(PlayerMenuModel.Action action) {
+        if (action == null) return;
+        switch (action.kind) {
+            case "audioTrack":
+                actions.selectAudioTrack(action.trackId);
+                break;
+            case "subtitleTrack":
+                actions.selectSubtitleTrack(action.trackId);
+                break;
+            case "server":
+                actions.selectServer(action.serverNume);
+                break;
+            case "serverWithAudio":
+                actions.selectServerWithAudio(action.serverNume, action.audioChipId, action.audioLanguageKey);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Spaces inside a part don't break the line; " · " between parts can break after the dot. */
+    private static String joinUnbroken(List<String> parts) {
+        List<String> kept = new ArrayList<>(parts.size());
+        for (String part : parts) kept.add(unbroken(part));
+        return TextUtils.join(NO_BREAK + "· ", kept);
+    }
+
+    private static String unbroken(String value) {
+        return value.replace(' ', NO_BREAK);
+    }
+
+    private void addSection(View section) {
+        LinearLayout.LayoutParams params = matchWidth();
+        if (items.getChildCount() > 0) params.topMargin = dp(10);
+        items.addView(section, params);
+    }
+
+    private void appendStyled(SpannableStringBuilder builder, String value, int color, Typeface typeface) {
+        int start = builder.length();
+        builder.append(value);
+        builder.setSpan(new ForegroundColorSpan(color), start, builder.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        // Before Android 9 a span can't take a Typeface: medium stands in for semibold, as in the constructor.
+        Object font = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            ? new TypefaceSpan(typeface)
+            : new TypefaceSpan("sans-serif-medium");
+        builder.setSpan(font, start, builder.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
+    private View line(int color) {
+        View line = new View(activity);
+        line.setBackgroundColor(color);
+        line.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return line;
+    }
+
+    private LinearLayout.LayoutParams lineParams(int topMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        params.topMargin = dp(topMarginDp);
+        return params;
+    }
+
+    private static Drawable oval(int color) {
+        GradientDrawable oval = new GradientDrawable();
+        oval.setShape(GradientDrawable.OVAL);
+        oval.setColor(color);
+        return oval;
+    }
+
+    private static int[] toneColors(String tone) {
+        switch (tone == null ? "" : tone) {
+            case "emerald":
+                return TONE_EMERALD;
+            case "sky":
+                return TONE_SKY;
+            case "amber":
+                return TONE_AMBER;
+            case "rose":
+                return TONE_ROSE;
+            case "violet":
+                return TONE_VIOLET;
+            default:
+                return TONE_NEUTRAL;
+        }
+    }
+
+    /** Subtitle kind badges: Placas / Sinais in emerald, SDH in amber, the rest in sky. */
+    private static int[] kindColors(String kind) {
+        if ("signs".equals(kind)) return TONE_EMERALD;
+        if ("sdh".equals(kind)) return TONE_AMBER;
+        return TONE_SKY;
+    }
+
+    /** The audio chips' dots (getDotToneClass): the -400 colors. */
+    private static int dotColor(String tone) {
+        switch (tone == null ? "" : tone) {
+            case "emerald":
+                return 0xFF34D399;
+            case "sky":
+                return SKY_400;
+            case "amber":
+                return 0xFFFBBF24;
+            case "rose":
+                return 0xFFFB7185;
+            case "violet":
+                return 0xFFA78BFA;
+            default:
+                return SLATE_400;
+        }
+    }
+
     private LinearLayout optionRow(boolean active, int minHeightDp, boolean pressable) {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -437,7 +1385,7 @@ final class PlayerMenuRenderer {
         return badge;
     }
 
-    private TextView text(String value, float sizeSp, int color, Typeface typeface, int maxLines) {
+    private TextView text(CharSequence value, float sizeSp, int color, Typeface typeface, int maxLines) {
         TextView view = new TextView(activity);
         view.setText(value);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
@@ -519,6 +1467,17 @@ final class PlayerMenuRenderer {
         LinearLayout.LayoutParams params = wrap();
         params.topMargin = dp(marginDp);
         return params;
+    }
+
+    private LinearLayout.LayoutParams matchWidthTop(int marginDp) {
+        LinearLayout.LayoutParams params = matchWidth();
+        params.topMargin = dp(marginDp);
+        return params;
+    }
+
+    /** An equal share of a row, as tall as the row (the header's tabs). */
+    private static LinearLayout.LayoutParams fill() {
+        return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
     }
 
     private static LinearLayout.LayoutParams weighted() {

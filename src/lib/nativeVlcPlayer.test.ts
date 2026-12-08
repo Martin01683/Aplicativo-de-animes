@@ -297,6 +297,10 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
     'utf-8'
   );
+  const rendererJava = readFileSync(
+    resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/PlayerMenuRenderer.java'),
+    'utf-8'
+  );
 
   it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
@@ -405,6 +409,23 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     );
   });
 
+  it('draws the Áudio e Legendas panel with only the first row fixed', () => {
+    assert.match(rendererJava, /void showTracks\(/);
+    assert.match(rendererJava, /headerTabs\.setVisibility\(View\.VISIBLE\)/);
+    assert.match(rendererJava, /"Escolha o áudio \(1 clique\)/);
+    assert.match(rendererJava, /"SAÍDA DE ÁUDIO"/);
+    assert.match(rendererJava, /"Carregar legenda local \(\.srt \/ \.vtt \/ \.ass\)"/);
+    assert.match(rendererJava, /"Combinar filtros"/);
+    assert.match(activityJava, /menuUiState\.reset\(\)/);
+    assert.match(activityJava, /btnTracks\.setOnClickListener\(v -> openSettingsMenu\("tracks:audio"\)\)/);
+    assert.doesNotMatch(activityJava, /"(servers|subs|audio)"\.equals\(tab\)/);
+  });
+
+  it('redraws an open menu through refreshOpenSettingsMenu after a server switch', () => {
+    // renderSettingsTab only draws the TV screens now; the gear and the panel would come up empty.
+    assert.doesNotMatch(activityJava, /VISIBLE\) \{\s*renderSettingsTab\(settingsTab\);/);
+  });
+
   it('labels subtitle/audio tracks with language instead of raw LibVLC "Track N"', () => {
     // Every external subtitle goes through attachSubtitleSlave so its label is remembered.
     const rawAddSlaveCalls = activityJava.match(/mediaPlayer\.addSlave\(/g) ?? [];
@@ -418,9 +439,9 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
       activityJava,
       /case MediaPlayer\.Event\.ESAdded:[\s\S]*?IMedia\.Track\.Type\.Text[\s\S]*?slaveSubtitleLabelsById\.put\(esId, label\)/
     );
-    // Menus and summaries use the language-aware label builder.
-    assert.match(activityJava, /buildTrackLabels\(spuTracks, false\)/);
-    assert.match(activityJava, /buildTrackLabels\(audioTracks, true\)/);
+    // The menus' snapshot uses the language-aware label builder.
+    assert.match(activityJava, /buildTrackLabels\(spuTracks, false, mediaTracks\)/);
+    assert.match(activityJava, /buildTrackLabels\(audioTracks, true, mediaTracks\)/);
     assert.match(activityJava, /idioma não informado/);
     assert.doesNotMatch(activityJava, /formatSubtitleTrackName|formatAudioTrackName/);
   });
