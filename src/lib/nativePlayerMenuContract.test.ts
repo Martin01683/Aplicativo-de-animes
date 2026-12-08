@@ -32,16 +32,22 @@ function keysRead(source: string): string[] {
   );
 }
 
-/** Text of the method declared with this signature, up to its closing brace. */
-function methodBody(source: string, signature: string): string {
+/**
+ * Text of the method declared with this signature, up to its closing brace; with paramsContain,
+ * the first overload whose parameters contain it.
+ */
+function methodBody(source: string, signature: string, paramsContain = ''): string {
   const lines = source.split('\n');
   let offset = 0;
   let start = -1;
   for (const line of lines) {
     const at = line.indexOf(signature);
     if (at >= 0 && /^\s*(?:(?:private|public|protected|static|final|synchronized)\s+)+[\w<>[\], .]+\s+$/.test(line.slice(0, at))) {
-      start = offset + at;
-      break;
+      const declaration = offset + at;
+      if (source.slice(declaration, source.indexOf(')', declaration)).includes(paramsContain)) {
+        start = declaration;
+        break;
+      }
     }
     offset += line.length + 1;
   }
@@ -79,7 +85,13 @@ describe('native player menu contract', () => {
   });
 
   it('clears the pending menu selection on failover and on episode change', () => {
-    expect(methodBody(activityJava, 'triggerBestServerFailover(')).toContain('clearMenuPendingSelection();');
+    expect(
+      methodBody(activityJava, 'triggerBestServerFailover(', 'String preferredAudioTag')
+    ).toContain('clearMenuPendingSelection();');
+    // A failure during playback still prefers the audio of the server that was playing.
+    expect(methodBody(activityJava, 'triggerBestServerFailover(')).toContain(
+      'triggerBestServerFailover(candidates, resumePositionMs, inferServerAudioTag(selectedServerNume));'
+    );
     expect(
       methodBody(activityJava, 'loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress)')
     ).toContain('clearMenuPendingSelection();');
