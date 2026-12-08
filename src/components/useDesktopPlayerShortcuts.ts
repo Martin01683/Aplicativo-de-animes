@@ -51,13 +51,23 @@ const ARROW_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
  * menus only Esc is (to close them); a range input keeps its arrows. Elsewhere on the page, a
  * focused button or link and any dialog keep their keys.
  */
-function keyBelongsToPlayer(target: EventTarget | null, key: string, root: HTMLElement | null): boolean {
+function keyBelongsToPlayer(
+  target: EventTarget | null,
+  key: string,
+  root: HTMLElement | null,
+): boolean {
   if (!(target instanceof Element)) return true;
   if (target instanceof HTMLElement && target.isContentEditable) return false;
   const field = target.closest('input, textarea, select');
-  const inPlayer = Boolean(root?.contains(target)) || Boolean(target.closest('[data-player-menu-surface]'));
+  const inPlayer =
+    Boolean(root?.contains(target)) || Boolean(target.closest('[data-player-menu-surface]'));
   if (field) {
-    return inPlayer && field instanceof HTMLInputElement && field.type === 'range' && !ARROW_KEYS.has(key);
+    return (
+      inPlayer &&
+      field instanceof HTMLInputElement &&
+      field.type === 'range' &&
+      !ARROW_KEYS.has(key)
+    );
   }
   const inMenu = Boolean(target.closest(MENU_SELECTOR));
   if (inPlayer) return inMenu ? key === 'Escape' : true;
@@ -102,7 +112,7 @@ export function useDesktopPlayerShortcuts(options: {
     () => () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     },
-    []
+    [],
   );
 
   useEffect(() => {

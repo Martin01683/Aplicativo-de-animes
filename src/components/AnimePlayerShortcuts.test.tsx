@@ -6,7 +6,9 @@ import { AnimePlayer } from './AnimePlayer';
 // tested in playerShortcuts.test.ts and useDesktopPlayerShortcuts.test.tsx; these tests check that
 // the player does what the shortcuts ask, and that touch keeps its own gestures.
 
-const STREAMS = [{ label: '720p', height: 720, url: 'https://cdn.example/v.mp4', format: 'mp4' as const }];
+const STREAMS = [
+  { label: '720p', height: 720, url: 'https://cdn.example/v.mp4', format: 'mp4' as const },
+];
 
 function renderPlayer() {
   render(
@@ -16,7 +18,7 @@ function renderPlayer() {
       referer="https://example.com/"
       subtitles={[]}
       onToast={() => {}}
-    />
+    />,
   );
   const video = document.querySelector('video') as HTMLVideoElement;
   let paused = true;
@@ -37,18 +39,31 @@ function renderPlayer() {
     });
     play.mockClear();
   };
-  return { video, play, pause, startPlaying, surface: screen.getByTestId('player-gesture-surface') };
+  return {
+    video,
+    play,
+    pause,
+    startPlaying,
+    surface: screen.getByTestId('player-gesture-surface'),
+  };
 }
 
 const keyDown = (key: string, init: KeyboardEventInit = {}) =>
   fireEvent.keyDown(document.body, { key, code: key === ' ' ? 'Space' : '', ...init });
-const keyUp = (key: string) => fireEvent.keyUp(document.body, { key, code: key === ' ' ? 'Space' : '' });
+const keyUp = (key: string) =>
+  fireEvent.keyUp(document.body, { key, code: key === ' ' ? 'Space' : '' });
 const advance = (ms: number) =>
   act(() => {
     vi.advanceTimersByTime(ms);
   });
 // In happy-dom the stage has no size, so clientX 1 is the right edge of the video.
-const pointer = (pointerType: string) => ({ pointerType, button: 0, isPrimary: true, clientX: 1, clientY: 1 });
+const pointer = (pointerType: string) => ({
+  pointerType,
+  button: 0,
+  isPrimary: true,
+  clientX: 1,
+  clientY: 1,
+});
 const mouseClick = (el: Element) => {
   fireEvent.pointerDown(el, pointer('mouse'));
   fireEvent.pointerUp(el, pointer('mouse'));
@@ -73,7 +88,7 @@ describe('AnimePlayer with the computer shortcuts', () => {
       class {
         observe() {}
         disconnect() {}
-      }
+      },
     );
   });
   afterEach(() => {

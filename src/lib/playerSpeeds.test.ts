@@ -39,8 +39,11 @@ describe('player speeds', () => {
 
   it('are the same in the Android player', () => {
     const java = fs.readFileSync(
-      path.resolve(process.cwd(), 'android/app/src/main/java/com/topanimes/player/PlayerSpeeds.java'),
-      'utf8'
+      path.resolve(
+        process.cwd(),
+        'android/app/src/main/java/com/topanimes/player/PlayerSpeeds.java',
+      ),
+      'utf8',
     );
     const body = /OPTIONS\s*=\s*(?:new float\[\]\s*)?\{([^}]*)\}/.exec(java)?.[1] ?? '';
     const values = body

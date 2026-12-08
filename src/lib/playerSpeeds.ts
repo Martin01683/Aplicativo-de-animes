@@ -18,7 +18,7 @@ const SAME_SPEED_EPSILON = 0.001;
 export function stepPlayerSpeed(
   current: number,
   dir: 1 | -1,
-  options: readonly number[] = PLAYER_SPEED_OPTIONS
+  options: readonly number[] = PLAYER_SPEED_OPTIONS,
 ): number {
   if (dir > 0) {
     return options.find((s) => s > current + SAME_SPEED_EPSILON) ?? options[options.length - 1];

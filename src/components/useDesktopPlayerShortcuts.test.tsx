@@ -1,9 +1,14 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useDesktopPlayerShortcuts, type DesktopShortcutHandlers } from './useDesktopPlayerShortcuts';
+import {
+  useDesktopPlayerShortcuts,
+  type DesktopShortcutHandlers,
+} from './useDesktopPlayerShortcuts';
 
-function makeHandlers(state = { playing: true, menuOpen: false, fullscreen: false, speed: 1, volume: 0.5 }) {
+function makeHandlers(
+  state = { playing: true, menuOpen: false, fullscreen: false, speed: 1, volume: 0.5 },
+) {
   const handlers = {
     isPlaying: vi.fn(() => state.playing),
     isMenuOpen: vi.fn(() => state.menuOpen),
@@ -31,7 +36,13 @@ function makeHandlers(state = { playing: true, menuOpen: false, fullscreen: fals
   return { handlers, state };
 }
 
-function Player({ handlers, enabled = true }: { handlers: DesktopShortcutHandlers; enabled?: boolean }) {
+function Player({
+  handlers,
+  enabled = true,
+}: {
+  handlers: DesktopShortcutHandlers;
+  enabled?: boolean;
+}) {
   const rootRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const toast = useDesktopPlayerShortcuts({ enabled, rootRef, surfaceRef, handlers });
@@ -59,7 +70,7 @@ const keyUp = (key: string, target: Element = document.body) =>
 // happy-dom's WheelEvent drops the MouseEvent fields (buttons, ctrlKey, shiftKey) that browsers keep.
 const wheel = (
   el: Element,
-  init: { deltaY: number; buttons?: number; ctrlKey?: boolean; shiftKey?: boolean }
+  init: { deltaY: number; buttons?: number; ctrlKey?: boolean; shiftKey?: boolean },
 ) => {
   const event = new WheelEvent('wheel', { deltaY: init.deltaY, bubbles: true, cancelable: true });
   for (const [name, value] of Object.entries({
@@ -340,7 +351,7 @@ describe('useDesktopPlayerShortcuts', () => {
         }
         observe() {}
         disconnect() {}
-      }
+      },
     );
     try {
       const { handlers } = makeHandlers();

@@ -55,7 +55,11 @@ export function PlayerGesturesHint({
     <div
       className={`rounded-lg border border-white/8 bg-[#0d0f12] px-3.5 py-3 text-[11px] leading-relaxed text-slate-400 ${className}`}
     >
-      {variant === 'desktop' ? <DesktopShortcuts /> : <TouchGestures withSwipes={variant === 'native'} />}
+      {variant === 'desktop' ? (
+        <DesktopShortcuts />
+      ) : (
+        <TouchGestures withSwipes={variant === 'native'} />
+      )}
     </div>
   );
 }
@@ -75,7 +79,10 @@ function TouchGestures({ withSwipes }: { withSwipes: boolean }) {
       <HintTitle icon={Hand}>Gestos do player</HintTitle>
       {/* The player's screen, split where the taps and swipes change side. */}
       <div className="relative grid max-w-sm grid-cols-2 overflow-hidden rounded-xl border border-white/10 bg-[#07090c] pb-1.5">
-        <span aria-hidden className="absolute inset-y-2 left-1/2 border-l border-dashed border-white/15" />
+        <span
+          aria-hidden
+          className="absolute inset-y-2 left-1/2 border-l border-dashed border-white/15"
+        />
         <GestureZone label="Lado esquerdo da tela">
           {withSwipes && <SwipeGesture icon={Sun} result="Brilho" />}
           <GestureLine icon={Rewind} action="Dois toques" result="−5 s" />
@@ -98,14 +105,26 @@ function TouchGestures({ withSwipes }: { withSwipes: boolean }) {
 
 function GestureZone({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div role="group" aria-label={label} className="flex flex-col items-center gap-1.5 px-1.5 py-3 text-center">
+    <div
+      role="group"
+      aria-label={label}
+      className="flex flex-col items-center gap-1.5 px-1.5 py-3 text-center"
+    >
       {children}
     </div>
   );
 }
 
 /** On a very narrow screen the result goes under the gesture instead of out of the drawing. */
-function GestureLine({ icon: Icon, action, result }: { icon: LucideIcon; action: ReactNode; result: string }) {
+function GestureLine({
+  icon: Icon,
+  action,
+  result,
+}: {
+  icon: LucideIcon;
+  action: ReactNode;
+  result: string;
+}) {
   return (
     <p className="flex flex-wrap items-center justify-center gap-x-1.5">
       <span className="inline-flex items-center gap-1 whitespace-nowrap">
@@ -133,7 +152,20 @@ function SwipeGesture({ icon, result }: { icon: LucideIcon; result: string }) {
 }
 
 /** Keyboard keys are drawn as keys; mouse gestures ("Clique", "scroll") stay words. */
-const KEYBOARD_KEYS = new Set(['Espaço', 'Esc', 'Alt', 'Ctrl', 'Shift', 'F', 'M', 'C', '←', '→', '↑', '↓']);
+const KEYBOARD_KEYS = new Set([
+  'Espaço',
+  'Esc',
+  'Alt',
+  'Ctrl',
+  'Shift',
+  'F',
+  'M',
+  'C',
+  '←',
+  '→',
+  '↑',
+  '↓',
+]);
 
 function Keys({ keys }: { keys: readonly string[] }) {
   return (
@@ -154,7 +186,7 @@ function Keys({ keys }: { keys: readonly string[] }) {
           <span key={index} className="font-medium text-slate-200">
             {key}
           </span>
-        )
+        ),
       )}
     </>
   );
@@ -175,7 +207,10 @@ function DesktopShortcuts() {
           className="-my-0.5 inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[#fb923c] transition-colors hover:bg-white/5 hover:text-[#fdba74] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#f97316]"
         >
           {open ? 'Ver menos' : 'Ver todos'}
-          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
+          <ChevronDown
+            className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`}
+            aria-hidden
+          />
         </button>
       </div>
       {open ? (
@@ -204,9 +239,7 @@ function DesktopShortcuts() {
       )}
       <p className="flex items-start gap-1.5">
         <Captions className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden />
-        <span>
-          Arraste um arquivo .ass, .srt ou .vtt para o player para usar como legenda.
-        </span>
+        <span>Arraste um arquivo .ass, .srt ou .vtt para o player para usar como legenda.</span>
       </p>
     </div>
   );
@@ -221,7 +254,10 @@ function ShortcutGroup({ group }: { group: DesktopShortcutGroup }) {
       </h4>
       <ul aria-labelledby={headingId} className="space-y-1.5">
         {group.rows.map((row) => (
-          <li key={row.action} className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[10rem_minmax(0,1fr)]">
+          <li
+            key={row.action}
+            className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[10rem_minmax(0,1fr)]"
+          >
             <span className="flex flex-wrap items-center gap-1">
               {row.prefix && <span className="font-medium text-slate-200">{row.prefix}</span>}
               <Keys keys={row.keys} />

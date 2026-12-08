@@ -5,24 +5,40 @@ import { PlayerGesturesHint, resolvePlayerHintVariant } from './PlayerGesturesHi
 
 describe('resolvePlayerHintVariant', () => {
   it('shows the native gestures in the Android app', () => {
-    expect(resolvePlayerHintVariant({ nativeAndroid: true, desktopShortcuts: false, coarsePointer: true })).toBe(
-      'native'
-    );
+    expect(
+      resolvePlayerHintVariant({
+        nativeAndroid: true,
+        desktopShortcuts: false,
+        coarsePointer: true,
+      }),
+    ).toBe('native');
   });
 
   it('shows the touch gestures in Android browsers and on touch screens', () => {
-    expect(resolvePlayerHintVariant({ nativeAndroid: false, desktopShortcuts: false, coarsePointer: false })).toBe(
-      'touch'
-    );
-    expect(resolvePlayerHintVariant({ nativeAndroid: false, desktopShortcuts: true, coarsePointer: true })).toBe(
-      'touch'
-    );
+    expect(
+      resolvePlayerHintVariant({
+        nativeAndroid: false,
+        desktopShortcuts: false,
+        coarsePointer: false,
+      }),
+    ).toBe('touch');
+    expect(
+      resolvePlayerHintVariant({
+        nativeAndroid: false,
+        desktopShortcuts: true,
+        coarsePointer: true,
+      }),
+    ).toBe('touch');
   });
 
   it('shows the shortcuts on a computer', () => {
-    expect(resolvePlayerHintVariant({ nativeAndroid: false, desktopShortcuts: true, coarsePointer: false })).toBe(
-      'desktop'
-    );
+    expect(
+      resolvePlayerHintVariant({
+        nativeAndroid: false,
+        desktopShortcuts: true,
+        coarsePointer: false,
+      }),
+    ).toBe('desktop');
   });
 });
 
@@ -54,7 +70,9 @@ describe('PlayerGesturesHint', () => {
     expect(screen.getByRole('heading', { name: 'Atalhos do player' })).toBeInTheDocument();
     const keys = Array.from(document.querySelectorAll('kbd')).map((k) => k.textContent);
     expect(keys).toEqual(['Espaço', '←', '→', 'F']);
-    expect(screen.getByText(/Arraste um arquivo \.ass, \.srt ou \.vtt para o player/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Arraste um arquivo \.ass, \.srt ou \.vtt para o player/),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/Dois toques/)).not.toBeInTheDocument();
   });
 
@@ -68,8 +86,12 @@ describe('PlayerGesturesHint', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     const keyboard = screen.getByRole('list', { name: 'Teclado' });
     const mouse = screen.getByRole('list', { name: 'Mouse (dentro do player)' });
-    expect(within(keyboard).getAllByRole('listitem')).toHaveLength(DESKTOP_SHORTCUT_GROUPS[0].rows.length);
-    expect(within(mouse).getAllByRole('listitem')).toHaveLength(DESKTOP_SHORTCUT_GROUPS[1].rows.length);
+    expect(within(keyboard).getAllByRole('listitem')).toHaveLength(
+      DESKTOP_SHORTCUT_GROUPS[0].rows.length,
+    );
+    expect(within(mouse).getAllByRole('listitem')).toHaveLength(
+      DESKTOP_SHORTCUT_GROUPS[1].rows.length,
+    );
     for (const row of DESKTOP_SHORTCUT_GROUPS.flatMap((g) => g.rows)) {
       expect(screen.getByText(row.action)).toBeInTheDocument();
     }

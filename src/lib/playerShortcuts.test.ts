@@ -25,15 +25,33 @@ describe('resolvePlayerKeyAction', () => {
   it('maps the arrows to 5 s, Alt to 1 minute and Ctrl to one frame', () => {
     expect(resolvePlayerKeyAction(key('ArrowLeft'))).toEqual({ type: 'seek', seconds: -5 });
     expect(resolvePlayerKeyAction(key('ArrowRight'))).toEqual({ type: 'seek', seconds: 5 });
-    expect(resolvePlayerKeyAction(key('ArrowRight', { altKey: true }))).toEqual({ type: 'seek', seconds: 60 });
-    expect(resolvePlayerKeyAction(key('ArrowLeft', { altKey: true }))).toEqual({ type: 'seek', seconds: -60 });
-    expect(resolvePlayerKeyAction(key('ArrowLeft', { ctrlKey: true }))).toEqual({ type: 'frame', dir: -1 });
-    expect(resolvePlayerKeyAction(key('ArrowRight', { ctrlKey: true }))).toEqual({ type: 'frame', dir: 1 });
+    expect(resolvePlayerKeyAction(key('ArrowRight', { altKey: true }))).toEqual({
+      type: 'seek',
+      seconds: 60,
+    });
+    expect(resolvePlayerKeyAction(key('ArrowLeft', { altKey: true }))).toEqual({
+      type: 'seek',
+      seconds: -60,
+    });
+    expect(resolvePlayerKeyAction(key('ArrowLeft', { ctrlKey: true }))).toEqual({
+      type: 'frame',
+      dir: -1,
+    });
+    expect(resolvePlayerKeyAction(key('ArrowRight', { ctrlKey: true }))).toEqual({
+      type: 'frame',
+      dir: 1,
+    });
   });
 
   it('keeps repeating while an arrow is held', () => {
-    expect(resolvePlayerKeyAction(key('ArrowRight', { repeat: true }))).toEqual({ type: 'seek', seconds: 5 });
-    expect(resolvePlayerKeyAction(key('ArrowUp', { repeat: true }))).toEqual({ type: 'volume', delta: 0.05 });
+    expect(resolvePlayerKeyAction(key('ArrowRight', { repeat: true }))).toEqual({
+      type: 'seek',
+      seconds: 5,
+    });
+    expect(resolvePlayerKeyAction(key('ArrowUp', { repeat: true }))).toEqual({
+      type: 'volume',
+      delta: 0.05,
+    });
   });
 
   it('maps up and down to the volume', () => {
@@ -163,7 +181,10 @@ describe('pickCaptionToggle', () => {
   it('turns on the last one used, else the default, else the first', () => {
     expect(pickCaptionToggle('off', 'c', entries)).toEqual({ type: 'set', id: 'c' });
     expect(pickCaptionToggle('off', null, entries)).toEqual({ type: 'set', id: 'b' });
-    expect(pickCaptionToggle('off', 'gone', [{ id: 'a' }, { id: 'c' }])).toEqual({ type: 'set', id: 'a' });
+    expect(pickCaptionToggle('off', 'gone', [{ id: 'a' }, { id: 'c' }])).toEqual({
+      type: 'set',
+      id: 'a',
+    });
   });
 
   it('opens the panel when there are no subtitles, to load a file', () => {
@@ -173,10 +194,15 @@ describe('pickCaptionToggle', () => {
 
 describe('desktop shortcut list', () => {
   it('lists exactly the keyboard and mouse shortcuts of the user list', () => {
-    expect(DESKTOP_SHORTCUT_GROUPS.map((g) => g.title)).toEqual(['Teclado', 'Mouse (dentro do player)']);
+    expect(DESKTOP_SHORTCUT_GROUPS.map((g) => g.title)).toEqual([
+      'Teclado',
+      'Mouse (dentro do player)',
+    ]);
     const actions = DESKTOP_SHORTCUT_GROUPS.flatMap((g) => g.rows.map((r) => r.action));
     expect(actions).toHaveLength(16);
-    expect(actions).toContain('aumenta/diminui a velocidade (0,25× a 10×; cada vídeo começa em 1×)');
+    expect(actions).toContain(
+      'aumenta/diminui a velocidade (0,25× a 10×; cada vídeo começa em 1×)',
+    );
     expect(actions).toContain('volta a velocidade para o normal (1×)');
   });
 

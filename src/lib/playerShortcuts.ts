@@ -55,7 +55,10 @@ const isSpace = (input: PlayerKeyInput) => input.key === ' ' || input.code === '
 export function resolvePlayerKeyAction(input: PlayerKeyInput): PlayerKeyAction | null {
   if (input.metaKey) return null;
   const leftRight = input.key === 'ArrowLeft' || input.key === 'ArrowRight';
-  if ((input.ctrlKey || input.altKey) && !(leftRight && input.ctrlKey !== input.altKey && !input.shiftKey)) {
+  if (
+    (input.ctrlKey || input.altKey) &&
+    !(leftRight && input.ctrlKey !== input.altKey && !input.shiftKey)
+  ) {
     return null;
   }
   if (leftRight) {
@@ -68,7 +71,9 @@ export function resolvePlayerKeyAction(input: PlayerKeyInput): PlayerKeyAction |
   if (input.key === 'Escape') return { type: 'escape' };
   const letter = input.key.length === 1 ? input.key.toLowerCase() : '';
   if (input.repeat) {
-    return isSpace(input) || letter === 'f' || letter === 'm' || letter === 'c' ? { type: 'swallow' } : null;
+    return isSpace(input) || letter === 'f' || letter === 'm' || letter === 'c'
+      ? { type: 'swallow' }
+      : null;
   }
   if (isSpace(input)) return { type: 'space-down' };
   if (letter === 'f') return { type: 'fullscreen' };
@@ -151,7 +156,7 @@ export function accumulateSeekToast(
   kind: 's' | 'f',
   dir: 1 | -1,
   moved: number,
-  nominal: number
+  nominal: number,
 ): { sum: SeekToastSum; label: string } {
   const base = prev && prev.kind === kind && prev.dir === dir ? prev.total : 0;
   const sum: SeekToastSum = { kind, dir, total: base + moved };
@@ -168,7 +173,7 @@ export type CaptionToggle = { type: 'set'; id: string } | { type: 'open-panel' }
 export function pickCaptionToggle(
   activeId: string,
   lastId: string | null,
-  entries: readonly { id: string; isDefault?: boolean }[]
+  entries: readonly { id: string; isDefault?: boolean }[],
 ): CaptionToggle {
   if (entries.length === 0) return { type: 'open-panel' };
   if (activeId !== 'off') return { type: 'set', id: 'off' };
