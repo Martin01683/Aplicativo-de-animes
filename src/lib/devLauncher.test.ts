@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -10,9 +10,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 // stand-in that answers with its pid, so they never touch this repository's own .env.
 const LAUNCHER = fileURLToPath(new URL('../../scripts/dev.mjs', import.meta.url));
 const NODE_MODULES = fileURLToPath(new URL('../../node_modules', import.meta.url));
+const isWindows = process.platform === 'win32';
 
-// Reads .env the way server.ts does, and says what it read when it boots.
+// Reads .env the way server.ts does, and says what it read when it boots. It imports node:process
+// as the real server does through Vite: in an ES module that sets up process.stdin, which is where
+// the real server used to freeze on Windows.
 const STAND_IN_SERVER = `import http from 'node:http';
+import process from 'node:process';
 import dotenv from 'dotenv';
 
 dotenv.config({ quiet: true });
@@ -72,6 +76,8 @@ async function startLauncher({
   const publicPort = port ?? (await freePort());
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anisync-dev-'));
   fs.symlinkSync(NODE_MODULES, path.join(dir, 'node_modules'), 'junction');
+  // An ES module, as in this repository: only then does importing node:process set up process.stdin.
+  fs.writeFileSync(path.join(dir, 'package.json'), '{ "type": "module" }\n');
   fs.writeFileSync(path.join(dir, 'server.ts'), STAND_IN_SERVER);
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.PORT;
@@ -81,8 +87,9 @@ async function startLauncher({
     envFile = `PORT=${publicPort}\n${envFile}`;
   }
   if (envFile) fs.writeFileSync(path.join(dir, '.env'), envFile);
-  // Its own process group, like a terminal job, so a test can press Ctrl+C on all of it.
-  const child = spawn(process.execPath, [LAUNCHER], { cwd: dir, detached: true, env });
+  // On Linux and macOS, its own process group, like a terminal job, so a test can press Ctrl+C on
+  // all of it.
+  const child = spawn(process.execPath, [LAUNCHER], { cwd: dir, detached: !isWindows, env });
   let output = '';
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
@@ -119,21 +126,27 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/** Stops the launcher and everything it started. */
+function stopAll(pid: number) {
+  try {
+    if (isWindows) execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    else process.kill(-pid, 'SIGKILL');
+  } catch {
+    // the launcher and everything it started already exited
+  }
+}
+
 afterEach(() => {
   for (const launcher of started.splice(0)) {
-    try {
-      process.kill(-(launcher.child.pid ?? 0), 'SIGKILL');
-    } catch {
-      // the launcher and everything it started already exited
-    }
+    stopAll(launcher.child.pid ?? 0);
     // Remove the link first so nothing below it can be reached from the scratch folder.
     fs.rmSync(path.join(launcher.dir, 'node_modules'), { force: true });
-    fs.rmSync(launcher.dir, { recursive: true, force: true });
+    // Windows may hold the folder a moment longer while the stopped processes go away.
+    fs.rmSync(launcher.dir, { recursive: true, force: true, maxRetries: 10 });
   }
 });
 
-// Process groups and POSIX signals: Windows has neither.
-describe.skipIf(process.platform === 'win32')('npm run dev launcher (scripts/dev.mjs)', () => {
+describe('npm run dev launcher (scripts/dev.mjs)', () => {
   it('serves the app on the port it was given', async () => {
     const launcher = await startLauncher();
     await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
@@ -224,23 +237,32 @@ describe.skipIf(process.platform === 'win32')('npm run dev launcher (scripts/dev
     await launcher.waitFor('a restart', () => launcher.bootedPids().length === 2);
   }, 60_000);
 
-  it('lets the server finish shutting down on Ctrl+C', async () => {
-    const launcher = await startLauncher();
-    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+  // Process groups and POSIX signals: Windows has neither.
+  it.skipIf(isWindows)(
+    'lets the server finish shutting down on Ctrl+C',
+    async () => {
+      const launcher = await startLauncher();
+      await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
 
-    // A terminal sends Ctrl+C to the whole process group.
-    process.kill(-(launcher.child.pid ?? 0), 'SIGINT');
-    await launcher.exited;
-    expect(launcher.output()).toContain('closed cleanly');
-    expect(isRunning(launcher.bootedPids()[0])).toBe(false);
-  }, 60_000);
+      // A terminal sends Ctrl+C to the whole process group.
+      process.kill(-(launcher.child.pid ?? 0), 'SIGINT');
+      await launcher.exited;
+      expect(launcher.output()).toContain('closed cleanly');
+      expect(isRunning(launcher.bootedPids()[0])).toBe(false);
+    },
+    60_000,
+  );
 
-  it('stops the server when the launcher gets SIGTERM', async () => {
-    const launcher = await startLauncher();
-    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+  it.skipIf(isWindows)(
+    'stops the server when the launcher gets SIGTERM',
+    async () => {
+      const launcher = await startLauncher();
+      await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
 
-    launcher.child.kill('SIGTERM');
-    await launcher.exited;
-    expect(isRunning(launcher.bootedPids()[0])).toBe(false);
-  }, 60_000);
+      launcher.child.kill('SIGTERM');
+      await launcher.exited;
+      expect(isRunning(launcher.bootedPids()[0])).toBe(false);
+    },
+    60_000,
+  );
 });
