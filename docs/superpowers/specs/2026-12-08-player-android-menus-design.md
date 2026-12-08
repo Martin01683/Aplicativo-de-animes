@@ -1,6 +1,6 @@
 # Menus novos no player do Android
 
-Data: 2026-12-08 · Status: aguardando aprovação
+Data: 2026-12-08 · Status: aguardando aprovação (revisado depois da verificação de 08/12)
 
 ## Por quê
 
@@ -19,6 +19,10 @@ desses menus devem valer nos dois lados sem reescrever nada.
   são linhas de texto com ✓. A engrenagem tem Servidor, Velocidade, Áudio (faixas do LibVLC e
   saída de áudio), Escala de Tela e Girar Tela. Qualidade e Legendas abrem pelos botões da barra
   inferior.
+- O player nativo abre deitado (`SCREEN_ORIENTATION_SENSOR_LANDSCAPE`,
+  `VlcPlayerActivity.java:586`) e só fica em pé quando a pessoa toca em "Girar Tela"
+  (`toggleOrientation`). O menu é um cartão de 290 dp no canto inferior direito
+  (`vlc_settings_card` em `activity_vlc_player.xml`), com uma lista que rola.
 - A lista de servidores no Android já vem do JavaScript. Ele manda servidores para o player
   aberto (`updateNativeVlcServerOptions`, `App.tsx:2775`) e manda de novo quando o episódio muda
   dentro do player (`App.tsx:3171`). Desses servidores, o Java guarda só `nume`, `label`,
@@ -35,11 +39,13 @@ desses menus devem valer nos dois lados sem reescrever nada.
 
 ## Objetivos
 
-- Os menus do player do Android mostram o mesmo conteúdo dos menus da web, com o mesmo visual.
+- Os menus do player do Android mostram o mesmo conteúdo dos menus da web, com o mesmo visual,
+  e funcionam bem com o celular deitado, que é como o player abre.
 - As regras (nomes de servidor, etiquetas de áudio, selos de qualidade, filtros, ordem, tipos de
   legenda) ficam só no JavaScript.
 - O player continua funcionando sem o JavaScript: se o modelo não chegar, aparecem os menus de
   hoje.
+- Pesar pouco no celular: nenhuma página web nova dentro do player.
 
 ## O que entra
 
@@ -82,6 +88,8 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
   stream.
 - Barra inferior, gaveta de episódios e gestos: sem mudança.
 - A regra de áudio do failover (`inferServerOptionAudioTag`) fica como está.
+- O painel da web com o celular deitado em tela cheia. A medição em Telas mostra que lá a lista
+  também some; é outra tarefa.
 
 ## Nada pode piorar
 
@@ -98,10 +106,18 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
 - A, descartada: reescrever as regras em Java. Duplica o `episodeServers.ts` (quase 2.000
   linhas, mais de 1.000 de testes), e toda mudança teria de ser feita duas vezes. O Java também
   não recebe os dados de áudio, qualidade e torrent dos servidores.
-- **B, escolhida: o JavaScript monta o conteúdo dos menus e o Java desenha.** Detalhes em Design.
-- C, descartada: abrir os menus React numa WebView transparente sobre o vídeo. Reaproveitaria
-  tudo, mas cria uma estrutura nova num player de 6.320 linhas: segunda WebView, comunicação a
-  cada toque, botão voltar, tela cheia, gestos e memória em aparelhos fracos.
+- **B, escolhida em 08/12: o JavaScript monta o conteúdo dos menus e o Java desenha.** As
+  regras ficam num lugar só. O desenho existe duas vezes, em React e em Java: quando o visual
+  da web mudar, o Java tem de mudar também. É a mais leve no celular: os menus nativos quase não
+  gastam memória, e as contas rodam na página do app, que já está aberta. Detalhes em Design.
+- C, descartada: abrir os próprios componentes React numa WebView transparente sobre o vídeo.
+  Regras e desenho seriam um código só. Custa uma segunda página web dentro do player. Medido
+  num navegador de computador simulando celular: 2,5 a 2,7 MB de memória de JavaScript, e a
+  primeira abertura leva de 0,10 a 0,17 s, chegando a 0,45 a 0,68 s com o processador 6 vezes
+  mais lento. Também exigiria ligar botão voltar, toques e tela cheia entre as duas camadas.
+- D, descartada: passar a interface inteira do player para React. As correções do LibVLC
+  (seek, áudio que some, tela preta, tela apagada) estão na tela nativa, e a barra de progresso
+  seria redesenhada sobre o vídeo o tempo todo.
 
 ## Design
 
@@ -124,17 +140,30 @@ uma qualidade só, aparece uma linha sem toque, com "Qualidade única disponíve
    recebe). Entram os servidores do episódio aberto por `playWithNativeVlc`, os que hoje vão por
    `updateNativeVlcServerOptions` (inclusive os que chegam depois de trocar de episódio) e os que
    vierem na lista do Java, juntados pelo mesmo critério de duplicata que a web já usa
-   (`canonicalizeServerOptionKey`). A cada estado recebido, monta o modelo com as funções que a
-   web já usa: `groupEpisodeServersByAudio`, `buildAudioServerPanelModel`,
+   (`canonicalizeServerOptionKey`). Para um episódio aberto pela gaveta do player, o
+   `fallbackAudio` sai da regra de `EpisodeWorkspace.tsx:2092` (tipo do episódio na lista da
+   série, depois o tipo da série, depois a inferência pelos metadados), que passa para `src/lib`
+   e é usada nos dois lugares. A cada estado recebido, o módulo monta o modelo com as funções
+   que a web já usa: `groupEpisodeServersByAudio`, `buildAudioServerPanelModel`,
    `buildSubtitlePanelModel`, `buildActiveTrackContextSummary`, `formatCompactAudioBarLabel`,
    `buildPlayerQualityMenuModel`, `groupTrackFilterChipsByCategory` e `sortAudioServerCards`. A
    montagem é uma função pura, que dá para testar sem o Android. O ouvinte fica junto do ouvinte
    de `episodeChanged` em `App.tsx`, que vive enquanto o player estiver aberto.
 3. **JavaScript → Java: o modelo.** Método novo do plugin, com URL do episódio, a revisão do
    estado que gerou o modelo e o modelo. Vai direto para a tela aberta, como
-   `mergeExternalServerOptions` faz hoje, sem passar pelo Intent. O Java descarta modelo de outro
-   episódio, de revisão antiga ou que não consiga ler, e redesenha o menu se ele estiver aberto.
-   O JavaScript manda os servidores (como hoje) antes do modelo que os cita.
+   `mergeExternalServerOptions` faz hoje, sem passar pelo Intent. O JavaScript manda os
+   servidores (como hoje) antes do modelo que os cita.
+4. **Quando o Java usa cada modelo.**
+   - Descarta modelo de outro episódio, que não consiga ler ou mais antigo que o último que
+     desenhou. Se o menu estiver aberto, redesenha com o modelo novo.
+   - Enquanto o modelo de um estado novo não chega, continua desenhando o último do mesmo
+     episódio, sem piscar para os menus de hoje.
+   - Os menus de hoje aparecem enquanto nenhum modelo do episódio chegou, e também quando um
+     estado novo fica mais de 2 s sem resposta (o JavaScript pode ter parado), até voltar a
+     chegar modelo.
+   - Toque num item vindo de modelo antigo: antes de agir, o Java confere se o servidor ou a
+     faixa ainda existe; se não existe, ignora o toque.
+   - Essa regra fica numa classe Java simples, com teste JUnit em `android/app/src/test`.
 
 ### Regras que hoje estão dentro dos componentes
 
@@ -155,8 +184,12 @@ clique)") ficam escritos no Java.
   nome e descrição.
 - Qualidade: opções com índice da stream, rótulo, selo e se está ativa; e se é qualidade única.
 - Áudio: cartões completos (com `filterKeys`); filtros com contagem e a categoria de cada um; a
-  ordem dos cartões já calculada para cada modo de ordenação; e se mostra o filtro, se mostra a
-  ordenação e se ela é lista ou alternância.
+  ordem dos cartões já calculada para cada modo de ordenação; se mostra o filtro, se mostra a
+  ordenação e se ela é lista ou alternância; para cada cartão e chip de áudio, o que fazer ao
+  tocar: selecionar a faixa do LibVLC pelo id (no servidor que está tocando), trocar de servidor
+  ou trocar pedindo um idioma de áudio. As faixas de áudio do LibVLC entram como as faixas
+  embutidas da web (`embeddedAudioTracks` em `buildAudioServerPanelModel`), inclusive na lista
+  simples que aparece quando não há cartões.
 - Legendas: itens do português e demais, item "Desativadas", filtros com categoria e, para cada
   item, o que fazer ao tocar: selecionar a faixa do LibVLC pelo id, ou trocar para o servidor X
   pedindo a legenda Y.
@@ -175,14 +208,30 @@ clique)") ficam escritos no Java.
   "3 filtros") é a única regra pequena copiada para o Java.
 - Ações: trocar servidor, qualidade, áudio e legenda continuam como hoje. O Java guarda a
   seleção pendente e a manda no estado.
-- Sem modelo para o estado atual: os menus de hoje, mantidos como reserva.
+- Os menus de hoje, mantidos como reserva, nos casos do item 4 acima.
 
 ### Telas
 
-- O cartão do menu continua no canto inferior direito. Pode ficar mais largo para caber o
-  painel, mas tem de caber num celular de 360 dp em pé.
-- No painel Áudio e Legendas, cabeçalho, faixa "Ativo", abas e barra de filtro ficam fixos e só
-  a lista rola, como na web. Isso importa no celular deitado, com pouca altura.
+- O player abre deitado, então o arranjo deitado é o principal. Medido com os componentes da web
+  a 800×360 (um celular comum deitado): na altura que o menu tem na web em tela cheia (62% da
+  tela, 223 px), a lista do painel Áudio e Legendas fica com 0 px; mesmo com a tela toda, sobram
+  de 100 a 152 px, porque cabeçalho, faixa "Ativo", abas e barra de filtro ficam fixos. Por isso
+  o Android não copia esse arranjo.
+- Deitado: o menu abre como painel lateral à direita, com a altura toda da tela e margens
+  pequenas, com até uns 420 dp de largura e no máximo 60% da largura da tela. Tocar fora fecha,
+  como hoje.
+- Em pé (depois de "Girar Tela"): o menu abre por baixo, na largura toda com margens, com até
+  75% da altura, como a web faz no celular.
+- No painel Áudio e Legendas, só a primeira linha fica fixa: voltar, abas "Áudio (N)" e
+  "Legendas (M)" e fechar. Faixa "Ativo", filtro e ordenação ficam no topo da lista e rolam com
+  ela. Assim a parte que rola ocupa toda a altura abaixo dessa linha (cerca de 280 dp a 800×360)
+  e o começo da lista aparece ao abrir.
+- Engrenagem: os quatro cartões (Qualidade, Áudio e Legendas, Velocidade, Escala de Tela)
+  aparecem sem rolar a 800×360 dp; as ações ficam abaixo e rolam se faltar espaço.
+- Ao girar com o menu aberto, ele continua aberto (como hoje) e passa para o arranjo da nova
+  orientação.
+- Vindo da engrenagem, o painel tem seta de voltar; aberto pelos botões da barra, não tem, como
+  na web.
 - O botão de qualidade da barra abre Qualidade; o de legendas abre o painel na aba Legendas.
 - Cores e medidas seguem a web: cartão `#11151E`, cartão ativo `#161B26` com borda `#F97316`,
   bordas brancas a 9%, texto secundário `#94A3B8`, laranjas `#F97316`, `#FB923C` e `#FDBA74`.
@@ -192,11 +241,13 @@ clique)") ficam escritos no Java.
 - O menu da engrenagem passa a ter Qualidade e Áudio e Legendas, como na web; os botões da barra
   continuam como atalhos. O teste de 29/11 que proíbe isso (`src/lib/nativeVlcPlayer.test.ts:395`)
   muda junto.
-- Na web, o botão de legendas abre o painel na aba Áudio (`initialSection="audio"` fixo em
-  `AnimePlayer.tsx:3741`). No Android ele abre em Legendas, como hoje.
+- Na web, a barra tem um botão só, "Áudio e legendas", que mostra a etiqueta de áudio e abre o
+  painel na aba Áudio (`AnimePlayer.tsx:3533`). No Android o botão da barra é de legendas (ícone
+  de legenda, `vlc_btn_tracks`) e continua abrindo na aba Legendas.
 - Compilação: este ambiente tem JDK 21 e acesso aos servidores do Android SDK e do Gradle. O SDK
   é instalado aqui para compilar o APK e para o hook de pre-push, que bloqueia push com mudança
   em `android/` sem SDK.
+- Aqui não roda emulador Android. O APK de debug é testado no celular do usuário.
 
 ## Fica a critério de quem implementa
 
@@ -204,20 +255,27 @@ clique)") ficam escritos no Java.
 - Como dividir o `VlcPlayerActivity.java` (por exemplo, classes separadas para desenhar os
   menus).
 - Os ícones em vetor (os da web vêm do lucide).
-- Largura exata do cartão e espaçamentos.
-- Quando reenviar o estado (por exemplo, juntar mudanças seguidas num envio só).
+- Margens, largura exata do painel e espaçamentos, dentro das metas de Telas.
+- Como o menu de filtro abre (dentro do painel ou numa janela por cima) e as animações.
+- Quando reenviar o estado (por exemplo, juntar mudanças seguidas num envio só) e o tempo de
+  espera antes de voltar aos menus de hoje (2 s é o ponto de partida).
 
 ## Como saber que funcionou
 
 - Vitest: para as mesmas entradas, a função que monta o modelo produz os mesmos cartões,
-  filtros, rótulos e ordens que a web mostra; a seleção pendente resolve o id certo; o resultado
-  é JSON puro.
+  filtros, rótulos e ordens que a web mostra; a seleção pendente resolve o id certo; o
+  `fallbackAudio` de um episódio aberto pela gaveta sai igual ao da página do episódio; o
+  resultado é JSON puro.
+- JUnit: a regra do item 4 (descartar, manter o último, voltar aos menus de hoje depois de 2 s
+  sem resposta, ignorar toque em item que sumiu).
 - Guarda estática, no estilo de `androidBuildGuard.test.ts`: as chaves que o Java lê existem no
   tipo TypeScript do modelo, e os nomes do evento e do método batem nos dois lados. Outra
   confirma que os menus de hoje continuam sendo usados quando não há modelo.
 - O teste da linha 395 atualizado para a estrutura nova; os demais testes do player nativo
   passando.
 - O APK compila (`./gradlew assembleDebug`).
-- No aparelho, com o APK de debug: um episódio com vários servidores (DUB, LEG, multi-áudio,
-  torrent); filtrar, combinar filtros e ordenar; trocar de servidor por um chip de áudio e por
-  uma legenda de outro servidor; trocar de episódio dentro do player e ver o menu atualizado.
+- No celular, com o APK de debug, deitado: um episódio com vários servidores (DUB, LEG,
+  multi-áudio, torrent); a lista aparece ao abrir o painel; os quatro cartões da engrenagem
+  aparecem sem rolar; filtrar, combinar filtros e ordenar; trocar de servidor por um chip de
+  áudio e por uma legenda de outro servidor; trocar de episódio dentro do player e ver o menu
+  atualizado. Depois, "Girar Tela" com o menu aberto e repetir em pé.
