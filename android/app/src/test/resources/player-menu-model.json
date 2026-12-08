@@ -1,0 +1,451 @@
+{
+  "builtFor": {
+    "serverNume": "torrent:judas:1",
+    "audioTrackId": 2,
+    "subtitleTrackId": 4,
+    "streamIndex": 0
+  },
+  "main": {
+    "qualitySummary": "Resolução única do servidor",
+    "qualityLabel": "1080p",
+    "audioSummary": "Nyaa · [Judas] Frieren: Beyond Journey's End - S01E28 (1080p HEVC 10bit)",
+    "audioLabel": "PT",
+    "audioTone": "emerald"
+  },
+  "activeStrip": {
+    "serverLabel": "Judas (Torrent)",
+    "audioLabel": "PT-BR",
+    "subtitleLabel": "Português"
+  },
+  "quality": {
+    "isSingleQuality": true,
+    "options": [
+      {
+        "streamIndex": 0,
+        "label": "1080p",
+        "tierBadge": "Full HD",
+        "readOnly": true
+      }
+    ]
+  },
+  "audio": {
+    "totalCount": 7,
+    "cards": [
+      {
+        "nume": "torrent:judas:1",
+        "serverName": "[Judas] Frieren: Beyond Journey's End - S01E28 (1080p HEVC 10bit)",
+        "providerName": "Nyaa",
+        "isOffline": false,
+        "isTorrent": true,
+        "isMultiAudio": true,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": null,
+        "resolution": "1080p",
+        "sizeLabel": "1.4 GB",
+        "seedHealth": {
+          "count": 148,
+          "status": "healthy",
+          "label": "148 seeds"
+        },
+        "metaLine": "1080p · MKV · 1.4 GB · 148 seeds · 3 legendas",
+        "torrentMetaBeforeSeeds": [
+          "1080p",
+          "MKV",
+          "1.4 GB"
+        ],
+        "torrentMetaAfterSeeds": [
+          "3 legendas"
+        ],
+        "subtitleCount": 3,
+        "chips": [
+          {
+            "id": "1",
+            "label": "Japonês",
+            "tone": "sky",
+            "action": {
+              "kind": "audioTrack",
+              "trackId": 1
+            }
+          },
+          {
+            "id": "2",
+            "label": "Português",
+            "tone": "emerald",
+            "action": {
+              "kind": "audioTrack",
+              "trackId": 2
+            }
+          }
+        ],
+        "filterKeys": [
+          "TORRENT",
+          "MULTI",
+          "JP",
+          "PT",
+          "1080P"
+        ],
+        "action": {
+          "kind": "none"
+        }
+      },
+      {
+        "nume": "topanimes:DUB:1",
+        "serverName": "Aniplay",
+        "providerName": "TopAnimes",
+        "isOffline": false,
+        "isTorrent": false,
+        "isMultiAudio": false,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": {
+          "label": "PT-BR · Dublado",
+          "tone": "emerald"
+        },
+        "resolution": "1080p",
+        "sizeLabel": "",
+        "seedHealth": null,
+        "metaLine": "TopAnimes · Stream · 1080p · Sem legenda externa",
+        "torrentMetaBeforeSeeds": [],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 0,
+        "chips": [],
+        "filterKeys": [
+          "PT",
+          "1080P"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "topanimes:DUB:1"
+        }
+      },
+      {
+        "nume": "topanimes:DUB:2",
+        "serverName": "KojimaCDN",
+        "providerName": "TopAnimes",
+        "isOffline": false,
+        "isTorrent": false,
+        "isMultiAudio": false,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": {
+          "label": "PT-BR · Dublado",
+          "tone": "emerald"
+        },
+        "resolution": "720p",
+        "sizeLabel": "",
+        "seedHealth": null,
+        "metaLine": "TopAnimes · Stream · 720p · Sem legenda externa",
+        "torrentMetaBeforeSeeds": [],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 0,
+        "chips": [],
+        "filterKeys": [
+          "PT"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "topanimes:DUB:2"
+        }
+      },
+      {
+        "nume": "topanimes:LEG:1",
+        "serverName": "KojimaCDN",
+        "providerName": "TopAnimes",
+        "isOffline": false,
+        "isTorrent": false,
+        "isMultiAudio": false,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": {
+          "label": "Japonês · Legendado",
+          "tone": "sky"
+        },
+        "resolution": "1080p",
+        "sizeLabel": "",
+        "seedHealth": null,
+        "metaLine": "TopAnimes · Stream · 1080p · 1 legenda externa",
+        "torrentMetaBeforeSeeds": [],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 1,
+        "chips": [],
+        "filterKeys": [
+          "JP",
+          "1080P"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "topanimes:LEG:1"
+        }
+      },
+      {
+        "nume": "hinata:LEG:1",
+        "serverName": "Mixdrop",
+        "providerName": "Hinata Soul",
+        "isOffline": false,
+        "isTorrent": false,
+        "isMultiAudio": false,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": {
+          "label": "Japonês · Legendado",
+          "tone": "sky"
+        },
+        "resolution": "720p",
+        "sizeLabel": "",
+        "seedHealth": null,
+        "metaLine": "Hinata Soul · Stream · 720p · Legenda embutida",
+        "torrentMetaBeforeSeeds": [],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 0,
+        "chips": [],
+        "filterKeys": [
+          "JP"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "hinata:LEG:1"
+        }
+      },
+      {
+        "nume": "torrent:erai:2",
+        "serverName": "[Erai-raws] Sousou no Frieren - Episode 28 [720p][HEVC]",
+        "providerName": "Nyaa",
+        "isOffline": false,
+        "isTorrent": true,
+        "isMultiAudio": false,
+        "unavailable": false,
+        "unavailableReason": "",
+        "singleBadge": null,
+        "resolution": "720p",
+        "sizeLabel": "680 MB",
+        "seedHealth": {
+          "count": 2,
+          "status": "slow",
+          "label": "2 seeds (lento)"
+        },
+        "metaLine": "720p · 680 MB · 2 seeds (lento)",
+        "torrentMetaBeforeSeeds": [
+          "720p",
+          "680 MB"
+        ],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 0,
+        "chips": [
+          {
+            "id": "torrent:erai:2:jp",
+            "label": "Japonês · Original",
+            "tone": "sky",
+            "action": {
+              "kind": "serverWithAudio",
+              "serverNume": "torrent:erai:2",
+              "audioChipId": "torrent:erai:2:jp",
+              "audioLanguageKey": "JP"
+            }
+          }
+        ],
+        "filterKeys": [
+          "TORRENT",
+          "JP"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "torrent:erai:2"
+        }
+      },
+      {
+        "nume": "animesonline:LEG:1",
+        "serverName": "AnimesOnline [LEG] · Streamtape",
+        "providerName": "AnimesOnline",
+        "isOffline": false,
+        "isTorrent": false,
+        "isMultiAudio": false,
+        "unavailable": true,
+        "unavailableReason": "Servidor fora do ar",
+        "singleBadge": {
+          "label": "Japonês · Legendado",
+          "tone": "sky"
+        },
+        "resolution": "",
+        "sizeLabel": "",
+        "seedHealth": null,
+        "metaLine": "AnimesOnline · Stream · Indisponível agora",
+        "torrentMetaBeforeSeeds": [],
+        "torrentMetaAfterSeeds": [],
+        "subtitleCount": 0,
+        "chips": [],
+        "filterKeys": [
+          "JP"
+        ],
+        "action": {
+          "kind": "server",
+          "serverNume": "animesonline:LEG:1"
+        }
+      }
+    ],
+    "order": {
+      "quality-desc": [
+        "torrent:judas:1",
+        "topanimes:DUB:1",
+        "topanimes:LEG:1",
+        "topanimes:DUB:2",
+        "hinata:LEG:1",
+        "torrent:erai:2",
+        "animesonline:LEG:1"
+      ],
+      "quality-asc": [
+        "topanimes:DUB:2",
+        "hinata:LEG:1",
+        "torrent:erai:2",
+        "torrent:judas:1",
+        "topanimes:DUB:1",
+        "topanimes:LEG:1",
+        "animesonline:LEG:1"
+      ],
+      "seeds": [
+        "torrent:judas:1",
+        "torrent:erai:2",
+        "topanimes:DUB:1",
+        "topanimes:LEG:1",
+        "topanimes:DUB:2",
+        "hinata:LEG:1",
+        "animesonline:LEG:1"
+      ]
+    },
+    "filterSet": {
+      "allChip": {
+        "label": "Todos",
+        "count": 7
+      },
+      "filters": [
+        {
+          "id": "PT",
+          "label": "PT-BR",
+          "count": 3,
+          "group": "language",
+          "matchCategory": "language"
+        },
+        {
+          "id": "JP",
+          "label": "Japonês",
+          "count": 5,
+          "group": "language",
+          "matchCategory": "language"
+        },
+        {
+          "id": "1080P",
+          "label": "1080p",
+          "count": 3,
+          "group": "quality",
+          "matchCategory": "resolution"
+        },
+        {
+          "id": "TORRENT",
+          "label": "Torrent",
+          "count": 2,
+          "group": "source",
+          "matchCategory": "source"
+        }
+      ]
+    },
+    "showFilter": true,
+    "showSort": true,
+    "sortIsDropdown": true,
+    "sortModes": [
+      {
+        "id": "quality-desc",
+        "label": "Maior qualidade",
+        "description": "Maior resolução primeiro (padrão)"
+      },
+      {
+        "id": "quality-asc",
+        "label": "Menor qualidade",
+        "description": "Menor resolução primeiro"
+      },
+      {
+        "id": "seeds",
+        "label": "Mais seeds",
+        "description": "Torrents mais saudáveis primeiro"
+      }
+    ],
+    "embeddedTracks": [
+      {
+        "trackId": 1,
+        "label": "Japonês"
+      },
+      {
+        "trackId": 2,
+        "label": "Português (Brasil)"
+      }
+    ]
+  },
+  "subtitles": {
+    "totalCount": 1,
+    "priorityItems": [
+      {
+        "key": "PT",
+        "label": "Português (Brasil)",
+        "languageLabel": "Português",
+        "kind": "full",
+        "kindBadgeLabel": "Completa",
+        "formatBadge": "ASS",
+        "detailLine": "Faixa #1 · [Judas] Frieren: Beyond Journey's End - S01E28 (1080p HEVC 10bit) · Diálogos completos",
+        "isLocal": false,
+        "filterKeys": [
+          "PT"
+        ],
+        "trackId": 4
+      }
+    ],
+    "otherItems": [],
+    "filterSet": {
+      "allChip": {
+        "label": "Todas (1)",
+        "count": 1
+      },
+      "filters": [
+        {
+          "id": "PT",
+          "label": "Português",
+          "count": 1,
+          "group": "language",
+          "matchCategory": "language"
+        }
+      ]
+    },
+    "showFilter": false
+  },
+  "scaleModes": [
+    {
+      "id": "best-fit",
+      "index": 0,
+      "label": "Ajustar (Padrão)",
+      "description": "Mantém a proporção original sem cortes"
+    },
+    {
+      "id": "fit-screen",
+      "index": 1,
+      "label": "Ajustar à tela",
+      "description": "Ajusta o quadro às bordas da tela"
+    },
+    {
+      "id": "fill",
+      "index": 2,
+      "label": "Preencher",
+      "description": "Preenche toda a tela (pode cortar bordas)"
+    },
+    {
+      "id": "16:9",
+      "index": 3,
+      "label": "16:9",
+      "description": "Força proporção widescreen 16:9"
+    },
+    {
+      "id": "original",
+      "index": 4,
+      "label": "Original",
+      "description": "Exibe na resolução nativa do vídeo"
+    }
+  ],
+  "applySelection": null
+}
