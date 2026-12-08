@@ -21,6 +21,8 @@ final class PlayerMenuPlacement {
     static final int MENU_WIDTH_DP = 344;
     static final int TRACKS_MAX_WIDTH_DP = 420;
     static final int TRACKS_MAX_HEIGHT_DP = 430;
+    /** At the end of a list that scrolls: the web's 5 px scroll bar and the list's 2 px (pr-0.5). */
+    static final int SCROLL_BAR_GUTTER_DP = 7;
 
     /** On the right of the screen; otherwise across its width. */
     final boolean alignRight;
@@ -68,5 +70,18 @@ final class PlayerMenuPlacement {
      */
     int topInsetDp() {
         return Math.max(marginDp, layerHeightDp - GAP_DP - maxHeightDp);
+    }
+
+    /** A list taller than its room (0 while not measured) scrolls, and its scroll bar shows. */
+    static boolean overflows(int contentHeight, int room) {
+        return room > 0 && contentHeight > room;
+    }
+
+    /**
+     * Room kept at the end of a menu's list for its scroll bar, so the bar is never over the
+     * cards: like the web's, which takes its own room only while the list scrolls.
+     */
+    static int scrollBarGutterDp(boolean overflows) {
+        return overflows ? SCROLL_BAR_GUTTER_DP : 0;
     }
 }

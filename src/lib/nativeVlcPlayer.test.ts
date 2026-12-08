@@ -518,6 +518,15 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(rendererJava, /PlayerMenuComposer\.scrollHint\(/);
   });
 
+  it('keeps the scroll bar beside the list, never over its cards, like the web', () => {
+    const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
+    // The bar is drawn at the list's edge, over its end padding, not over the content.
+    assert.match(scroll, /android:scrollbarStyle="outsideOverlay"/);
+    // That padding is there only while the list scrolls (a list that fits keeps its width).
+    assert.match(rendererJava, /PlayerMenuPlacement\.scrollBarGutterDp\(overflows\)/);
+    assert.match(rendererJava, /scroll\.setPaddingRelative\(/);
+  });
+
   it('offers the simple-menu switch only in debuggable builds', () => {
     assert.match(activityJava, /FLAG_DEBUGGABLE[\s\S]{0,400}ignoreMenuModelForDebug/);
     assert.match(gradle, /applicationIdSuffix "\.debug"/);

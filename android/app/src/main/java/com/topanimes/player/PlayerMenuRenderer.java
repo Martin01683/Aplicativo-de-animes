@@ -130,7 +130,7 @@ final class PlayerMenuRenderer {
         this.items = items;
         this.scrollHint = card.findViewById(R.id.vlc_settings_scroll_hint);
         // The panel's height depends on the screen, so whether its list fits is measured.
-        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> v.post(this::updateScrollHint));
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> v.post(this::updateScrollState));
         this.actions = actions;
         this.density = activity.getResources().getDisplayMetrics().density;
         this.medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
@@ -341,14 +341,23 @@ final class PlayerMenuRenderer {
             audioTab,
             audioTab ? audio.cards.size() : subs.priority.size() + subs.others.size()
         );
-        updateScrollHint();
+        updateScrollState();
     }
 
-    /** Shows the panel's line while its list does not fit, with the count of the list drawn. */
-    private void updateScrollHint() {
+    /**
+     * While the list does not fit: room at its end for the scroll bar (drawn there, at the list's
+     * edge, by scrollbarStyle outsideOverlay) and, in the panel, its line with the count drawn.
+     * Narrower, the list only gets taller, so this settles after one more layout.
+     */
+    private void updateScrollState() {
         View content = scroll.getChildAt(0);
         int room = scroll.getHeight() - scroll.getPaddingTop() - scroll.getPaddingBottom();
-        boolean show = !scrollHintText.isEmpty() && content != null && room > 0 && content.getHeight() > room;
+        boolean overflows = content != null && PlayerMenuPlacement.overflows(content.getHeight(), room);
+        int end = dp(PlayerMenuPlacement.scrollBarGutterDp(overflows));
+        if (scroll.getPaddingEnd() != end) {
+            scroll.setPaddingRelative(scroll.getPaddingStart(), scroll.getPaddingTop(), end, scroll.getPaddingBottom());
+        }
+        boolean show = overflows && !scrollHintText.isEmpty();
         if (show && !scrollHintText.contentEquals(scrollHint.getText())) scrollHint.setText(scrollHintText);
         int visibility = show ? View.VISIBLE : View.GONE;
         if (scrollHint.getVisibility() != visibility) scrollHint.setVisibility(visibility);

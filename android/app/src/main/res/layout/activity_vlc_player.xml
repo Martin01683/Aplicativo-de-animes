@@ -651,6 +651,7 @@
                 android:fadingEdgeLength="32dp"
                 android:requiresFadingEdge="vertical"
                 android:scrollbarSize="3dp"
+                android:scrollbarStyle="outsideOverlay"
                 android:scrollbarThumbVertical="@drawable/bg_player_menu_scrollbar"
                 android:scrollbars="vertical">
 

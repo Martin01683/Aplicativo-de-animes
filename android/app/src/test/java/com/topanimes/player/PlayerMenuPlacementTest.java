@@ -82,6 +82,18 @@ public class PlayerMenuPlacementTest {
     }
 
     @Test
+    public void aListThatScrollsKeepsRoomForItsScrollBarLikeTheWeb() {
+        // The web's 5 px bar takes its own room next to the list's 2 px padding (pr-0.5).
+        assertEquals(7, PlayerMenuPlacement.scrollBarGutterDp(true));
+        // A list that fits has no bar and keeps the full width.
+        assertEquals(0, PlayerMenuPlacement.scrollBarGutterDp(false));
+        assertTrue(PlayerMenuPlacement.overflows(601, 600));
+        assertFalse(PlayerMenuPlacement.overflows(600, 600));
+        // Not measured yet: nothing scrolls.
+        assertFalse(PlayerMenuPlacement.overflows(100, 0));
+    }
+
+    @Test
     public void anUnknownScreenSizeGivesNoNegativeSizes() {
         PlayerMenuPlacement p = PlayerMenuPlacement.compute(0, 0, true);
         assertEquals(0, p.widthDp);
