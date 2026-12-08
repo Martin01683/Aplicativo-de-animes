@@ -92,6 +92,51 @@ export function inferEpisodeAudioFromMetadata(params: {
 }
 
 /**
+ * Audio expected for an episode: the episode's own type in the series list, then the series type,
+ * then what the page URL/titles suggest.
+ */
+export function resolveEpisodeFallbackAudio(params: {
+  episodeAudioType?: AudioType | null;
+  seriesAudioType?: AudioType | null;
+  url: string;
+  title?: string;
+  seriesTitle?: string;
+  seriesUrl?: string;
+}): 'DUB' | 'LEG' | undefined {
+  if (params.episodeAudioType === 'DUB' || params.episodeAudioType === 'LEG') {
+    return params.episodeAudioType;
+  }
+  if (params.seriesAudioType === 'DUB' || params.seriesAudioType === 'LEG') {
+    return params.seriesAudioType;
+  }
+  return inferEpisodeAudioFromMetadata({
+    url: params.url,
+    title: params.title,
+    seriesTitle: params.seriesTitle,
+    seriesUrl: params.seriesUrl,
+  });
+}
+
+/**
+ * Embedded audio track that satisfies an audio choice made before the server switch:
+ * same track id first, then same language (PT matches PT-BR and the other way around).
+ */
+export function matchPendingAudioTrack<T extends AudioTrackOption>(
+  tracks: readonly T[],
+  pending: { trackId?: string; languageKey?: string }
+): T | undefined {
+  const byId = pending.trackId ? tracks.find((t) => t.id === pending.trackId) : undefined;
+  if (byId) return byId;
+  const key = pending.languageKey;
+  if (!key) return undefined;
+  return tracks.find((t) => {
+    const code = formatLanguageShortCode(t.language || t.label);
+    if (!code) return false;
+    return code === key || code.startsWith(`${key}-`) || key.startsWith(`${code}-`);
+  });
+}
+
+/**
  * Resolves the effective audio bucket ('MULTI' | 'DUB' | 'LEG' | 'OTHER') of a PlayerOption.
  */
 export function inferPlayerOptionAudioType(
@@ -1367,9 +1412,9 @@ export function sortAudioServerCards(
   });
 }
 
-type TrackFilterCategory = 'resolution' | 'source' | 'multi' | 'subtitleKind' | 'language';
+export type TrackFilterCategory = 'resolution' | 'source' | 'multi' | 'subtitleKind' | 'language';
 
-function getTrackFilterCategory(chipId: string): TrackFilterCategory {
+export function getTrackFilterCategory(chipId: string): TrackFilterCategory {
   switch (chipId) {
     case '1080P':
       return 'resolution';

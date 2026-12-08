@@ -31,6 +31,7 @@ import {
   type TorrentSeedHealth,
 } from '../lib/episodeServers';
 import type { AudioTrackOption } from '../lib/types';
+import { listAudioSortModes } from '../lib/playerMenuText';
 
 export interface PlayerSubtitleEntry {
   id: string;
@@ -129,14 +130,8 @@ function getSubtitleKindBadgeClasses(kind: SubtitlePanelItem['kind']): string {
 }
 
 function getSortShortText(mode: AudioServerSortMode): string {
-  switch (mode) {
-    case 'quality-asc':
-      return 'Menor qualidade';
-    case 'seeds':
-      return 'Mais seeds';
-    default:
-      return 'Maior qualidade';
-  }
+  const modes = listAudioSortModes(true);
+  return (modes.find((m) => m.id === mode) ?? modes[0]).label;
 }
 
 function getSortLabel(mode: AudioServerSortMode, hasDropdown: boolean): string {
@@ -325,31 +320,7 @@ export function PlayerTracksPanel({
         );
   const totalVisibleSubs = filteredPrioritySubs.length + filteredOtherSubs.length;
 
-  const sortOptions: ReadonlyArray<{
-    id: AudioServerSortMode;
-    label: string;
-    description: string;
-  }> = [
-    {
-      id: 'quality-desc',
-      label: 'Maior qualidade',
-      description: 'Maior resolução primeiro (padrão)',
-    },
-    {
-      id: 'quality-asc',
-      label: 'Menor qualidade',
-      description: 'Menor resolução primeiro',
-    },
-    ...(panelModel.hasTorrents
-      ? [
-          {
-            id: 'seeds' as const,
-            label: 'Mais seeds',
-            description: 'Torrents mais saudáveis primeiro',
-          },
-        ]
-      : []),
-  ];
+  const sortOptions = listAudioSortModes(panelModel.hasTorrents);
 
   const renderSubtitleCard = (sub: SubtitlePanelItem) => (
     <button

@@ -44,8 +44,10 @@ import {
   formatCompactAudioBarLabel,
   formatLanguageShortCode,
   groupEpisodeServersByAudio,
+  matchPendingAudioTrack,
   type AlternateAudioNextEpisode,
 } from '../lib/episodeServers';
+import { formatActiveServerLabel } from '../lib/playerMenuText';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 import { PlayerTracksPanel } from './PlayerTracksPanel';
 import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
@@ -2509,19 +2511,7 @@ export function AnimePlayer({
   useEffect(() => {
     const pending = pendingEmbeddedAudioRef.current;
     if (!pending || embeddedAudioTracks.length === 0) return;
-    const match =
-      (pending.trackId ? embeddedAudioTracks.find((t) => t.id === pending.trackId) : undefined) ||
-      (pending.languageKey
-        ? embeddedAudioTracks.find((t) => {
-            const code = formatLanguageShortCode(t.language || t.label);
-            if (!code) return false;
-            return (
-              code === pending.languageKey ||
-              code.startsWith(`${pending.languageKey}-`) ||
-              pending.languageKey!.startsWith(`${code}-`)
-            );
-          })
-        : undefined);
+    const match = matchPendingAudioTrack(embeddedAudioTracks, pending);
     if (match) {
       pendingEmbeddedAudioRef.current = null;
       handleSelectEmbeddedAudioTrack(match.id);
@@ -2580,18 +2570,17 @@ export function AnimePlayer({
     [activeEmbeddedAudioTrack, groupedServers.activeAudio]
   );
 
-  const activeServerLabel = useMemo(() => {
-    if (groupedServers.activeServerName) {
-      return groupedServers.activeProviderName
-        ? `${groupedServers.activeProviderName} · ${groupedServers.activeServerName}`
-        : groupedServers.activeServerName;
-    }
-    return selectedServerOption?.label || 'Padrão';
-  }, [
-    groupedServers.activeProviderName,
-    groupedServers.activeServerName,
-    selectedServerOption?.label,
-  ]);
+  const activeServerLabel = useMemo(
+    () =>
+      formatActiveServerLabel(
+        {
+          activeServerName: groupedServers.activeServerName,
+          activeProviderName: groupedServers.activeProviderName,
+        },
+        selectedServerOption?.label
+      ),
+    [groupedServers.activeProviderName, groupedServers.activeServerName, selectedServerOption?.label]
+  );
 
   const displayCurrentSec = useNativeVlc ? nativeResumeMs / 1000 : currentTime;
   const displayDurationSec = useNativeVlc ? nativeDurationMs / 1000 : duration;

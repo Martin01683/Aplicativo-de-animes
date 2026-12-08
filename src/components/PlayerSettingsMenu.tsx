@@ -20,6 +20,12 @@ import {
   type VideoScaleMode,
 } from '../lib/playbackProgress';
 import type { PlayerQualityMenuModel } from '../lib/playerQualityMenu';
+import type { AudioLanguageTone } from '../lib/episodeServers';
+import {
+  VIDEO_SCALE_DESCRIPTIONS,
+  formatQualityMenuSummary,
+  getAudioLabelTone,
+} from '../lib/playerMenuText';
 
 export type PlayerSettingsViewTab = 'main' | 'quality' | 'speed' | 'scale';
 
@@ -50,25 +56,19 @@ interface PlayerSettingsMenuProps {
   onDownloadOrCopyStream: () => void;
 }
 
-const VIDEO_SCALE_DESCRIPTIONS: Record<VideoScaleMode, string> = {
-  'best-fit': 'Mantém a proporção original sem cortes',
-  'fit-screen': 'Ajusta o quadro às bordas da tela',
-  fill: 'Preenche toda a tela (pode cortar bordas)',
-  '16:9': 'Força proporção widescreen 16:9',
-  original: 'Exibe na resolução nativa do vídeo',
+const NEUTRAL_AUDIO_PILL_CLASSES = 'border-white/15 bg-white/[0.06] text-slate-300';
+
+const AUDIO_PILL_CLASSES: Record<AudioLanguageTone, string> = {
+  emerald: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+  sky: 'border-sky-500/35 bg-sky-500/15 text-sky-300',
+  amber: 'border-amber-500/35 bg-amber-500/15 text-amber-200',
+  rose: NEUTRAL_AUDIO_PILL_CLASSES,
+  violet: NEUTRAL_AUDIO_PILL_CLASSES,
+  slate: NEUTRAL_AUDIO_PILL_CLASSES,
 };
 
 function getAudioPillClasses(audioLabel: string): string {
-  if (/^(?:dub|pt)/i.test(audioLabel)) {
-    return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300';
-  }
-  if (/^(?:leg|jp)/i.test(audioLabel)) {
-    return 'border-sky-500/35 bg-sky-500/15 text-sky-300';
-  }
-  if (/^multi/i.test(audioLabel)) {
-    return 'border-amber-500/35 bg-amber-500/15 text-amber-200';
-  }
-  return 'border-white/15 bg-white/[0.06] text-slate-300';
+  return AUDIO_PILL_CLASSES[getAudioLabelTone(audioLabel)];
 }
 
 export function PlayerSettingsMenu({
@@ -164,11 +164,7 @@ export function PlayerSettingsMenu({
                     Qualidade
                   </span>
                   <span className="mt-0.5 block truncate text-[11px] leading-tight text-slate-400">
-                    {qualityModel.isSingleQuality
-                      ? 'Resolução única do servidor'
-                      : qualityModel.autoOption?.isActive
-                        ? 'Ajuste automático ativo'
-                        : 'Resolução manual'}
+                    {formatQualityMenuSummary(qualityModel)}
                   </span>
                 </span>
               </span>

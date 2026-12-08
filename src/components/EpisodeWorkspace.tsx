@@ -48,9 +48,9 @@ import {
 } from '../lib/episodeAvailability';
 import {
   groupEpisodeServersByAudio,
-  inferEpisodeAudioFromMetadata,
   inferPlayerOptionAudioType,
   resolveAudioAwareSeriesNavigation,
+  resolveEpisodeFallbackAudio,
   type ServerAudioBucket,
 } from '../lib/episodeServers';
 import { extractEpisodeNumber, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
@@ -2089,27 +2089,25 @@ export function EpisodeWorkspace({
     }
   }, [episode.url, playableOptions]);
 
-  const episodeFallbackAudio = useMemo(() => {
-    if (matchedSeriesEpisode?.audioType === 'DUB' || matchedSeriesEpisode?.audioType === 'LEG') {
-      return matchedSeriesEpisode.audioType;
-    }
-    if (effectiveSeriesAudioType === 'DUB' || effectiveSeriesAudioType === 'LEG') {
-      return effectiveSeriesAudioType;
-    }
-    return inferEpisodeAudioFromMetadata({
-      url: episode.url,
-      title: episode.title,
-      seriesTitle: episode.seriesTitle,
-      seriesUrl: effectiveSeriesUrl,
-    });
-  }, [
-    effectiveSeriesAudioType,
-    effectiveSeriesUrl,
-    episode.seriesTitle,
-    episode.title,
-    episode.url,
-    matchedSeriesEpisode?.audioType,
-  ]);
+  const episodeFallbackAudio = useMemo(
+    () =>
+      resolveEpisodeFallbackAudio({
+        episodeAudioType: matchedSeriesEpisode?.audioType,
+        seriesAudioType: effectiveSeriesAudioType,
+        url: episode.url,
+        title: episode.title,
+        seriesTitle: episode.seriesTitle,
+        seriesUrl: effectiveSeriesUrl,
+      }),
+    [
+      effectiveSeriesAudioType,
+      effectiveSeriesUrl,
+      episode.seriesTitle,
+      episode.title,
+      episode.url,
+      matchedSeriesEpisode?.audioType,
+    ]
+  );
   episodeFallbackAudioRef.current = episodeFallbackAudio;
 
   const selectedOptionEffectiveAudio = useMemo(() => {
