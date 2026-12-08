@@ -831,6 +831,34 @@ function findSeasonFinaleEpisode(episodes: readonly AnimeEpisodeLink[]): AnimeEp
 }
 
 /**
+ * Keeps the scheduled (LiveChart) episodes that come after the latest playable server episode in
+ * its own season. Projections landing in another season are left out: they would announce a
+ * wrong next episode (e.g. "T2 · EP 1" after a server page numbered as season 1).
+ */
+function pickScheduledEpisodesAfterLatestServerEpisode(
+  scheduledEpisodes: readonly AnimeEpisodeLink[],
+  serverEpisodes: readonly AnimeEpisodeLink[]
+): AnimeEpisodeLink[] {
+  let latestSeason = 0;
+  let latestEpisode = 0;
+  for (const ep of serverEpisodes) {
+    const season = normalizeSeasonNum(ep.seasonNumber);
+    const episode = ep.episodeNumber || 0;
+    if (season === 0 || episode <= 0) continue;
+    if (season > latestSeason || (season === latestSeason && episode > latestEpisode)) {
+      latestSeason = season;
+      latestEpisode = episode;
+    }
+  }
+  if (latestSeason === 0) return [];
+  return scheduledEpisodes.filter(
+    (ep) =>
+      normalizeSeasonNum(ep.seasonNumber) === latestSeason &&
+      (ep.episodeNumber || 0) > latestEpisode
+  );
+}
+
+/**
  * Verifies that a LiveChart.me weekly schedule hint actually belongs to the target catalog
  * season before upgrading dates or synthesizing upcoming episodes.
  * Prevents a newer season/spin-off/fuzzy match from overwriting historical episode dates
@@ -1039,6 +1067,9 @@ export function mergeServerAndCatalogEpisodes(params: {
       )
   );
 
+  // Upcoming episodes projected from LiveChart's schedule (not rows of TheTVDB's catalog)
+  const liveChartScheduledEpisodes: AnimeEpisodeLink[] = [];
+
   if (canApplyLiveChartHint && liveChartHint) {
     scopedCatalog = scopedCatalog.map((ep) => {
       if ((ep.seasonNumber || 1) !== targetLiveChartSeason || !ep.episodeNumber) return ep;
@@ -1105,7 +1136,7 @@ export function mergeServerAndCatalogEpisodes(params: {
       const isCurrentOrFuture = epNum >= liveChartHint.episodeNumber;
       const projectedAiringAt =
         liveChartHint.airingAt + (epNum - liveChartHint.episodeNumber) * WEEK_SECONDS;
-      scopedCatalog.push({
+      const scheduledEp = {
         numberLabel:
           targetLiveChartSeason > 1 ? `T${targetLiveChartSeason} · EP ${epNum}` : `EP ${epNum}`,
         episodeNumber: epNum,
@@ -1123,7 +1154,9 @@ export function mergeServerAndCatalogEpisodes(params: {
         airingAt: projectedAiringAt,
         hasExactAiringTime: isCurrentOrFuture,
         availableOnServer: false,
-      });
+      };
+      scopedCatalog.push(scheduledEp);
+      liveChartScheduledEpisodes.push(scheduledEp);
       existingNumsInSeason.add(epNum);
     }
   }
@@ -1307,18 +1340,26 @@ export function mergeServerAndCatalogEpisodes(params: {
   // TheTVDB's season/episode numbering (e.g. a split-cour Season 2 page on TopAnimes vs a single
   // 24-ep Season 1 on TheTVDB), never dump mismatched historical catalog episodes as fake
   // unavailable rows — keep the playable server episodes cleanly!
+  // This is also the path taken when TheTVDB lists no episodes at all: the only catalog rows are
+  // then LiveChart's upcoming episodes, which can never match a server episode. The ones that
+  // continue the latest server episode are kept, so it can still show the next release forecast.
   if (consumedServerUrls.size === 0 && normalizedServerEps.length > 0) {
-    return normalizedServerEps
-      .map((ep) => ({
-        ...ep,
-        availableOnServer: true,
-        airingAt: ep.airingAt ?? parseEpisodeDateToTimestampSec(ep.date),
-      }))
-      .sort(
-        (a, b) =>
-          seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
-          (a.episodeNumber || 0) - (b.episodeNumber || 0)
-      );
+    const playableServerEps = normalizedServerEps.map((ep) => ({
+      ...ep,
+      availableOnServer: true,
+      airingAt: ep.airingAt ?? parseEpisodeDateToTimestampSec(ep.date),
+    }));
+    return [
+      ...playableServerEps,
+      ...pickScheduledEpisodesAfterLatestServerEpisode(
+        liveChartScheduledEpisodes,
+        playableServerEps
+      ),
+    ].sort(
+      (a, b) =>
+        seasonSortKey(a.seasonNumber) - seasonSortKey(b.seasonNumber) ||
+        (a.episodeNumber || 0) - (b.episodeNumber || 0)
+    );
   }
 
   // Preserve any extra server episodes not present in the catalog

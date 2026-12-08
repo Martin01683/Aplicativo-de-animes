@@ -22,6 +22,7 @@ import {
   stripUncensoredTag,
 } from './episodeAvailability';
 import { pickLatestAnimeEpisode } from './favoriteAlerts';
+import { findUpcomingNextEpisode } from './nativeVlcPlayer';
 import type { AnimeEpisodeLink } from './types';
 
 test('parseEpisodeDateToTimestampSec parses ISO, TheTVDB English, and PT-BR dates reliably', () => {
@@ -328,6 +329,116 @@ test('mergeServerAndCatalogEpisodes does not dump mismatched historical seasons 
   assert.ok(merged.every((ep) => ep.availableOnServer === true));
   assert.equal(merged[0].seasonNumber, 2);
   assert.equal(merged[0].url, 'https://topanimes.net/episodio/owari-2-ep-1/');
+});
+
+function buildFlatServerEpisodes(slug: string, count: number, season = 1): AnimeEpisodeLink[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    numberLabel: `${season} - ${idx + 1}`,
+    episodeNumber: idx + 1,
+    seasonNumber: season,
+    title: `Episódio ${idx + 1}`,
+    url: `https://topanimes.org/episodio/${slug}-episodio-${idx + 1}/`,
+  }));
+}
+
+test('mergeServerAndCatalogEpisodes keeps the LiveChart forecast of the episode after the latest server episode when TheTVDB lists no episodes', () => {
+  const ep11AiringAt = Math.floor(Date.parse('2026-12-13T14:00:00Z') / 1000);
+  const serverEpisodes = buildFlatServerEpisodes('ojisan-wa-kawaii-mono-ga-osuki', 10);
+
+  const merged = mergeServerAndCatalogEpisodes({
+    serverTitle: "Uncle's Obsession with Cute Things",
+    serverUrl: 'https://topanimes.org/animes/oji-san-wa-kawaii-mono-ga-osuki/',
+    serverEpisodes,
+    catalogEpisodes: [],
+    liveChartHint: {
+      livechartId: 13382,
+      episodeNumber: 11,
+      airingAt: ep11AiringAt,
+      totalEpisodes: 12,
+    },
+    serverMatched: true,
+    tvdbId: 480889,
+    unifyAllSeasons: true,
+  });
+
+  assert.equal(merged.length, 12);
+  assert.ok(merged.slice(0, 10).every((ep) => ep.availableOnServer === true));
+  assert.equal(merged[9].url, serverEpisodes[9].url);
+
+  // The episode right after the latest one on the server carries LiveChart's exact release time
+  assert.equal(merged[10].seasonNumber, 1);
+  assert.equal(merged[10].episodeNumber, 11);
+  assert.equal(merged[10].availableOnServer, false);
+  assert.equal(merged[10].airingAt, ep11AiringAt);
+  assert.equal(merged[10].hasExactAiringTime, true);
+  assert.equal(merged[11].episodeNumber, 12);
+  assert.equal(merged[11].airingAt, ep11AiringAt + 7 * 86400);
+
+  // ...which is what lets the latest available episode (EP 10) announce EP 11's release forecast
+  assert.equal(findUpcomingNextEpisode(merged, serverEpisodes[9].url)?.episodeNumber, 11);
+});
+
+test('mergeServerAndCatalogEpisodes drops mismatched historical seasons but keeps the LiveChart episodes that follow the latest server episode', () => {
+  const ep3AiringAt = Math.floor(Date.parse('2026-12-12T15:00:00Z') / 1000);
+
+  const merged = mergeServerAndCatalogEpisodes({
+    serverTitle: 'Owari no Seraph: Nagoya Kessen-hen',
+    serverUrl: 'https://topanimes.net/animes/owari-no-seraph-nagoya-kessen-hen/',
+    serverEpisodes: buildFlatServerEpisodes('owari-2', 2, 2),
+    catalogEpisodes: [
+      {
+        numberLabel: 'EP 1',
+        episodeNumber: 1,
+        seasonNumber: 1,
+        title: 'S1 EP 1',
+        url: 'anisync://episode/anime/thetvdb/291/s1/e1',
+        date: 'April 4, 2015',
+      },
+      {
+        numberLabel: 'EP 2',
+        episodeNumber: 2,
+        seasonNumber: 1,
+        title: 'S1 EP 2',
+        url: 'anisync://episode/anime/thetvdb/291/s1/e2',
+        date: 'April 11, 2015',
+      },
+    ],
+    liveChartHint: { livechartId: 291, episodeNumber: 3, airingAt: ep3AiringAt, totalEpisodes: 4 },
+    serverMatched: true,
+    tvdbId: 291,
+  });
+
+  assert.deepEqual(
+    merged.map((ep) => [ep.seasonNumber, ep.episodeNumber, ep.availableOnServer]),
+    [
+      [2, 1, true],
+      [2, 2, true],
+      [2, 3, false],
+      [2, 4, false],
+    ]
+  );
+  assert.equal(merged[2].airingAt, ep3AiringAt);
+});
+
+test('mergeServerAndCatalogEpisodes never appends LiveChart episodes that do not continue the latest server episode', () => {
+  const merged = mergeServerAndCatalogEpisodes({
+    // The title names season 2 while the server numbers its episodes as season 1: LiveChart's
+    // projection lands on "T2 · EP 1..6", which would announce a wrong next episode.
+    serverTitle: 'Demo Anime 2nd Season',
+    serverUrl: 'https://topanimes.org/animes/demo-anime-2nd-season/',
+    serverEpisodes: buildFlatServerEpisodes('demo-anime-2nd-season', 3),
+    catalogEpisodes: [],
+    liveChartHint: {
+      livechartId: 7,
+      episodeNumber: 4,
+      airingAt: Math.floor(Date.parse('2026-12-12T15:00:00Z') / 1000),
+      totalEpisodes: 6,
+    },
+    serverMatched: true,
+  });
+
+  assert.equal(merged.length, 3);
+  assert.ok(merged.every((ep) => ep.availableOnServer === true && ep.seasonNumber === 1));
 });
 
 test('formatUpcomingEpisodeNotice builds clear official forecast messages for player controls', () => {
