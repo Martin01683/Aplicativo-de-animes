@@ -76,6 +76,12 @@ android {
         }
     }
     buildTypes {
+        // O APK de debug (npm run apk:build) é para testes: com ".debug" no pacote e o nome
+        // "Anisync (teste)" (src/debug/res/values/strings.xml), ele instala AO LADO do app de
+        // verdade, sem substituí-lo nem apagar os dados dele.
+        debug {
+            applicationIdSuffix ".debug"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

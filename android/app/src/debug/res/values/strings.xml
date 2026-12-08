@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!-- Debug APK only: the test app installs beside the real one, so its name says it is a test. -->
+<resources>
+    <string name="app_name">Anisync (teste)</string>
+    <string name="title_activity_main">Anisync (teste)</string>
+</resources>

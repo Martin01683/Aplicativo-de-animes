@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -414,6 +415,11 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     // what it has (requestMenuStatePublish) and keeps the newest model for this episode.
     private static final long MENU_STATE_PUBLISH_DELAY_MS = 150L;
     private PlayerMenuModel menuModel = null;
+    /**
+     * Test builds only (a long press on the gear): the menus draw the simple version, as if
+     * JavaScript had sent no model, to compare both on the phone.
+     */
+    private boolean ignoreMenuModelForDebug = false;
     private long menuModelRevision = 0L;
     private long menuStateRevision = 0L;
     private String lastPublishedMenuState = "";
@@ -2755,6 +2761,19 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         btnQuality.setOnClickListener(v -> openSettingsMenu("quality"));
         btnTracks.setOnClickListener(v -> openSettingsMenu("tracks:audio"));
         btnSettings.setOnClickListener(v -> openSettingsMenu("main"));
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            btnSettings.setOnLongClickListener(v -> {
+                ignoreMenuModelForDebug = !ignoreMenuModelForDebug;
+                Toast.makeText(
+                    this,
+                    "Menu simples (teste): " + (ignoreMenuModelForDebug ? "ligado" : "desligado"),
+                    Toast.LENGTH_SHORT
+                ).show();
+                refreshOpenSettingsMenu();
+                updateTracksButton();
+                return true;
+            });
+        }
         if (btnCast != null) {
             btnCast.setOnClickListener(v -> openCastMenu());
         }
@@ -3864,10 +3883,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
         PlayerMenuSnapshot snapshot = buildMenuSnapshot();
         switch (settingsTab) {
             case "main":
-                menuRenderer.showMain(PlayerMenuComposer.main(menuModel, snapshot));
+                menuRenderer.showMain(PlayerMenuComposer.main(menuModelToDraw(), snapshot));
                 break;
             case "quality":
-                menuRenderer.showQuality(PlayerMenuComposer.quality(menuModel, snapshot), settingsFromGear);
+                menuRenderer.showQuality(PlayerMenuComposer.quality(menuModelToDraw(), snapshot), settingsFromGear);
                 break;
             case "speed":
                 menuRenderer.showSpeed(SPEED_OPTIONS, currentSpeed, settingsFromGear);
@@ -3875,11 +3894,12 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             case "scale":
                 menuRenderer.showScale(menuScaleModes(), currentScaleIdx, settingsFromGear);
                 break;
-            case "tracks":
+            case "tracks": {
+                PlayerMenuModel model = menuModelToDraw();
                 menuRenderer.showTracks(
-                    PlayerMenuComposer.audioTab(menuModel, snapshot, menuUiState),
-                    PlayerMenuComposer.subtitleTab(menuModel, snapshot, menuUiState),
-                    PlayerMenuComposer.strip(menuModel, snapshot),
+                    PlayerMenuComposer.audioTab(model, snapshot, menuUiState),
+                    PlayerMenuComposer.subtitleTab(model, snapshot, menuUiState),
+                    PlayerMenuComposer.strip(model, snapshot),
                     menuUiState,
                     settingsFromGear,
                     AUDIO_OUTPUT_IDS,
@@ -3887,11 +3907,17 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
                     audioOutputMode
                 );
                 break;
+            }
             default:
                 renderSettingsTab(settingsTab);
                 break;
         }
         updateTracksButton(snapshot);
+    }
+
+    /** The model the menus draw: null (the simple version) while the test switch is on. */
+    private PlayerMenuModel menuModelToDraw() {
+        return ignoreMenuModelForDebug ? null : menuModel;
     }
 
     /** Redraws the open menu: a new model, a rotation or a choice made in it. */
@@ -3905,8 +3931,9 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     /** The model's scale modes (with the web's descriptions), or SCALE_LABELS without one. */
     private List<PlayerMenuModel.ScaleMode> menuScaleModes() {
         List<PlayerMenuModel.ScaleMode> modes = new ArrayList<>();
-        if (menuModel != null) {
-            for (PlayerMenuModel.ScaleMode mode : menuModel.scaleModes) {
+        PlayerMenuModel model = menuModelToDraw();
+        if (model != null) {
+            for (PlayerMenuModel.ScaleMode mode : model.scaleModes) {
                 if (mode.index >= 0 && mode.index < SCALE_OPTIONS.length) modes.add(mode);
             }
         }
@@ -5101,7 +5128,7 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
             && "tracks".equals(settingsTab);
         boolean subtitlesOn = snapshot.activeSubtitleTrackId != -1;
         int color = open ? 0xFFFB923C : subtitlesOn ? 0xFFF97316 : 0xFFE2E8F0;
-        String label = PlayerMenuComposer.barLabel(menuModel, snapshot);
+        String label = PlayerMenuComposer.barLabel(menuModelToDraw(), snapshot);
         btnTracksIcon.setImageTintList(ColorStateList.valueOf(color));
         btnTracksLabel.setTextColor(color);
         if (!label.contentEquals(btnTracksLabel.getText())) btnTracksLabel.setText(label);

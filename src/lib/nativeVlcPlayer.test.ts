@@ -305,6 +305,7 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     resolve(ROOT, 'android/app/src/main/res/layout/activity_vlc_player.xml'),
     'utf-8'
   );
+  const gradle = readFileSync(resolve(ROOT, 'android/app/build.gradle'), 'utf-8');
 
   it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
@@ -437,7 +438,15 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(activityJava, /btnTracks\.setVisibility\(ultraNarrow \? View\.GONE : View\.VISIBLE\)/);
     // The short audio label comes from the menu model, like the web's activeAudioBarLabel.
     assert.match(activityJava, /private void updateTracksButton\(\)/);
-    assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModel, /);
+    assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModelToDraw\(\), /);
+  });
+
+  it('offers the simple-menu switch only in debuggable builds', () => {
+    assert.match(activityJava, /FLAG_DEBUGGABLE[\s\S]{0,400}ignoreMenuModelForDebug/);
+    assert.match(gradle, /applicationIdSuffix "\.debug"/);
+    // With the switch on, every menu draws the simple version: nothing reads the model directly.
+    assert.doesNotMatch(activityJava, /PlayerMenuComposer\.\w+\(menuModel\b/);
+    assert.match(activityJava, /return ignoreMenuModelForDebug \? null : menuModel;/);
   });
 
   it('labels subtitle/audio tracks with language instead of raw LibVLC "Track N"', () => {
