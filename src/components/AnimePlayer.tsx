@@ -64,6 +64,8 @@ import {
 } from '../lib/episodeAvailability';
 import { resolveBufferedEndSec } from '../lib/playerBuffer';
 import { PLAYER_SPEED_OPTIONS } from '../lib/playerSpeeds';
+import { FRAME_STEP_SEC, HOLD_SPEED, pickCaptionToggle } from '../lib/playerShortcuts';
+import { useDesktopPlayerShortcuts, type DesktopShortcutHandlers } from './useDesktopPlayerShortcuts';
 import {
   parseResolutionHeightFromText,
   snapPixelHeightToStandard,
@@ -234,7 +236,6 @@ type SettingsTab = 'main' | 'quality' | 'speed' | 'subs' | 'servers' | 'scale';
 
 const PREFS_KEY = 'topanimes:player:v1';
 const COLOR_PRESETS = ['#ffff00', '#ffffff', '#00ffff', '#7cfc00', '#ff7ad9', '#ffa500'];
-const FRAME_STEP = 1 / 23.976;
 
 function loadPrefs(): PersistedPlayerPrefs {
   try {
@@ -389,7 +390,7 @@ export function AnimePlayer({
   const hideTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
   const holdActiveRef = useRef(false);
-  const preHoldSpeedRef = useRef(1);
+  const gestureSurfaceRef = useRef<HTMLDivElement | null>(null);
   const autoStartNextRef = useRef(false);
   const hasPlaybackStartedRef = useRef(false);
   const historyRecordedEpisodeUrlRef = useRef<string | null>(null);
@@ -1002,6 +1003,9 @@ export function AnimePlayer({
   const mutedRef = useRef(muted);
   volumeRef.current = volume;
   mutedRef.current = muted;
+  // The wheel can send many events before React renders again: the shortcuts read and write these.
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
 
   // Initialize Video + HLS (Web player only; Android APK delegates to embedded LibVLC)
   useEffect(() => {
@@ -1217,7 +1221,8 @@ export function AnimePlayer({
   }, [volume, muted]);
 
   useEffect(() => {
-    if (videoRef.current) videoRef.current.playbackRate = speed;
+    // While a hold plays at 2×, the chosen speed waits for the hold to end.
+    if (videoRef.current && !holdActiveRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
   // Subtitle canvas render loop (rAF + ResizeObserver, Web only)
@@ -1630,15 +1635,23 @@ export function AnimePlayer({
     showControlsTemporarily();
   }, [launchNativeVlc, onToast, showControlsTemporarily, useNativeVlc]);
 
+  /**
+   * Moves the video by `deltaSeconds` and returns how far it really moved (less at the start or the
+   * end). `quiet`: no badge and no controls, for the computer shortcuts, which show their own notice.
+   */
   const seekBy = useCallback(
-    (deltaSeconds: number, label?: string, options?: { seekOnlyHud?: boolean }) => {
+    (
+      deltaSeconds: number,
+      label?: string,
+      options?: { seekOnlyHud?: boolean; quiet?: boolean }
+    ): number => {
       if (useNativeVlc) {
         const nextMs = Math.max(0, nativeResumeMs + deltaSeconds * 1000);
         void launchNativeVlc(nextMs);
-        return;
+        return 0;
       }
       const video = videoRef.current;
-      if (!video) return;
+      if (!video) return 0;
       const cap =
         Number.isFinite(video.duration) && video.duration > 0
           ? video.duration
@@ -1678,6 +1691,8 @@ export function AnimePlayer({
           forceReset: next < 2 && hasPlaybackStartedRef.current,
         });
       }
+      const moved = Math.abs(next - baseTime);
+      if (options?.quiet) return moved;
       const text = label || `${deltaSeconds > 0 ? '+' : ''}${Math.round(deltaSeconds)}s`;
       setSeekBadge({ label: text, key: Date.now() });
       if (options?.seekOnlyHud) {
@@ -1699,6 +1714,7 @@ export function AnimePlayer({
       } else {
         showControlsTemporarily();
       }
+      return moved;
     },
     [
       duration,
@@ -2049,30 +2065,31 @@ export function AnimePlayer({
     if (file) loadLocalSubtitleFile(file);
   };
 
-  // Hold-to-2x pointer handlers on the video stage
+  /** The 2× of a hold (finger, mouse button or Space). Letting go brings back the chosen speed. */
+  const applyHoldSpeed = useCallback((on: boolean) => {
+    if (holdActiveRef.current === on) return;
+    holdActiveRef.current = on;
+    setHoldSpeedActive(on);
+    if (videoRef.current) videoRef.current.playbackRate = on ? HOLD_SPEED : speedRef.current;
+  }, []);
+
+  // Hold-to-2x for touch on the video stage (the mouse and Space holds are in the computer shortcuts)
   const startHoldSpeed = useCallback(() => {
     if (useNativeVlc) return;
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
-    holdActiveRef.current = false;
     holdTimerRef.current = window.setTimeout(() => {
-      holdActiveRef.current = true;
-      preHoldSpeedRef.current = speed;
-      setHoldSpeedActive(true);
-      if (videoRef.current) videoRef.current.playbackRate = 2;
+      holdTimerRef.current = null;
+      applyHoldSpeed(true);
     }, 450);
-  }, [speed, useNativeVlc]);
+  }, [applyHoldSpeed, useNativeVlc]);
 
   const cancelHoldSpeed = useCallback(() => {
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
-    if (holdActiveRef.current) {
-      holdActiveRef.current = false;
-      setHoldSpeedActive(false);
-      if (videoRef.current) videoRef.current.playbackRate = preHoldSpeedRef.current;
-    }
-  }, []);
+    applyHoldSpeed(false);
+  }, [applyHoldSpeed]);
 
   const handleStageTap = (clientX: number, pointerType: string) => {
     if (useNativeVlc) {
@@ -2192,116 +2209,79 @@ export function AnimePlayer({
     [onSelectEpisode]
   );
 
-  // Desktop keyboard shortcuts (disabled on Android APK and Android browsers)
-  useEffect(() => {
-    if (!desktopShortcutsEnabled) return;
+  // The C shortcut turns back on the last subtitle used.
+  const lastSubIdRef = useRef<string | null>(null);
+  if (activeSubId !== 'off') lastSubIdRef.current = activeSubId;
 
-    const isTyping = (target: EventTarget | null) => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target)) return;
+  // Mouse and keyboard shortcuts of the web player on the computer (not on Android, where touch
+  // and the native player have their own gestures).
+  const shortcutHandlers: DesktopShortcutHandlers = {
+    isPlaying: () => {
       const video = videoRef.current;
-      if (!video) return;
-
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (!e.repeat) {
-          startHoldSpeed();
-        }
+      return Boolean(video && !video.paused && !video.ended);
+    },
+    isMenuOpen: () => menuOpen || episodesOpen,
+    closeMenu: () => {
+      setMenuOpen(false);
+      setEpisodesOpen(false);
+    },
+    togglePlay,
+    toggleFullscreen: () => {
+      void toggleFullscreen();
+    },
+    exitFullscreen: () => {
+      if (!document.fullscreenElement) return false;
+      exitFullscreenIfActive();
+      return true;
+    },
+    toggleMute,
+    nudgeVolume: (delta) => {
+      const nextVolume = Math.min(1, Math.max(0, Number((volumeRef.current + delta).toFixed(2))));
+      // Turning the volume up also turns off the mute.
+      const nextMuted = delta > 0 ? false : mutedRef.current;
+      volumeRef.current = nextVolume;
+      mutedRef.current = nextMuted;
+      setVolume(nextVolume);
+      setMuted(nextMuted);
+      return nextMuted ? 0 : nextVolume;
+    },
+    seekBy: (seconds) => seekBy(seconds, undefined, { quiet: true }),
+    stepFrame: (dir) => {
+      const video = videoRef.current;
+      if (!video) return false;
+      if (!video.paused) video.pause();
+      return seekBy(dir * FRAME_STEP_SEC, undefined, { quiet: true }) > 0;
+    },
+    getSpeed: () => speedRef.current,
+    setSpeed: (rate) => {
+      speedRef.current = rate;
+      setSpeed(rate);
+      if (videoRef.current && !holdActiveRef.current) videoRef.current.playbackRate = rate;
+    },
+    toggleCaptions: () => {
+      const next = pickCaptionToggle(activeSubId, lastSubIdRef.current, subEntries);
+      if (next.type === 'set') {
+        setActiveSubId(next.id);
         return;
       }
-
-      switch (e.key.toLowerCase()) {
-        case 'k':
-          e.preventDefault();
-          togglePlay();
-          break;
-        case 'arrowleft':
-          e.preventDefault();
-          if (e.ctrlKey || e.metaKey) {
-            video.pause();
-            seekBy(-FRAME_STEP, '-1 quadro');
-          } else if (e.altKey) {
-            seekBy(-60, '-1m');
-          } else {
-            seekBy(-5);
-          }
-          break;
-        case 'arrowright':
-          e.preventDefault();
-          if (e.ctrlKey || e.metaKey) {
-            video.pause();
-            seekBy(FRAME_STEP, '+1 quadro');
-          } else if (e.altKey) {
-            seekBy(60, '+1m');
-          } else {
-            seekBy(5);
-          }
-          break;
-        case 'arrowup':
-          e.preventDefault();
-          setMuted(false);
-          setVolume((v) => Math.min(1, Number((v + 0.05).toFixed(2))));
-          showControlsTemporarily();
-          break;
-        case 'arrowdown':
-          e.preventDefault();
-          setVolume((v) => Math.max(0, Number((v - 0.05).toFixed(2))));
-          showControlsTemporarily();
-          break;
-        case 'f':
-          e.preventDefault();
-          toggleFullscreen();
-          break;
-        case 'm':
-          e.preventDefault();
-          toggleMute();
-          break;
-        case 'c':
-          e.preventDefault();
-          setActiveSubId((prev) => {
-            if (prev !== 'off') return 'off';
-            return subEntries[0]?.id || 'off';
-          });
-          showControlsTemporarily();
-          break;
-        default:
-          break;
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !isTyping(e.target)) {
-        e.preventDefault();
-        const wasHold = holdActiveRef.current;
-        cancelHoldSpeed();
-        if (!wasHold) {
-          togglePlay();
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [
-    cancelHoldSpeed,
-    desktopShortcutsEnabled,
-    seekBy,
-    showControlsTemporarily,
-    startHoldSpeed,
-    subEntries,
-    toggleFullscreen,
-    toggleMute,
-    togglePlay,
-  ]);
+      // No subtitles: the panel's Legendas tab, where a file can be loaded.
+      setEpisodesOpen(false);
+      setMenuOpenedFromMain(false);
+      setMenuTab('subs');
+      setMenuOpen(true);
+    },
+    setHoldActive: applyHoldSpeed,
+    wake: showControlsTemporarily,
+  };
+  const shortcutToast = useDesktopPlayerShortcuts({
+    enabled: desktopShortcutsEnabled && !useNativeVlc,
+    rootRef: stageRef,
+    surfaceRef: gestureSurfaceRef,
+    handlers: shortcutHandlers,
+  });
+  /** On the computer the mouse belongs to the shortcuts; touch keeps the gestures below. */
+  const isShortcutMouse = (e: { pointerType: string }) =>
+    desktopShortcutsEnabled && !useNativeVlc && e.pointerType === 'mouse';
 
   // Clear transient seek ripple badge (when not managed by seek-only double-tap timer)
   useEffect(() => {
@@ -2874,15 +2854,18 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x) */}
+      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x); the computer's mouse goes to the shortcuts */}
       <div
+        ref={gestureSurfaceRef}
         data-testid="player-gesture-surface"
         className="absolute inset-0 z-20 touch-manipulation"
         onPointerDown={(e) => {
+          if (isShortcutMouse(e)) return;
           stagePointerDownRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
           startHoldSpeed();
         }}
         onPointerUp={(e) => {
+          if (isShortcutMouse(e)) return;
           const down = stagePointerDownRef.current;
           stagePointerDownRef.current = null;
           if (
@@ -2895,11 +2878,13 @@ export function AnimePlayer({
           }
           handleStageTap(e.clientX, e.pointerType);
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(e) => {
+          if (isShortcutMouse(e)) return;
           stagePointerDownRef.current = null;
           cancelHoldSpeed();
         }}
-        onPointerLeave={() => {
+        onPointerLeave={(e) => {
+          if (isShortcutMouse(e)) return;
           stagePointerDownRef.current = null;
           cancelHoldSpeed();
         }}
@@ -2936,11 +2921,25 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* Hold 2x Speed Indicator */}
-      {holdSpeedActive && (
-        <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-semibold text-white backdrop-blur-sm">
-          <FastForward className="h-3.5 w-3.5 text-[#f97316]" />
-          <span>2× Velocidade</span>
+      {/* Hold 2x Speed Indicator and, in the same place, the notice of the computer shortcuts */}
+      {(holdSpeedActive || shortcutToast) && (
+        <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 flex-col items-center gap-1.5">
+          {holdSpeedActive && (
+            <div className="flex items-center gap-1.5 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-semibold text-white backdrop-blur-sm">
+              <FastForward className="h-3.5 w-3.5 text-[#f97316]" />
+              <span>2× Velocidade</span>
+            </div>
+          )}
+          {shortcutToast && (
+            <div
+              key={shortcutToast.key}
+              data-testid="player-shortcut-toast"
+              role="status"
+              className="whitespace-nowrap rounded-full bg-black/75 px-3.5 py-1.5 font-mono text-xs font-semibold tabular-nums text-white backdrop-blur-sm"
+            >
+              {shortcutToast.label}
+            </div>
+          )}
         </div>
       )}
 
@@ -3468,7 +3467,7 @@ export function AnimePlayer({
               onClick={() => {
                 setEpisodesOpen(false);
                 setMenuOpenedFromMain(false);
-                setMenuTab('subs');
+                setMenuTab('servers');
                 setMenuOpen((o) => (menuTab === 'subs' || menuTab === 'servers' ? !o : true));
               }}
               aria-label="Áudio e legendas"
@@ -3661,7 +3660,7 @@ export function AnimePlayer({
 
                       {(menuTab === 'servers' || menuTab === 'subs') && (
                         <PlayerTracksPanel
-                          initialSection="audio"
+                          initialSection={menuTab === 'subs' ? 'subs' : 'audio'}
                           canGoBack={menuOpenedFromMain}
                           onBackToMain={() => setMenuTab('main')}
                           onClose={() => setMenuOpen(false)}
