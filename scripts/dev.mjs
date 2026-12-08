@@ -95,7 +95,11 @@ const tsx = spawn(
     'server.ts',
   ],
   {
-    stdio: ['pipe', 'inherit', 'inherit'],
+    // tsx keeps a read pending on this pipe, for Return, and server.ts inherits it. On Windows a
+    // plain pipe lets that read block every other use of it, so the server froze as soon as it set
+    // up process.stdin (importing node:process in an ES module does, and Vite does). An
+    // "overlapped" pipe has no such lock; elsewhere it is the same as "pipe".
+    stdio: ['overlapped', 'inherit', 'inherit'],
     env: { ...process.env, PORT: String(serverPort), ANISYNC_PUBLIC_PORT: String(publicPort) },
   },
 );
