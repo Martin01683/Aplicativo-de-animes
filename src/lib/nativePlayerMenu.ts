@@ -333,11 +333,15 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
   });
   const activeOption = options.find((o) => o.nume === state.activeServerNume);
 
-  const audioTracks: AudioTrackOption[] = state.audioTracks.map((t) => ({
-    id: String(t.id),
-    label: t.label,
-    language: normalizeTrackLanguage(t.language),
-  }));
+  // LibVLC lists a "disable" entry (id -1, "Desativado (Mudo)") beside the real tracks. It is not
+  // an audio track: counted as one, a stream with a single track would look like two.
+  const audioTracks: AudioTrackOption[] = state.audioTracks
+    .filter((t) => t.id !== -1)
+    .map((t) => ({
+      id: String(t.id),
+      label: t.label,
+      language: normalizeTrackLanguage(t.language),
+    }));
   const activeAudioTrack = audioTracks.find((t) => t.id === String(state.activeAudioTrackId)) ?? null;
   // Like the web (AnimePlayer.tsx embeddedAudioTracks), the panel and the labels only see the
   // tracks when there are two or more: a lone track would replace the server's audio badge.

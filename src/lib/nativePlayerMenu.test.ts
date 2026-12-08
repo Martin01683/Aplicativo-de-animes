@@ -192,6 +192,9 @@ describe('buildNativePlayerMenuModel', () => {
         })),
       },
     });
+    // LibVLC lists a "disable" entry (id -1) beside the real tracks, and Java sends it as it is:
+    // a stream with one real track arrives as two entries.
+    const disable = track(-1, 'Desativado (Mudo)', '');
     for (const activeServerNume of ['topanimes:DUB:1', 'torrent:judas:1']) {
       const withoutTracks = sameAsWeb(buildNativePlayerMenuModel(input({ activeServerNume, tracksReady: true })));
       for (const single of [
@@ -200,16 +203,44 @@ describe('buildNativePlayerMenuModel', () => {
         track(2, 'Inglês', 'eng'),
         track(3, 'Japonês', 'jpn'),
       ]) {
-        const m = buildNativePlayerMenuModel(
-          input({ activeServerNume, tracksReady: true, audioTracks: [single], activeAudioTrackId: single.id })
-        );
-        expect(sameAsWeb(m), `${activeServerNume} with ${single.label}`).toEqual(withoutTracks);
+        for (const audioTracks of [[single], [disable, single]]) {
+          const m = buildNativePlayerMenuModel(
+            input({ activeServerNume, tracksReady: true, audioTracks, activeAudioTrackId: single.id })
+          );
+          expect(sameAsWeb(m), `${activeServerNume} with ${audioTracks.map((t) => t.label).join(' + ')}`).toEqual(
+            withoutTracks
+          );
+        }
       }
     }
     const onDub = buildNativePlayerMenuModel(
       input({ activeServerNume: 'topanimes:DUB:1', tracksReady: true, audioTracks: [track(1, 'Indefinido', 'und')], activeAudioTrackId: 1 })
     );
     expect(onDub.main.audioLabel).toBe('DUB');
+    // The case seen on the phone: "Ativo: KojimaCDN · Faixa 2 · idioma não informado" beside "PT-BR · Dublado".
+    const onPhone = buildNativePlayerMenuModel(
+      input({
+        activeServerNume: 'topanimes:DUB:1',
+        tracksReady: true,
+        audioTracks: [disable, track(1, 'Faixa 2 · idioma não informado', '')],
+        activeAudioTrackId: 1,
+      })
+    );
+    expect(onPhone.main.audioLabel).toBe('DUB');
+    expect(onPhone.activeStrip?.audioLabel).not.toContain('Faixa 2');
+  });
+
+  it('never offers the LibVLC "Desativado (Mudo)" entry as an audio track', () => {
+    const m = buildNativePlayerMenuModel(
+      input({
+        activeServerNume: 'topanimes:DUB:1',
+        tracksReady: true,
+        audioTracks: [track(-1, 'Desativado (Mudo)', ''), track(1, 'Japonês', 'jpn'), track(2, 'Português', 'por')],
+        activeAudioTrackId: 1,
+      })
+    );
+    expect(m.audio.embeddedTracks.map((t) => t.trackId)).toEqual([1, 2]);
+    expect(m.main.audioLabel).toBe('JP');
   });
 
   it('lists the playing server subtitles with LibVLC ids, signs first inside Portuguese', () => {
