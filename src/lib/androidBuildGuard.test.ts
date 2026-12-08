@@ -5,11 +5,14 @@ import { dirname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  checkCapacitorNodeSupport,
   decideAndroidCheckAction,
   detectAndroidSdkDir,
   getGradleWrapperCommand,
   hasAndroidChanges,
   parseLocalPropertiesSdkDir,
+  parseMinimumNodeVersion,
+  readCapacitorCliNodeRange,
 } from '../../scripts/check-android-build.mjs';
 import { resolveBufferedEndSec } from './playerBuffer';
 
@@ -452,6 +455,132 @@ describe('Pre-push build checks and Android Gradle gate', () => {
     });
     assert.equal(respectsExplicitOverride.action, 'skip');
   });
+
+  it('reads the minimum Node.js version out of an engines range', () => {
+    assert.deepEqual(parseMinimumNodeVersion('>=24.0.0'), [24, 0, 0]);
+    assert.deepEqual(parseMinimumNodeVersion('>= 24'), [24, 0, 0]);
+    assert.deepEqual(parseMinimumNodeVersion('>=v22.13'), [22, 13, 0]);
+    // Ranges with more than one lower bound are not interpreted: the check never blocks on them
+    assert.equal(parseMinimumNodeVersion('^20.19.0 || >=22.12.0'), null);
+    assert.equal(parseMinimumNodeVersion(''), null);
+  });
+
+  it('tells whether this Node.js can run the Capacitor CLI', () => {
+    assert.deepEqual(
+      checkCapacitorNodeSupport({ nodeVersion: '22.23.5', requiredRange: '>=24.0.0' }),
+      {
+        supported: false,
+        required: '>=24.0.0',
+        current: '22.23.5',
+      },
+    );
+    assert.equal(
+      checkCapacitorNodeSupport({ nodeVersion: '24.0.0', requiredRange: '>=24.0.0' }).supported,
+      true,
+    );
+    assert.equal(
+      checkCapacitorNodeSupport({ nodeVersion: 'v26.14.0', requiredRange: '>=24.0.0' }).supported,
+      true,
+    );
+    assert.equal(
+      checkCapacitorNodeSupport({ nodeVersion: '24.9.0', requiredRange: '>=24.10.0' }).supported,
+      false,
+    );
+    // Unknown requirement (Capacitor CLI not installed, odd range): leave it to the CLI itself
+    assert.equal(
+      checkCapacitorNodeSupport({ nodeVersion: '22.23.5', requiredRange: '' }).supported,
+      true,
+    );
+  });
+
+  it('reads the Node.js requirement of the installed Capacitor CLI', () => {
+    const files: Record<string, string> = {
+      '/repo/node_modules/@capacitor/cli/package.json': JSON.stringify({
+        engines: { node: '>=24.0.0' },
+      }),
+    };
+    const readFile = (p: string) => {
+      const normalized = p.replace(/\\/g, '/');
+      if (!(normalized in files)) throw new Error(`ENOENT: ${normalized}`);
+      return files[normalized];
+    };
+    assert.equal(readCapacitorCliNodeRange({ rootDir: '/repo', readFile }), '>=24.0.0');
+    assert.equal(readCapacitorCliNodeRange({ rootDir: '/elsewhere', readFile }), '');
+  });
+
+  it('does not fail a push on the Capacitor CLI when this Node.js is too old for it', () => {
+    const oldNode = { supported: false, required: '>=24.0.0', current: '22.23.5' };
+
+    // Web-only push: same policy as a missing JDK/SDK, the APK is still built in GitHub Actions
+    const webOnlyPush = decideAndroidCheckAction({
+      isPrePush: true,
+      skipFlag: false,
+      javaAvailable: true,
+      androidSdkDir: '/opt/android-sdk',
+      androidChanged: false,
+      capacitorNode: oldNode,
+    });
+    assert.equal(webOnlyPush.action, 'skip');
+    assert.match(webOnlyPush.reason, /22\.23\.5/);
+    assert.match(webOnlyPush.reason, />=24\.0\.0/);
+
+    // android/ changed: blocked, with what to do instead of the CLI's own fatal error
+    const androidPush = decideAndroidCheckAction({
+      isPrePush: true,
+      skipFlag: false,
+      javaAvailable: true,
+      androidSdkDir: '/opt/android-sdk',
+      androidChanged: true,
+      capacitorNode: oldNode,
+    });
+    assert.equal(androidPush.action, 'fail');
+    assert.match(androidPush.reason, /SKIP_ANDROID_BUILD_CHECK=1/);
+
+    // `npm run apk:check` asks for the local Android build explicitly
+    const directCheck = decideAndroidCheckAction({
+      isPrePush: false,
+      skipFlag: false,
+      javaAvailable: true,
+      androidSdkDir: '/opt/android-sdk',
+      androidChanged: true,
+      capacitorNode: oldNode,
+    });
+    assert.equal(directCheck.action, 'fail');
+    assert.match(directCheck.reason, />=24\.0\.0/);
+
+    const override = decideAndroidCheckAction({
+      isPrePush: true,
+      skipFlag: true,
+      javaAvailable: true,
+      androidSdkDir: '/opt/android-sdk',
+      androidChanged: true,
+      capacitorNode: oldNode,
+    });
+    assert.equal(override.action, 'skip');
+
+    const supportedNode = decideAndroidCheckAction({
+      isPrePush: true,
+      skipFlag: false,
+      javaAvailable: true,
+      androidSdkDir: '/opt/android-sdk',
+      androidChanged: true,
+      capacitorNode: { supported: true, required: '>=24.0.0', current: '26.14.0' },
+    });
+    assert.equal(supportedNode.action, 'run');
+  });
+
+  it('declares in package.json the Node.js version the Capacitor CLI requires', () => {
+    const pkg = JSON.parse(readRepoFile('package.json')) as { engines?: { node?: string } };
+    const capacitorCli = JSON.parse(readRepoFile('node_modules/@capacitor/cli/package.json')) as {
+      engines?: { node?: string };
+    };
+    const declared = parseMinimumNodeVersion(pkg.engines?.node ?? '');
+    const required = parseMinimumNodeVersion(capacitorCli.engines?.node ?? '');
+    assert.ok(required, 'the Capacitor CLI should declare its minimum Node.js version');
+    assert.ok(declared, 'package.json should declare engines.node');
+    assert.deepEqual(declared, required);
+  });
+
   it('blocks AI Studio chat attachments from git and from Vite/APK builds', () => {
     const gitignore = readRepoFile('.gitignore');
     assert.match(gitignore, /^public\/assets\/aistudio\/$/m);

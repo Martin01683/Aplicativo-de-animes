@@ -94,17 +94,101 @@ export function getGradleWrapperCommand(platform = process.platform) {
   return platform === 'win32' ? 'gradlew.bat' : './gradlew';
 }
 
+/**
+ * Lowest Node.js version allowed by an engines range written as a single lower bound
+ * (">=24", ">=24.0.0"). Any other range returns null, so it is never used to block anything.
+ *
+ * @param {string} range
+ * @returns {[number, number, number] | null}
+ */
+export function parseMinimumNodeVersion(range) {
+  const match = String(range || '')
+    .trim()
+    .match(/^>=\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] || 0), Number(match[3] || 0)];
+}
+
+/**
+ * The Capacitor CLI (`npx cap sync`) exits with a fatal error on a Node.js older than its
+ * engines.node (Capacitor 9: >=24.0.0).
+ *
+ * @param {{ nodeVersion?: string; requiredRange?: string }} [options]
+ * @returns {{ supported: boolean; required: string; current: string }}
+ */
+export function checkCapacitorNodeSupport({
+  nodeVersion = process.versions.node,
+  requiredRange = '',
+} = {}) {
+  const current = String(nodeVersion || '').replace(/^v/, '');
+  const minimum = parseMinimumNodeVersion(requiredRange);
+  const parts = current.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  let supported = true;
+  if (minimum) {
+    for (let i = 0; i < 3; i++) {
+      const value = parts[i] || 0;
+      if (value !== minimum[i]) {
+        supported = value > minimum[i];
+        break;
+      }
+    }
+  }
+  return { supported, required: requiredRange, current };
+}
+
+/**
+ * engines.node of the installed Capacitor CLI, or '' when it can't be read.
+ *
+ * @param {{ rootDir?: string; readFile?: (targetPath: string) => string }} [options]
+ */
+export function readCapacitorCliNodeRange({
+  rootDir = ROOT_DIR,
+  readFile = (targetPath) => readFileSync(targetPath, 'utf8'),
+} = {}) {
+  try {
+    const pkg = JSON.parse(
+      readFile(path.join(rootDir, 'node_modules', '@capacitor', 'cli', 'package.json')),
+    );
+    return typeof pkg?.engines?.node === 'string' ? pkg.engines.node : '';
+  } catch {
+    return '';
+  }
+}
+
 export function decideAndroidCheckAction({
   isPrePush,
   skipFlag,
   javaAvailable,
   androidSdkDir,
   androidChanged,
+  capacitorNode = { supported: true, required: '', current: '' },
 }) {
   if (skipFlag) {
     return {
       action: 'skip',
       reason: 'SKIP_ANDROID_BUILD_CHECK=1 definido — pulando compilação Gradle local.',
+    };
+  }
+
+  if (javaAvailable && androidSdkDir && !capacitorNode.supported) {
+    const nodeText = `o Capacitor precisa do Node.js ${capacitorNode.required} e este é o ${capacitorNode.current}`;
+    if (!isPrePush) {
+      return {
+        action: 'fail',
+        reason: `Não foi possível validar o build Android localmente: ${nodeText}. Atualize o Node.js.`,
+      };
+    }
+    if (androidChanged) {
+      return {
+        action: 'fail',
+        reason:
+          `Arquivos em android/ foram modificados, mas ${nodeText}, então o build não pode ser testado antes do push. ` +
+          'Atualize o Node.js (ou use SKIP_ANDROID_BUILD_CHECK=1 git push se quiser validar apenas no GitHub Actions).',
+      };
+    }
+    return {
+      action: 'skip',
+      reason: `Nenhuma alteração em android/ detectada e ${nodeText} — build Web e testes estáticos passaram. Atualize o Node.js para voltar a compilar o Android antes do push.`,
     };
   }
 
@@ -214,6 +298,7 @@ function main() {
     javaAvailable,
     androidSdkDir,
     androidChanged,
+    capacitorNode: checkCapacitorNodeSupport({ requiredRange: readCapacitorCliNodeRange() }),
   });
 
   if (decision.action === 'skip') {
