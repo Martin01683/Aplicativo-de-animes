@@ -67,7 +67,7 @@ Plugin 9.5.2, LibVLC 3.7.8, JUnit 4.13.2.
 
 ---
 
-### Tarefa 1: Regras dos componentes passam para `src/lib`
+### Task 1: Regras dos componentes passam para `src/lib`
 
 Nada muda na tela da web; só muda onde as regras moram.
 
@@ -174,7 +174,7 @@ describe('matchPendingAudioTrack', () => {
   → tudo PASS.
 - [ ] **Passo 6: commit** `refactor(player): regras dos menus do player em src/lib`.
 
-### Tarefa 2: Modelo do menu do Android em TypeScript
+### Task 2: Modelo do menu do Android em TypeScript
 
 **Files:**
 - Create: `src/lib/nativePlayerMenu.ts`, `src/lib/nativePlayerMenu.test.ts`,
@@ -409,7 +409,7 @@ it('writes the Android contract fixture', async () => {
   `android/app/src/test/resources/player-menu-model.json` foi criado. `npm run typecheck` → PASS.
 - [ ] **Passo 5: commit** `feat(player): modelo dos menus do player nativo`.
 
-### Tarefa 3: Memória do JavaScript e ponte com o plugin
+### Task 3: Memória do JavaScript e ponte com o plugin
 
 **Files:**
 - Create: `src/lib/nativePlayerMenuStore.ts`, `src/lib/nativePlayerMenuStore.test.ts`,
@@ -487,7 +487,7 @@ it('answers each menuState event with updateMenuModel for the same episode and r
 - [ ] **Passo 4:** os dois testes → PASS; `npm run typecheck && npm test` → PASS.
 - [ ] **Passo 5: commit** `feat(player): ponte do modelo dos menus com o player nativo`.
 
-### Tarefa 4: Ambiente Android, modelo e estado em Java
+### Task 4: Ambiente Android, modelo e estado em Java
 
 **Files:**
 - Setup (fora do repositório): Android SDK em `/opt/android-sdk`.
@@ -584,7 +584,7 @@ npm run apk:sync && cd android && ANDROID_HOME=/opt/android-sdk ./gradlew :app:t
 - [ ] **Passo 5:** o mesmo comando → PASS.
 - [ ] **Passo 6: commit** `feat(player): modelo e estado dos menus em Java`.
 
-### Tarefa 5: Junção do modelo com o player e arranjo da tela (Java puro)
+### Task 5: Junção do modelo com o player e arranjo da tela (Java puro)
 
 **Files:**
 - Create: `PlayerMenuUiState.java`, `PlayerMenuComposer.java`, `PlayerMenuPlacement.java` (em
@@ -793,7 +793,7 @@ Regras da junção (`m` pode ser `null`; a versão simples é o caso `m == null`
 - [ ] **Passo 4:** o mesmo comando → PASS.
 - [ ] **Passo 5: commit** `feat(player): junção do modelo com o estado do player nativo`.
 
-### Tarefa 6: Java e JavaScript conversando
+### Task 6: Java e JavaScript conversando
 
 **Files:**
 - Modify: `android/app/src/main/java/com/topanimes/player/NativeVlcPlayerPlugin.java`,
@@ -872,7 +872,7 @@ it('starts the menu bridge in App', () => {
   `cd android && ANDROID_HOME=/opt/android-sdk ./gradlew :app:compileDebugJavaWithJavac :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`.
 - [ ] **Passo 5: commit** `feat(player): player nativo publica o estado e recebe o modelo do menu`.
 
-### Tarefa 7: Desenho do arranjo, da engrenagem, da Qualidade, da Velocidade e da Escala
+### Task 7: Desenho do arranjo, da engrenagem, da Qualidade, da Velocidade e da Escala
 
 O visual copia `PlayerSettingsMenu.tsx`: cabeçalho `:95-145`, cartões `:150-270`, ações
 `:270-340`, Qualidade `:343-445`, Velocidade `:446-476`, Escala `:477-508`.
@@ -968,7 +968,7 @@ it('draws the gear, quality, speed and scale screens with PlayerMenuRenderer', (
   `./gradlew :app:compileDebugJavaWithJavac :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`.
 - [ ] **Passo 5: commit** `feat(player): engrenagem e Qualidade do player nativo no visual da web`.
 
-### Tarefa 8: Desenho do painel "Áudio e Legendas"
+### Task 8: Desenho do painel "Áudio e Legendas"
 
 O visual copia `PlayerTracksPanel.tsx`: faixa "Ativo" `:1390-1400`, abas `:1402-1430`, filtro e
 ordenação do áudio `:400-700`, cartões `:712-920`, filtro das legendas `:980-1170`, lista de
@@ -1028,7 +1028,7 @@ it('draws the Áudio e Legendas panel with only the first row fixed', () => {
 - [ ] **Passo 4:** `npm run test:node` → PASS; Gradle compila e os testes JUnit passam.
 - [ ] **Passo 5: commit** `feat(player): painel Áudio e Legendas do player nativo`.
 
-### Tarefa 9: Botão "Áudio e legendas" na barra
+### Task 9: Botão "Áudio e legendas" na barra
 
 **Files:**
 - Create: `android/app/src/main/res/drawable/ic_player_languages.xml` (lucide `languages`)
@@ -1061,7 +1061,7 @@ it('turns the subtitles button into the web Áudio e legendas button', () => {
 - [ ] **Passo 4:** `npm run test:node` → PASS; Gradle compila.
 - [ ] **Passo 5: commit** `feat(player): botão Áudio e legendas na barra do player nativo`.
 
-### Tarefa 10: APK de teste, menu simples para conferência e verificação final
+### Task 10: APK de teste, menu simples para conferência e verificação final
 
 O APK de debug instala ao lado do app que já está no celular (pacote com `.debug` no fim e nome
 "Anisync (teste)"), sem apagar os dados do app de verdade.
