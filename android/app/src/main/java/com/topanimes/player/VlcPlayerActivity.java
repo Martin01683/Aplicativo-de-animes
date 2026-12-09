@@ -50,6 +50,8 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -420,8 +422,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private static final int GESTURE_HOLD_2X = 1;
     private static final int GESTURE_BRIGHTNESS = 2;
     private static final int GESTURE_VOLUME = 3;
+    // Arrasto que começou na borda das barras do sistema (puxar a barra de notificações
+    // ou a de navegação): é do Android, então não mexe no brilho/volume nem vira toque.
+    private static final int GESTURE_SYSTEM_EDGE = 4;
 
     private boolean holdSpeedActive = false;
+    private boolean gestureStartedOnSystemEdge = false;
     private int gestureMode = GESTURE_NONE;
     private float gestureDownX = 0f;
     private float gestureDownY = 0f;
@@ -2616,6 +2622,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 gestureMode = GESTURE_NONE;
                 gestureDownX = event.getX();
                 gestureDownY = event.getY();
+                gestureStartedOnSystemEdge = isTouchOnSystemBarEdge(event);
                 holdSpeedActive = false;
                 uiHandler.removeCallbacks(holdSpeedRunnable);
                 uiHandler.postDelayed(holdSpeedRunnable, 450L);
@@ -2635,7 +2642,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 if (event.getPointerCount() > 1) {
                     return true;
                 }
-                if (holdSpeedActive || gestureMode == GESTURE_HOLD_2X) {
+                if (holdSpeedActive || gestureMode == GESTURE_HOLD_2X || gestureMode == GESTURE_SYSTEM_EDGE) {
                     return true;
                 }
                 float dx = event.getX() - gestureDownX;
@@ -2649,6 +2656,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         lastTapTimeMs = 0L;
                         lastTapSide = 0;
 
+                        if (Math.abs(dy) >= Math.abs(dx) && gestureStartedOnSystemEdge) {
+                            gestureMode = GESTURE_SYSTEM_EDGE;
+                            return true;
+                        }
                         if (Math.abs(dy) >= Math.abs(dx)) {
                             boolean isLeftSide = gestureDownX < (v.getWidth() * 0.5f);
                             if (isLeftSide) {
@@ -2714,6 +2725,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     uiHandler.postDelayed(hideGestureBadgeRunnable, 700L);
                     return true;
                 }
+                if (gestureMode == GESTURE_SYSTEM_EDGE) {
+                    gestureMode = GESTURE_NONE;
+                    return true;
+                }
                 gestureMode = GESTURE_NONE;
                 if (action == MotionEvent.ACTION_UP) {
                     handleSingleOrDoubleTap(event.getX(), v.getWidth());
@@ -2722,6 +2737,48 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
             return false;
         });
+    }
+
+    /**
+     * Verdadeiro quando o toque começou na faixa da borda de cima (onde se puxa a barra de
+     * notificações) ou na de baixo (gesto/barra de navegação), em pixels da janela.
+     */
+    static boolean isInSystemBarEdge(float windowY, int windowHeight, int topEdgePx, int bottomEdgePx) {
+        if (windowHeight <= 0 || Float.isNaN(windowY)) return false;
+        if (topEdgePx > 0 && windowY <= topEdgePx) return true;
+        return bottomEdgePx > 0 && windowY >= windowHeight - bottomEdgePx;
+    }
+
+    private boolean isTouchOnSystemBarEdge(MotionEvent event) {
+        try {
+            View decor = getWindow().getDecorView();
+            int[] location = new int[2];
+            decor.getLocationOnScreen(location);
+            int topEdge = 0;
+            int bottomEdge = 0;
+            WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(decor);
+            if (insets != null) {
+                // Com o player em tela cheia as barras ficam escondidas, por isso o tamanho
+                // delas vem de getInsetsIgnoringVisibility.
+                Insets status = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars());
+                Insets nav = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars());
+                Insets gestures = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures());
+                Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                topEdge = Math.max(Math.max(status.top, gestures.top), cutout.top);
+                bottomEdge = Math.max(nav.bottom, gestures.bottom);
+            }
+            if (topEdge <= 0 && location[1] <= 0) {
+                int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                if (resId > 0) topEdge = getResources().getDimensionPixelSize(resId);
+            }
+            if (topEdge > 0) {
+                // O Android aceita o gesto um pouco abaixo da barra (24dp + recorte da câmera).
+                topEdge = Math.max(topEdge, dp(32));
+            }
+            return isInSystemBarEdge(event.getRawY() - location[1], decor.getHeight(), topEdge, bottomEdge);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private float getCurrentWindowBrightness() {
