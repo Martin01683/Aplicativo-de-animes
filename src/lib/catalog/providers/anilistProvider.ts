@@ -52,6 +52,7 @@ import {
   matchTitlesAgainstProviderIndex,
   type ProviderIndexStats,
 } from '../providerIndex.ts';
+import { describeDiscoverAvailability } from '../discoverAvailability.ts';
 import {
   hasHigherPrioritySource,
   isSourceActiveForDomain,
@@ -758,32 +759,14 @@ function mapRawAniListMediaToCatalogItem(
 
   // Prefer the matched provider URL directly when available so opening hits the fast
   // provider + TheTVDB pipeline and shares exact canonical keys with Favorites/History.
-  const resolvedProviderUrl = effectiveAvailability.available
-    ? audioFilter === 'DUB'
-      ? effectiveAvailability.dubUrl || effectiveAvailability.legUrl
-      : effectiveAvailability.legUrl || effectiveAvailability.dubUrl
-    : undefined;
+  const {
+    providerUrl: resolvedProviderUrl,
+    audioType,
+    statusBadge,
+  } = describeDiscoverAvailability(effectiveAvailability, audioFilter, media.status);
 
   const targetUrl =
     resolvedProviderUrl || buildAniListMediaUri(media.id, primaryTitle, englishTitle, mediaKind);
-
-  const audioType: AudioType = effectiveAvailability.available
-    ? audioFilter === 'DUB' && effectiveAvailability.hasDub
-      ? 'DUB'
-      : effectiveAvailability.hasDub && !effectiveAvailability.hasLeg
-        ? 'DUB'
-        : effectiveAvailability.hasLeg
-          ? 'LEG'
-          : null
-    : null;
-
-  const statusBadge = isUnreleased
-    ? 'Em breve'
-    : !effectiveAvailability.available
-      ? 'Indisponível'
-      : media.status === 'RELEASING'
-        ? 'Em exibição'
-        : undefined;
 
   return {
     id: `anilist-${media.id}`,
@@ -878,6 +861,8 @@ export type LiveAvailabilityVerifier = (query: {
   titles: readonly string[];
   mediaKind: 'anime' | 'movie';
   audioFilter: DiscoverAudioFilter;
+  /** Ano de lançamento no AniList, para separar continuações de nome parecido. */
+  year?: number;
 }) => Promise<ProviderAvailabilityInfo | null>;
 
 export interface DiscoverAniListOptions {
@@ -887,6 +872,13 @@ export interface DiscoverAniListOptions {
   ensureIndex?: (fetchHttp: HttpFetcher) => Promise<ProviderIndexStats>;
   liveVerifier?: LiveAvailabilityVerifier;
   maxLiveVerifications?: number;
+  /**
+   * Só em "Todos os títulos": não espera a busca ao vivo; marca os títulos lançados que a lista
+   * não conhece como `unverified` para a tela conferir cada um nos provedores.
+   */
+  deferLiveVerification?: boolean;
+  /** Títulos já procurados há pouco sem sucesso continuam "Indisponível" sem nova conferência. */
+  isKnownUnavailable?: (query: { aniListId: number; audioFilter: DiscoverAudioFilter }) => boolean;
 }
 
 /**
@@ -957,6 +949,7 @@ export async function discoverAniListCatalog(
   const matcher = options.matcher ?? matchTitlesAgainstProviderIndex;
   const loadIndex = options.ensureIndex ?? ((f: HttpFetcher) => ensureProviderIndexLoaded(f));
   const liveVerifier = options.liveVerifier;
+  const deferLiveVerification = options.deferLiveVerification === true && !onlyAvailable;
   let remainingLiveBudget = options.maxLiveVerifications ?? 6;
 
   // Kick off provider index warmup and the first AniList GraphQL page in parallel
@@ -1014,11 +1007,25 @@ export async function discoverAniListCatalog(
         mediaKind,
         audioFilter,
       });
-      return { raw, allTitles, mediaKind, availability };
+      const year = raw.seasonYear || raw.startDate?.year || undefined;
+      return { raw, allTitles, mediaKind, availability, year };
     });
 
+    if (deferLiveVerification) {
+      for (const entry of preEvaluated) {
+        if (
+          !entry.availability.available &&
+          entry.raw.status !== 'NOT_YET_RELEASED' &&
+          entry.allTitles.length > 0 &&
+          !options.isKnownUnavailable?.({ aniListId: entry.raw.id, audioFilter })
+        ) {
+          entry.availability = { ...entry.availability, unverified: true };
+        }
+      }
+    }
+
     // Bounded live check for released items not matched in the static sitemap index
-    if (liveVerifier && remainingLiveBudget > 0) {
+    if (liveVerifier && remainingLiveBudget > 0 && !deferLiveVerification) {
       const candidates = preEvaluated
         .filter(
           (entry) =>
@@ -1044,6 +1051,7 @@ export async function discoverAniListCatalog(
                   titles: item.allTitles,
                   mediaKind: item.mediaKind,
                   audioFilter,
+                  year: item.year,
                 });
                 if (verified?.available) {
                   item.availability = verified;

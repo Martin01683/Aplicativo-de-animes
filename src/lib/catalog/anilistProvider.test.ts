@@ -1544,3 +1544,171 @@ test('AniList taxonomy lookups guard prototype keys and lookup cache ignores tra
 
 
 
+
+test('discoverAniListCatalog in "Todos os títulos" leaves titles missing from the list for the screen to check instead of calling them unavailable', async () => {
+  const store = createProviderIndexStore();
+  store.upsertEntry({
+    displayTitle: 'Sousou No Frieren',
+    url: 'https://topanimes.net/animes/sousou-no-frieren/',
+    kind: 'anime',
+    audioType: 'LEG',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+
+  const mockFetch: HttpFetcher = async (url) => ({
+    status: 200,
+    ok: true,
+    finalUrl: url,
+    body: JSON.stringify({
+      data: {
+        Page: {
+          pageInfo: { total: 4, currentPage: 1, lastPage: 1, hasNextPage: false },
+          media: [
+            {
+              id: 1,
+              title: { romaji: 'Sousou no Frieren' },
+              seasonYear: 2023,
+              format: 'TV',
+              status: 'FINISHED',
+            },
+            {
+              id: 2,
+              title: { romaji: 'Toradora!' },
+              seasonYear: 2008,
+              format: 'TV',
+              status: 'FINISHED',
+            },
+            {
+              id: 3,
+              title: { romaji: 'Titulo Procurado Ha Pouco' },
+              startDate: { year: 2015 },
+              format: 'TV',
+              status: 'FINISHED',
+            },
+            {
+              id: 4,
+              title: { romaji: 'Titulo Que Ainda Vai Sair' },
+              format: 'TV',
+              status: 'NOT_YET_RELEASED',
+            },
+          ],
+        },
+      },
+    }),
+  });
+
+  const checkedWhileLoading: Array<{ id: number; year?: number }> = [];
+  const liveVerifier = async (query: { aniListId: number; year?: number }) => {
+    checkedWhileLoading.push({ id: query.aniListId, year: query.year });
+    return null;
+  };
+
+  const allRes = await discoverAniListCatalog(
+    mockFetch,
+    { onlyAvailable: false, page: 1 },
+    {
+      targetPageSize: 20,
+      matcher: (q) => store.matchTitles(q),
+      ensureIndex: async () => store.getStats(),
+      liveVerifier,
+      deferLiveVerification: true,
+      isKnownUnavailable: ({ aniListId }) => aniListId === 3,
+    }
+  );
+  assert.equal(checkedWhileLoading.length, 0, 'The page must not wait for provider searches');
+
+  const byId = new Map(allRes.items.map((item) => [item.id, item]));
+  const frieren = byId.get('anilist-1');
+  assert.equal(frieren?.providerAvailability?.available, true);
+  assert.equal(frieren?.providerAvailability?.unverified, undefined);
+
+  const toradora = byId.get('anilist-2');
+  assert.equal(toradora?.providerAvailability?.available, false);
+  assert.equal(toradora?.providerAvailability?.unverified, true);
+  assert.equal(toradora?.statusBadge, undefined);
+  assert.ok(toradora?.url.startsWith('anisync://anime/anilist/2'));
+
+  const searchedRecently = byId.get('anilist-3');
+  assert.equal(searchedRecently?.providerAvailability?.unverified, undefined);
+  assert.equal(searchedRecently?.statusBadge, 'Indisponível');
+
+  const upcoming = byId.get('anilist-4');
+  assert.equal(upcoming?.providerAvailability?.unverified, undefined);
+  assert.equal(upcoming?.statusBadge, 'Em breve');
+
+  // "Somente disponíveis" esconde o que não foi encontrado, então continua conferindo ao carregar,
+  // agora com o ano de lançamento para separar continuações.
+  const onlyAvailRes = await discoverAniListCatalog(
+    mockFetch,
+    { onlyAvailable: true, page: 1 },
+    {
+      targetPageSize: 20,
+      maxScanPages: 1,
+      matcher: (q) => store.matchTitles(q),
+      ensureIndex: async () => store.getStats(),
+      liveVerifier,
+      deferLiveVerification: true,
+    }
+  );
+  assert.deepEqual(onlyAvailRes.items.map((item) => item.id), ['anilist-1']);
+  assert.deepEqual(
+    [...checkedWhileLoading].sort((a, b) => a.id - b.id),
+    [
+      { id: 2, year: 2008 },
+      { id: 3, year: 2015 },
+    ]
+  );
+});
+
+test('POST /api/discover/verify checks the providers for the titles the catalog screen asks about', async () => {
+  clearAnisyncRouterCaches();
+  const mockFetch: HttpFetcher = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.hostname.endsWith('hinatasoul.com') && parsed.pathname === '/busca') {
+      const keyword = parsed.searchParams.get('busca') || '';
+      const body =
+        keyword === 'Tokyo Ghoul'
+          ? `<html><body><div class="ultimosAnimesHomeItem">
+              <a href="https://www.hinatasoul.com/animes/tokyo-ghoul">
+                <div class="ultimosAnimesHomeItemInfos"><div class="ultimosAnimesHomeItemInfosNome">Tokyo Ghoul</div></div>
+              </a></div></body></html>`
+          : '<html><body></body></html>';
+      return { status: 200, ok: true, finalUrl: url, body };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const res = await dispatchAnisyncApiRequest(
+    '/api/discover/verify',
+    {
+      method: 'POST',
+      jsonBody: {
+        audio: 'ALL',
+        items: [
+          { id: 20605, titles: ['Tokyo Ghoul'], kind: 'anime', year: 2014 },
+          { id: 900002, titles: ['Outro Titulo Sem Provedor'], kind: 'anime', year: 2014 },
+        ],
+      },
+    },
+    { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
+  );
+  assert.equal(res.status, 200);
+  const payload = res.body as {
+    results: Array<{ id: number; availability: { available: boolean; legUrl?: string } }>;
+  };
+  assert.deepEqual(
+    payload.results.map((r) => [r.id, r.availability.available, r.availability.legUrl]),
+    [
+      [20605, true, 'https://www.hinatasoul.com/animes/tokyo-ghoul'],
+      [900002, false, undefined],
+    ]
+  );
+
+  const invalid = await dispatchAnisyncApiRequest(
+    '/api/discover/verify',
+    { method: 'POST', jsonBody: { items: [{ id: 'x', titles: [] }] } },
+    { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
+  );
+  assert.equal(invalid.status, 400);
+});

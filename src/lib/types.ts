@@ -28,6 +28,8 @@ export interface ProviderAvailabilityInfo {
   providerNames: string[];
   matchedTitle?: string;
   unreleased?: boolean;
+  /** Ainda não conferido nos provedores; a tela do catálogo confere e atualiza o card. */
+  unverified?: boolean;
 }
 
 export interface AniListDiscoverFilters {

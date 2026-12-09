@@ -315,3 +315,33 @@ test('ProviderIndexStore strips -sem-censura before -dublado, tolerates bad perc
   await rlStore.ensureLoaded(rlFetch, { delayMs: 0 });
   assert.equal(calls, 1);
 });
+
+test('ProviderIndexStore matches AniList "STAGE" parts to the provider page that puts the title parts in another order', () => {
+  const store = createProviderIndexStore();
+  for (const loc of [
+    'https://topanimes.net/animes/steel-ball-run-jojo-no-kimyou-na-bouken/',
+    'https://topanimes.net/animes/steel-ball-run-jojo-no-kimyou-na-bouken-dublado/',
+  ]) {
+    const parsed = parseTopAnimesSitemapUrl(loc);
+    assert.ok(parsed, `Expected ${loc} to parse`);
+    store.upsertEntry({ ...parsed, origin: 'sitemap' });
+  }
+
+  for (const titles of [
+    [
+      'JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE',
+      "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+      "JoJo's Bizarre Adventure: Part 7–Steel Ball Run",
+      'SBR',
+    ],
+    ['JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE'],
+  ]) {
+    const match = store.matchTitles({ titles, mediaKind: 'anime' });
+    assert.equal(match.available, true, `Expected ${titles[0]} to be available`);
+    assert.equal(match.legUrl, 'https://topanimes.net/animes/steel-ball-run-jojo-no-kimyou-na-bouken/');
+    assert.equal(
+      match.dubUrl,
+      'https://topanimes.net/animes/steel-ball-run-jojo-no-kimyou-na-bouken-dublado/'
+    );
+  }
+});

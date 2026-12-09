@@ -27,6 +27,7 @@ import {
   scheduleBackgroundPrefetch,
   setCachedAnimeSynopsis,
   setCachedEpisodeSynopsis,
+  verifyDiscoverItemAvailability,
   writeCachedEpisodeTitles,
 } from './prefetchCache';
 import type { AnimeDetails, AnimeEpisodeLink, EpisodeDetails, HomeCatalog } from './types';
@@ -491,6 +492,72 @@ describe('prefetchCache SWR persistence, queue, optimistic shells & shared cache
         (globalThis as { window?: unknown }).window = prevWindow;
       }
       clearPrefetchCaches('catalog');
+    }
+  });
+});
+
+describe('catalog provider check', () => {
+  it('asks the API to check one AniList title and returns what it found', async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const requests: Array<{ url: string; method?: string; body?: unknown }> = [];
+    let status = 200;
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requests.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 4224,
+              availability: {
+                available: true,
+                hasLeg: true,
+                hasDub: false,
+                legUrl: 'https://www.hinatasoul.com/animes/toradora',
+                providerNames: ['Hinata Soul'],
+              },
+            },
+          ],
+        }),
+        { status, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      const found = await verifyDiscoverItemAvailability(
+        { aniListId: 4224, titles: ['Toradora!'], kind: 'anime', year: 2008 },
+        { audio: 'ALL', forceRefresh: true }
+      );
+      assert.equal(found?.available, true);
+      assert.equal(found?.legUrl, 'https://www.hinatasoul.com/animes/toradora');
+      assert.deepEqual(requests[0], {
+        url: '/api/discover/verify',
+        method: 'POST',
+        body: {
+          audio: 'ALL',
+          refresh: true,
+          items: [{ id: 4224, titles: ['Toradora!'], kind: 'anime', year: 2008 }],
+        },
+      });
+
+      status = 502;
+      const failed = await verifyDiscoverItemAvailability({
+        aniListId: 4224,
+        titles: ['Toradora!'],
+        kind: 'anime',
+      });
+      assert.equal(failed, null);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
     }
   });
 });

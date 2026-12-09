@@ -950,7 +950,7 @@ function buildProgressiveServerSearchTerms(titles: string[]): string[] {
   return out.slice(0, 8);
 }
 
-const SERVER_MATCH_SPINOFF_TOKENS = new Set([
+export const SERVER_MATCH_SPINOFF_TOKENS: ReadonlySet<string> = new Set([
   'movie',
   'filme',
   'film',

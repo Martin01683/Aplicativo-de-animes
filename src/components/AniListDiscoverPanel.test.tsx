@@ -10,10 +10,13 @@ import {
 
 const fetchDiscoverCatalogCachedMock = vi.fn();
 const fetchDiscoverTaxonomyCachedMock = vi.fn();
+const verifyDiscoverItemAvailabilityMock = vi.fn();
 
 vi.mock('../lib/prefetchCache', () => ({
   fetchDiscoverCatalogCached: (...args: unknown[]) => fetchDiscoverCatalogCachedMock(...args),
   fetchDiscoverTaxonomyCached: (...args: unknown[]) => fetchDiscoverTaxonomyCachedMock(...args),
+  verifyDiscoverItemAvailability: (...args: unknown[]) =>
+    verifyDiscoverItemAvailabilityMock(...args),
 }));
 
 import {
@@ -88,11 +91,107 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
     window.sessionStorage.clear();
     fetchDiscoverCatalogCachedMock.mockReset();
     fetchDiscoverTaxonomyCachedMock.mockReset();
+    verifyDiscoverItemAvailabilityMock.mockReset();
+    verifyDiscoverItemAvailabilityMock.mockResolvedValue(null);
     fetchDiscoverTaxonomyCachedMock.mockResolvedValue(makeTaxonomyResponse());
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('shows "Verificando…" on titles the list does not know yet and updates each card after checking the providers', async () => {
+    const user = userEvent.setup();
+    const onOpenItem = vi.fn();
+    const uncheckedAvailability = {
+      available: false,
+      hasLeg: false,
+      hasDub: false,
+      providerNames: [],
+      unverified: true,
+    };
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({
+        onlyAvailable: false,
+        hasNextPage: false,
+        nextAniListPage: null,
+        items: [
+          {
+            id: 'anilist-4224',
+            title: 'Toradora!',
+            alternativeTitles: ['Toradora!'],
+            url: 'anisync://anime/anilist/4224?t=Toradora!',
+            kind: 'anime',
+            poster: 'https://img/toradora.jpg',
+            audioType: null,
+            year: '2008',
+            catalogSource: 'anilist',
+            anilistStatus: 'FINISHED',
+            externalIds: { aniListId: 4224 },
+            providerAvailability: uncheckedAvailability,
+          },
+          {
+            id: 'anilist-900003',
+            title: 'Titulo Sem Provedor',
+            alternativeTitles: ['Titulo Sem Provedor'],
+            url: 'anisync://anime/anilist/900003?t=Titulo%20Sem%20Provedor',
+            kind: 'anime',
+            poster: 'https://img/sem-provedor.jpg',
+            audioType: null,
+            year: '1999',
+            catalogSource: 'anilist',
+            anilistStatus: 'FINISHED',
+            externalIds: { aniListId: 900003 },
+            providerAvailability: uncheckedAvailability,
+          },
+        ],
+      })
+    );
+
+    let resolveToradora: (value: unknown) => void = () => {};
+    verifyDiscoverItemAvailabilityMock.mockImplementation((item: { aniListId: number }) =>
+      item.aniListId === 4224
+        ? new Promise((resolve) => {
+            resolveToradora = resolve;
+          })
+        : Promise.resolve({ available: false, hasLeg: false, hasDub: false, providerNames: [] })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={onOpenItem}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Toradora!')).toBeInTheDocument();
+    expect(screen.getAllByText('Verificando…').length).toBeGreaterThanOrEqual(1);
+    await waitFor(() => expect(screen.getByText('Indisponível')).toBeInTheDocument());
+    expect(screen.getByText('Verificando…')).toBeInTheDocument();
+    expect(verifyDiscoverItemAvailabilityMock).toHaveBeenCalledWith(
+      { aniListId: 4224, titles: ['Toradora!'], kind: 'anime', year: 2008 },
+      { audio: 'ALL', forceRefresh: false }
+    );
+
+    resolveToradora({
+      available: true,
+      hasLeg: true,
+      hasDub: false,
+      legUrl: 'https://www.hinatasoul.com/animes/toradora',
+      providerNames: ['Hinata Soul'],
+    });
+    await waitFor(() => expect(screen.queryByText('Verificando…')).not.toBeInTheDocument());
+    expect(screen.getByText('LEG')).toBeInTheDocument();
+
+    await user.click(screen.getByText('Toradora!'));
+    expect(onOpenItem).toHaveBeenCalledWith(
+      'https://www.hinatasoul.com/animes/toradora',
+      'anime',
+      expect.anything()
+    );
+    expect(verifyDiscoverItemAvailabilityMock).toHaveBeenCalledTimes(2);
   });
 
   it('shows inline error on reload failure, supports load-more retry, and cycles tri-state tag filters cleanly', async () => {

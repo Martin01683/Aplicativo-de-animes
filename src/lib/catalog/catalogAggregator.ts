@@ -6,6 +6,7 @@ import type {
   CatalogArchiveCategory,
   CatalogMediaItem,
   CatalogPreferences,
+  DiscoverAudioFilter,
   DiscoverCatalogResponse,
   DiscoverTaxonomyResponse,
   GlossaryResponse,
@@ -14,6 +15,7 @@ import type {
   MediaKind,
   PaginatedCatalogResponse,
   PaginatedSearchResponse,
+  ProviderAvailabilityInfo,
   SearchResultItem,
   SearchSuggestResponse,
   WeeklyCalendarResponse,
@@ -68,6 +70,7 @@ import {
   getServerRecentEpisodes,
   getServerSearch,
   getServerSearchSuggest,
+  SERVER_MATCH_SPINOFF_TOKENS,
   type SnapshotAssetReader,
 } from './serverCatalog.ts';
 
@@ -191,10 +194,42 @@ function getLiveVerifyNegativeCache(fetchHttp: HttpFetcher): Map<string, number>
   return map;
 }
 
+function parseReleaseYear(raw: string | number | undefined): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 1900 ? raw : undefined;
+  const match = (raw || '').match(/\b(?:19|20)\d{2}\b/);
+  return match ? Number.parseInt(match[0], 10) : undefined;
+}
+
+/**
+ * Alguns provedores usam o nome completo da light novel ("Nome: subtítulo longo") enquanto o
+ * AniList guarda só o começo. Aceita quando o começo é exatamente um nome do AniList e os dois
+ * são do mesmo ano: o ano barra continuações como "Horimiya: Piece" (2023) para "Horimiya" (2021).
+ */
+function isSameYearSubtitledTitle(
+  queryBases: ReadonlyArray<{ norm: string }>,
+  candidateTitle: string,
+  years: { aniListYear?: number; candidateYear?: string }
+): boolean {
+  const aniListYear = parseReleaseYear(years.aniListYear);
+  const candidateYear = parseReleaseYear(years.candidateYear);
+  if (!aniListYear || !candidateYear || aniListYear !== candidateYear) return false;
+
+  const parts = candidateTitle.replace(/\s+/g, ' ').trim().match(/^(.{4,}?)\s*(?::|–|—|\s-\s)\s*(.+)$/);
+  if (!parts?.[1] || !parts[2]) return false;
+  const prefix = normalizeTitleForMatch(stripSeasonFromTitle(parts[1]));
+  if (!prefix) return false;
+  if (prefix.split(' ').length < 2 && prefix.replace(/\s+/g, '').length < 8) return false;
+  const subtitleTokens = normalizeTitleForMatch(parts[2]).split(' ').filter(Boolean);
+  if (subtitleTokens.some((token) => SERVER_MATCH_SPINOFF_TOKENS.has(token))) return false;
+
+  return queryBases.some((qb) => qb.norm === prefix);
+}
+
 function isLiveSearchCandidateTitleMatch(
   queryTitles: readonly string[],
   candidateTitle: string,
-  mediaKind: 'anime' | 'movie'
+  mediaKind: 'anime' | 'movie',
+  years: { aniListYear?: number; candidateYear?: string } = {}
 ): boolean {
   const candVariants = expandTitleVariantsForMatch(candidateTitle);
   const queryBases: Array<{ norm: string; compact: string }> = [];
@@ -226,7 +261,7 @@ function isLiveSearchCandidateTitleMatch(
     }
   }
 
-  return false;
+  return isSameYearSubtitledTitle(queryBases, candidateTitle, years);
 }
 
 function createLiveDiscoverVerifier(
@@ -234,7 +269,7 @@ function createLiveDiscoverVerifier(
   options: { forceRefresh?: boolean } = {}
 ): LiveAvailabilityVerifier {
   const negativeCache = getLiveVerifyNegativeCache(fetchHttp);
-  return async ({ aniListId, titles, mediaKind, audioFilter }) => {
+  return async ({ aniListId, titles, mediaKind, audioFilter, year }) => {
     const negKey = `${aniListId}:${audioFilter}`;
     if (!options.forceRefresh) {
       const negExp = negativeCache.get(negKey);
@@ -281,7 +316,14 @@ function createLiveDiscoverVerifier(
         if (!r.url || r.kind === 'episode') continue;
         if (mediaKind === 'movie' && r.kind !== 'movie') continue;
         if (mediaKind !== 'movie' && r.kind === 'movie') continue;
-        if (!isLiveSearchCandidateTitleMatch(titles, r.title, mediaKind)) continue;
+        if (
+          !isLiveSearchCandidateTitleMatch(titles, r.title, mediaKind, {
+            aniListYear: year,
+            candidateYear: r.year,
+          })
+        ) {
+          continue;
+        }
         matchedItems.push({
           title: r.title,
           aliases: titles,
@@ -321,15 +363,62 @@ function createLiveDiscoverVerifier(
 /**
  * AniList-powered anime discovery filtered/annotated by the local provider availability index,
  * with bounded live provider fallback verification for unmatched released titles.
+ *
+ * Com `deferLiveVerification` (catálogo em "Todos os títulos"), a página volta na hora e os títulos
+ * que a lista do TopAnimes não conhece saem marcados como `unverified`, para a tela conferir cada um
+ * nos provedores com `verifyDiscoverItemAvailability` em vez de mostrar "Indisponível" sem procurar.
  */
 export async function getAggregatedDiscoverCatalog(
   fetchHttp: HttpFetcher,
   filters: AniListDiscoverFilters = {},
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; deferLiveVerification?: boolean } = {}
 ): Promise<DiscoverCatalogResponse> {
+  const negativeCache = getLiveVerifyNegativeCache(fetchHttp);
   return discoverAniListCatalog(fetchHttp, filters, {
     liveVerifier: createLiveDiscoverVerifier(fetchHttp, { forceRefresh: options.forceRefresh }),
+    deferLiveVerification: options.deferLiveVerification,
+    isKnownUnavailable: ({ aniListId, audioFilter }) => {
+      if (options.forceRefresh) return false;
+      const expiresAt = negativeCache.get(`${aniListId}:${audioFilter}`);
+      return Boolean(expiresAt && expiresAt > Date.now());
+    },
   });
+}
+
+/**
+ * Confere um título do catálogo do AniList nos provedores (TopAnimes e Hinata Soul). Usa primeiro
+ * a lista já conhecida e depois a mesma busca ao vivo do catálogo; o resultado fica guardado
+ * (encontrados na lista, não encontrados por alguns minutos) para não procurar de novo.
+ */
+export async function verifyDiscoverItemAvailability(
+  fetchHttp: HttpFetcher,
+  query: {
+    aniListId: number;
+    titles: readonly string[];
+    mediaKind: 'anime' | 'movie';
+    year?: number;
+    audioFilter?: DiscoverAudioFilter;
+    forceRefresh?: boolean;
+  }
+): Promise<ProviderAvailabilityInfo> {
+  const audioFilter: DiscoverAudioFilter =
+    query.audioFilter === 'DUB' || query.audioFilter === 'LEG' ? query.audioFilter : 'ALL';
+  const fromIndex = matchTitlesAgainstProviderIndex({
+    titles: query.titles,
+    mediaKind: query.mediaKind,
+    audioFilter,
+  });
+  if (fromIndex.available) return fromIndex;
+
+  const verifier = createLiveDiscoverVerifier(fetchHttp, { forceRefresh: query.forceRefresh });
+  const verified = await verifier({
+    aniListId: query.aniListId,
+    titles: query.titles,
+    mediaKind: query.mediaKind,
+    audioFilter,
+    year: query.year,
+  }).catch(() => null);
+  return verified?.available ? verified : fromIndex;
 }
 
 export async function getAggregatedDiscoverTaxonomy(

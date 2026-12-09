@@ -365,6 +365,7 @@ async function createAppServer(): Promise<void> {
   app.get('/api/catalog', handleAggregatedRoute);
   app.get('/api/discover', handleAggregatedRoute);
   app.get('/api/discover/meta', handleAggregatedRoute);
+  app.post('/api/discover/verify', handleAggregatedRoute);
   app.get('/api/glossary', handleAggregatedRoute);
   app.get('/api/search-suggest', handleAggregatedRoute);
   app.get('/api/search', handleAggregatedRoute);

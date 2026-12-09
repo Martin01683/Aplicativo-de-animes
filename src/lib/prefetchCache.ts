@@ -20,6 +20,7 @@ import type {
   CatalogFilters,
   CatalogMediaItem,
   CatalogSourceId,
+  DiscoverAudioFilter,
   DiscoverCatalogResponse,
   DiscoverTaxonomyResponse,
   EpisodeDetails,
@@ -32,6 +33,7 @@ import type {
   PaginatedCatalogResponse,
   PaginatedSearchResponse,
   PlayerOption,
+  ProviderAvailabilityInfo,
   ResolvedEmbed,
   SearchSuggestResponse,
   SliderMovieItem,
@@ -1145,6 +1147,37 @@ export async function fetchDiscoverCatalogCached(
       shouldCache: (val) => val.items.length > 0 || val.indexedTitlesCount > 0,
     }
   );
+}
+
+/**
+ * Pede para conferir nos provedores um título do catálogo do AniList que a lista do TopAnimes não
+ * conhece (card "Verificando…"). Devolve `null` se não deu para conferir agora.
+ */
+export async function verifyDiscoverItemAvailability(
+  item: { aniListId: number; titles: readonly string[]; kind: MediaKind; year?: number },
+  options: { audio?: DiscoverAudioFilter; forceRefresh?: boolean } = {}
+): Promise<ProviderAvailabilityInfo | null> {
+  const res = await apiFetch('/api/discover/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audio: options.audio || 'ALL',
+      refresh: options.forceRefresh === true,
+      items: [
+        {
+          id: item.aniListId,
+          titles: item.titles,
+          kind: item.kind === 'movie' ? 'movie' : 'anime',
+          ...(item.year ? { year: item.year } : {}),
+        },
+      ],
+    }),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    results?: Array<{ id: number; availability?: ProviderAvailabilityInfo }>;
+  };
+  return data.results?.find((r) => r.id === item.aniListId)?.availability ?? null;
 }
 
 export async function fetchDiscoverTaxonomyCached(): Promise<DiscoverTaxonomyResponse> {

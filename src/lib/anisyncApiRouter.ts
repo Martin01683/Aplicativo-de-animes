@@ -24,6 +24,7 @@ import {
   getAggregatedSearch,
   getAggregatedSearchSuggest,
   getAggregatedWeeklyCalendar,
+  verifyDiscoverItemAvailability,
   type MediaDetailsResolveOptions,
 } from './catalog/catalogAggregator.ts';
 import {
@@ -1568,6 +1569,56 @@ export async function dispatchAnisyncApiRequest(
     }
   }
 
+  if (pathname === '/api/discover/verify' && method === 'POST') {
+    const body = (options.jsonBody || {}) as { audio?: unknown; refresh?: unknown; items?: unknown };
+    const audioFilter: DiscoverAudioFilter =
+      body.audio === 'DUB' || body.audio === 'LEG' ? body.audio : 'ALL';
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const items = rawItems
+      .map((raw) => {
+        const item = (raw || {}) as { id?: unknown; titles?: unknown; kind?: unknown; year?: unknown };
+        const id = typeof item.id === 'number' && Number.isInteger(item.id) && item.id > 0 ? item.id : 0;
+        const titles = Array.isArray(item.titles)
+          ? item.titles
+              .filter((t): t is string => typeof t === 'string')
+              .map((t) => t.trim().slice(0, 200))
+              .filter((t) => t.length >= 2)
+              .slice(0, 12)
+          : [];
+        const year =
+          typeof item.year === 'number' && Number.isInteger(item.year) && item.year > 1900
+            ? item.year
+            : undefined;
+        return {
+          id,
+          titles,
+          mediaKind: item.kind === 'movie' ? ('movie' as const) : ('anime' as const),
+          year,
+        };
+      })
+      .filter((item) => item.id > 0 && item.titles.length > 0)
+      .slice(0, 6);
+
+    if (items.length === 0) {
+      return { status: 400, body: { error: 'Nenhum título válido para conferir.' } };
+    }
+
+    const results = await Promise.all(
+      items.map(async (item) => ({
+        id: item.id,
+        availability: await verifyDiscoverItemAvailability(fetchHttp, {
+          aniListId: item.id,
+          titles: item.titles,
+          mediaKind: item.mediaKind,
+          year: item.year,
+          audioFilter,
+          forceRefresh: body.refresh === true,
+        }),
+      }))
+    );
+    return { status: 200, body: { results } };
+  }
+
   if (pathname === '/api/discover') {
     const rawSort = (url.searchParams.get('sort') || 'TRENDING_DESC').trim().toUpperCase() as AniListSortOption;
     const sort: AniListSortOption = VALID_ANILIST_SORTS.has(rawSort) ? rawSort : 'TRENDING_DESC';
@@ -1714,7 +1765,12 @@ export async function dispatchAnisyncApiRequest(
       });
       const result = await discoverCache.getOrLoad(
         ck,
-        () => getAggregatedDiscoverCatalog(fetchHttp, filters, { forceRefresh }),
+        () =>
+          getAggregatedDiscoverCatalog(fetchHttp, filters, {
+            forceRefresh,
+            // Em "Todos os títulos" a tela confere nos provedores o que a lista não conhece.
+            deferLiveVerification: !onlyAvailable,
+          }),
         {
           useCache,
           forceRefresh,

@@ -348,6 +348,11 @@ export function stripSeasonFromTitle(raw: string): string {
     )
     .replace(/\s*[-–—:]?\s*\b(?:season|temporada|part|parte|cour)\s*\d+\b.*$/i, '')
     .replace(/\s*[-–—:]?\s*\b\d+(?:st|nd|rd|th|a|ª)\s*(?:season|temporada)\b.*$/i, '')
+    // Partes numeradas como "STAGE" (ex.: "Steel Ball Run - 1st STAGE", "2nd & 3rd STAGE", "4th-6th STAGE")
+    .replace(
+      /\s*[-–—:]?\s*\b\d+(?:st|nd|rd|th)(?:\s*(?:&|-|–|and|e)\s*\d+(?:st|nd|rd|th))?\s+stage\b.*$/i,
+      ''
+    )
     .replace(/\s*[-–—]\s*(?:dublado|legendado|dub|leg)\s*$/i, '')
     .replace(/\s+\b(?:dublado|legendado|dub|leg|online|hd|full\s*hd)\b/gi, '')
     .replace(/\s+(?:II|III|IV|V|VI|VII|VIII|IX|X)(?:\s*[-–—:].*|\s*$)/, '')

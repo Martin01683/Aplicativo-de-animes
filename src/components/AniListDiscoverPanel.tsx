@@ -44,8 +44,10 @@ import { getTagRelevanceLabel } from '../lib/mediaTags';
 import {
   fetchDiscoverCatalogCached,
   fetchDiscoverTaxonomyCached,
+  verifyDiscoverItemAvailability,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
+import { applyVerifiedDiscoverAvailability } from '../lib/catalog/discoverAvailability';
 import type {
   AniListCountry,
   AniListDiscoverFilters,
@@ -57,6 +59,7 @@ import type {
   CatalogMediaItem,
   DiscoverAudioFilter,
   MediaKind,
+  ProviderAvailabilityInfo,
 } from '../lib/types';
 import { AniListTagPicker } from './AniListTagPicker';
 import { MediaPoster } from './MediaPoster';
@@ -171,6 +174,26 @@ export function computeAnchoredCardPosition(params: {
   return { left, top };
 }
 
+const MAX_PARALLEL_AVAILABILITY_CHECKS = 3;
+const NOT_FOUND_ON_PROVIDERS: ProviderAvailabilityInfo = {
+  available: false,
+  hasLeg: false,
+  hasDub: false,
+  providerNames: [],
+};
+
+interface AvailabilityChecksState {
+  requested: Set<string>;
+  queue: CatalogMediaItem[];
+  running: number;
+  forceRefresh: boolean;
+  cancelled: boolean;
+}
+
+function createAvailabilityChecksState(forceRefresh = false): AvailabilityChecksState {
+  return { requested: new Set(), queue: [], running: 0, forceRefresh, cancelled: false };
+}
+
 export function AniListDiscoverPanel({
   active,
   isHidden = false,
@@ -248,6 +271,8 @@ export function AniListDiscoverPanel({
   const [initialized, setInitialized] = useState(false);
 
   const requestSeqRef = useRef(0);
+  // Cards que chegam como "Verificando…" são conferidos nos provedores aos poucos, até 3 por vez.
+  const availabilityChecksRef = useRef<AvailabilityChecksState>(createAvailabilityChecksState());
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const chipSectionRef = useRef<HTMLDivElement | null>(null);
@@ -925,6 +950,9 @@ export function AniListDiscoverPanel({
         setLoadingMore(true);
         setLoadMoreError('');
       } else {
+        // Nova lista (outros filtros ou atualização): descarta as conferências da lista anterior.
+        availabilityChecksRef.current.cancelled = true;
+        availabilityChecksRef.current = createAvailabilityChecksState(forceRefresh);
         setLoading(true);
         setError('');
         setLoadMoreError('');
@@ -977,6 +1005,68 @@ export function AniListDiscoverPanel({
     },
     [activeFilters]
   );
+
+  useEffect(() => {
+    const checks = availabilityChecksRef.current;
+    for (const item of items) {
+      if (
+        item.providerAvailability?.unverified &&
+        item.externalIds?.aniListId &&
+        !checks.requested.has(item.id)
+      ) {
+        checks.requested.add(item.id);
+        checks.queue.push(item);
+      }
+    }
+
+    const audioFilter: DiscoverAudioFilter = activeFilters.audio || 'ALL';
+    const startNextCheck = (): void => {
+      if (checks.cancelled) return;
+      const item = checks.queue.shift();
+      const aniListId = item?.externalIds?.aniListId;
+      if (!item || !aniListId) return;
+      checks.running += 1;
+      const parsedYear = Number.parseInt(item.year || '', 10);
+      const titles = item.alternativeTitles?.length
+        ? item.alternativeTitles
+        : [item.title, item.englishTitle].filter((t): t is string => Boolean(t));
+      void verifyDiscoverItemAvailability(
+        {
+          aniListId,
+          titles,
+          kind: item.kind,
+          ...(Number.isFinite(parsedYear) ? { year: parsedYear } : {}),
+        },
+        { audio: audioFilter, forceRefresh: checks.forceRefresh }
+      )
+        .catch(() => null)
+        .then((availability) => {
+          if (checks.cancelled) return;
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id && it.providerAvailability?.unverified
+                ? applyVerifiedDiscoverAvailability(
+                    it,
+                    availability ?? NOT_FOUND_ON_PROVIDERS,
+                    audioFilter
+                  )
+                : it
+            )
+          );
+        })
+        .finally(() => {
+          checks.running -= 1;
+          startNextCheck();
+        });
+    };
+    while (
+      !checks.cancelled &&
+      checks.running < MAX_PARALLEL_AVAILABILITY_CHECKS &&
+      checks.queue.length > 0
+    ) {
+      startNextCheck();
+    }
+  }, [items, activeFilters.audio]);
 
   const hasTriggeredInitialLoadRef = useRef(false);
 
@@ -2034,7 +2124,9 @@ export function AniListDiscoverPanel({
                     : 'LEG'
                 : avail?.unreleased
                   ? 'Em breve'
-                  : 'Indisponível';
+                  : avail?.unverified
+                    ? 'Verificando…'
+                    : 'Indisponível';
 
               const badgeClass = isAvailable
                 ? avail?.hasDub
