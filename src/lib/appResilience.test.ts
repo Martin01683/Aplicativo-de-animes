@@ -192,7 +192,7 @@ describe('App resilience, backup, changelog, and updater enhancements', () => {
     // 6. Google 503 /sorry/ anti-abuse responses must not be blindly retried inside hostResilience
     let googleSorryAttempts = 0;
     const googleSorryResilient = createResilientHttpFetcher(
-      async (url) => {
+      async () => {
         googleSorryAttempts += 1;
         return {
           status: 503,

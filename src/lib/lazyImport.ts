@@ -1,4 +1,4 @@
-import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
+import { lazy, type ComponentProps, type ComponentType, type LazyExoticComponent } from 'react';
 
 const STALE_CHUNK_RELOAD_STORAGE_KEY = 'anisync:last-chunk-reload-at';
 const STALE_CHUNK_RELOAD_COOLDOWN_MS = 15_000;
@@ -87,7 +87,7 @@ export async function retryDynamicImport<T>(
   throw lastError;
 }
 
-export function lazyWithRetry<T extends ComponentType<any>>(
+export function lazyWithRetry<T extends ComponentType<P>, P extends object = ComponentProps<T>>(
   importer: () => Promise<{ default: T }>,
   options?: RetryDynamicImportOptions
 ): LazyExoticComponent<T> {
