@@ -468,6 +468,83 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(container.querySelector('[data-download-episode-row="dl-leg-2"]')).toBeNull();
   });
 
+  it('keeps the "Apagar anime inteiro" button the same size and place when it asks for confirmation', async () => {
+    const user = userEvent.setup();
+    const onDeleteOfflineDownloadsBatch = vi.fn();
+    const episode = (n: number) => ({
+      id: `dl-ep-${n}`,
+      episodeUrl: `anisync://episode/tvdb/101/s1/e${n}`,
+      canonicalUrl: `anisync://episode/tvdb/101/s1/e${n}`,
+      title: `Episódio ${n}`,
+      seriesTitle: 'Solo Leveling',
+      seriesUrl: 'anisync://anime/tvdb/101',
+      episodeLabel: `T1 · EP ${n}`,
+      seasonNumber: 1,
+      episodeNumber: n,
+      status: 'completed' as const,
+      progress: 100,
+      downloadedBytes: 1024,
+      totalBytes: 1024,
+      sizeBytes: 1024,
+      format: 'mp4' as const,
+      storageKind: 'native' as const,
+      subtitles: [],
+      savedAt: Date.now(),
+    });
+    const { container } = render(
+      <LibraryListsView
+        activeTab="downloads"
+        onChangeTab={vi.fn()}
+        alerts={[]}
+        favorites={[]}
+        history={[]}
+        offlineDownloads={[episode(1), episode(2)]}
+        onOpenItem={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={onDeleteOfflineDownloadsBatch}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => <div key={entry.url}>{entry.title}</div>}
+      />
+    );
+
+    await user.click(container.querySelector('[data-download-anime-toggle]') as HTMLButtonElement);
+    const deleteBtn = container.querySelector('[data-delete-anime-downloads]') as HTMLButtonElement;
+    const labels = () =>
+      Array.from(deleteBtn.querySelectorAll('[data-stable-confirm-label] > span')).map((el) => ({
+        text: el.textContent,
+        hidden: el.classList.contains('invisible'),
+      }));
+
+    // Os dois textos estão sempre no botão (a largura é a do maior); só troca o que aparece
+    expect(labels()).toEqual([
+      { text: 'Apagar anime inteiro', hidden: false },
+      { text: 'Confirmar exclusão (2)?', hidden: true },
+    ]);
+    expect(deleteBtn).toHaveAccessibleName('Apagar anime inteiro');
+
+    await user.click(deleteBtn);
+    expect(labels()).toEqual([
+      { text: 'Apagar anime inteiro', hidden: true },
+      { text: 'Confirmar exclusão (2)?', hidden: false },
+    ]);
+    expect(deleteBtn).toHaveAccessibleName('Confirmar exclusão (2)?');
+    expect(onDeleteOfflineDownloadsBatch).not.toHaveBeenCalled();
+
+    await user.click(deleteBtn);
+    expect(onDeleteOfflineDownloadsBatch).toHaveBeenCalledWith(
+      ['dl-ep-1', 'dl-ep-2'],
+      'Todos os downloads de Solo Leveling'
+    );
+  });
+
   it('reconciles real storage when opening Downloads tab, displays orphan files with real size, allows watching playable orphans and deleting all orphans', async () => {
     const user = userEvent.setup();
     const onRefreshOfflineDownloads = vi.fn().mockResolvedValue(undefined);

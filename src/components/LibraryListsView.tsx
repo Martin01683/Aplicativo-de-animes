@@ -1054,7 +1054,11 @@ export function LibraryListsView({
                   }`}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>{confirmKey === 'all' ? 'Confirmar exclusão?' : 'Apagar todos'}</span>
+                  <StableConfirmLabel
+                    confirming={confirmKey === 'all'}
+                    idle="Apagar todos"
+                    confirm="Confirmar exclusão?"
+                  />
                 </button>
               )}
             </div>
@@ -1309,11 +1313,11 @@ export function LibraryListsView({
                             }`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            <span>
-                              {confirmKey === animeConfirmId
-                                ? `Confirmar exclusão (${group.totalCount})?`
-                                : 'Apagar anime inteiro'}
-                            </span>
+                            <StableConfirmLabel
+                              confirming={confirmKey === animeConfirmId}
+                              idle="Apagar anime inteiro"
+                              confirm={`Confirmar exclusão (${group.totalCount})?`}
+                            />
                           </button>
                         </div>
 
@@ -1370,11 +1374,11 @@ export function LibraryListsView({
                                         }`}
                                       >
                                         <Trash2 className="h-3 w-3" />
-                                        <span>
-                                          {confirmKey === seasonConfirmId
-                                            ? `Confirmar (${season.episodes.length})?`
-                                            : `Apagar ${season.seasonLabel.toLowerCase()}`}
-                                        </span>
+                                        <StableConfirmLabel
+                                          confirming={confirmKey === seasonConfirmId}
+                                          idle={`Apagar ${season.seasonLabel.toLowerCase()}`}
+                                          confirm={`Confirmar (${season.episodes.length})?`}
+                                        />
                                       </button>
                                     )}
                                   </div>
@@ -1506,11 +1510,11 @@ export function LibraryListsView({
                         }`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
-                        <span>
-                          {confirmKey === 'orphans'
-                            ? `Confirmar exclusão (${filteredDownloadsModel.orphanItems.length})?`
-                            : 'Excluir todos'}
-                        </span>
+                        <StableConfirmLabel
+                          confirming={confirmKey === 'orphans'}
+                          idle="Excluir todos"
+                          confirm={`Confirmar exclusão (${filteredDownloadsModel.orphanItems.length})?`}
+                        />
                       </button>
                     )}
                   </div>
@@ -1598,6 +1602,38 @@ export function LibraryListsView({
         </section>
       )}
     </div>
+  );
+}
+
+/**
+ * Texto de um botão que pede confirmação no segundo toque. Os dois textos ocupam a mesma
+ * célula e o inativo só fica invisível, então o botão tem sempre a largura do maior e não
+ * muda de tamanho nem de lugar quando passa a pedir confirmação.
+ */
+export function StableConfirmLabel({
+  confirming,
+  idle,
+  confirm,
+}: {
+  confirming: boolean;
+  idle: string;
+  confirm: string;
+}) {
+  return (
+    <span className="grid justify-items-center" data-stable-confirm-label="">
+      <span
+        aria-hidden={confirming || undefined}
+        className={`col-start-1 row-start-1 ${confirming ? 'invisible' : ''}`}
+      >
+        {idle}
+      </span>
+      <span
+        aria-hidden={!confirming || undefined}
+        className={`col-start-1 row-start-1 ${confirming ? '' : 'invisible'}`}
+      >
+        {confirm}
+      </span>
+    </span>
   );
 }
 
