@@ -613,7 +613,7 @@ describe('libraryLists pure logic', () => {
 
     const dandadan = result.items.find((i) => i.sourceType === 'continue_watching');
     assert.equal(dandadan?.title, 'Dandadan');
-    assert.equal(dandadan?.subtitle, 'Episódio 2');
+    assert.equal(dandadan?.subtitle, 'EP 2');
   });
 
   it('buildPendingListItems shows the audio of the favorite itself, not the one of where it was favorited or of the last detected episode', () => {
@@ -1004,7 +1004,7 @@ describe('libraryLists pure logic', () => {
         },
         'UQ Holder! Mahou Sensei Negima! 2'
       ),
-      'EP 01'
+      'EP 1'
     );
     assert.equal(
       formatContinueWatchingSubtitle(
@@ -1017,7 +1017,7 @@ describe('libraryLists pure logic', () => {
         },
         'Doumo, Suki na Hito ni Horegusuri wo Irai sareta Majo desu'
       ),
-      'EP 04'
+      'EP 4'
     );
     assert.equal(
       formatContinueWatchingSubtitle(
@@ -1030,7 +1030,7 @@ describe('libraryLists pure logic', () => {
         },
         'Dandadan'
       ),
-      'Episódio 2'
+      'EP 2'
     );
     assert.equal(
       formatContinueWatchingSubtitle(
@@ -1043,7 +1043,7 @@ describe('libraryLists pure logic', () => {
         },
         'Frieren'
       ),
-      'Episódio 5 — O Retorno'
+      'EP 5 — O Retorno'
     );
     assert.equal(
       formatContinueWatchingSubtitle(
@@ -1058,7 +1058,38 @@ describe('libraryLists pure logic', () => {
         },
         "Magic Repo Man: Dumped by My Party, I'll Cash In With a Cute Support Fairy to Become the Strongest!"
       ),
-      'Episódio 4'
+      'EP 4'
+    );
+  });
+
+  it('history cards show every episode as "EP N", whether it was opened in the app or in the native player', () => {
+    const seriesTitle = 'Romelia War Chronicle';
+    const fromNativePlayer = formatHistoryCardTitleAndSubtitle({
+      url: 'https://topanimes.org/episodio/romelia-war-chronicle-episodio-10/',
+      title: `${seriesTitle} — Episódio 10 — Arrogância e Vergonha`,
+      seriesTitle,
+      kind: 'episode',
+    });
+    const fromAppPlayer = formatHistoryCardTitleAndSubtitle({
+      url: 'https://topanimes.org/episodio/romelia-war-chronicle-episodio-9/',
+      title: `${seriesTitle} — EP 9 — Sobre o Futuro`,
+      seriesTitle,
+      episodeNumber: 9,
+      kind: 'episode',
+    });
+    assert.equal(fromNativePlayer.episodeLabel, 'EP 10 — Arrogância e Vergonha');
+    assert.equal(fromAppPlayer.episodeLabel, 'EP 9 — Sobre o Futuro');
+    assert.equal(
+      formatContinueWatchingSubtitle(
+        {
+          url: 'https://topanimes.org/episodio/romelia-war-chronicle-episodio-11/',
+          title: 'Episódio 011: O Juramento',
+          seriesTitle,
+          kind: 'episode',
+        },
+        seriesTitle
+      ),
+      'EP 11 — O Juramento'
     );
   });
 
@@ -1108,7 +1139,7 @@ describe('libraryLists pure logic', () => {
       }),
       {
         cardTitle: longSeries,
-        episodeLabel: 'Episódio 3',
+        episodeLabel: 'EP 3',
       }
     );
 

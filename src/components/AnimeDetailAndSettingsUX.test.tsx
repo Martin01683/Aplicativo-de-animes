@@ -813,7 +813,7 @@ describe('SettingsModal system section and LibraryListsView history pagination /
     expect(
       screen.getByRole('heading', { name: 'UQ Holder! Mahou Sensei Negima! 2' })
     ).toBeInTheDocument();
-    expect(screen.getByText('EP 01')).toBeInTheDocument();
+    expect(screen.getByText('EP 1')).toBeInTheDocument();
 
     // Switch to Histórico tab -> renders first 48 entries + "Mostrar mais (13 restantes)" button
     rerender(

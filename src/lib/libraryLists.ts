@@ -461,6 +461,21 @@ function stripRedundantSeriesPrefixFromTitle(
   return source;
 }
 
+const EPISODE_LABEL_PREFIX_RE =
+  /^(?:epis[oó]dio|episode|ep\.?)\s*0*(\d+(?:[.,]\d+)?)(?!\d)\s*(?:[-–—:|]\s*)?(.*)$/i;
+
+/**
+ * Deixa o número do episódio sempre como "EP N", o formato dos outros cards: o mesmo anime
+ * guardava "Episódio 10 — Arrogância e Vergonha" (episódio aberto no player nativo) ao lado de
+ * "EP 9 — Sobre o Futuro".
+ */
+function normalizeEpisodeLabelPrefix(label: string): string {
+  const match = label.match(EPISODE_LABEL_PREFIX_RE);
+  if (!match?.[1]) return label;
+  const rest = (match[2] || '').trim();
+  return rest ? `EP ${match[1]} — ${rest}` : `EP ${match[1]}`;
+}
+
 /**
  * Formats a concise, non-redundant episode subtitle for "Em andamento" / continue-watching cards
  * so long series names are never repeated and episode numbers/titles are never truncated away.
@@ -481,7 +496,7 @@ export function formatContinueWatchingSubtitle(
   );
   const normalizedRemainder = normalizeSearchFold(normalizeQuotesForPrefixMatch(remainder));
   if (remainder && normalizedRemainder !== normalizedDisplaySeries) {
-    return remainder;
+    return normalizeEpisodeLabelPrefix(remainder);
   }
 
   if (entry.kind === 'movie' || /\/filmes\//i.test(entry.url || '')) {
@@ -505,7 +520,7 @@ export function formatContinueWatchingSubtitle(
     return `EP ${epNum}`;
   }
 
-  return cleanTitle || 'Episódio';
+  return cleanTitle ? normalizeEpisodeLabelPrefix(cleanTitle) : 'Episódio';
 }
 
 /**
