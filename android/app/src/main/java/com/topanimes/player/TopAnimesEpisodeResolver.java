@@ -35,7 +35,8 @@ import javax.crypto.spec.SecretKeySpec;
 
 public final class TopAnimesEpisodeResolver {
     private static final String TAG = "TopAnimesEpResolver";
-    private static final String TOPANIMES_ORIGIN = "https://topanimes.net";
+    // Live site. topanimes.net only answers with a 301 to it, which breaks POSTs (admin-ajax).
+    private static final String TOPANIMES_ORIGIN = "https://topanimes.org";
     private static final String HINATASOUL_ORIGIN = "https://www.hinatasoul.com";
     private static final String HINATASOUL_R2_ORIGIN =
         "https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com";
@@ -1539,14 +1540,14 @@ public final class TopAnimesEpisodeResolver {
         }
     }
 
-    private static String unwrapAvisoUrl(String rawUrl) {
+    static String unwrapAvisoUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty() || "about:blank".equals(rawUrl)) return "";
         String candidate = rawUrl.trim();
         try {
             URI uri = URI.create(candidate);
             String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
             String path = uri.getPath() != null ? uri.getPath() : "";
-            if (("topanimes.net".equals(host) || "www.topanimes.net".equals(host)) && path.matches("^/aviso/?$")) {
+            if (isTopAnimesHost(host) && path.matches("^/aviso/?$")) {
                 String query = uri.getRawQuery();
                 if (query != null) {
                     for (String pair : query.split("&")) {
@@ -2245,12 +2246,20 @@ public final class TopAnimesEpisodeResolver {
         try {
             URL resolved = new URL(new URL(TOPANIMES_ORIGIN + "/"), trimmed);
             String host = resolved.getHost() != null ? resolved.getHost().toLowerCase(Locale.ROOT) : "";
-            if ("topanimes.net".equals(host) || "www.topanimes.net".equals(host)) {
+            if (isTopAnimesHost(host)) {
                 return resolved.toString();
             }
         } catch (Exception ignored) {
         }
         return "";
+    }
+
+    /** The live .org host plus the legacy .net one, which links saved by older versions still use. */
+    private static boolean isTopAnimesHost(String host) {
+        return "topanimes.org".equals(host)
+            || "www.topanimes.org".equals(host)
+            || "topanimes.net".equals(host)
+            || "www.topanimes.net".equals(host);
     }
 
     private static boolean isSafeHttpUrl(String rawUrl) {
