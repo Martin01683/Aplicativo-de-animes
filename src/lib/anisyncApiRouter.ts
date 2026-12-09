@@ -49,6 +49,7 @@ import {
   type MetadataPriorityRule,
 } from './catalog/metadataPriorities.ts';
 import { applyFieldLevelMetadataRulesToDetails } from './catalog/metadataFieldMerger.ts';
+import { extractSeasonAndPartInfo } from './catalog/seasonUnifier.ts';
 import {
   buildEpisodeUri,
   buildExternalDatabaseLinks,
@@ -707,10 +708,52 @@ function getCachedSeriesMeta(
   };
 }
 
+/**
+ * Reads the premiere year from an episode's series page (cached for the anime screen that opens
+ * next), so TheTVDB can tell a reboot from its original. Later seasons and arcs are skipped: their
+ * pages often carry the franchise year, and TheTVDB lists them under the original series anyway.
+ */
+async function fetchSeriesPageYearForTvdbMatch(
+  fetchHttp: HttpFetcher,
+  ep: EpisodeDetails,
+  useCache: boolean,
+  timeoutMs: number
+): Promise<string | undefined> {
+  const seriesUrl = ep.seriesUrl;
+  if (ep.isMovie || !seriesUrl || !isSupportedServerSiteUrl(seriesUrl)) return undefined;
+  const titleInfo = extractSeasonAndPartInfo(ep.seriesTitle || '', seriesUrl);
+  if (
+    (titleInfo.seasonNumber ?? 1) > 1 ||
+    titleInfo.isFinalSeason ||
+    titleInfo.hasColonSubtitle
+  ) {
+    return undefined;
+  }
+  const isHinataSoul = isHinataSoulUrl(seriesUrl);
+  const normKey = isHinataSoul
+    ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
+    : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const details = await Promise.race([
+      fetchRawServerAnimeDetailsCoalesced(fetchHttp, seriesUrl, normKey, isHinataSoul, useCache),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    return details?.year?.trim() || undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function enrichEpisodePayloadWithTheTvdb(
   fetchHttp: HttpFetcher,
   ep: EpisodeDetails,
-  catalogPrefs?: CatalogPreferences
+  catalogPrefs?: CatalogPreferences,
+  useCache = true
 ): Promise<EpisodeDetails> {
   const activePriorityRules = resolveActivePriorityRules(
     catalogPrefs?.metadataPriorities,
@@ -773,13 +816,33 @@ async function enrichEpisodePayloadWithTheTvdb(
   ].filter((t): t is string => Boolean(t && t.trim()));
 
   if (tvdbGeneralEnabled && !externalIds?.tvdbId && queryTerms.length > 0) {
-    const tvdbMatch = await Promise.race([
-      findBestTheTvdbMatch(fetchHttp, queryTerms, {
-        mediaType: ep.isMovie ? 'movie' : ep.mediaType || 'anime',
-        year,
-      }).catch(() => null),
+    const tvdbMediaType = ep.isMovie ? 'movie' : ep.mediaType || 'anime';
+    // Without a year a reboot and its original share titles ("Keroro Gunsou" 2026 vs "Sgt. Frog"
+    // 2004), so read it from the series page while TheTVDB is searched, then re-rank the cached hits.
+    const seriesPageYearPromise = year
+      ? Promise.resolve(undefined)
+      : fetchSeriesPageYearForTvdbMatch(fetchHttp, ep, useCache, 1500);
+    const tvdbLookup = await Promise.race([
+      (async () => {
+        const [matchWithoutSeriesYear, seriesPageYear] = await Promise.all([
+          findBestTheTvdbMatch(fetchHttp, queryTerms, { mediaType: tvdbMediaType, year }).catch(
+            () => null
+          ),
+          seriesPageYearPromise,
+        ]);
+        if (!seriesPageYear) return { match: matchWithoutSeriesYear, seriesPageYear };
+        const match = await findBestTheTvdbMatch(fetchHttp, queryTerms, {
+          mediaType: tvdbMediaType,
+          year: seriesPageYear,
+        }).catch(() => matchWithoutSeriesYear);
+        return { match, seriesPageYear };
+      })(),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 2600)),
     ]);
+    if (!year && tvdbLookup?.seriesPageYear) {
+      year = tvdbLookup.seriesPageYear;
+    }
+    const tvdbMatch = tvdbLookup?.match ?? null;
 
     if (tvdbMatch) {
       externalIds = {
@@ -2697,7 +2760,8 @@ export async function dispatchAnisyncApiRequest(
                   sourceReports: [primaryReport],
                   sourceMode: 'live' as const,
                 },
-                catalogPrefs
+                catalogPrefs,
+                useCache
               );
             }
 
@@ -2711,7 +2775,8 @@ export async function dispatchAnisyncApiRequest(
                   sourceReports: [primaryReport],
                   sourceMode: 'live' as const,
                 },
-                catalogPrefs
+                catalogPrefs,
+                useCache
               ),
               parsed.seriesTitle
                 ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
@@ -2871,7 +2936,8 @@ export async function dispatchAnisyncApiRequest(
                   sourceReports: [primaryReport],
                   sourceMode: 'live' as const,
                 },
-                catalogPrefs
+                catalogPrefs,
+                useCache
               );
             }
 
@@ -2887,7 +2953,8 @@ export async function dispatchAnisyncApiRequest(
                   sourceReports: [primaryReport],
                   sourceMode: 'live' as const,
                 },
-                catalogPrefs
+                catalogPrefs,
+                useCache
               ),
               parsed.seriesTitle
                 ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
@@ -2975,7 +3042,8 @@ export async function dispatchAnisyncApiRequest(
                 options: [],
                 sourceMode: 'live' as const,
               },
-              catalogPrefs
+              catalogPrefs,
+              useCache
             ),
             parsed.seriesTitle
               ? (async () => {

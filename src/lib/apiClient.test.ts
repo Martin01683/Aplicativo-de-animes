@@ -1266,3 +1266,86 @@ test('dispatchAnisyncApiRequest /api/media starts TheTVDB profile resolution in 
     clearAnisyncRouterCaches();
   }
 });
+
+test('dispatchAnisyncApiRequest matches a reboot episode to the reboot on TheTVDB by reading its series page year', async () => {
+  clearAnisyncRouterCaches();
+  const episodeUrl = 'https://topanimes.org/episodio/keroro-gunsou-episodio-10/';
+  const episodeHtml = `
+    <html><body>
+      <h1>Keroro Gunsou - Episódio 10</h1>
+      <div class="pag_episodes">
+        <a href="https://topanimes.org/episodio/keroro-gunsou-episodio-9/">Anterior</a>
+        <a href="https://topanimes.org/animes/keroro-gunsou/">Todos os episódios</a>
+      </div>
+      <ul id="playeroptionsul">
+        <li class="dooplay_player_option" data-post="901" data-type="tv" data-nume="1"><span class="title">KojimaCDN</span></li>
+      </ul>
+      <div id="source-player-1"><iframe src="https://topanimes.org/antivirus2/yes/?id=keroro-10"></iframe></div>
+    </body></html>`;
+  // The series page is the only place that says this "Keroro Gunsou" premiered in 2025
+  const seriesHtml = `
+    <html><body>
+      <div class="sheader">
+        <div class="data"><h1>Keroro Gunsou</h1><div class="extra"><span class="date">2025</span></div></div>
+      </div>
+    </body></html>`;
+  const tvdbHits = [
+    {
+      id: '75414',
+      objectID: 'series-75414',
+      type: 'series',
+      slug: 'sgt-frog',
+      name: 'Sgt. Frog',
+      year: '2004',
+      status: 'Ended',
+      country: 'jpn',
+      primary_language: 'jpn',
+      aliases: ['ケロロ軍曹', 'Keroro Gunso', 'Keroro Gunsou'],
+      translations: { eng: 'Sgt. Frog' },
+    },
+    {
+      id: '472037',
+      objectID: 'series-472037',
+      type: 'series',
+      slug: 'kerorojun-cao',
+      name: 'KERORO☆',
+      year: '2025',
+      status: 'Continuing',
+      country: 'jpn',
+      primary_language: 'jpn',
+      aliases: ['ケロロ軍曹☆', 'Keroro Gunso☆', 'Keroro Gunsou☆'],
+      translations: { eng: 'KERORO☆' },
+    },
+  ];
+  const fetchHttp = async (targetUrl: string) => {
+    if (targetUrl === episodeUrl) {
+      return { status: 200, ok: true, finalUrl: targetUrl, body: episodeHtml };
+    }
+    if (targetUrl === 'https://topanimes.org/animes/keroro-gunsou/') {
+      return { status: 200, ok: true, finalUrl: targetUrl, body: seriesHtml };
+    }
+    if (targetUrl.includes('api4.thetvdb.com/web/search/queries')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: targetUrl,
+        body: JSON.stringify({ results: [{ hits: tvdbHits }] }),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: targetUrl, body: '' };
+  };
+
+  try {
+    const res = await dispatchAnisyncApiRequest(
+      '/api/episode?fast=1&url=' + encodeURIComponent(episodeUrl),
+      { method: 'GET' },
+      { fetchHttp, serviceName: 'test', useCache: false }
+    );
+    assert.equal(res.status, 200);
+    const body = res.body as { externalIds?: { tvdbId?: number }; year?: string };
+    assert.equal(body.externalIds?.tvdbId, 472037);
+    assert.equal(body.year, '2025');
+  } finally {
+    clearAnisyncRouterCaches();
+  }
+});

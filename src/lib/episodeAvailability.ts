@@ -1228,10 +1228,21 @@ export function mergeServerAndCatalogEpisodes(params: {
   const season1CatalogMax = sortedCatalog
     .filter((e) => normalizeSeasonNum(e.seasonNumber) === 1)
     .reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0);
+  // A later-season page whose numbers all fit inside that catalog season (e.g. "Pokémon Horizons"
+  // EP 1-159 = TheTVDB "Pokémon" Season 20) counts within its own season, not from Season 1.
+  const singleServerSeasonCatalogMax =
+    singleServerSeason !== null && singleServerSeason > 1
+      ? sortedCatalog
+          .filter((e) => normalizeSeasonNum(e.seasonNumber) === singleServerSeason)
+          .reduce((m, e) => Math.max(m, e.episodeNumber || 0), 0)
+      : 0;
+  const serverSeasonHoldsItsOwnNumbering =
+    singleServerSeasonCatalogMax > 0 && serverMaxNum <= singleServerSeasonCatalogMax;
   const usesContinuousAbsoluteNumbering =
     serverIsSingleFlatSeason &&
     singleServerSeason !== 0 &&
     !explicitSeason &&
+    !serverSeasonHoldsItsOwnNumbering &&
     season1CatalogMax > 0 &&
     serverMaxNum > season1CatalogMax;
 

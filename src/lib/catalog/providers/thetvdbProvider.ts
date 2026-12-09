@@ -2511,6 +2511,41 @@ export async function preloadTheTvdbProfileFromHints(
   return { bestMatch, fullTvdb };
 }
 
+function parseFourDigitYear(raw?: string | null): number | null {
+  const m = String(raw || '').match(/\b((?:19|20)\d{2})\b/);
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
+/**
+ * Whether a hinted TheTVDB series can be the show on a provider page premiering in its `year`.
+ * A series that stopped airing years before the page's premiere (e.g. "Sgt. Frog" 2004–2011 for
+ * TopAnimes' "Keroro Gunsou" reboot) or that premiered years after it is a different show.
+ */
+function isPreloadedTvdbAiringCompatibleWithServerYear(
+  preloaded: PreloadedTvdbProfile,
+  serverDetails: AnimeDetails
+): boolean {
+  const serverYear = parseFourDigitYear(serverDetails.year);
+  if (serverYear === null) return true;
+
+  const firstYear =
+    parseFourDigitYear(preloaded.bestMatch.year) ??
+    parseFourDigitYear(preloaded.fullTvdb?.year) ??
+    parseFourDigitYear(preloaded.fullTvdb?.firstAirDate);
+  if (firstYear !== null && serverYear < firstYear - 1) return false;
+
+  let lastYear: number | null = null;
+  for (const ep of preloaded.fullTvdb?.episodes || []) {
+    if ((ep.seasonNumber ?? 1) <= 0) continue;
+    const ts = ep.airingAt ?? parseEpisodeDateToTimestampSec(ep.date);
+    if (!ts) continue;
+    const year = new Date(ts * 1000).getUTCFullYear();
+    if (lastYear === null || year > lastYear) lastYear = year;
+  }
+  lastYear ??= parseFourDigitYear(preloaded.fullTvdb?.lastAirDate);
+  return lastYear === null || serverYear <= lastYear + 1;
+}
+
 function doesPreloadedTvdbMatchQueryTerms(
   preloaded: PreloadedTvdbProfile | null | undefined,
   queryTerms: readonly string[],
@@ -2692,7 +2727,8 @@ export async function enrichServerDetailsWithTheTvdb(
   const validatedPreloadedTvdb =
     tvdbAnyEnabled &&
     extra?.preloadedTvdb &&
-    doesPreloadedTvdbMatchQueryTerms(extra.preloadedTvdb, queryTerms, serverDetails.url)
+    doesPreloadedTvdbMatchQueryTerms(extra.preloadedTvdb, queryTerms, serverDetails.url) &&
+    isPreloadedTvdbAiringCompatibleWithServerYear(extra.preloadedTvdb, serverDetails)
       ? extra.preloadedTvdb
       : null;
   const preloadedMatch = validatedPreloadedTvdb?.bestMatch || null;

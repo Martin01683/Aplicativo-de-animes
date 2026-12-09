@@ -1191,3 +1191,92 @@ test('mergeServerAndCatalogEpisodes preserves catalogUrl so watched marks on una
 
 
 
+
+test('mergeServerAndCatalogEpisodes keeps a later-season page numbered from 1 in its own season instead of re-reading it as franchise-wide absolute numbers', () => {
+  const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+  const weeklySeason = (seasonNumber: number, count: number, firstAirMs: number): AnimeEpisodeLink[] =>
+    Array.from({ length: count }, (_, i) => ({
+      numberLabel: seasonNumber > 1 ? `T${seasonNumber} · EP ${i + 1}` : `EP ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber,
+      title: `Episódio ${i + 1}`,
+      url: `anisync://episode/anime/thetvdb/76703/s${seasonNumber}/e${i + 1}`,
+      date: new Date(firstAirMs + i * WEEK_MS).toISOString().slice(0, 10),
+    }));
+  // TheTVDB "Pokémon" (1997) lists "Pokémon Horizons" (2023) as Season 20
+  const catalogEpisodes = [
+    ...weeklySeason(1, 82, Date.UTC(1997, 3, 1, 15)),
+    ...weeklySeason(2, 36, Date.UTC(1999, 0, 28, 15)),
+    ...weeklySeason(3, 41, Date.UTC(1999, 9, 14, 15)),
+    ...weeklySeason(20, 162, Date.UTC(2023, 3, 14, 15)),
+  ];
+  // The season unifier already resolved the TopAnimes page (EP 1-159) to Season 20
+  const serverEpisodes: AnimeEpisodeLink[] = Array.from({ length: 159 }, (_, i) => ({
+    numberLabel: `T20 · EP ${i + 1}`,
+    episodeNumber: i + 1,
+    seasonNumber: 20,
+    title: `Episódio ${i + 1}`,
+    url: `https://topanimes.org/episodio/pokemon-horizons-the-series-episodio-${i + 1}/`,
+  }));
+
+  const merged = mergeServerAndCatalogEpisodes({
+    serverTitle: 'Pokémon',
+    serverUrl: 'https://topanimes.org/animes/pokemon-horizons-the-series/',
+    serverEpisodes,
+    catalogEpisodes,
+    serverMatched: true,
+    tvdbId: 76703,
+    unifyAllSeasons: true,
+  });
+
+  const available = merged.filter((e) => e.availableOnServer);
+  assert.equal(available.length, 159);
+  assert.ok(available.every((e) => e.seasonNumber === 20));
+  const ep1 = merged.find((e) => e.seasonNumber === 20 && e.episodeNumber === 1);
+  assert.equal(ep1?.url, 'https://topanimes.org/episodio/pokemon-horizons-the-series-episodio-1/');
+  assert.equal(ep1?.date, '2023-04-14');
+  const nextAfterLatest = merged.find((e) => e.seasonNumber === 20 && e.episodeNumber === 160);
+  assert.equal(nextAfterLatest?.availableOnServer, false);
+  assert.ok(
+    merged
+      .filter((e) => e.seasonNumber === 1)
+      .every((e) => !e.availableOnServer),
+    'Season 1 (1997) must not borrow Horizons episodes'
+  );
+});
+
+test('mergeServerAndCatalogEpisodes still reads a later-season page that continues Season 1 numbering as absolute episodes', () => {
+  const catalogEpisodes: AnimeEpisodeLink[] = [1, 2].flatMap((seasonNumber) =>
+    Array.from({ length: 12 }, (_, i) => ({
+      numberLabel: seasonNumber > 1 ? `T${seasonNumber} · EP ${i + 1}` : `EP ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber,
+      title: `Episódio ${i + 1}`,
+      url: `anisync://episode/anime/thetvdb/5000/s${seasonNumber}/e${i + 1}`,
+      date: `${2020 + seasonNumber}-01-${String(i + 1).padStart(2, '0')}`,
+    }))
+  );
+  // Season 2 page numbered 13..24 (continuing Season 1)
+  const serverEpisodes: AnimeEpisodeLink[] = Array.from({ length: 12 }, (_, i) => ({
+    numberLabel: `2 - ${i + 13}`,
+    episodeNumber: i + 13,
+    seasonNumber: 2,
+    title: `Episódio ${i + 13}`,
+    url: `https://topanimes.org/episodio/anime-2-episodio-${i + 13}/`,
+  }));
+
+  const merged = mergeServerAndCatalogEpisodes({
+    serverTitle: 'Anime',
+    serverUrl: 'https://topanimes.org/animes/anime-2/',
+    serverEpisodes,
+    catalogEpisodes,
+    serverMatched: true,
+    tvdbId: 5000,
+    unifyAllSeasons: true,
+  });
+
+  const s2e1 = merged.find((e) => e.seasonNumber === 2 && e.episodeNumber === 1);
+  assert.equal(s2e1?.availableOnServer, true);
+  assert.equal(s2e1?.url, 'https://topanimes.org/episodio/anime-2-episodio-13/');
+  assert.ok(merged.filter((e) => e.seasonNumber === 1).every((e) => !e.availableOnServer));
+});

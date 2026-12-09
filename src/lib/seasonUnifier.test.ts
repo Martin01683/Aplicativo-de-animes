@@ -9,7 +9,10 @@ import {
   unifyServerSeasonsWithCatalog,
 } from './catalog/seasonUnifier.ts';
 import { stripSeasonFromTitle } from './catalog/idCodec.ts';
-import { enrichServerDetailsWithTheTvdb } from './catalog/providers/thetvdbProvider.ts';
+import {
+  enrichServerDetailsWithTheTvdb,
+  type PreloadedTvdbProfile,
+} from './catalog/providers/thetvdbProvider.ts';
 import type { AnimeDetails, AnimeEpisodeLink, SearchResultItem } from './types.ts';
 
 test('extractSeasonAndPartInfo parses numbered, Roman, Final Season, Part/Cour, Dublado, and rejects movies/OVAs', () => {
@@ -1790,3 +1793,335 @@ test('matchSiblingSeasonCandidates discovers Mushoku Tensei S2/S3/Specials shari
 });
 
 
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** TopAnimes lists episode dates as "DD/MM/YY" (e.g. "08/10/26"). */
+function toTopAnimesShortDate(ms: number): string {
+  const d = new Date(ms);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yy = String(d.getUTCFullYear() % 100).padStart(2, '0');
+  return `${dd}/${mm}/${yy}`;
+}
+
+function buildWeeklyTvdbSeason(
+  tvdbId: number,
+  seasonNumber: number,
+  count: number,
+  firstAirMs: number
+): AnimeEpisodeLink[] {
+  return Array.from({ length: count }, (_, i) => ({
+    numberLabel: `EP ${i + 1}`,
+    episodeNumber: i + 1,
+    seasonNumber,
+    title: `Episódio ${i + 1}`,
+    url: `anisync://episode/anime/thetvdb/${tvdbId}/s${seasonNumber}/e${i + 1}`,
+    date: new Date(firstAirMs + i * WEEK_MS).toISOString().slice(0, 10),
+  }));
+}
+
+const notFoundFetcher: HttpFetcher = async (url) => ({ ok: false, status: 404, finalUrl: url, body: '' });
+
+test('unifyServerSeasonsWithCatalog keeps a "Title 2" page stamped with the franchise premiere year on the season its DD/MM/YY episodes air with', async () => {
+  const s2FirstAir = Date.UTC(2025, 9, 8, 15);
+  const catalogEps = [
+    ...buildWeeklyTvdbSeason(410378, 1, 12, Date.UTC(2022, 9, 5, 15)),
+    ...buildWeeklyTvdbSeason(410378, 2, 12, s2FirstAir),
+  ];
+  const openedS2: AnimeDetails = {
+    title: 'Tensei shitara Ken deshita 2',
+    alternativeTitle: 'Reincarnated as a Sword Season 2',
+    url: 'https://topanimes.org/animes/tensei-shitara-ken-deshita-2/',
+    kind: 'anime',
+    audioType: 'LEG',
+    // TopAnimes stamps the Season 2 page with the franchise premiere year (TheTVDB Season 1)
+    year: '2022',
+    poster: '',
+    backdrop: '',
+    synopsis: '',
+    genres: [],
+    episodes: Array.from({ length: 10 }, (_, i) => ({
+      numberLabel: `2 - ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber: 2,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.org/episodio/tensei-shitara-ken-deshita-2-episodio-${i + 1}/`,
+      date: toTopAnimesShortDate(s2FirstAir + i * WEEK_MS),
+    })),
+  };
+
+  const result = await unifyServerSeasonsWithCatalog(notFoundFetcher, openedS2, catalogEps, [
+    'Reincarnated as a Sword Season 2',
+    'Tensei Shitara Ken Deshita',
+  ]);
+
+  assert.equal(result.primarySeasonNumber, 2);
+  assert.deepEqual(
+    result.serverEpisodes.map((e) => `${e.seasonNumber}:${e.episodeNumber}`),
+    Array.from({ length: 10 }, (_, i) => `2:${i + 1}`)
+  );
+});
+
+test('unifyServerSeasonsWithCatalog maps a subtitled arc page stamped with the franchise premiere year onto the later season its episodes air with', async () => {
+  const s4FirstAir = Date.UTC(2025, 9, 4, 15);
+  const catalogEps = [
+    ...buildWeeklyTvdbSeason(393478, 1, 24, Date.UTC(2021, 3, 11, 15)),
+    ...buildWeeklyTvdbSeason(393478, 2, 13, Date.UTC(2023, 0, 8, 15)),
+    ...buildWeeklyTvdbSeason(393478, 3, 13, Date.UTC(2023, 9, 4, 15)),
+    ...buildWeeklyTvdbSeason(393478, 4, 13, s4FirstAir),
+  ];
+  const openedArc: AnimeDetails = {
+    title: 'Tokyo Revengers: Santen Sensou-hen',
+    alternativeTitle: 'Tokyo Revengers: War of the Three Titan Arc',
+    url: 'https://topanimes.org/animes/tokyo-revengers-santen-sensou-hen/',
+    kind: 'anime',
+    audioType: 'LEG',
+    // Franchise premiere year (Season 1, 2021), not the arc's own air year
+    year: '2021',
+    poster: '',
+    backdrop: '',
+    synopsis: '',
+    genres: [],
+    episodes: Array.from({ length: 10 }, (_, i) => ({
+      numberLabel: `4 - ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber: 4,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.org/episodio/tokyo-revengers-santen-sensou-hen-episodio-${i + 1}/`,
+      // Episode 1 was re-posted weeks later; the rest keep their weekly air dates
+      date: toTopAnimesShortDate(i === 0 ? s4FirstAir + 9 * WEEK_MS : s4FirstAir + i * WEEK_MS),
+    })),
+  };
+
+  const result = await unifyServerSeasonsWithCatalog(notFoundFetcher, openedArc, catalogEps, [
+    'Tokyo Revengers: War of the Three Titan Arc',
+    'Tokyo Revengers',
+  ]);
+
+  assert.equal(result.primarySeasonNumber, 4);
+  assert.deepEqual(
+    Array.from(new Set(result.serverEpisodes.map((e) => e.seasonNumber))),
+    [4]
+  );
+});
+
+test('unifyServerSeasonsWithCatalog ignores a Season 3 page episode carrying Season 1\'s air date when matching the season by air dates', async () => {
+  const s3FirstAir = Date.UTC(2025, 9, 5, 15);
+  const s1FirstAir = Date.UTC(2023, 9, 6, 15);
+  const catalogEps = [
+    ...buildWeeklyTvdbSeason(451479, 1, 12, s1FirstAir),
+    ...buildWeeklyTvdbSeason(451479, 2, 12, Date.UTC(2024, 9, 5, 15)),
+    ...buildWeeklyTvdbSeason(451479, 3, 12, s3FirstAir),
+  ];
+  const openedS3: AnimeDetails = {
+    title: 'Ranma ½ (2023) 3',
+    url: 'https://topanimes.org/animes/ranma-%c2%bd-2023-3/',
+    kind: 'anime',
+    audioType: 'LEG',
+    year: '2023',
+    poster: '',
+    backdrop: '',
+    synopsis: '',
+    genres: [],
+    episodes: Array.from({ length: 10 }, (_, i) => ({
+      numberLabel: `3 - ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber: 3,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.org/episodio/ranma-%c2%bd-2023-3-episodio-${i + 1}/`,
+      // EP 1 was listed with Season 1's premiere date; EP 2-10 carry their real 2025 dates
+      date: toTopAnimesShortDate(i === 0 ? s1FirstAir : s3FirstAir + i * WEEK_MS),
+    })),
+  };
+
+  const result = await unifyServerSeasonsWithCatalog(notFoundFetcher, openedS3, catalogEps, [
+    'Ranma ½ (2023)',
+  ]);
+
+  assert.equal(result.primarySeasonNumber, 3);
+  assert.deepEqual(Array.from(new Set(result.serverEpisodes.map((e) => e.seasonNumber))), [3]);
+});
+
+test('unifyServerSeasonsWithCatalog tells two same-year arcs apart by the page premiere date when every episode was re-posted on one day', async () => {
+  const catalogEps = [
+    ...buildWeeklyTvdbSeason(393478, 1, 24, Date.UTC(2021, 3, 11, 15)),
+    ...buildWeeklyTvdbSeason(393478, 2, 13, Date.UTC(2023, 0, 8, 15)),
+    ...buildWeeklyTvdbSeason(393478, 3, 13, Date.UTC(2023, 9, 4, 15)),
+    ...buildWeeklyTvdbSeason(393478, 4, 13, Date.UTC(2025, 9, 4, 15)),
+  ];
+  const openedArc: AnimeDetails = {
+    title: 'Tokyo Revengers: Tenjiku-hen',
+    url: 'https://topanimes.org/animes/tokyo-revengers-tenjiku-hen/',
+    kind: 'anime',
+    audioType: 'LEG',
+    // Seasons 2 and 3 both premiered in 2023 with 13 episodes each
+    year: '2023',
+    firstAirDate: '04/10/23',
+    poster: '',
+    backdrop: '',
+    synopsis: '',
+    genres: [],
+    episodes: Array.from({ length: 13 }, (_, i) => ({
+      numberLabel: `3 - ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber: 3,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.org/episodio/tokyo-revengers-tenjiku-hen-episodio-${i + 1}/`,
+      // The whole arc was re-posted today, so its episode dates say nothing about the season
+      date: '09/12/26',
+    })),
+  };
+
+  const result = await unifyServerSeasonsWithCatalog(notFoundFetcher, openedArc, catalogEps, [
+    'Tokyo Revengers',
+  ]);
+
+  assert.equal(result.primarySeasonNumber, 3);
+  assert.deepEqual(Array.from(new Set(result.serverEpisodes.map((e) => e.seasonNumber))), [3]);
+});
+
+test('enrichServerDetailsWithTheTvdb ignores a hinted TheTVDB series that ended years before the provider page premiered (2025 reboot vs 2004 original)', async () => {
+  const rebootFirstAir = Date.UTC(2025, 9, 4, 15);
+  const rebootAllSeasonsHtml = `<ul>${Array.from({ length: 12 }, (_, i) => {
+    const date = new Date(rebootFirstAir + i * WEEK_MS).toLocaleDateString('en-US', {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+      timeZone: 'UTC',
+    });
+    return `<li class="list-group-item"><h4><span class="episode-label">S01E${String(i + 1).padStart(2, '0')}</span><a href="/series/kerorojun-cao/episodes/${9000 + i}">Reboot ${i + 1}</a></h4><ul class="list-inline"><li>${date}</li></ul></li>`;
+  }).join('')}</ul>`;
+  const rebootSeriesHtml = `
+    <html><body>
+      <h1>ケロロ軍曹☆</h1>
+      <div class="change_translation_text" data-language="eng" data-title="KERORO☆"><p>A brand-new Keroro.</p></div>
+      <ul id="series_basic_info">
+        <li><strong>TheTVDB.com Series ID</strong><span>472037</span></li>
+        <li><strong>Status</strong><span>Continuing</span></li>
+      </ul>
+    </body></html>
+  `;
+  const searchHits = [
+    {
+      id: 75414,
+      type: 'series',
+      name: 'Sgt. Frog',
+      slug: 'sgt-frog',
+      country: 'jpn',
+      primary_language: 'jpn',
+      year: '2004',
+      status: 'Ended',
+      aliases: ['ケロロ軍曹', 'Keroro Gunso', 'Keroro Gunsou'],
+      translations: { eng: 'Sgt. Frog' },
+    },
+    {
+      id: 472037,
+      type: 'series',
+      name: 'KERORO☆',
+      slug: 'kerorojun-cao',
+      country: 'jpn',
+      primary_language: 'jpn',
+      year: '2025',
+      status: 'Continuing',
+      aliases: ['ケロロ軍曹☆', 'Keroro Gunso☆', 'Keroro Gunsou☆'],
+      translations: { eng: 'KERORO☆' },
+    },
+  ];
+  const mockFetcher: HttpFetcher = async (url) => {
+    if (url.includes('api4.thetvdb.com/web/search/queries')) {
+      return {
+        ok: true,
+        status: 200,
+        finalUrl: url,
+        body: JSON.stringify({ results: [{ hits: searchHits }] }),
+      };
+    }
+    if (url.includes('/series/kerorojun-cao/allseasons/official')) {
+      return { ok: true, status: 200, finalUrl: url, body: rebootAllSeasonsHtml };
+    }
+    if (url.includes('/series/kerorojun-cao') || url.includes('/series/472037')) {
+      return {
+        ok: true,
+        status: 200,
+        finalUrl: 'https://www.thetvdb.com/series/kerorojun-cao',
+        body: rebootSeriesHtml,
+      };
+    }
+    return { ok: false, status: 404, finalUrl: url, body: '' };
+  };
+
+  // Hint left by the episode screen, which matched the 2004 original without knowing the year
+  const originalFirstAir = Date.UTC(2004, 3, 3, 15);
+  const staleHint: PreloadedTvdbProfile = {
+    bestMatch: {
+      tvdbId: 75414,
+      slug: 'sgt-frog',
+      mediaType: 'anime',
+      title: 'Sgt. Frog',
+      originalTitle: 'ケロロ軍曹',
+      alternativeTitles: ['ケロロ軍曹', 'Keroro Gunso', 'Keroro Gunsou'],
+      synopsis: '',
+      poster: '',
+      backdrop: '',
+      year: '2004',
+      status: 'Ended',
+      genres: [],
+      externalIds: { tvdbId: 75414, tvdbSlug: 'sgt-frog' },
+      score: 1,
+    },
+    fullTvdb: {
+      title: 'Sgt. Frog',
+      originalTitle: 'ケロロ軍曹',
+      alternativeTitles: ['Keroro Gunsou'],
+      url: 'anisync://media/anime/thetvdb/75414',
+      kind: 'anime',
+    audioType: 'LEG',
+      poster: '',
+      backdrop: '',
+      synopsis: '',
+      genres: [],
+      year: '2004',
+      status: 'Finalizado',
+      firstAirDate: 'April 3, 2004',
+      lastAirDate: 'April 4, 2011',
+      externalIds: { tvdbId: 75414, tvdbSlug: 'sgt-frog' },
+      episodes: [
+        ...buildWeeklyTvdbSeason(75414, 1, 51, originalFirstAir),
+        ...buildWeeklyTvdbSeason(75414, 7, 51, Date.UTC(2010, 3, 3, 15)),
+      ],
+    },
+  };
+
+  const rebootPage: AnimeDetails = {
+    title: 'Keroro Gunsou',
+    originalTitle: 'ケロロ軍曹☆',
+    url: 'https://topanimes.org/animes/keroro-gunsou/',
+    kind: 'anime',
+    audioType: 'LEG',
+    year: '2025',
+    poster: '',
+    backdrop: '',
+    synopsis: 'Um novo Keroro Gunsou do zero.',
+    genres: [],
+    episodes: Array.from({ length: 10 }, (_, i) => ({
+      numberLabel: `1 - ${i + 1}`,
+      episodeNumber: i + 1,
+      seasonNumber: 1,
+      title: `Episódio ${i + 1}`,
+      url: `https://topanimes.org/episodio/keroro-gunsou-episodio-${i + 1}/`,
+      date: toTopAnimesShortDate(rebootFirstAir + i * WEEK_MS),
+    })),
+  };
+
+  const enriched = await enrichServerDetailsWithTheTvdb(mockFetcher, rebootPage, undefined, {
+    preloadedTvdb: staleHint,
+    skipEpisodePageHydration: true,
+  });
+
+  assert.equal(enriched.externalIds?.tvdbId, 472037);
+  const next = enriched.episodes.find((e) => !e.availableOnServer && (e.seasonNumber ?? 1) > 0);
+  assert.equal(next?.seasonNumber, 1);
+  assert.equal(next?.episodeNumber, 11);
+  assert.match(next?.date || '', /2025/);
+});

@@ -94,6 +94,8 @@ interface AlignableServerPage {
   episodes: AnimeEpisodeLink[];
   year: number | null;
   earliestEpTs: number | null;
+  /** The provider's own premiere date for the page (e.g. TopAnimes "Data de lançamento"). */
+  premiereTs: number | null;
   groupKey: string;
   audioBonus: number;
   isExactSeriesBase: boolean;
@@ -1259,25 +1261,60 @@ async function fetchSiblingGroupDetails(
   return best;
 }
 
+/**
+ * Parses a provider episode date, including TopAnimes' short "DD/MM/YY" listing format
+ * (e.g. "08/10/26"), which the shared catalog date parser does not accept.
+ */
+function parseServerEpisodeDateToTs(raw?: string): number | undefined {
+  const parsed = parseEpisodeDateToTimestampSec(raw);
+  if (parsed !== undefined) return parsed;
+  const shortDate = raw?.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2})$/);
+  if (!shortDate) return undefined;
+  const day = Number.parseInt(shortDate[1], 10);
+  const month = Number.parseInt(shortDate[2], 10);
+  const twoDigitYear = Number.parseInt(shortDate[3], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  const nextYearTwoDigits = (new Date().getUTCFullYear() + 1) % 100;
+  const year = twoDigitYear <= nextYearTwoDigits ? 2000 + twoDigitYear : 1900 + twoDigitYear;
+  // "01/01/70" is the Unix-epoch placeholder TopAnimes prints for unknown dates
+  if (year === 1970 && month === 1 && day === 1) return undefined;
+  return Math.floor(Date.UTC(year, month - 1, day, 15, 0, 0) / 1000);
+}
+
+/**
+ * Earliest air date of a page's main run of episodes. A minority of leading dates set months
+ * apart from the rest are listing slips, not the premiere (e.g. "Ranma ½ (2024) 3" whose EP 1
+ * carries Season 1's 2024 date while EP 2-10 aired in 2026).
+ */
+function findMainRunEarliestTs(timestamps: readonly number[]): number | null {
+  if (!timestamps.length) return null;
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  let mainRunStart = 0;
+  for (let i = 1; i * 2 < sorted.length; i += 1) {
+    if (sorted[i] - sorted[i - 1] > 120 * 86400) mainRunStart = i;
+  }
+  return sorted[mainRunStart];
+}
+
 function extractPageYearAndEarliestTs(
   details: AnimeDetails,
   episodes: readonly AnimeEpisodeLink[],
   fallbackYear?: string | null
-): { year: number | null; earliestEpTs: number | null } {
-  let earliestEpTs: number | null = null;
-  let earliestEpYear: number | null = null;
+): { year: number | null; earliestEpTs: number | null; premiereTs: number | null } {
+  const episodeTimestamps: number[] = [];
+  let undatedEpYear: number | null = null;
 
   for (const ep of episodes) {
-    const ts = ep.airingAt ?? parseEpisodeDateToTimestampSec(ep.date);
+    const ts = ep.airingAt ?? parseServerEpisodeDateToTs(ep.date);
     if (ts && ts > 0) {
-      if (earliestEpTs === null || ts < earliestEpTs) {
-        earliestEpTs = ts;
-        earliestEpYear = new Date(ts * 1000).getUTCFullYear();
-      }
-    } else if (earliestEpYear === null && ep.date) {
-      earliestEpYear = parseYearInt(ep.date);
+      episodeTimestamps.push(ts);
+    } else if (undatedEpYear === null && ep.date) {
+      undatedEpYear = parseYearInt(ep.date);
     }
   }
+  const earliestEpTs = findMainRunEarliestTs(episodeTimestamps);
+  const earliestEpYear =
+    earliestEpTs !== null ? new Date(earliestEpTs * 1000).getUTCFullYear() : undatedEpYear;
 
   const year =
     parseYearInt(details.year) ??
@@ -1285,7 +1322,9 @@ function extractPageYearAndEarliestTs(
     earliestEpYear ??
     parseYearInt(fallbackYear);
 
-  return { year, earliestEpTs };
+  const premiereTs = parseServerEpisodeDateToTs(details.firstAirDate) ?? null;
+
+  return { year, earliestEpTs, premiereTs };
 }
 
 /**
@@ -1304,18 +1343,40 @@ function scorePageToTvdbSeason(
   const tvdbS1Year = allTvdbMetas[0]?.startYear ?? null;
   const maxTvdbSeason = allTvdbMetas[allTvdbMetas.length - 1]?.seasonNumber ?? 1;
 
+  const startsWithThisSeason = (ts: number | null): boolean =>
+    ts !== null &&
+    tvdbSeason.startTs !== null &&
+    Math.abs(ts - tvdbSeason.startTs) / 86400 <= 45;
+  const episodesStartedWithThisSeason = startsWithThisSeason(page.earliestEpTs);
+  // A page premiere date naming a later season tells same-year arcs apart (e.g. "Tokyo Revengers:
+  // Tenjiku-hen" premiered 04/10/23 = Season 3, not January's Season 2). Season 1's premiere is
+  // skipped: sites stamp it on every season's page.
+  const pagePremieredWithThisLaterSeason =
+    tvdbSeason.seasonNumber !== allTvdbMetas[0]?.seasonNumber &&
+    startsWithThisSeason(page.premiereTs);
+  // Streaming sites often stamp a later season's page with the franchise premiere year
+  // (e.g. "Tokyo Revengers: Santen Sensou-hen" listed as 2021 while airing in 2026). When the
+  // page's own episodes started airing together with this later season, their dates win.
+  const pageYear =
+    page.year !== null &&
+    tvdbSeason.startYear !== null &&
+    page.year < tvdbSeason.startYear &&
+    (episodesStartedWithThisSeason || pagePremieredWithThisLaterSeason)
+      ? tvdbSeason.startYear
+      : page.year;
+
   // 1. Air year & exact timestamp alignment
-  if (page.year !== null && tvdbSeason.startYear !== null) {
-    if (page.year === tvdbSeason.startYear) {
+  if (pageYear !== null && tvdbSeason.startYear !== null) {
+    if (pageYear === tvdbSeason.startYear) {
       score += 45;
-    } else if (tvdbSeason.allYears.has(page.year)) {
+    } else if (tvdbSeason.allYears.has(pageYear)) {
       score += 32;
-    } else if (Math.abs(page.year - tvdbSeason.startYear) === 1) {
+    } else if (Math.abs(pageYear - tvdbSeason.startYear) === 1) {
       score += 8;
     } else if (
-      page.year < tvdbSeason.startYear - 1 &&
+      pageYear < tvdbSeason.startYear - 1 &&
       tvdbS1Year !== null &&
-      page.year === tvdbS1Year &&
+      pageYear === tvdbS1Year &&
       page.info.seasonNumber === tvdbSeason.seasonNumber &&
       !page.info.hasColonSubtitle
     ) {
@@ -1326,12 +1387,15 @@ function scorePageToTvdbSeason(
     }
   }
 
+  let timingScore = 0;
   if (page.earliestEpTs !== null && tvdbSeason.startTs !== null) {
     const daysDiff = Math.abs(page.earliestEpTs - tvdbSeason.startTs) / 86400;
-    if (daysDiff <= 45) score += 22;
-    else if (daysDiff <= 100) score += 10;
-    else if (daysDiff >= 300) score -= 15;
+    if (daysDiff <= 45) timingScore = 22;
+    else if (daysDiff <= 100) timingScore = 10;
+    else if (daysDiff >= 300) timingScore = -15;
   }
+  if (pagePremieredWithThisLaterSeason) timingScore = Math.max(timingScore, 22);
+  score += timingScore;
 
   // 2. Episode count alignment (cleanly separates same-year arcs like 7-ep Mugen Train vs 11-ep Yuukaku-hen!)
   if (tvdbSeason.totalEpisodes > 0 && epCount > 0) {
@@ -1581,7 +1645,7 @@ interface PrimaryTrackContext {
   details: AnimeDetails;
   info: ParsedSeasonTitleInfo;
   playableEps: AnimeEpisodeLink[];
-  metaTiming: { year: number | null; earliestEpTs: number | null };
+  metaTiming: { year: number | null; earliestEpTs: number | null; premiereTs: number | null };
   isExactBase: boolean;
   isSingleFlatSeason: boolean;
   usesContinuousAbsolute: boolean;
@@ -1630,6 +1694,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
     info: ParsedSeasonTitleInfo;
     year: number | null;
     earliestEpTs: number | null;
+    premiereTs: number | null;
     isExactSeriesBase: boolean;
     isMultiSeasonPage: boolean;
   }> = [];
@@ -1670,6 +1735,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
         info,
         year: timing.year,
         earliestEpTs: timing.earliestEpTs,
+        premiereTs: timing.premiereTs,
         isExactSeriesBase: isExactBaseMatchToRefs(info, externalRefNormalizedBases),
         isMultiSeasonPage: distinctRawSeasons.size > 1,
       });
@@ -1718,6 +1784,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
         episodes: primaryCtx.playableEps,
         year: primaryCtx.metaTiming.year,
         earliestEpTs: primaryCtx.metaTiming.earliestEpTs,
+        premiereTs: primaryCtx.metaTiming.premiereTs,
         groupKey: computeCandidateGroupKey(
           primaryCtx.info,
           primaryCtx.isExactBase,
@@ -1766,6 +1833,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
         episodes: sib.details.episodes,
         year: sib.year,
         earliestEpTs: sib.earliestEpTs,
+        premiereTs: sib.premiereTs,
         groupKey: sib.cand.groupKey || `sib:${idx}`,
         audioBonus: Math.max(0, Math.min(2, sib.cand.score)),
         isExactSeriesBase: sib.isExactSeriesBase,
@@ -2123,6 +2191,7 @@ export async function unifyServerSeasonsWithCatalog(
         episodes: playablePrimaryEps,
         year: primaryMetaTiming.year,
         earliestEpTs: primaryMetaTiming.earliestEpTs,
+        premiereTs: primaryMetaTiming.premiereTs,
         groupKey: computeCandidateGroupKey(primaryInfo, primaryIsExactBase, 1),
         audioBonus: 1,
         isExactSeriesBase: primaryIsExactBase,
