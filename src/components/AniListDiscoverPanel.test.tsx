@@ -184,6 +184,55 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
     });
   });
 
+  it('keeps "Somente disponíveis", the sort and the other filters when the panel is remounted in the same session', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+    const panel = (
+      <AniListDiscoverPanel active favorites={[]} onOpenItem={() => {}} onToggleFavorite={() => {}} />
+    );
+
+    const first = render(panel);
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+    const availability = screen.getByRole('switch', { name: /Somente disponíveis/i });
+    expect(availability).toHaveAttribute('aria-checked', 'true');
+    await user.click(availability);
+    await user.click(screen.getByRole('button', { name: 'Mais Populares' }));
+    await user.selectOptions(screen.getByLabelText('Filtrar por áudio disponível'), 'DUB');
+    await user.selectOptions(screen.getByLabelText('Filtrar por temporada no AniList'), 'FALL');
+    await user.selectOptions(screen.getByLabelText('Filtrar por ano no AniList'), '2024');
+    first.unmount();
+
+    // Trocar de seção ou de modo desmonta o painel; ao voltar, os filtros continuam
+    fetchDiscoverCatalogCachedMock.mockClear();
+    render(panel);
+    expect(screen.getByRole('switch', { name: /Somente disponíveis/i })).toHaveAttribute(
+      'aria-checked',
+      'false'
+    );
+    expect(screen.getByRole('button', { name: 'Mais Populares' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+    expect(screen.getByLabelText('Filtrar por áudio disponível')).toHaveValue('DUB');
+    expect(screen.getByLabelText('Filtrar por temporada no AniList')).toHaveValue('FALL');
+    expect(screen.getByLabelText('Filtrar por ano no AniList')).toHaveValue('2024');
+    await waitFor(() => expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalled());
+    expect(fetchDiscoverCatalogCachedMock.mock.calls[0][0]).toMatchObject({
+      sort: 'POPULARITY_DESC',
+      onlyAvailable: false,
+      audio: 'DUB',
+      season: 'FALL',
+      year: '2024',
+    });
+
+    // "Limpar filtros" continua voltando os filtros ao padrão, e isso também fica salvo
+    await user.click(screen.getByRole('button', { name: /Limpar filtros/i }));
+    expect(screen.getByLabelText('Filtrar por temporada no AniList')).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Em Alta' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
   it('opens an inline percentage editor when clicking a tag chip outside X, and explains genres have no percentages', async () => {
     const user = userEvent.setup();
     fetchDiscoverCatalogCachedMock.mockResolvedValue(

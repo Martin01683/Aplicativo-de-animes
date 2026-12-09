@@ -2,10 +2,14 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_ANILIST_MIN_TAG_RANK } from './catalog/providers/anilistProvider';
 import {
+  DEFAULT_CATALOG_FILTERS,
   isCatalogTagSessionEmpty,
+  loadCatalogFiltersSession,
   loadCatalogTagSession,
   resetCatalogTagSessionForTests,
+  sanitizeCatalogFiltersSession,
   sanitizeCatalogTagSession,
+  saveCatalogFiltersSession,
   saveCatalogTagSession,
 } from './catalogTagSession';
 
@@ -133,5 +137,55 @@ describe('catalogTagSession', () => {
     expect(sanitized.excludedGenres).toEqual(['Drama']);
     expect(sanitized.selectedTags).toEqual(['Isekai']);
     expect(sanitized.excludedTags).toEqual(['Mecha']);
+  });
+
+  it('keeps the other catalog filters (Somente disponíveis, ordenação, áudio, temporada...) for the whole app session', () => {
+    expect(loadCatalogFiltersSession()).toEqual(DEFAULT_CATALOG_FILTERS);
+    expect(DEFAULT_CATALOG_FILTERS.onlyAvailable).toBe(true);
+
+    const custom = {
+      sort: 'POPULARITY_DESC' as const,
+      onlyAvailable: false,
+      audio: 'DUB' as const,
+      season: 'FALL' as const,
+      year: '2024',
+      format: 'TV' as const,
+      status: 'FINISHED' as const,
+      country: 'JP' as const,
+    };
+    saveCatalogFiltersSession(custom);
+    expect(loadCatalogFiltersSession()).toEqual(custom);
+
+    // Voltar tudo ao padrão manualmente limpa a entrada salva
+    saveCatalogFiltersSession({ ...DEFAULT_CATALOG_FILTERS });
+    expect(window.sessionStorage.length).toBe(0);
+    expect(loadCatalogFiltersSession()).toEqual(DEFAULT_CATALOG_FILTERS);
+
+    // Fechar o app (sessionStorage limpo) volta ao padrão
+    saveCatalogFiltersSession(custom);
+    window.sessionStorage.clear();
+    expect(loadCatalogFiltersSession()).toEqual(DEFAULT_CATALOG_FILTERS);
+  });
+
+  it('rejects invalid values in the saved catalog filters', () => {
+    expect(
+      sanitizeCatalogFiltersSession({
+        sort: 'DROP TABLE',
+        onlyAvailable: 'no',
+        audio: 'XX',
+        season: 'MONSOON',
+        year: '20<4',
+        format: 'COMIC',
+        status: 'CANCELLED',
+        country: 'BR',
+      })
+    ).toEqual(DEFAULT_CATALOG_FILTERS);
+    expect(sanitizeCatalogFiltersSession(null)).toEqual(DEFAULT_CATALOG_FILTERS);
+    expect(sanitizeCatalogFiltersSession({ year: '1850' }).year).toBe('');
+    expect(sanitizeCatalogFiltersSession({ year: '2025', onlyAvailable: false })).toEqual({
+      ...DEFAULT_CATALOG_FILTERS,
+      year: '2025',
+      onlyAvailable: false,
+    });
   });
 });

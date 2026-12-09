@@ -1,9 +1,24 @@
 import {
+  ANILIST_AUDIO_FILTERS,
   DEFAULT_ANILIST_MIN_TAG_RANK,
+  VALID_ANILIST_COUNTRIES,
+  VALID_ANILIST_FORMATS,
+  VALID_ANILIST_SEASONS,
+  VALID_ANILIST_SORTS,
+  VALID_ANILIST_STATUSES,
   sanitizeAniListTagName,
 } from './catalog/anilistConstants';
+import type {
+  AniListCountry,
+  AniListFormat,
+  AniListSeason,
+  AniListSortOption,
+  AniListStatus,
+  DiscoverAudioFilter,
+} from './types';
 
 const CATALOG_TAG_SESSION_KEY = 'anisync:catalog_tags_session:v1';
+const CATALOG_FILTERS_SESSION_KEY = 'anisync:catalog_filters_session:v1';
 
 export interface CatalogTagSessionState {
   selectedGenres: string[];
@@ -204,13 +219,123 @@ export function saveCatalogTagSession(
   }
 }
 
+/**
+ * Demais filtros do Catálogo (ordenação, "Somente disponíveis", áudio, temporada,
+ * ano, formato, status e país). Ficam na mesma sessão das tags: sobrevivem à troca
+ * de aba/seção e de modo do catálogo, e voltam ao padrão quando o app é fechado.
+ */
+export interface CatalogFiltersSessionState {
+  sort: AniListSortOption;
+  onlyAvailable: boolean;
+  audio: DiscoverAudioFilter;
+  season: AniListSeason | '';
+  year: string;
+  format: AniListFormat | '';
+  status: AniListStatus | '';
+  country: AniListCountry | '';
+}
+
+export const DEFAULT_CATALOG_FILTERS: Readonly<CatalogFiltersSessionState> = Object.freeze({
+  sort: 'TRENDING_DESC',
+  onlyAvailable: true,
+  audio: 'ALL',
+  season: '',
+  year: '',
+  format: '',
+  status: '',
+  country: '',
+});
+
+const VALID_AUDIO_FILTERS = new Set<string>(ANILIST_AUDIO_FILTERS.map((a) => a.value));
+
+let memoryFilters: CatalogFiltersSessionState | null = null;
+let filtersWriteFailed = false;
+
+function pickValid<T extends string>(raw: unknown, valid: ReadonlySet<T>): T | '' {
+  return typeof raw === 'string' && valid.has(raw as T) ? (raw as T) : '';
+}
+
+export function sanitizeCatalogFiltersSession(raw: unknown): CatalogFiltersSessionState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_CATALOG_FILTERS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawYear = typeof obj.year === 'string' ? obj.year.trim() : '';
+  const yearNum = /^\d{4}$/.test(rawYear) ? Number(rawYear) : NaN;
+  return {
+    sort: pickValid(obj.sort, VALID_ANILIST_SORTS) || DEFAULT_CATALOG_FILTERS.sort,
+    onlyAvailable:
+      typeof obj.onlyAvailable === 'boolean'
+        ? obj.onlyAvailable
+        : DEFAULT_CATALOG_FILTERS.onlyAvailable,
+    audio:
+      typeof obj.audio === 'string' && VALID_AUDIO_FILTERS.has(obj.audio)
+        ? (obj.audio as DiscoverAudioFilter)
+        : DEFAULT_CATALOG_FILTERS.audio,
+    season: pickValid(obj.season, VALID_ANILIST_SEASONS),
+    year: yearNum >= 1900 && yearNum <= 2100 ? rawYear : '',
+    format: pickValid(obj.format, VALID_ANILIST_FORMATS),
+    status: pickValid(obj.status, VALID_ANILIST_STATUSES),
+    country: pickValid(obj.country, VALID_ANILIST_COUNTRIES),
+  };
+}
+
+function isDefaultCatalogFilters(state: CatalogFiltersSessionState): boolean {
+  return (Object.keys(DEFAULT_CATALOG_FILTERS) as Array<keyof CatalogFiltersSessionState>).every(
+    (key) => state[key] === DEFAULT_CATALOG_FILTERS[key]
+  );
+}
+
+/** Carrega os demais filtros do Catálogo salvos nesta sessão do app. */
+export function loadCatalogFiltersSession(): CatalogFiltersSessionState {
+  const storage = getSessionStorageSafe();
+  if (storage) {
+    try {
+      const raw = storage.getItem(CATALOG_FILTERS_SESSION_KEY);
+      if (raw) {
+        const parsed = sanitizeCatalogFiltersSession(JSON.parse(raw));
+        memoryFilters = parsed;
+        filtersWriteFailed = false;
+        return { ...parsed };
+      }
+      if (!filtersWriteFailed) {
+        memoryFilters = null;
+      }
+    } catch {
+      // Fall through to memory / default
+    }
+  }
+  return { ...(memoryFilters ?? DEFAULT_CATALOG_FILTERS) };
+}
+
+export function saveCatalogFiltersSession(state: CatalogFiltersSessionState): void {
+  const clean = sanitizeCatalogFiltersSession(state);
+  memoryFilters = clean;
+  const storage = getSessionStorageSafe();
+  if (!storage) return;
+  try {
+    if (isDefaultCatalogFilters(clean)) {
+      storage.removeItem(CATALOG_FILTERS_SESSION_KEY);
+    } else {
+      storage.setItem(CATALOG_FILTERS_SESSION_KEY, JSON.stringify(clean));
+    }
+    filtersWriteFailed = false;
+  } catch {
+    // Quota/segurança: a sessão em memória continua valendo
+    filtersWriteFailed = true;
+  }
+}
+
 export function resetCatalogTagSessionForTests(): void {
   memorySession = null;
   storageWriteFailed = false;
+  memoryFilters = null;
+  filtersWriteFailed = false;
   const storage = getSessionStorageSafe();
   if (!storage) return;
   try {
     storage.removeItem(CATALOG_TAG_SESSION_KEY);
+    storage.removeItem(CATALOG_FILTERS_SESSION_KEY);
   } catch {
     // ignore
   }

@@ -34,7 +34,9 @@ import {
 } from '../lib/catalog/anilistConstants';
 import { registerAndroidBackOverlay } from '../lib/androidBackStack';
 import {
+  loadCatalogFiltersSession,
   loadCatalogTagSession,
+  saveCatalogFiltersSession,
   saveCatalogTagSession,
 } from '../lib/catalogTagSession';
 import { createFavoriteLookup } from '../lib/favoriteAlerts';
@@ -181,7 +183,13 @@ export function AniListDiscoverPanel({
   if (initialTagSessionRef.current === null) {
     initialTagSessionRef.current = loadCatalogTagSession();
   }
-  const [sort, setSort] = useState<AniListSortOption>('TRENDING_DESC');
+  // Os demais filtros também valem pela sessão inteira do app: trocar de seção ou de
+  // modo desmonta este painel, e sem isso tudo voltava ao padrão.
+  const initialFiltersRef = useRef<ReturnType<typeof loadCatalogFiltersSession> | null>(null);
+  if (initialFiltersRef.current === null) {
+    initialFiltersRef.current = loadCatalogFiltersSession();
+  }
+  const [sort, setSort] = useState<AniListSortOption>(() => initialFiltersRef.current!.sort);
   const [tagSelections, setTagSelections] = useState(() => ({
     selectedGenres: initialTagSessionRef.current!.selectedGenres,
     excludedGenres: initialTagSessionRef.current!.excludedGenres,
@@ -210,13 +218,17 @@ export function AniListDiscoverPanel({
   const [editingTagRankName, setEditingTagRankName] = useState<string | null>(null);
   const [inspectingExcludedTagName, setInspectingExcludedTagName] = useState<string | null>(null);
   const [genreRankInfoName, setGenreRankInfoName] = useState<string | null>(null);
-  const [season, setSeason] = useState<AniListSeason | ''>('');
-  const [year, setYear] = useState('');
-  const [format, setFormat] = useState<AniListFormat | ''>('');
-  const [status, setStatus] = useState<AniListStatus | ''>('');
-  const [country, setCountry] = useState<AniListCountry | ''>('');
-  const [audio, setAudio] = useState<DiscoverAudioFilter>('ALL');
-  const [onlyAvailable, setOnlyAvailable] = useState(true);
+  const [season, setSeason] = useState<AniListSeason | ''>(() => initialFiltersRef.current!.season);
+  const [year, setYear] = useState(() => initialFiltersRef.current!.year);
+  const [format, setFormat] = useState<AniListFormat | ''>(() => initialFiltersRef.current!.format);
+  const [status, setStatus] = useState<AniListStatus | ''>(() => initialFiltersRef.current!.status);
+  const [country, setCountry] = useState<AniListCountry | ''>(
+    () => initialFiltersRef.current!.country
+  );
+  const [audio, setAudio] = useState<DiscoverAudioFilter>(() => initialFiltersRef.current!.audio);
+  const [onlyAvailable, setOnlyAvailable] = useState(
+    () => initialFiltersRef.current!.onlyAvailable
+  );
 
   const [taxonomyGenres, setTaxonomyGenres] = useState<Array<{ value: string; label: string }>>(
     () => [...ANILIST_GENRES]
@@ -293,6 +305,10 @@ export function AniListDiscoverPanel({
     tagMinRanks,
     excludeTagMinRanks,
   ]);
+
+  useEffect(() => {
+    saveCatalogFiltersSession({ sort, onlyAvailable, audio, season, year, format, status, country });
+  }, [sort, onlyAvailable, audio, season, year, format, status, country]);
 
   // Debounce minimumTagRank commits so press-and-hold or dragging only fires 1 API call on release
   useEffect(() => {
