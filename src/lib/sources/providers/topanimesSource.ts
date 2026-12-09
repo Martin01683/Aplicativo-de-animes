@@ -15,6 +15,11 @@ import {
   parseWpSearchJson,
 } from '../../topanimesParser.ts';
 import { extractHinataSoulSeasonNumber } from '../../hinatasoulParser.ts';
+import {
+  isEpisodeUncensored,
+  isUncensoredEpisodeTitle,
+  markUncensoredOptions,
+} from '../../episodeAvailability.ts';
 import type { AnimeEpisodeLink, PlayerOption, ResolvedEmbed } from '../../types.ts';
 import { isSafeExternalHttpUrl, unwrapAvisoUrl } from '../../urlSafety.ts';
 import {
@@ -388,20 +393,24 @@ export async function resolveFromTopAnimesSource(
     rememberNonce(origin, res.body);
     const ep = parseEpisodePageHtml(res.body, query.legacyEpisodeUrl);
     const hydrated = await hydrateDooPlayEpisodeOptions(fetchHttp, res.body, query.legacyEpisodeUrl, ep.options);
+    const legacyOptions = hydrated
+      .filter((o) => o.providerKind !== 'abyss' && !/aniplay/i.test(o.label))
+      .map((o) => ({
+        ...o,
+        nume: `${source.id}:${o.nume}`,
+        label: `${source.name} · ${formatServerLabel(o.label, `Servidor ${o.nume}`)}`,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        matchedPageUrl: query.legacyEpisodeUrl,
+      }));
     return {
       matchedTitle: ep.title,
       matchedUrl: query.legacyEpisodeUrl,
-      options: hydrated
-        .filter((o) => o.providerKind !== 'abyss' && !/aniplay/i.test(o.label))
-        .map((o) => ({
-          ...o,
-          nume: `${source.id}:${o.nume}`,
-          label: `${source.name} · ${formatServerLabel(o.label, `Servidor ${o.nume}`)}`,
-          sourceId: source.id,
-          sourceName: source.name,
-          sourceKind: source.kind,
-          matchedPageUrl: query.legacyEpisodeUrl,
-        })),
+      options: markUncensoredOptions(
+        legacyOptions,
+        isUncensoredEpisodeTitle(ep.title) || isUncensoredEpisodeTitle(ep.episodeLabel)
+      ),
     };
   }
 
@@ -567,6 +576,7 @@ export async function resolveFromTopAnimesSource(
     chosenTargets.map(async (target) => {
       try {
         let episodePageUrl = target.url;
+        let uncensoredPage = false;
         if (query.mediaType !== 'movie' && target.kind !== 'episode') {
           const episodes = await fetchTopAnimesAnimeEpisodesCached(fetchHttp, origin, target.url);
           if (!episodes) return null;
@@ -577,6 +587,7 @@ export async function resolveFromTopAnimesSource(
           );
           if (!epMatch) return null;
           episodePageUrl = epMatch.url;
+          uncensoredPage = isEpisodeUncensored(epMatch);
         }
 
         const epRes = await fetchHttp(episodePageUrl, {
@@ -611,10 +622,15 @@ export async function resolveFromTopAnimesSource(
           });
         }
 
+        uncensoredPage =
+          uncensoredPage ||
+          isUncensoredEpisodeTitle(parsedEp.title) ||
+          isUncensoredEpisodeTitle(parsedEp.episodeLabel);
+
         return {
           title: target.title,
           episodePageUrl,
-          options: targetOptions,
+          options: markUncensoredOptions(targetOptions, uncensoredPage),
         };
       } catch {
         return null;

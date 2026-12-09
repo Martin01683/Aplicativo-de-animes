@@ -15,6 +15,7 @@ import {
   isEpisodeMarkableAsWatched,
   isEpisodeUncensored,
   isUncensoredEpisodeTitle,
+  markUncensoredOptions,
   mergeServerAndCatalogEpisodes,
   parseEpisodeDateToTimestampSec,
   pickImageWithFallback,
@@ -1279,4 +1280,13 @@ test('mergeServerAndCatalogEpisodes still reads a later-season page that continu
   assert.equal(s2e1?.availableOnServer, true);
   assert.equal(s2e1?.url, 'https://topanimes.org/episodio/anime-2-episodio-13/');
   assert.ok(merged.filter((e) => e.seasonNumber === 1).every((e) => !e.availableOnServer));
+});
+
+test('markUncensoredOptions flags only the servers of an uncensored episode page', () => {
+  const options: Array<{ nume: string; uncensored?: boolean }> = [{ nume: '1' }, { nume: '2' }];
+  assert.deepEqual(markUncensoredOptions(options, true), [
+    { nume: '1', uncensored: true },
+    { nume: '2', uncensored: true },
+  ]);
+  assert.equal(markUncensoredOptions(options, false), options);
 });

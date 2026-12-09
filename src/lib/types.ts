@@ -489,6 +489,8 @@ export interface PlayerOption {
   qualityLabel?: string;
   unavailable?: boolean;
   unavailableReason?: string;
+  /** O episódio do provedor que deu este servidor é a versão sem censura. */
+  uncensored?: boolean;
 }
 
 export interface StreamQuality {

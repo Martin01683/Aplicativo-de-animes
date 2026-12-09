@@ -129,6 +129,7 @@ import {
   parseAnimePageHtml,
   parseEpisodePageHtml,
 } from './topanimesParser.ts';
+import { isUncensoredEpisodeTitle, markUncensoredOptions } from './episodeAvailability.ts';
 import {
   createEmbedCacheEntry,
   isEmbedCacheEntryValid,
@@ -2731,14 +2732,17 @@ export async function dispatchAnisyncApiRequest(
               seriesTitle: parsed.seriesTitle,
               seriesUrl: parsed.seriesUrl,
             });
-            const primaryOptions: PlayerOption[] = parsed.options.map((o) => ({
-              ...o,
-              sourceId: HINATASOUL_BUILTIN_SOURCE.id,
-              sourceName: HINATASOUL_BUILTIN_SOURCE.name,
-              sourceKind: HINATASOUL_BUILTIN_SOURCE.kind,
-              audioType: o.audioType || primaryAudio,
-              matchedPageUrl: o.matchedPageUrl || target,
-            }));
+            const primaryOptions: PlayerOption[] = markUncensoredOptions(
+              parsed.options.map((o) => ({
+                ...o,
+                sourceId: HINATASOUL_BUILTIN_SOURCE.id,
+                sourceName: HINATASOUL_BUILTIN_SOURCE.name,
+                sourceKind: HINATASOUL_BUILTIN_SOURCE.kind,
+                audioType: o.audioType || primaryAudio,
+                matchedPageUrl: o.matchedPageUrl || target,
+              })),
+              isUncensoredEpisodeTitle(parsed.title) || isUncensoredEpisodeTitle(parsed.episodeLabel)
+            );
             const primaryReport: EpisodeSourceReportSummary = {
               sourceId: HINATASOUL_BUILTIN_SOURCE.id,
               sourceName: HINATASOUL_BUILTIN_SOURCE.name,
@@ -2905,14 +2909,17 @@ export async function dispatchAnisyncApiRequest(
               liveTarget,
               parsed.options
             );
-            const primaryOptions: PlayerOption[] = hydrated.map((o) => ({
-              ...o,
-              sourceId: TOPANIMES_BUILTIN_SOURCE.id,
-              sourceName: TOPANIMES_BUILTIN_SOURCE.name,
-              sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
-              audioType: o.audioType || primaryAudio,
-              matchedPageUrl: o.matchedPageUrl || liveTarget,
-            }));
+            const primaryOptions: PlayerOption[] = markUncensoredOptions(
+              hydrated.map((o) => ({
+                ...o,
+                sourceId: TOPANIMES_BUILTIN_SOURCE.id,
+                sourceName: TOPANIMES_BUILTIN_SOURCE.name,
+                sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
+                audioType: o.audioType || primaryAudio,
+                matchedPageUrl: o.matchedPageUrl || liveTarget,
+              })),
+              isUncensoredEpisodeTitle(parsed.title) || isUncensoredEpisodeTitle(parsed.episodeLabel)
+            );
             const primaryReport: EpisodeSourceReportSummary = {
               sourceId: TOPANIMES_BUILTIN_SOURCE.id,
               sourceName: TOPANIMES_BUILTIN_SOURCE.name,
@@ -3083,14 +3090,17 @@ export async function dispatchAnisyncApiRequest(
                 }),
           ]);
 
-          const primaryOptions: PlayerOption[] = hydrated.map((o) => ({
-            ...o,
-            sourceId: TOPANIMES_BUILTIN_SOURCE.id,
-            sourceName: TOPANIMES_BUILTIN_SOURCE.name,
-            sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
-            audioType: o.audioType || primaryAudio,
-            matchedPageUrl: o.matchedPageUrl || liveTarget,
-          }));
+          const primaryOptions: PlayerOption[] = markUncensoredOptions(
+            hydrated.map((o) => ({
+              ...o,
+              sourceId: TOPANIMES_BUILTIN_SOURCE.id,
+              sourceName: TOPANIMES_BUILTIN_SOURCE.name,
+              sourceKind: TOPANIMES_BUILTIN_SOURCE.kind,
+              audioType: o.audioType || primaryAudio,
+              matchedPageUrl: o.matchedPageUrl || liveTarget,
+            })),
+            isUncensoredEpisodeTitle(parsed.title) || isUncensoredEpisodeTitle(parsed.episodeLabel)
+          );
           const primaryReport: EpisodeSourceReportSummary = {
             sourceId: TOPANIMES_BUILTIN_SOURCE.id,
             sourceName: TOPANIMES_BUILTIN_SOURCE.name,

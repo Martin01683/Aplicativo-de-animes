@@ -113,6 +113,72 @@ test('TopAnimes works strictly as the integrated episode server source via title
   assert.ok(res.options[0].label.includes('TopAnimes'));
 });
 
+test('TopAnimes marks as Sem censura only the servers that come from the uncensored episode page', async () => {
+  const episodePage = (slug: string, title: string) => `
+    <html><body>
+      <h1>${title}</h1>
+      <ul id="playeroptionsul">
+        <li class="dooplay_player_option" data-post="700" data-type="tv" data-nume="1"><span class="title">KojimaCDN</span></li>
+      </ul>
+      <div id="source-player-1"><iframe src="https://topanimes.net/antivirus2/yes/?id=${slug}"></iframe></div>
+    </body></html>`;
+  const mockFetcher: HttpFetcher = async (url) => {
+    if (url.includes('/?s=')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <div class="search-page"><div class="result-item"><article><div class="details">
+            <div class="title"><a href="https://topanimes.net/animes/shikkaku-mon-teste/">Shikkaku Mon Teste</a></div>
+          </div></article></div></div>`,
+      };
+    }
+    if (url.includes('/animes/shikkaku-mon-teste/')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <html><body><h1>Shikkaku Mon Teste</h1>
+            <div id="seasons"><div class="se-c">
+              <div class="se-q"><span class="se-t">1</span><span class="title">Temporada 1</span></div>
+              <ul class="episodios">
+                <li><div class="numerando">1 - 1</div><div class="epnumber">1</div>
+                  <div class="episodiotitle"><a href="https://topanimes.net/episodio/shikkaku-mon-teste-episodio-1/">Episódio 1</a></div></li>
+                <li><div class="numerando">1 - 2</div><div class="epnumber">2</div>
+                  <div class="episodiotitle"><a href="https://topanimes.net/episodio/shikkaku-mon-teste-episodio-2-sem-censura/">Episódio 2 (Sem Censura)</a></div></li>
+              </ul>
+            </div></div>
+          </body></html>`,
+      };
+    }
+    if (url.includes('/episodio/shikkaku-mon-teste-episodio-1/')) {
+      return { status: 200, ok: true, finalUrl: url, body: episodePage('ep1', 'Shikkaku Mon Teste — Episódio 1') };
+    }
+    if (url.includes('/episodio/shikkaku-mon-teste-episodio-2-sem-censura/')) {
+      return { status: 200, ok: true, finalUrl: url, body: episodePage('ep2', 'Shikkaku Mon Teste — Episódio 2') };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const lookup = (episodeNumber: number) =>
+    resolveFromTopAnimesSource(mockFetcher, TOPANIMES_BUILTIN_SOURCE, {
+      title: 'Shikkaku Mon Teste',
+      mediaType: 'anime',
+      seasonNumber: 1,
+      episodeNumber,
+    });
+
+  const uncensored = await lookup(2);
+  assert.equal(uncensored.options.length, 1);
+  assert.equal(uncensored.options[0].uncensored, true);
+
+  const censored = await lookup(1);
+  assert.equal(censored.options.length, 1);
+  assert.equal(censored.options[0].uncensored, undefined);
+});
+
 test('aggregateEpisodeServers, resolveServerOptionToStreams, and testEpisodeSource work end-to-end', async () => {
   const mockFetcher: HttpFetcher = async (url) => {
     if (/^https:\/\/topanimes\.(?:org|net)\/?$/i.test(url)) {

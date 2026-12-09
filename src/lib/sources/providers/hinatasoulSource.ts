@@ -25,6 +25,7 @@ import {
   isSafeExternalHttpUrl,
   normalizeHinataSoulUrl,
 } from '../../urlSafety.ts';
+import { isEpisodeUncensored } from '../../episodeAvailability.ts';
 import {
   isCloudflareBlockResponse,
   type AggregatedServerOption,
@@ -635,6 +636,7 @@ export async function resolveFromHinataSoulSource(
       matchedPageUrl: epMatch.url,
       directReferer: `${origin}/`,
       qualityLabel: 'Full HD',
+      ...(isEpisodeUncensored(epMatch) ? { uncensored: true } : {}),
     });
 
     if (!firstMatchedUrl) {

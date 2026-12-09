@@ -42,8 +42,6 @@ import {
   formatUpcomingEpisodeNotice,
   formatUpcomingEpisodeShortLabel,
   isEpisodeAvailableOnServer,
-  isEpisodeUncensored,
-  isUncensoredEpisodeTitle,
   resolveLocalizedEpisodeDisplayTitle,
 } from '../lib/episodeAvailability';
 import {
@@ -2843,9 +2841,8 @@ export function EpisodeWorkspace({
                     {audioBadge === 'DUB' ? 'Dublado' : 'Legendado'}
                   </span>
                 ))}
-                {(isEpisodeUncensored(matchedSeriesEpisode) ||
-                  isUncensoredEpisodeTitle(episode.title) ||
-                  isUncensoredEpisodeTitle(episode.episodeLabel)) && (
+                {/* Cada servidor tem a sua versão: o marcador segue o servidor em uso */}
+                {selectedOption?.uncensored && (
                   <span
                     data-episode-uncensored="true"
                     className="inline-flex items-center rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300 sm:text-xs"
@@ -3839,6 +3836,14 @@ export function EpisodeWorkspace({
                                               {display.qualityLabel}
                                             </span>
                                           ) : null}
+                                          {opt.uncensored && (
+                                            <span
+                                              data-server-uncensored="true"
+                                              className="inline-flex shrink-0 items-center rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-rose-300 ring-1 ring-inset ring-rose-500/25"
+                                            >
+                                              Sem censura
+                                            </span>
+                                          )}
                                         </span>
                                         {display.metaParts.length > 0 && (
                                           <span className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums">

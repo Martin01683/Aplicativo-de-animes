@@ -1,7 +1,8 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
+import { resolveEmbedCachedGlobal } from '../lib/prefetchCache';
 import type { EpisodeDetails } from '../lib/types';
 import { EpisodeWorkspace } from './EpisodeWorkspace';
 
@@ -222,4 +223,84 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
     expect(container.querySelector('[data-media-tags-loading="true"]')).not.toBeNull();
     expect(container.querySelector('[data-servers-loading="true"]')).not.toBeNull();
   });
+
+  it('shows "Sem censura" only on the server that has the uncensored version, and in the header only while it is the one in use', async () => {
+    // Os dois servidores tocam: sem falha, a troca automática de servidor não mexe na escolha.
+    const resolveMock = vi.mocked(resolveEmbedCachedGlobal);
+    const failingImplementation = resolveMock.getMockImplementation();
+    resolveMock.mockImplementation(async (opt) => ({
+      embedUrl: opt.embedUrl,
+      provider: 'mock',
+      status: 'resolved',
+      streams: [{ label: '1080p', height: 1080, url: `${opt.embedUrl}/video.m3u8`, format: 'hls' }],
+      subtitles: [],
+      referer: '',
+    }));
+    try {
+      const user = userEvent.setup();
+      const episode: EpisodeDetails = {
+        ...sampleEpisode,
+        options: [
+          {
+            nume: 'hinata-leg',
+            label: 'Hinata Soul [LEG] · Full HD / HD / SD',
+            embedUrl: 'https://www.hinatasoul.com/videos/solo-leveling-episodio-1',
+            providerKind: 'hinatasoul',
+            sourceId: 'hinatasoul',
+            sourceName: 'Hinata Soul',
+            audioType: 'LEG',
+          },
+          {
+            nume: 'topanimes-leg',
+            label: 'TopAnimes [LEG] · KojimaCDN',
+            embedUrl: 'https://topanimes.net/e/leg-sem-censura',
+            providerKind: 'kojima',
+            sourceId: 'topanimes',
+            sourceName: 'TopAnimes',
+            audioType: 'LEG',
+            uncensored: true,
+          },
+        ],
+      };
+      const { container } = render(
+        <EpisodeWorkspace
+          episode={episode}
+          isFavorite={false}
+          onToggleFavorite={vi.fn()}
+          onBack={vi.fn()}
+          onNavigateUrl={vi.fn()}
+          onToast={vi.fn()}
+        />
+      );
+
+      const serverButtons = () =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>('[data-server-option="true"]'));
+      const hinata = () => serverButtons().find((b) => b.dataset.serverProvider === 'hinatasoul')!;
+      const topanimes = () =>
+        serverButtons().find((b) => b.dataset.serverProvider === 'topanimes')!;
+      const isActive = (button: HTMLButtonElement) => button.className.includes('border-[#f97316]');
+      const headerBadge = () => container.querySelector('[data-episode-uncensored="true"]');
+
+      expect(serverButtons()).toHaveLength(2);
+      expect(topanimes().querySelector('[data-server-uncensored="true"]')?.textContent).toBe(
+        'Sem censura'
+      );
+      expect(hinata().querySelector('[data-server-uncensored="true"]')).toBeNull();
+
+      // O primeiro servidor (Hinata) não tem a versão sem censura
+      await waitFor(() => expect(isActive(hinata())).toBe(true));
+      expect(headerBadge()).toBeNull();
+
+      await user.click(topanimes());
+      await waitFor(() => expect(isActive(topanimes())).toBe(true));
+      expect(headerBadge()?.textContent).toBe('Sem censura');
+
+      await user.click(hinata());
+      await waitFor(() => expect(isActive(hinata())).toBe(true));
+      expect(headerBadge()).toBeNull();
+    } finally {
+      if (failingImplementation) resolveMock.mockImplementation(failingImplementation);
+    }
+  });
 });
+

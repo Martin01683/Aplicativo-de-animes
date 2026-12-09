@@ -590,6 +590,17 @@ export function stripUncensoredTag(title?: string): string {
     .trim();
 }
 
+/**
+ * Marca como "Sem censura" os servidores tirados de uma página de episódio na versão sem
+ * censura. Cada provedor tem a sua versão, então o marcador vai no servidor, não no episódio.
+ */
+export function markUncensoredOptions<T extends { uncensored?: boolean }>(
+  options: T[],
+  uncensored: boolean
+): T[] {
+  return uncensored ? options.map((opt) => ({ ...opt, uncensored: true })) : options;
+}
+
 export function isEpisodeUncensored(
   ep: Pick<AnimeEpisodeLink, 'uncensored' | 'title' | 'numberLabel'> | null | undefined
 ): boolean {

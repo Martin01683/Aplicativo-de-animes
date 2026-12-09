@@ -239,10 +239,24 @@ export function resolveSeriesEpisodesForEpisode(
   return undefined;
 }
 
+/**
+ * O menu de servidores do player nativo mostra o rótulo como ele chega, então o marcador
+ * "Sem censura" do servidor vai junto no rótulo.
+ */
+export function withUncensoredServerLabels(options: readonly PlayerOption[]): PlayerOption[] {
+  return options.map((opt) =>
+    opt.uncensored && !/sem censura/i.test(opt.label)
+      ? { ...opt, label: `${opt.label} · Sem censura` }
+      : opt
+  );
+}
+
 export async function playWithNativeVlc(
   options: NativeVlcPlayOptions
 ): Promise<NativeVlcPlayResult> {
-  return NativeVlcPlayer.play(options);
+  return NativeVlcPlayer.play(
+    options.options ? { ...options, options: withUncensoredServerLabels(options.options) } : options
+  );
 }
 
 export async function setNativeVlcVideoScale(videoScale: VideoScaleMode): Promise<void> {
@@ -260,7 +274,10 @@ export async function updateNativeVlcServerOptions(
 ): Promise<boolean> {
   if (!isAndroidNativeVlcSupported() || !episodeUrl || !options.length) return false;
   try {
-    const res = await NativeVlcPlayer.updateServerOptions({ episodeUrl, options });
+    const res = await NativeVlcPlayer.updateServerOptions({
+      episodeUrl,
+      options: withUncensoredServerLabels(options),
+    });
     return Boolean(res?.updated);
   } catch {
     return false;

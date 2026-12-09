@@ -182,6 +182,7 @@ export function mergeEpisodeServerOptionsAndReports(
             : opt.audioTracks,
         torrentMeta: existing.torrentMeta || opt.torrentMeta,
         matchedPageUrl: existing.matchedPageUrl || opt.matchedPageUrl,
+        uncensored: existing.uncensored || opt.uncensored || undefined,
         sourceId: existing.sourceId || opt.sourceId,
         sourceName: existing.sourceName || opt.sourceName,
         sourceKind: existing.sourceKind || opt.sourceKind,

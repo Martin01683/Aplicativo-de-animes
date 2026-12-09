@@ -13,6 +13,7 @@ import {
   resolveSeriesEpisodesForEpisode,
   resolveSeriesPrevNext,
   shouldEnableDesktopShortcuts,
+  withUncensoredServerLabels,
 } from './nativeVlcPlayer.ts';
 import type { AnimeDetails, AnimeEpisodeLink } from './types.ts';
 
@@ -726,5 +727,18 @@ describe('Android TopAnimesEpisodeResolver & LocalProxyPlugin improvements', () 
   });
 });
 
-
+describe('withUncensoredServerLabels', () => {
+  it('adds "Sem censura" to the label of the uncensored server only, for the native player menu', () => {
+    const base = { embedUrl: 'https://x/e', providerKind: 'kojima' as const };
+    const out = withUncensoredServerLabels([
+      { ...base, nume: '1', label: 'TopAnimes [LEG] · KojimaCDN', uncensored: true },
+      { ...base, nume: '2', label: 'Hinata Soul [LEG] · Full HD' },
+      { ...base, nume: '3', label: 'Outro · Sem Censura', uncensored: true },
+    ]);
+    assert.deepEqual(
+      out.map((o) => o.label),
+      ['TopAnimes [LEG] · KojimaCDN · Sem censura', 'Hinata Soul [LEG] · Full HD', 'Outro · Sem Censura']
+    );
+  });
+});
 
