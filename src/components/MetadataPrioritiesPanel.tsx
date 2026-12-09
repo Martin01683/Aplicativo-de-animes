@@ -511,15 +511,20 @@ export function MetadataPrioritiesPanel({
     let dragArmed = !isTouchLike;
     let hasDragged = false;
     let holdTimer: number | null = null;
+    // Ordem que a linha já tem depois das trocas feitas neste arrasto. O React pode ainda
+    // não ter redesenhado a lista quando chega o próximo movimento; ler a posição da pílula
+    // no DOM nessa hora repetia a troca e a desfazia (no Android isso acontecia sempre).
+    let currentOrder: string[] | null = null;
 
     const updateDragPosition = (clientX: number, clientY: number) => {
       const listEl = rowListRefs.current[rowKey];
       if (!listEl) return;
 
       const stepEls = Array.from(listEl.querySelectorAll<HTMLElement>('[data-priority-pill]'));
-      const fromIdx = stepEls.findIndex(
-        (el) => el.getAttribute('data-priority-source') === sourceId
-      );
+      if (!currentOrder || currentOrder.length !== stepEls.length) {
+        currentOrder = stepEls.map((el) => el.getAttribute('data-priority-source') || '');
+      }
+      const fromIdx = currentOrder.indexOf(sourceId);
       if (fromIdx < 0) return;
 
       let targetIdx = -1;
@@ -545,6 +550,10 @@ export function MetadataPrioritiesPanel({
       }
 
       if (targetIdx >= 0 && targetIdx !== fromIdx) {
+        const nextOrder = [...currentOrder];
+        const [moved] = nextOrder.splice(fromIdx, 1);
+        nextOrder.splice(targetIdx, 0, moved);
+        currentOrder = nextOrder;
         onCommitReorder(fromIdx, targetIdx);
       }
     };
@@ -601,6 +610,8 @@ export function MetadataPrioritiesPanel({
       updateDragPosition(moveEv.clientX, moveEv.clientY);
     };
 
+    // No toque só impede a rolagem da tela: quem move a pílula é o pointermove, que o
+    // Android também dispara. Mover aqui de novo aplicava cada troca duas vezes.
     const handleTouchMove = (touchEv: TouchEvent) => {
       const touch = touchEv.touches[0];
       if (!touch) return;
@@ -613,7 +624,6 @@ export function MetadataPrioritiesPanel({
       if (touchEv.cancelable) {
         touchEv.preventDefault();
       }
-      updateDragPosition(touch.clientX, touch.clientY);
     };
 
     if (isTouchLike) {

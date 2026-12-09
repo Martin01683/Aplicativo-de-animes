@@ -385,4 +385,73 @@ describe('MetadataPrioritiesPanel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('reorders once on Android, where every finger movement fires pointermove and touchmove before React redraws', () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = render(<Harness initialSettings={{ metadataWarningAccepted: true }} />);
+      const getGeneralOrder = () =>
+        Array.from(
+          container.querySelectorAll('[data-priority-chain="generalInfo"] [data-priority-pill]')
+        ).map((el) => el.getAttribute('data-priority-source'));
+      // Cada pílula fica na sua posição da tela (as medidas ficam presas ao elemento)
+      Array.from(
+        container.querySelectorAll<HTMLElement>(
+          '[data-priority-chain="generalInfo"] [data-priority-pill]'
+        )
+      ).forEach((pill, i) => {
+        vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue({
+          left: i * 120,
+          right: i * 120 + 110,
+          top: 100,
+          bottom: 136,
+          width: 110,
+          height: 36,
+          x: i * 120,
+          y: 100,
+          toJSON: () => ({}),
+        });
+      });
+
+      const anilistPill = container.querySelector(
+        '[data-priority-pill="chain:generalInfo:anilist"]'
+      ) as HTMLElement;
+      fireEvent.pointerDown(anilistPill, {
+        pointerId: 7,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 160,
+        clientY: 118,
+      });
+      act(() => {
+        vi.advanceTimersByTime(270);
+      });
+      expect(anilistPill.getAttribute('data-priority-dragging')).toBe('true');
+
+      const fingerMove = (clientX: number) => {
+        const pointer = new Event('pointermove', { bubbles: true, cancelable: true });
+        Object.assign(pointer, { pointerId: 7, pointerType: 'touch', clientX, clientY: 118 });
+        window.dispatchEvent(pointer);
+        const touch = new Event('touchmove', { bubbles: true, cancelable: true });
+        Object.defineProperty(touch, 'touches', { value: [{ clientX, clientY: 118 }] });
+        window.dispatchEvent(touch);
+        return touch;
+      };
+
+      // O dedo chega na TheTVDB: o Android dispara pointermove e touchmove do mesmo
+      // movimento, e mais um movimento no mesmo lugar, tudo antes do React redesenhar.
+      let touch: Event | null = null;
+      act(() => {
+        fingerMove(40);
+        touch = fingerMove(45);
+      });
+      // A rolagem da tela continua bloqueada durante o arrasto
+      expect(touch!.defaultPrevented).toBe(true);
+      fireEvent.pointerUp(window, { pointerId: 7, pointerType: 'touch' });
+      expect(getGeneralOrder()).toEqual(['anilist', 'thetvdb', 'myanimelist', 'providers']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
+
