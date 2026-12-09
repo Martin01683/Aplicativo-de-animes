@@ -25,6 +25,7 @@ import {
   cleanDisplayTitle,
   formatHistoryCardTitleAndSubtitle,
   inferAudioTypeFromText,
+  resolveFavoriteDisplayAudioType,
   type LibraryTabId,
 } from '../lib/libraryLists';
 import { isFavoriteMuted } from '../lib/notifications';
@@ -789,7 +790,14 @@ export function CatalogView({
           onDeleteAllOfflineDownloads={onDeleteAllOfflineDownloads}
           onSelectSection={onSelectSection}
           renderFavoriteCard={(fav, idx) =>
-            renderCard(fav, 'portrait', undefined, undefined, true, idx < 5)
+            renderCard(
+              { ...fav, audioType: resolveFavoriteDisplayAudioType(fav) },
+              'portrait',
+              undefined,
+              undefined,
+              true,
+              idx < 5
+            )
           }
           renderHistoryCard={(entry, idx) => {
             const pos = entry.positionSec ?? 0;

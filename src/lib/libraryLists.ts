@@ -5,6 +5,7 @@ import {
   extractSeasonNumberFromTextOrUrl,
   normalizeTopAnimesUrl,
 } from './favoriteAlerts';
+import { isAnisyncUri } from './catalog/idCodec';
 import {
   resolveOfflineDownloadMeta,
   summarizeOfflineGroupAudio,
@@ -583,6 +584,30 @@ export function inferAudioTypeFromText(rawTitle?: string | null): CatalogMediaIt
     return 'LEG';
   }
   return null;
+}
+
+/**
+ * Áudio que os cards de um favorito mostram (o rótulo "Dublado"/"Legendado" em Pendentes e o selo
+ * DUB/LEG em Favoritos).
+ *
+ * Os episódios novos são ligados ao favorito sem olhar o áudio (a versão dublada e a legendada
+ * caem no mesmo anime), então o áudio do último episódio detectado pode ser o da outra versão e
+ * não serve para o rótulo. Um favorito do catálogo abre a página que junta as duas versões, e o
+ * áudio guardado nele só diz de onde ele foi favoritado (um card dublado do Calendário, por
+ * exemplo): o rótulo só aparece quando o anime existe em um áudio só. Um favorito de página do
+ * provedor é uma versão só e mostra o áudio dela.
+ */
+export function resolveFavoriteDisplayAudioType(
+  fav: CatalogMediaItem
+): CatalogMediaItem['audioType'] {
+  if (isAnisyncUri(fav.url)) {
+    const availability = fav.providerAvailability;
+    if (!availability?.available) return null;
+    if (availability.hasDub && !availability.hasLeg) return 'DUB';
+    if (availability.hasLeg && !availability.hasDub) return 'LEG';
+    return null;
+  }
+  return fav.audioType ?? inferAudioTypeFromText(fav.title) ?? inferAudioTypeFromText(fav.url);
 }
 
 const SEASON_SPLIT_SLUG_RE = /^([a-z0-9][a-z0-9-]{7,})-([2-9]|1\d)$/;
@@ -1182,7 +1207,7 @@ export function buildPendingListItems(params: {
         animeUrl: fav.url,
         poster: fav.poster || '',
         timestamp: Math.max(stats.lastActivityTs, parseTimestampMs(baseline?.updatedAt)),
-        audioType: fav.audioType ?? inferAudioTypeFromText(fav.title),
+        audioType: resolveFavoriteDisplayAudioType(fav),
         watchedEpisodesCount: 0,
         favoriteItem: fav,
       });
@@ -1301,11 +1326,7 @@ export function buildPendingListItems(params: {
         animeUrl: fav.url,
         poster: fav.poster || baseline?.poster || signal?.poster || '',
         timestamp: latestTimestamp,
-        audioType:
-          fav.audioType ??
-          baseline?.audioType ??
-          signal?.audioType ??
-          inferAudioTypeFromText(fav.title),
+        audioType: resolveFavoriteDisplayAudioType(fav),
         unwatchedEpisodesCount: knownAvailableEpisodes > 0 ? knownAvailableEpisodes : undefined,
         watchedEpisodesCount: 0,
         favoriteItem: fav,
@@ -1420,11 +1441,7 @@ export function buildPendingListItems(params: {
       animeUrl: fav.url,
       poster: fav.poster || baseline?.poster || signal?.poster || '',
       timestamp: latestTimestamp,
-      audioType:
-        fav.audioType ??
-        baseline?.audioType ??
-        signal?.audioType ??
-        inferAudioTypeFromText(fav.title),
+      audioType: resolveFavoriteDisplayAudioType(fav),
       unwatchedEpisodesCount: remainingCount,
       watchedEpisodesCount: stats.completedCount,
       favoriteItem: fav,

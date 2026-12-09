@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'vitest';
+import { buildAniListMediaUri } from './catalog/idCodec';
 import {
   buildPendingListItems,
   CLEAR_ALL_HISTORY_LOCK_SECONDS,
@@ -613,6 +614,116 @@ describe('libraryLists pure logic', () => {
     const dandadan = result.items.find((i) => i.sourceType === 'continue_watching');
     assert.equal(dandadan?.title, 'Dandadan');
     assert.equal(dandadan?.subtitle, 'Episódio 2');
+  });
+
+  it('buildPendingListItems shows the audio of the favorite itself, not the one of where it was favorited or of the last detected episode', () => {
+    // A página de um anime do catálogo junta a versão dublada e a legendada. O áudio guardado no
+    // favorito só diz de onde ele foi favoritado (um card dublado do Calendário, por exemplo), e o
+    // da linha de base é o do último episódio detectado, que pode ser da outra versão.
+    const both = buildAniListMediaUri(180136, 'Anime Com Duas Versoes');
+    const fromCalendar = buildAniListMediaUri(900001, 'Anime Favoritado No Calendario');
+    const dubOnly = buildAniListMediaUri(900002, 'Anime Que So Tem Audio Em Portugues');
+    const legOnly = buildAniListMediaUri(900003, 'Anime Que So Tem Audio Japones');
+    const legPage = 'https://topanimes.org/animes/anime-da-pagina-do-provedor/';
+    const dubPage = 'https://topanimes.org/animes/outro-anime-da-pagina-do-provedor-dublado/';
+    const favorites: CatalogMediaItem[] = [
+      {
+        id: both,
+        title: 'Anime Com Duas Versoes',
+        url: both,
+        kind: 'anime',
+        poster: '',
+        audioType: 'DUB',
+        year: '2026',
+        episodesCount: 23,
+        providerAvailability: { available: true, hasLeg: true, hasDub: true, providerNames: ['TopAnimes'] },
+      },
+      {
+        id: fromCalendar,
+        title: 'Anime Favoritado No Calendario',
+        url: fromCalendar,
+        kind: 'anime',
+        poster: '',
+        audioType: 'DUB',
+        episodesCount: 8,
+      },
+      {
+        id: dubOnly,
+        title: 'Anime Que So Tem Audio Em Portugues',
+        url: dubOnly,
+        kind: 'anime',
+        poster: '',
+        audioType: null,
+        episodesCount: 12,
+        providerAvailability: { available: true, hasLeg: false, hasDub: true, providerNames: ['TopAnimes'] },
+      },
+      {
+        id: legOnly,
+        title: 'Anime Que So Tem Audio Japones',
+        url: legOnly,
+        kind: 'anime',
+        poster: '',
+        audioType: 'DUB',
+        episodesCount: 12,
+        providerAvailability: { available: true, hasLeg: true, hasDub: false, providerNames: ['TopAnimes'] },
+      },
+      {
+        id: legPage,
+        title: 'Anime Da Pagina Do Provedor',
+        url: legPage,
+        kind: 'anime',
+        poster: '',
+        audioType: null,
+      },
+      {
+        id: dubPage,
+        title: 'Outro Anime Da Pagina Do Provedor',
+        url: dubPage,
+        kind: 'anime',
+        poster: '',
+        audioType: null,
+      },
+    ];
+    const baselines: FavoriteBaselineMap = {
+      [both]: {
+        lastEpisodeUrl: 'https://topanimes.org/episodio/anime-com-duas-versoes-dublado-episodio-13/',
+        lastEpisodeNumber: 13,
+        lastEpisodeLabel: 'Episódio 13',
+        totalEpisodesCount: 23,
+        audioType: 'DUB',
+        updatedAt: '2026-12-08T10:00:00Z',
+      },
+      // A página legendada recebeu o aviso de um episódio dublado do mesmo anime
+      [legPage]: {
+        lastEpisodeUrl: 'https://topanimes.org/episodio/anime-da-pagina-do-provedor-dublado-episodio-13/',
+        lastEpisodeNumber: 13,
+        lastEpisodeLabel: 'Episódio 13',
+        totalEpisodesCount: 23,
+        audioType: 'DUB',
+        updatedAt: '2026-12-08T10:00:00Z',
+      },
+      [dubPage]: {
+        lastEpisodeUrl: 'https://topanimes.org/episodio/outro-anime-da-pagina-do-provedor-dublado-episodio-4/',
+        lastEpisodeNumber: 4,
+        lastEpisodeLabel: 'Episódio 4',
+        totalEpisodesCount: 4,
+        updatedAt: '2026-12-08T10:00:00Z',
+      },
+    };
+
+    const result = buildPendingListItems({ history: [], favorites, baselines, filter: 'all' });
+    const audioOf = (title: string) => {
+      const item = result.items.find((i) => i.title === title);
+      assert.ok(item, `${title} deveria estar em Pendentes`);
+      return item.audioType ?? null;
+    };
+
+    assert.equal(audioOf('Anime Com Duas Versoes'), null);
+    assert.equal(audioOf('Anime Favoritado No Calendario'), null);
+    assert.equal(audioOf('Anime Que So Tem Audio Em Portugues'), 'DUB');
+    assert.equal(audioOf('Anime Que So Tem Audio Japones'), 'LEG');
+    assert.equal(audioOf('Anime Da Pagina Do Provedor'), null);
+    assert.equal(audioOf('Outro Anime Da Pagina Do Provedor'), 'DUB');
   });
 
   it('buildPendingListItems detects Season 2 pending after Season 1 EP 24 and groupOfflineDownloadsByAnime unifies DUB/LEG and Season 0', () => {
