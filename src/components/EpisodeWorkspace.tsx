@@ -2678,6 +2678,7 @@ export function EpisodeWorkspace({
             referer={resolved?.referer || 'https://topanimes.net/'}
             preferDirect={resolved?.preferDirect}
             poster={effectiveEpisodePoster}
+            seriesArtwork={seriesArtwork.backdrop || seriesArtwork.poster}
             subtitles={hasResolvedStreams ? resolved.subtitles : []}
             audioTracks={hasResolvedStreams ? resolved.audioTracks : undefined}
             hasPrev={Boolean(effectivePrevUrl)}

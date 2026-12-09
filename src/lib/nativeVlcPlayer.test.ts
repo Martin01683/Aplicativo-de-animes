@@ -14,6 +14,7 @@ import {
   resolveSeriesPrevNext,
   shouldEnableDesktopShortcuts,
   withUncensoredServerLabels,
+  withVisitedEpisodeArtwork,
 } from './nativeVlcPlayer.ts';
 import type { AnimeDetails, AnimeEpisodeLink } from './types.ts';
 
@@ -742,3 +743,71 @@ describe('withUncensoredServerLabels', () => {
   });
 });
 
+describe('withVisitedEpisodeArtwork', () => {
+  const ep9 = 'https://topanimes.net/episodio/romelia-war-chronicle-episodio-9/';
+  const ep10 = 'https://topanimes.net/episodio/romelia-war-chronicle-episodio-10/';
+  const ep11 = 'https://topanimes.net/episodio/romelia-war-chronicle-episodio-11/';
+  const ep9Image = 'https://img.example/romelia/ep9.jpg';
+  const episode = (n: number, url: string, extra: Partial<AnimeEpisodeLink> = {}): AnimeEpisodeLink => ({
+    numberLabel: `Episódio ${n}`,
+    episodeNumber: n,
+    title: `Romelia War Chronicle — Episódio ${n}`,
+    url,
+    ...extra,
+  });
+  // O player nativo grava a imagem com que foi aberto em todos os episódios assistidos nele.
+  const nativeResult = {
+    action: 'closed' as const,
+    episodeUrl: ep11,
+    positionMs: 0,
+    durationMs: 0,
+    streamIndex: 0,
+    visitedEpisodes: [
+      { url: ep9, title: 'Episódio 9', poster: ep9Image, completed: true },
+      { url: ep10, title: 'Episódio 10', poster: ep9Image, completed: true },
+      { url: ep11, title: 'Episódio 11', poster: ep9Image, positionMs: 60000 },
+    ],
+  };
+
+  it('gives each episode watched after the next-episode button its own image, never the image of the episode the player opened with', () => {
+    const out = withVisitedEpisodeArtwork(nativeResult, {
+      episodeUrl: ep9,
+      episodes: [
+        episode(9, ep9, { thumb: ep9Image }),
+        episode(10, ep10, { thumb: 'https://img.example/romelia/ep10.jpg' }),
+        episode(11, ep11, { fallbackThumb: 'https://img.example/romelia/ep11-provider.jpg' }),
+      ],
+      seriesArtwork: 'https://img.example/romelia/series-backdrop.jpg',
+    });
+    assert.deepEqual(
+      out.visitedEpisodes?.map((v) => v.poster),
+      [ep9Image, 'https://img.example/romelia/ep10.jpg', 'https://img.example/romelia/ep11-provider.jpg']
+    );
+    assert.equal(out.episodeUrl, ep11);
+    assert.equal(out.visitedEpisodes?.[1].completed, true);
+  });
+
+  it('uses the series image when the episode has no image of its own', () => {
+    const out = withVisitedEpisodeArtwork(nativeResult, {
+      episodeUrl: ep9,
+      episodes: [episode(9, ep9), episode(10, ep10)],
+      seriesArtwork: 'https://img.example/romelia/series-backdrop.jpg',
+    });
+    assert.deepEqual(out.visitedEpisodes?.map((v) => v.poster), [
+      ep9Image,
+      'https://img.example/romelia/series-backdrop.jpg',
+      'https://img.example/romelia/series-backdrop.jpg',
+    ]);
+  });
+
+  it('leaves the image empty, instead of repeating the image of another episode, when nothing else is known', () => {
+    const out = withVisitedEpisodeArtwork(nativeResult, { episodeUrl: ep9 });
+    assert.deepEqual(out.visitedEpisodes?.map((v) => v.poster), [ep9Image, '', '']);
+  });
+
+  it('keeps the result as it came when the episode the player opened with is unknown', () => {
+    assert.equal(withVisitedEpisodeArtwork(nativeResult, { episodeUrl: undefined }), nativeResult);
+    const withoutVisited = { ...nativeResult, visitedEpisodes: undefined };
+    assert.equal(withVisitedEpisodeArtwork(withoutVisited, { episodeUrl: ep9 }), withoutVisited);
+  });
+});

@@ -87,6 +87,7 @@ import {
   playWithNativeVlc,
   setNativeVlcVideoScale,
   updateNativeVlcServerOptions,
+  withVisitedEpisodeArtwork,
   type NativeVlcPlayResult,
 } from '../lib/nativeVlcPlayer';
 import {
@@ -142,6 +143,8 @@ interface AnimePlayerProps {
   referer: string;
   preferDirect?: boolean;
   poster?: string;
+  /** Imagem da série, para os episódios assistidos no player nativo que não têm imagem própria. */
+  seriesArtwork?: string;
   subtitles: SubtitleTrack[];
   audioTracks?: AudioTrackOption[];
   activeAudioTrackId?: string | null;
@@ -302,6 +305,7 @@ export function AnimePlayer({
   referer,
   preferDirect = false,
   poster,
+  seriesArtwork,
   subtitles,
   audioTracks: externalAudioTracks,
   activeAudioTrackId: externalActiveAudioTrackId,
@@ -1484,7 +1488,7 @@ export function AnimePlayer({
             }
           }
         }
-        const res = await playWithNativeVlc({
+        const nativeResult = await playWithNativeVlc({
           title: effectiveDisplayTitle,
           episodeUrl,
           seriesUrl,
@@ -1510,6 +1514,13 @@ export function AnimePlayer({
           skipIntroSeconds,
           autoPlayNextEpisode,
         });
+        const res = nativeResult
+          ? withVisitedEpisodeArtwork(nativeResult, {
+              episodeUrl,
+              episodes: playableSeriesEpisodes,
+              seriesArtwork,
+            })
+          : nativeResult;
 
         if (typeof res?.streamIndex === 'number' && sortedStreams[res.streamIndex]) {
           setSelectedStreamIdx(res.streamIndex);
@@ -1601,6 +1612,7 @@ export function AnimePlayer({
       selectedServerNume,
       selectedStreamIdx,
       playableSeriesEpisodes,
+      seriesArtwork,
       seriesTitle,
       seriesUrl,
       showUpcomingBanner,

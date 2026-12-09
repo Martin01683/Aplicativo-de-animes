@@ -118,6 +118,7 @@ import {
   resolveSeriesEpisodesForEpisode,
   setNativeVlcVideoScale,
   updateNativeVlcServerOptions,
+  withVisitedEpisodeArtwork,
   type NativeVlcPlayResult,
 } from './lib/nativeVlcPlayer';
 import {
@@ -3030,6 +3031,8 @@ export default function App() {
         updateSettings({ videoScale: sanitizeVideoScaleMode(result.videoScale) });
       }
 
+      const isNativeLaunchEpisode = (url: string) =>
+        !fallbackMeta?.url || isSameEpisodeUrl(url, fallbackMeta.url);
       const visitedList = Array.isArray(result.visitedEpisodes) ? result.visitedEpisodes : [];
       if (visitedList.length > 0) {
         const sortedVisited = [...visitedList].sort(
@@ -3043,7 +3046,12 @@ export default function App() {
           const epSeriesTitle =
             visited.seriesTitle || known?.seriesTitle || fallbackMeta?.seriesTitle;
           const epSeriesUrl = visited.seriesUrl || known?.seriesUrl || fallbackMeta?.seriesUrl;
-          const epPoster = visited.poster || known?.poster || fallbackMeta?.poster || '';
+          // A imagem de fallbackMeta é a do episódio em que o player abriu: não serve para os outros.
+          const epPoster =
+            visited.poster ||
+            known?.poster ||
+            (isNativeLaunchEpisode(visited.url) ? fallbackMeta?.poster : '') ||
+            '';
           const epIsMovie = Boolean(visited.isMovie ?? known?.isMovie ?? fallbackMeta?.isMovie);
           const watchedAt =
             typeof visited.watchedAtMs === 'number' && visited.watchedAtMs > 0
@@ -3102,7 +3110,10 @@ export default function App() {
         const epSeriesUrl =
           matchingVisited?.seriesUrl || known?.seriesUrl || fallbackMeta?.seriesUrl;
         const epPoster =
-          matchingVisited?.poster || known?.poster || fallbackMeta?.poster || '';
+          matchingVisited?.poster ||
+          known?.poster ||
+          (isNativeLaunchEpisode(activeResUrl) ? fallbackMeta?.poster : '') ||
+          '';
         const epIsMovie = Boolean(
           matchingVisited?.isMovie ?? known?.isMovie ?? fallbackMeta?.isMovie
         );
@@ -3269,9 +3280,20 @@ export default function App() {
   // Consume any persisted native VLC session on startup or foreground return
   useEffect(() => {
     const syncPending = async () => {
-      const pending = await consumeNativeVlcPendingSession();
-      if (!pending) return;
+      const pendingRaw = await consumeNativeVlcPendingSession();
+      if (!pendingRaw) return;
       const currentEp = episodeDetailsRef.current;
+      const launchAnime = animeDetailsRef.current;
+      const launchSeriesEpisodes = currentEp
+        ? resolveSeriesEpisodesForEpisode(launchAnime, currentEp.url, currentEp.seriesUrl)
+        : undefined;
+      const pending = withVisitedEpisodeArtwork(pendingRaw, {
+        episodeUrl: currentEp?.url,
+        episodes: launchSeriesEpisodes,
+        seriesArtwork: launchSeriesEpisodes
+          ? launchAnime?.backdrop || launchAnime?.poster
+          : undefined,
+      });
       syncNativeSessionResult(
         pending,
         currentEp

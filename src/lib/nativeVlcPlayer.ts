@@ -251,6 +251,35 @@ export function withUncensoredServerLabels(options: readonly PlayerOption[]): Pl
   );
 }
 
+/**
+ * O player nativo só recebe a imagem do episódio em que foi aberto e grava essa mesma imagem em
+ * todos os episódios assistidos lá dentro (botão de próximo episódio, lista de episódios). Assim o
+ * histórico mostrava o episódio 10 com a imagem do 9. Cada episódio visitado volta com a própria
+ * imagem da lista de episódios ou, sem ela, com a imagem da série, nunca com a de outro episódio.
+ */
+export function withVisitedEpisodeArtwork(
+  result: NativeVlcPlayResult,
+  launch: {
+    episodeUrl?: string;
+    episodes?: readonly AnimeEpisodeLink[];
+    seriesArtwork?: string;
+  }
+): NativeVlcPlayResult {
+  const launchUrl = launch.episodeUrl;
+  if (!launchUrl || !result.visitedEpisodes?.length) return result;
+  return {
+    ...result,
+    visitedEpisodes: result.visitedEpisodes.map((visited) => {
+      if (isSameEpisodeUrl(visited.url, launchUrl)) return visited;
+      const listed = launch.episodes?.find((ep) => isSameEpisodeUrl(ep.url, visited.url));
+      return {
+        ...visited,
+        poster: listed?.thumb || listed?.fallbackThumb || launch.seriesArtwork || '',
+      };
+    }),
+  };
+}
+
 export async function playWithNativeVlc(
   options: NativeVlcPlayOptions
 ): Promise<NativeVlcPlayResult> {
