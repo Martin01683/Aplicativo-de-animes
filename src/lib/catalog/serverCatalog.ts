@@ -986,10 +986,7 @@ function extractColonPrefixNormalized(raw: string): { prefix: string; subtitle: 
   return { prefix, subtitle };
 }
 
-function scoreTitleOrColonPrefixMatch(ref: string, cand: string): number {
-  let sim = scoreTitleSimilarity(ref, cand);
-  if (sim >= 0.85) return sim;
-
+function hasSameColonPrefix(ref: string, cand: string): boolean {
   const refColon = extractColonPrefixNormalized(ref);
   const candColon = extractColonPrefixNormalized(cand);
   const refPrefix = refColon?.prefix || normalizeTitleForMatch(stripSeasonFromTitle(ref));
@@ -1006,9 +1003,76 @@ function scoreTitleOrColonPrefixMatch(ref: string, cand: string): number {
     const introducesSpinoff = candSubTokens.some(
       (t) => !refSubTokens.has(t) && SERVER_MATCH_SPINOFF_TOKENS.has(t)
     );
-    if (!introducesSpinoff) {
-      sim = Math.max(sim, 0.84);
-    }
+    return !introducesSpinoff;
+  }
+  return false;
+}
+
+function scoreTitleOrColonPrefixMatch(ref: string, cand: string): number {
+  const sim = scoreTitleSimilarity(ref, cand);
+  if (sim >= 0.85) return sim;
+  return hasSameColonPrefix(ref, cand) ? Math.max(sim, 0.84) : sim;
+}
+
+/** Nota a partir da qual dois títulos são o mesmo nome escrito de outro jeito. */
+const STRONG_SERVER_TITLE_MATCH = 0.94;
+
+/**
+ * Temporada de um título do provedor. Em "Shingeki no Kyojin 3 Part 2" a temporada é a 3 e
+ * "Part 2" é a segunda metade dela.
+ */
+function extractServerTitleSeason(title: string): number {
+  const seasonWithPart = cleanText(title).match(/\s([2-9]|1\d)\s+part[e]?\s*\d+\b/i);
+  if (seasonWithPart?.[1]) return Number.parseInt(seasonWithPart[1], 10);
+  return extractHinataSoulSeasonNumber(title);
+}
+
+/** Número da parte ("Part 2", "Parte 2") de uma temporada dividida em duas. */
+function extractServerTitlePart(title: string): number | undefined {
+  const match = cleanText(title).match(/\bpart[e]?\s*(\d+)\b/i);
+  return match?.[1] ? Number.parseInt(match[1], 10) : undefined;
+}
+
+function parseServerResultYear(raw: string | number | undefined): number | undefined {
+  const match = String(raw ?? '').match(/\b(?:19|20)\d{2}\b/);
+  return match ? Number.parseInt(match[0], 10) : undefined;
+}
+
+/**
+ * Nota de um título do provedor como página do título procurado, ou 0 quando ele é outra obra.
+ * Um título só parecido (que não é o mesmo nome escrito de outro jeito) não vale quando:
+ * - traz "Filme", "OVA", "Especial" e afins que o título procurado não tem;
+ * - o título procurado tem uma palavra só e o do provedor só começa com ela ("MONSTER" não é
+ *   "Monster Rancher"), a não ser que seja o mesmo nome antes de ":" ("Horimiya: Piece");
+ * - o título do provedor acrescenta palavras ao procurado e os dois anos são conhecidos e
+ *   diferentes ("Horimiya", de 2021, não é "Horimiya: Piece", de 2023). O ano só conta nesse caso
+ *   porque o TopAnimes às vezes mostra o ano da 1ª temporada na página das seguintes.
+ */
+function scoreServerPageCandidate(
+  ref: string,
+  cand: string,
+  ctx: { year?: number; candidateYear?: number }
+): number {
+  const sim = scoreTitleOrColonPrefixMatch(ref, cand);
+  const refBase = normalizeTitleForMatch(stripSeasonFromTitle(ref)) || normalizeTitleForMatch(ref);
+  const candBase =
+    normalizeTitleForMatch(stripSeasonFromTitle(cand)) || normalizeTitleForMatch(cand);
+  if (!refBase || !candBase) return sim;
+
+  // O mesmo nome escrito junto ou separado ("Dandadan" e "Dan Da Dan"), com a mesma temporada.
+  const refCompact = normalizeTitleForMatch(ref).replace(/\s+/g, '');
+  if (refCompact.length >= 6 && refCompact === normalizeTitleForMatch(cand).replace(/\s+/g, '')) {
+    return Math.max(sim, 0.95);
+  }
+  if (sim >= STRONG_SERVER_TITLE_MATCH) return sim;
+
+  const refWords = new Set(refBase.split(' ').filter(Boolean));
+  const candWords = candBase.split(' ').filter(Boolean);
+  const extraWords = candWords.filter((w) => !refWords.has(w));
+  if (extraWords.some((w) => SERVER_MATCH_SPINOFF_TOKENS.has(w))) return 0;
+  if (refWords.size === 1 && candWords.length > 1 && !hasSameColonPrefix(ref, cand)) return 0;
+  if (extraWords.length > 0 && ctx.year && ctx.candidateYear && ctx.year !== ctx.candidateYear) {
+    return 0;
   }
   return sim;
 }
@@ -1020,7 +1084,13 @@ function scoreTitleOrColonPrefixMatch(ref: string, cand: string): number {
  */
 export async function findServerAnimePageForTitles(
   fetchHttp: HttpFetcher,
-  titles: string[]
+  titles: string[],
+  options: {
+    /** Ano do título procurado: um título só parecido de outro ano é outra obra. */
+    year?: number | string;
+    /** Série ou filme: um título só parecido do outro tipo é outra obra. */
+    mediaKind?: 'anime' | 'movie';
+  } = {}
 ): Promise<{ details: AnimeDetails; serverName: string } | null> {
   const topSource = TOPANIMES_BUILTIN_SOURCE;
   const hsSource = HINATASOUL_BUILTIN_SOURCE;
@@ -1042,8 +1112,10 @@ export async function findServerAnimePageForTitles(
   const cleanTerms = [...latinTerms, ...otherTerms].slice(0, 10);
   if (!cleanTerms.length) return null;
 
-  const targetSeason = extractHinataSoulSeasonNumber(cleanTerms[0] || '');
+  const targetSeason = extractServerTitleSeason(cleanTerms[0] || '');
+  const targetPart = extractServerTitlePart(cleanTerms[0] || '');
   const searchTerms = buildProgressiveServerSearchTerms(cleanTerms);
+  const targetYear = parseServerResultYear(options.year);
 
   type MatchedServerCandidate = {
     url: string;
@@ -1057,18 +1129,28 @@ export async function findServerAnimePageForTitles(
     for (const r of results) {
       if (r.kind === 'episode' || !r.url) continue;
       const candVariants = expandTitleVariantsForMatch(r.title);
+      const candidateYear = parseServerResultYear(r.year);
       const rawSim = Math.max(
         ...cleanTerms.flatMap((ref) =>
-          candVariants.map((cv) => scoreTitleOrColonPrefixMatch(ref, cv))
+          candVariants.map((cv) =>
+            scoreServerPageCandidate(ref, cv, { year: targetYear, candidateYear })
+          )
         )
       );
-      const candSeason = extractHinataSoulSeasonNumber(r.title);
+      if (options.mediaKind && r.kind !== options.mediaKind && rawSim < STRONG_SERVER_TITLE_MATCH) {
+        continue;
+      }
+      const candSeason = extractServerTitleSeason(r.title);
       let adjusted = rawSim;
       if (targetSeason > 1) {
         if (candSeason === targetSeason) adjusted += 0.15;
         else if (candSeason !== targetSeason) adjusted -= 0.2;
       } else if (candSeason > 1) {
         adjusted -= 0.25;
+      }
+      // Entre a 1ª e a 2ª metade da mesma temporada, fica a parte procurada.
+      if (targetPart && targetPart > 1 && extractServerTitlePart(r.title) === targetPart) {
+        adjusted += 0.05;
       }
 
       if (rawSim >= 0.6 && adjusted >= 0.65) {

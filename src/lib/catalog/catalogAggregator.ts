@@ -710,9 +710,9 @@ export async function getAggregatedMediaDetails(
             ...rawLookup.filter((t) => !/[a-z]/i.test(t)),
           ].slice(0, 8);
           if (latinFirst.length > 0) {
-            const serverMatch = await findServerAnimePageForTitles(fetchHttp, latinFirst).catch(
-              () => null
-            );
+            const serverMatch = await findServerAnimePageForTitles(fetchHttp, latinFirst, {
+              mediaKind: 'anime',
+            }).catch(() => null);
             if (serverMatch && serverMatch.details.episodes.length > 0) {
               const preloadedMatch = {
                 tvdbId: directDetails.externalIds?.tvdbId || tvdbId,
@@ -975,7 +975,10 @@ export async function getAggregatedMediaDetails(
     if (!searchTerms.length) return null;
 
     const [serverMatch, tvdbMatch] = await Promise.all([
-      findServerAnimePageForTitles(fetchHttp, searchTerms.slice(0, 5)).catch(() => null),
+      findServerAnimePageForTitles(fetchHttp, searchTerms.slice(0, 5), {
+        year: resolvedYear,
+        mediaKind: resolvedMediaType === 'movie' ? 'movie' : 'anime',
+      }).catch(() => null),
       findBestTheTvdbMatch(fetchHttp, searchTerms.slice(0, 5), {
         mediaType: resolvedMediaType,
         year: resolvedYear,

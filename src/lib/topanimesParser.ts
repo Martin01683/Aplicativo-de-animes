@@ -21,7 +21,7 @@ import type {
 } from './types.ts';
 import { isSafeExternalHttpUrl, normalizeTopAnimesUrl, unwrapAvisoUrl } from './urlSafety.ts';
 import { isUncensoredEpisodeTitle } from './episodeAvailability.ts';
-import { splitAlternativeTitleString } from './catalog/idCodec.ts';
+import { decodeBasicHtmlEntities, splitAlternativeTitleString } from './catalog/idCodec.ts';
 import { formatServerLabel } from './serverLabel.ts';
 
 export { formatServerLabel };
@@ -587,7 +587,7 @@ export function parseWpSearchJson(
   for (const [key, item] of Object.entries(payload)) {
     if (!item || typeof item !== 'object') continue;
     const url = normalizeTopAnimesUrl(item.url || '');
-    const title = cleanText(item.title);
+    const title = cleanText(decodeBasicHtmlEntities(item.title || ''));
     if (!url || !title) continue;
     const rawDate = typeof item.extra?.date === 'string' ? cleanText(item.extra.date) : '';
     const rawImdb =

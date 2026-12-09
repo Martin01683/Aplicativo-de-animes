@@ -416,18 +416,49 @@ export function scoreTitleSimilarity(query: string, candidate: string): number {
   return Math.max(0, Math.min(0.99, baseScore + seasonPenalty));
 }
 
+const BASIC_NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  nbsp: ' ',
+};
+
+/**
+ * Troca as entidades HTML que os provedores mandam nos títulos ("Off &amp; Monster Season",
+ * "Kaguya-sama&#8217;s") pelo caractere certo.
+ */
+export function decodeBasicHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-f]+);/gi, (full, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    })
+    .replace(/&#(\d+);/g, (full, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    })
+    .replace(/&([a-z]+);/gi, (full, name: string) => BASIC_NAMED_HTML_ENTITIES[name.toLowerCase()] ?? full);
+}
+
 /**
  * Splits composite alternative title strings emitted by providers (e.g.
  * `"Ore dake Level Up na Ken | Na Honjaman Level Up, I Level Up Alone"`) into clean,
  * deduplicated individual titles without breaking standalone titles that legitimately contain commas.
  */
 export function splitAlternativeTitleString(raw: string | undefined): string[] {
-  const input = (raw || '').replace(/\u200b/g, '').replace(/\s+/g, ' ').trim();
+  const input = decodeBasicHtmlEntities(raw || '')
+    .replace(/\u200b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!input) return [];
 
-  const hasExplicitListDelimiter = /[|｜;]|\s+\/\s+/.test(input);
+  // ";" só separa títulos quando vem seguido de espaço ("Título A; Título B"): em "Steins;Gate"
+  // ele faz parte do nome.
+  const hasExplicitListDelimiter = /[|｜]|;\s|\s+\/\s+/.test(input);
   const primaryParts = hasExplicitListDelimiter
-    ? input.split(/\s*(?:[|｜;]|\s+\/\s+)\s*/)
+    ? input.split(/\s*(?:[|｜]|;(?=\s)|\s+\/\s+)\s*/)
     : [input];
 
   const expanded: string[] = [];
