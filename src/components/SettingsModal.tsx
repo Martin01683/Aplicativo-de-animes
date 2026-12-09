@@ -164,6 +164,71 @@ const AUDIO_LABELS: Record<DefaultAudioFilter, string> = {
   LEG: 'Legendados',
 };
 
+/** Por quanto tempo a tela segue o painel de atualizações enquanto o conteúdo dele muda. */
+export const UPDATES_PANEL_FOLLOW_MS = 15_000;
+
+/**
+ * Rola as Configurações até o painel "Atualizações do aplicativo" (quem chega pela notificação
+ * de nova versão) e o mantém no topo enquanto o conteúdo ainda muda. Quando o app abre a partir
+ * da notificação, o resultado da busca por atualização chega depois da rolagem: o painel cresce,
+ * mas a rolagem tinha parado no fim da página de antes, e a nova versão ficava abaixo da tela.
+ * Para de seguir assim que a pessoa mexe na tela ou depois de UPDATES_PANEL_FOLLOW_MS.
+ */
+export function keepUpdatesPanelInView(
+  scroller: HTMLElement | null,
+  panel: HTMLElement | null
+): () => void {
+  if (!scroller || !panel) return () => {};
+  let stopped = false;
+  let raf1 = 0;
+  let raf2 = 0;
+  let observer: ResizeObserver | null = null;
+  let timer = 0;
+
+  const scrollToPanel = (behavior: ScrollBehavior) => {
+    if (stopped) return;
+    const top =
+      panel.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior });
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    window.cancelAnimationFrame(raf1);
+    if (raf2) window.cancelAnimationFrame(raf2);
+    observer?.disconnect();
+    window.clearTimeout(timer);
+    scroller.removeEventListener('touchstart', stop);
+    scroller.removeEventListener('wheel', stop);
+    scroller.removeEventListener('keydown', stop);
+  };
+
+  raf1 = window.requestAnimationFrame(() => {
+    raf2 = window.requestAnimationFrame(() => {
+      scrollToPanel('smooth');
+      if (typeof ResizeObserver === 'undefined') return;
+      let firstCallback = true;
+      observer = new ResizeObserver(() => {
+        // A primeira chamada só informa o tamanho atual; a rolagem suave já está a caminho.
+        if (firstCallback) {
+          firstCallback = false;
+          return;
+        }
+        scrollToPanel('auto');
+      });
+      const content = scroller.firstElementChild;
+      if (content) observer.observe(content);
+      observer.observe(panel);
+    });
+  });
+  scroller.addEventListener('touchstart', stop, { passive: true });
+  scroller.addEventListener('wheel', stop, { passive: true });
+  scroller.addEventListener('keydown', stop);
+  timer = window.setTimeout(stop, UPDATES_PANEL_FOLLOW_MS);
+  return stop;
+}
+
 export function SettingsModal({
   open,
   focusSection = 'general',
@@ -265,16 +330,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     if (focusSection === 'updates' && activeCategory === 'system') {
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          updatesPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        });
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        if (raf2) window.cancelAnimationFrame(raf2);
-      };
+      return keepUpdatesPanelInView(contentScrollRef.current, updatesPanelRef.current);
     }
     rootScrollRef.current?.scrollTo({ top: 0 });
     indexScrollRef.current?.scrollTo({ top: 0 });
