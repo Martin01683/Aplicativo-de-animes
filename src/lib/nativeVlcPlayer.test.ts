@@ -552,6 +552,27 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(body('restartFromBeginning'), /closeSettingsMenu\(\);/);
   });
 
+  it('keeps the bar on screen while a menu or the episode list is open, like the web', () => {
+    const body = (name: string) =>
+      activityJava.match(new RegExp(`private void ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    // The auto-hide skips an open menu, so the menu is open before the controls are shown:
+    // otherwise, with the video playing, the bar vanished 3 s later under the open menu.
+    assert.match(
+      body('scheduleControlsAutoHide'),
+      /settingsOverlay\.getVisibility\(\) == View\.VISIBLE \|\| episodesOverlay\.getVisibility\(\) == View\.VISIBLE/,
+    );
+    for (const [opener, overlay] of [
+      ['openSettingsMenu', 'settingsOverlay'],
+      ['openEpisodesDrawer', 'episodesOverlay'],
+    ]) {
+      const code = body(opener);
+      const opened = code.indexOf(`${overlay}.setVisibility(View.VISIBLE)`);
+      const shown = code.indexOf('setControlsVisible(true)');
+      assert.ok(opened >= 0 && shown >= 0, `missing ${opener}`);
+      assert.ok(opened < shown, `${opener} shows the controls before opening ${overlay}`);
+    }
+  });
+
   it('keeps the scroll bar beside the list, never over its cards, like the web', () => {
     const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
     // The bar is drawn at the list's edge, over its end padding, not over the content.

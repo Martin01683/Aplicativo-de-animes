@@ -3389,10 +3389,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
 
     private void openEpisodesDrawer() {
         closeSettingsMenu();
-        uiHandler.removeCallbacks(hideControlsRunnable);
-        setControlsVisible(true);
         populateEpisodesDrawer();
         episodesOverlay.setVisibility(View.VISIBLE);
+        // Shown after the list is open, so the auto-hide sees it and leaves the bar on screen.
+        setControlsVisible(true);
     }
 
     private void closeEpisodesDrawer() {
@@ -3873,9 +3873,10 @@ public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuAc
     /** Opens the menu from the bar (gear, quality, subtitles, TV): its first screen has no back arrow. */
     private void openSettingsMenu(String tab) {
         closeEpisodesDrawer();
-        uiHandler.removeCallbacks(hideControlsRunnable);
-        setControlsVisible(true);
         settingsOverlay.setVisibility(View.VISIBLE);
+        // Shown after the menu is open, so the auto-hide sees it and leaves the bar on screen, like
+        // the web: the bar used to vanish under the open menu 3 s later while the video played.
+        setControlsVisible(true);
         settingsFromGear = false;
         showSettingsScreen(tab);
     }
