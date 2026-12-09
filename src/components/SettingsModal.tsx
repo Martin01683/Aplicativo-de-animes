@@ -1047,7 +1047,7 @@ export function SettingsModal({
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-white">Motores de download</p>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  Status do aria2c (aceleração paralela) e yt-dlp (extração de streams)
+                  Programas que o app usa para baixar e abrir os vídeos
                 </p>
               </div>
               <button
@@ -1087,20 +1087,17 @@ export function SettingsModal({
                     ? 'Verificando...'
                     : engineInfo?.aria2Available
                       ? `Ativo${engineInfo.aria2Version ? ` · v${engineInfo.aria2Version}` : ''}`
-                      : 'Acelerador paralelo (fallback)'}
+                      : isNativeAndroid
+                        ? 'Não instalado'
+                        : 'Só no app Android'}
                 </span>
               </div>
-              <p className="font-mono text-xs tabular-nums text-slate-300">
-                {engineInfo?.maxConnectionsPerServer ?? 16} conexões por servidor ·{' '}
-                {engineInfo?.maxSplits ?? 32} partes ·{' '}
-                {engineInfo?.maxConcurrentSegments ?? 16} segmentos HLS
-              </p>
               <p className="text-xs leading-relaxed text-slate-400">
                 {engineInfo?.aria2Available
-                  ? 'Motor nativo aria2c em uso para baixar arquivos MP4 e segmentos HLS em velocidade máxima.'
+                  ? 'Deixa os downloads mais rápidos baixando várias partes do vídeo ao mesmo tempo.'
                   : isNativeAndroid
-                    ? 'Binário nativo aria2c indisponível nesta compilação; usando acelerador paralelo interno.'
-                    : 'Sem binário aria2c neste ambiente web — usando acelerador paralelo padrão (o binário nativo vai embutido no app Android).'}
+                    ? 'Não veio nesta versão do app. Os downloads continuam funcionando pelo modo padrão.'
+                    : 'Aqui os downloads usam o modo padrão. O aria2c vem junto no app Android.'}
               </p>
             </div>
 
@@ -1125,18 +1122,21 @@ export function SettingsModal({
                     : engineInfo?.ytdlpAvailable
                       ? `Ativo${engineInfo.ytdlpVersion ? ` · ${engineInfo.ytdlpVersion}` : ''}`
                       : isNativeAndroid
-                        ? 'Aguardando atualização'
-                        : 'Não instalado no servidor web'}
+                        ? 'Ainda não baixado'
+                        : 'Não instalado'}
                 </span>
               </div>
               <p className="text-xs leading-relaxed text-slate-400">
-                {engineInfo?.ytdlpAvailable
-                  ? 'Usado automaticamente como fallback para extrair players externos (embeds) e manter compatibilidade com novos servidores.'
-                  : isNativeAndroid
-                    ? 'Extrai streams de players externos quando o resolvedor padrão não encontra o vídeo. Toque abaixo para baixar/atualizar a versão estável.'
-                    : 'Extração via yt-dlp e atualização direta dentro do app ficam ativas no app Android (ou em servidores web com yt-dlp instalado).'}
+                Ajuda a abrir e baixar vídeos de servidores que o app não consegue ler sozinho.{' '}
+                {!isNativeAndroid
+                  ? engineInfo?.ytdlpAvailable
+                    ? ''
+                    : 'Funciona no app Android.'
+                  : engineInfo?.ytdlpAvailable
+                    ? 'O app procura uma versão nova uma vez por dia.'
+                    : 'Toque em Atualizar yt-dlp para baixá-lo.'}
               </p>
-              {(isNativeAndroid || Boolean(engineInfo?.ytdlpAvailable)) && (
+              {isNativeAndroid && (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"

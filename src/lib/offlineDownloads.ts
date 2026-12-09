@@ -597,7 +597,7 @@ export async function updateYtDlpEngine(): Promise<YtDlpUpdateResponse> {
       updated: false,
       previousVersion: '',
       currentVersion: '',
-      message: 'Atualização direta no app disponível no Android (no servidor web, use a versão mais recente do yt-dlp).',
+      message: 'Pelo navegador não dá para atualizar o yt-dlp. A atualização é feita no app Android.',
     };
   }
   return await OfflineDownloadsNative.updateYtDlp();
