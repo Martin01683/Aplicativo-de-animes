@@ -2741,7 +2741,7 @@ export function EpisodeWorkspace({
             castState={castState}
             onOpenTvCast={onOpenTvCast}
             offlineDownload={offlineDownload}
-              onRegisterCastHelpers={handleRegisterCastHelpers}
+            onRegisterCastHelpers={handleRegisterCastHelpers}
             onToast={onToast}
           />
         ) : isTransitioning ? (
