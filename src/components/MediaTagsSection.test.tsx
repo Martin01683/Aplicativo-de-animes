@@ -62,6 +62,27 @@ describe('MediaTagsSection', () => {
     expect(screen.queryByTestId('media-tag-detail-box')).not.toBeInTheDocument();
   });
 
+  it('keeps spoiler tags hidden until "Mostrar spoilers" is tapped, like the AniList site', async () => {
+    const user = userEvent.setup();
+    render(<MediaTagsSection tags={buildTags()} resetKey="anime-spoilers" />);
+
+    const spoilerToggle = screen.getByTestId('toggle-spoiler-tags');
+    expect(spoilerToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(spoilerToggle).toHaveTextContent('Mostrar spoilers (1)');
+    expect(screen.queryByRole('button', { name: /Reviravolta/ })).not.toBeInTheDocument();
+
+    // "Ver mais" mostra o resto das tags normais, mas nunca as de spoiler
+    await user.click(screen.getByTestId('toggle-more-tags'));
+    expect(screen.queryByRole('button', { name: /Reviravolta/ })).not.toBeInTheDocument();
+
+    await user.click(spoilerToggle);
+    expect(spoilerToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: /Reviravolta/ })).toBeInTheDocument();
+
+    await user.click(spoilerToggle);
+    expect(screen.queryByRole('button', { name: /Reviravolta/ })).not.toBeInTheDocument();
+  });
+
   it('uses a category dropdown on both mobile and desktop and clears stale detail when switched', async () => {
     const user = userEvent.setup();
     const { container } = render(<MediaTagsSection tags={buildTags(true)} resetKey="anime-2" />);

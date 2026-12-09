@@ -16,6 +16,7 @@ export const ANILIST_CATEGORY_PT_LABELS: Record<string, string> = {
   'Setting-Scene': 'Cenário',
   'Setting-Time': 'Época',
   'Setting-Universe': 'Universo',
+  'Sexual Content': 'Conteúdo Sexual',
   Technical: 'Técnico',
   'Theme-Action': 'Ação',
   'Theme-Arts': 'Artes',

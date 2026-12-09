@@ -1186,15 +1186,16 @@ export function mapRawAniListMediaTags(rawTags?: readonly RawAniListTag[] | null
   const mapped: AnimeMediaTag[] = [];
 
   for (const raw of rawTags) {
-    if (!raw || raw.isAdult) continue;
+    if (!raw) continue;
     const cleanName = sanitizeAniListTagName(raw.name || '');
     if (!cleanName) continue;
     const key = cleanName.toLowerCase();
     if (seen.has(key)) continue;
     const rank = typeof raw.rank === 'number' && Number.isFinite(raw.rank) ? Math.round(raw.rank) : undefined;
-    // Todas as tags que a página do AniList mostra, inclusive as de relevância baixa: o filtro
-    // do catálogo aceita tags a partir de 18%, então esconder alguma aqui fazia o anime
-    // parecer não ter a tag que foi filtrada.
+    // As mesmas tags que a página do anime no site público do AniList mostra para quem não
+    // está logado: todas, inclusive as de relevância baixa (o filtro do catálogo aceita tags a
+    // partir de 18%) e as marcadas como adultas. As de spoiler ficam escondidas até a pessoa
+    // pedir para ver, como no site.
     seen.add(key);
     mapped.push({
       name: cleanName,
@@ -1984,6 +1985,8 @@ export async function fetchAniListTaxonomy(
     const seenTags = new Set<string>();
     const tags: AniListTagItem[] = [];
     for (const t of rawTags) {
+      // O seletor de tags da busca do site público do AniList não lista as tags adultas para
+      // quem não está logado, então o seletor do Catálogo também não.
       if (!t || t.isAdult) continue;
       const cleanName = sanitizeAniListTagName(t.name || '');
       if (!cleanName) continue;

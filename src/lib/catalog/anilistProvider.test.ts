@@ -1059,25 +1059,30 @@ test('excluded tags default to 18% independent of included global slider and sup
   );
 });
 
-test('mapRawAniListMediaTags translates tags, preserves spoiler flags, keeps low-rank tags and filters adult tags', () => {
+test('mapRawAniListMediaTags translates tags, preserves spoiler flags and keeps low-rank and adult tags like the public AniList page', () => {
   const mapped = mapRawAniListMediaTags([
     { name: 'Time Manipulation', category: 'Theme-Sci-Fi', rank: 92, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: false },
     { name: 'Tragedy', category: 'Theme-Drama', rank: 85, isMediaSpoiler: true, isGeneralSpoiler: false, isAdult: false },
     { name: 'Amnesia', category: 'Cast-Traits', rank: 70, isMediaSpoiler: false, isGeneralSpoiler: true, isAdult: false },
     { name: 'Dragons', category: 'Cast-Traits', rank: 20, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: false },
-    { name: 'ExplicitAdult', category: 'Sexual Content', rank: 95, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: true },
+    { name: 'Adult Tag Example', category: 'Sexual Content', rank: 95, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: true },
+    { name: 'Adult Spoiler Example', category: 'Sexual Content', rank: 64, isMediaSpoiler: true, isGeneralSpoiler: false, isAdult: true },
   ]);
 
+  // O site público do AniList mostra estas tags para quem não está logado, então o app também
   assert.deepEqual(
     mapped.map((t) => [t.name, t.rank, t.isSpoiler]),
     [
+      ['Adult Tag Example', 95, false],
       ['Time Manipulation', 92, false],
       ['Tragedy', 85, true],
       ['Amnesia', 70, true],
+      ['Adult Spoiler Example', 64, true],
       // Tags com relevância baixa também aparecem: o filtro do catálogo aceita a partir de 18%
       ['Dragons', 20, false],
     ]
   );
+  assert.equal(mapped[0].category, 'Conteúdo Sexual');
 });
 
 test('mapRawAniListMediaTags keeps every AniList tag, without the old 18-tag limit', () => {
