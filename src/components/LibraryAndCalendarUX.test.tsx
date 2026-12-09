@@ -760,6 +760,29 @@ describe('LiveChartCalendar schedule mode vs local audio filter clarity', () => 
     expect(screen.queryByRole('heading', { name: 'Frieren' })).not.toBeInTheDocument();
   });
 
+  it('shows the subtitled marker in Portuguese ("LEG") on the calendar cards, next to "DUB"', () => {
+    const { container } = render(
+      <LiveChartCalendar
+        days={sampleDays}
+        selectedDayId="hoje"
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={vi.fn()}
+        onToggleFavorite={vi.fn()}
+      />
+    );
+
+    const tags = Array.from(container.querySelectorAll('[data-calendar-audio-tag]')).map(
+      (el) => el.textContent?.trim()
+    );
+    expect(tags).toEqual(['DUB', 'LEG', 'JP']);
+    expect(container.textContent).not.toMatch(/\bSUB\b/);
+  });
+
   it('adapts header badge and hides LiveChart-only schedule switcher when calendar comes from AniList', () => {
     const anilistDays: CalendarDaySection[] = [
       {

@@ -446,10 +446,10 @@ export function LiveChartCalendar({
               )}
               {meta?.hasSub && (
                 <span
-                  data-calendar-audio-tag="SUB"
+                  data-calendar-audio-tag="LEG"
                   className="rounded border border-sky-500/40 bg-sky-500/15 px-1 py-0.5 text-[9.5px] font-bold leading-none tracking-wide text-sky-300"
                 >
-                  SUB
+                  LEG
                 </span>
               )}
               {!meta?.hasDub && !meta?.hasSub && meta?.isJapaneseBroadcast && (
@@ -490,7 +490,7 @@ export function LiveChartCalendar({
         )}
         {meta?.hasSub && (
           <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-sky-300">
-            SUB
+            LEG
           </span>
         )}
         {!meta?.hasDub && !meta?.hasSub && meta?.isJapaneseBroadcast && (
