@@ -9,6 +9,7 @@ import {
   parseResolutionHeightFromText,
   snapPixelHeightToStandard,
 } from './serverQuality';
+import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads';
 import type { TvCastMediaPayload, TvCastMediaTrack } from './tvCast';
 import type {
   AudioType,
@@ -64,6 +65,14 @@ export interface TvCastActiveConfigSummary {
   audioLabel?: string;
   audioTone: TvCastAudioTone;
   subtitleLabel?: string;
+}
+
+/**
+ * Servidores que a tela "Transmitir para TV" oferece: os mesmos do player, Aniplay incluído, menos a
+ * cópia salva no aparelho, que a tela de transmissão mostra à parte quando existe.
+ */
+export function selectTvCastServerOptions(options: readonly PlayerOption[]): PlayerOption[] {
+  return options.filter((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME);
 }
 
 export function resolveCastAudioTone(raw?: string | null): TvCastAudioTone {

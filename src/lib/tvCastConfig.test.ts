@@ -5,11 +5,42 @@ import {
   buildCastSubtitleChoices,
   normalizeCastQualityOptions,
   resolveCastAudioTone,
+  selectTvCastServerOptions,
   sortOrganizedServerOptionsByQuality,
 } from './tvCastConfig';
 import { groupEpisodeServersByAudio } from './episodeServers';
+import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads';
 
 describe('tvCastConfig helpers', () => {
+  it('offers the same servers as the player on the "Transmitir para TV" screen, Aniplay included', () => {
+    const options: PlayerOption[] = [
+      {
+        nume: 'topanimes:LEG:1',
+        label: 'TopAnimes [LEG] · Aniplay',
+        embedUrl: 'https://short.icu/AbCdEf',
+        providerKind: 'abyss',
+      },
+      {
+        nume: 'topanimes:LEG:2',
+        label: 'TopAnimes [LEG] · Zuplay',
+        embedUrl: 'https://csst.online/embed/video/123',
+        providerKind: 'zuplay',
+      },
+      {
+        nume: OFFLINE_LOCAL_SERVER_NUME,
+        label: 'Offline (Salvo)',
+        embedUrl: 'blob:local',
+        directStreamUrl: 'blob:local',
+        providerKind: 'direct',
+      },
+    ];
+
+    expect(selectTvCastServerOptions(options).map((o) => o.nume)).toEqual([
+      'topanimes:LEG:1',
+      'topanimes:LEG:2',
+    ]);
+  });
+
   it('normalizes and sorts quality options highest resolution first while keeping Automático first for HLS masters', () => {
     const streams: StreamQuality[] = [
       { label: 'SD', height: 480, url: 'https://cdn.example/480.mp4', format: 'mp4' },

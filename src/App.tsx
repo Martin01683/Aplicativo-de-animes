@@ -237,6 +237,7 @@ import {
   buildCastSubtitleChoices,
   normalizeCastQualityOptions,
   resolveCastAudioTone,
+  selectTvCastServerOptions,
 } from './lib/tvCastConfig';
 import {
   DEFAULT_APP_SETTINGS,
@@ -4523,13 +4524,7 @@ export default function App() {
   const castModalServerOptions = useMemo<PlayerOption[]>(() => {
     void castServerQualityVersion;
     const rawOpts = activeCastEpisodeDetails?.options || [];
-    const remote = rawOpts
-      .filter(
-        (o) =>
-          o.nume !== OFFLINE_LOCAL_SERVER_NUME &&
-          o.providerKind !== 'abyss' &&
-          !/aniplay/i.test(o.label)
-      )
+    const remote = selectTvCastServerOptions(rawOpts)
       .map((o) => {
         const formatted: PlayerOption = {
           ...o,
