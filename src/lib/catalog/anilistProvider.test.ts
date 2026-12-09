@@ -1059,22 +1059,42 @@ test('excluded tags default to 18% independent of included global slider and sup
   );
 });
 
-test('mapRawAniListMediaTags translates tags, preserves spoiler flags, and filters adult/low-rank tags', () => {
+test('mapRawAniListMediaTags translates tags, preserves spoiler flags, keeps low-rank tags and filters adult tags', () => {
   const mapped = mapRawAniListMediaTags([
     { name: 'Time Manipulation', category: 'Theme-Sci-Fi', rank: 92, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: false },
     { name: 'Tragedy', category: 'Theme-Drama', rank: 85, isMediaSpoiler: true, isGeneralSpoiler: false, isAdult: false },
     { name: 'Amnesia', category: 'Cast-Traits', rank: 70, isMediaSpoiler: false, isGeneralSpoiler: true, isAdult: false },
-    { name: 'NoiseTag', category: 'Other', rank: 20, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: false },
+    { name: 'Dragons', category: 'Cast-Traits', rank: 20, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: false },
     { name: 'ExplicitAdult', category: 'Sexual Content', rank: 95, isMediaSpoiler: false, isGeneralSpoiler: false, isAdult: true },
   ]);
 
-  assert.equal(mapped.length, 3);
-  assert.equal(mapped[0].name, 'Time Manipulation');
-  assert.equal(mapped[0].isSpoiler, false);
-  assert.equal(mapped[1].name, 'Tragedy');
-  assert.equal(mapped[1].isSpoiler, true);
-  assert.equal(mapped[2].name, 'Amnesia');
-  assert.equal(mapped[2].isSpoiler, true);
+  assert.deepEqual(
+    mapped.map((t) => [t.name, t.rank, t.isSpoiler]),
+    [
+      ['Time Manipulation', 92, false],
+      ['Tragedy', 85, true],
+      ['Amnesia', 70, true],
+      // Tags com relevância baixa também aparecem: o filtro do catálogo aceita a partir de 18%
+      ['Dragons', 20, false],
+    ]
+  );
+});
+
+test('mapRawAniListMediaTags keeps every AniList tag, without the old 18-tag limit', () => {
+  // Sousou no Frieren tem 28 tags no AniList; o app mostrava só 18.
+  const raw = Array.from({ length: 28 }, (_, i) => ({
+    name: `Tag Number ${i + 1}`,
+    category: 'Theme-Other',
+    rank: 100 - i * 3,
+    isMediaSpoiler: false,
+    isGeneralSpoiler: false,
+    isAdult: false,
+  }));
+  const mapped = mapRawAniListMediaTags(raw);
+  assert.equal(mapped.length, 28);
+  assert.equal(mapped[0].name, 'Tag Number 1');
+  assert.equal(mapped[27].name, 'Tag Number 28');
+  assert.equal(mapped[27].rank, 19);
 });
 
 test('Metadata hierarchy prioritizes TVDB > AniList > MyAnimeList > Providers for info and AniList > TVDB > MyAnimeList > Providers for genres', async () => {

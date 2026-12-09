@@ -1192,8 +1192,9 @@ export function mapRawAniListMediaTags(rawTags?: readonly RawAniListTag[] | null
     const key = cleanName.toLowerCase();
     if (seen.has(key)) continue;
     const rank = typeof raw.rank === 'number' && Number.isFinite(raw.rank) ? Math.round(raw.rank) : undefined;
-    // Keep relevant tags (rank >= 40 or unranked); skip noisy low-relevance tags
-    if (rank !== undefined && rank < 40) continue;
+    // Todas as tags que a página do AniList mostra, inclusive as de relevância baixa: o filtro
+    // do catálogo aceita tags a partir de 18%, então esconder alguma aqui fazia o anime
+    // parecer não ter a tag que foi filtrada.
     seen.add(key);
     mapped.push({
       name: cleanName,
@@ -1206,7 +1207,7 @@ export function mapRawAniListMediaTags(rawTags?: readonly RawAniListTag[] | null
   }
 
   mapped.sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0));
-  return mapped.slice(0, 18);
+  return mapped;
 }
 
 function parseAniListStreamingEpisodeTitle(
