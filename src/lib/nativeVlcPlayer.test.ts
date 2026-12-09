@@ -518,6 +518,13 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(rendererJava, /PlayerMenuComposer\.scrollHint\(/);
   });
 
+  it('keeps the Filtrar buttons and, with nothing to filter, shows why in their list, like the web', () => {
+    const draw = (name: string) =>
+      rendererJava.match(new RegExp(`private void ${name}\\([\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    assert.match(draw('drawAudioTab'), /nothingToFilterMenu\(audio\.nothingToFilter\)/);
+    assert.match(draw('drawSubtitleTab'), /nothingToFilterMenu\(subs\.nothingToFilter\)/);
+  });
+
   it('keeps the menu open after a choice: the X, a tap outside or an action closes it', () => {
     const body = (name: string) =>
       activityJava.match(new RegExp(`public void ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';

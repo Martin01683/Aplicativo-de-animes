@@ -619,7 +619,11 @@ final class PlayerMenuRenderer {
         addAudioOutputs(list, outputIds, outputLabels, activeOutput);
 
         View menu = null;
-        if (filterOpen) menu = filterMenu(audio.filterSet, ui.audioFilters, ui.audioCombine, true, ui);
+        if (filterOpen) {
+            menu = audio.nothingToFilter.isEmpty()
+                ? filterMenu(audio.filterSet, ui.audioFilters, ui.audioCombine, true, ui)
+                : nothingToFilterMenu(audio.nothingToFilter);
+        }
         if (sortOpen) menu = sortMenu(audio.sortModes, audio.sortMode, ui);
         addSection(withMenu(list, menu, sortOpen, sortOpen ? 225 : 235, ui));
     }
@@ -655,7 +659,12 @@ final class PlayerMenuRenderer {
         list.addView(line(0x1AFFFFFF), lineParams(4));
         list.addView(localSubtitleButton());
 
-        View menu = filterOpen ? filterMenu(subs.filterSet, ui.subFilters, ui.subCombine, false, ui) : null;
+        View menu = null;
+        if (filterOpen) {
+            menu = subs.nothingToFilter.isEmpty()
+                ? filterMenu(subs.filterSet, ui.subFilters, ui.subCombine, false, ui)
+                : nothingToFilterMenu(subs.nothingToFilter);
+        }
         addSection(withMenu(list, menu, false, 235, ui));
     }
 
@@ -798,6 +807,19 @@ final class PlayerMenuRenderer {
         menu.setElevation(dp(12));
         // A tap inside the menu, between its options, never reaches the list under it.
         menu.setClickable(true);
+        return menu;
+    }
+
+    /**
+     * The Filtrar list with no option: why, in its place (the web's describeNothingToFilter text),
+     * so the button never seems to lead nowhere. Read aloud when it opens.
+     */
+    private View nothingToFilterMenu(String message) {
+        LinearLayout menu = menuBox(0);
+        TextView text = text(message, 11.5f, SLATE_300, Typeface.DEFAULT, 4);
+        text.setPadding(dp(12), dp(10), dp(12), dp(10));
+        text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        menu.addView(text);
         return menu;
     }
 

@@ -1569,6 +1569,62 @@ export function groupTrackFilterChipsByCategory(
   return { allChip, groups };
 }
 
+/**
+ * Whether the Filtrar list has a choice: an option, besides "Todos", that keeps only part of the
+ * list. Without one the button still shows, and its list says why (describeNothingToFilter).
+ */
+export function hasTrackFilterChoices(
+  filters: readonly AudioServerFilterChip[],
+  totalCount: number
+): boolean {
+  return filters.some((f) => f.id !== 'ALL' && f.count > 0 && f.count < totalCount);
+}
+
+const FILTER_LANGUAGE_NAMES: Record<string, string> = {
+  PT: 'português',
+  JP: 'japonês',
+  EN: 'inglês',
+  ES: 'espanhol',
+  FR: 'francês',
+  DE: 'alemão',
+  IT: 'italiano',
+  KO: 'coreano',
+  ZH: 'chinês',
+  RU: 'russo',
+};
+
+/**
+ * What the Filtrar list says when it has no choice (hasTrackFilterChoices is false): why every
+ * option would show the same list, so whoever looks for the filter finds the reason instead.
+ */
+export function describeNothingToFilter(
+  kind: 'audio' | 'subtitles',
+  filters: readonly AudioServerFilterChip[],
+  totalCount: number
+): string {
+  const n = totalCount;
+  const languages = filters.filter(
+    (f) => f.id !== 'ALL' && getTrackFilterCategory(f.id) === 'language'
+  );
+  const only = languages.length === 1 && languages[0].count === n ? languages[0].id : null;
+  const language = only ? FILTER_LANGUAGE_NAMES[only] : undefined;
+  let reason = 'nenhuma opção mudaria a lista';
+  if (kind === 'audio') {
+    if (n <= 0) reason = 'este episódio ainda não tem servidores';
+    else if (n === 1) reason = 'este episódio tem só 1 servidor';
+    else if (languages.length === 0) reason = `os ${n} servidores deste episódio não informam o áudio`;
+    else if (only === 'PT') reason = `todos os ${n} servidores deste episódio são dublados`;
+    else if (only === 'JP') reason = `todos os ${n} servidores deste episódio são legendados`;
+    else if (language) reason = `todos os ${n} servidores deste episódio estão em ${language}`;
+  } else {
+    if (n <= 0) reason = 'este episódio não tem legendas';
+    else if (n === 1) reason = 'só há 1 legenda';
+    else if (languages.length === 0) reason = `as ${n} legendas não informam o idioma`;
+    else if (language) reason = `todas as ${n} legendas estão em ${language}`;
+  }
+  return `Nada para filtrar: ${reason}.`;
+}
+
 function inferSubtitleKind(
   label: string,
   explicitKind?: 'full' | 'signs' | 'sdh'

@@ -17,8 +17,10 @@ import {
   buildAudioServerPanelModel,
   buildSubtitlePanelModel,
   collapseTrackFilterSelectionForSingleMode,
+  describeNothingToFilter,
   formatTrackFilterButtonLabel,
   groupTrackFilterChipsByCategory,
+  hasTrackFilterChoices,
   matchesTrackFilterSelection,
   sanitizeActiveTrackFilters,
   sortAudioServerCards,
@@ -245,10 +247,22 @@ export function PlayerTracksPanel({
     };
   }, [openMenu]);
 
+  // The Filtrar buttons always show: with no choice, their list says why instead of options
+  // (and a choice kept from another list no longer applies).
+  const audioNothingToFilter = hasTrackFilterChoices(panelModel.filters, panelModel.totalCount)
+    ? null
+    : describeNothingToFilter('audio', panelModel.filters, panelModel.totalCount);
+  const subNothingToFilter = hasTrackFilterChoices(subtitleModel.filters, subtitleModel.totalCount)
+    ? null
+    : describeNothingToFilter('subtitles', subtitleModel.filters, subtitleModel.totalCount);
   const validAudioFilterIds = new Set(panelModel.filters.map((f) => f.id));
-  const effectiveAudioFilters = sanitizeActiveTrackFilters(audioFilters, validAudioFilterIds);
+  const effectiveAudioFilters = audioNothingToFilter
+    ? []
+    : sanitizeActiveTrackFilters(audioFilters, validAudioFilterIds);
   const validSubFilterIds = new Set(subtitleModel.filters.map((f) => f.id));
-  const effectiveSubFilters = sanitizeActiveTrackFilters(subFilters, validSubFilterIds);
+  const effectiveSubFilters = subNothingToFilter
+    ? []
+    : sanitizeActiveTrackFilters(subFilters, validSubFilterIds);
   const effectiveSortMode: AudioServerSortMode =
     sortMode === 'seeds' && !panelModel.hasTorrents ? 'quality-desc' : sortMode;
 
@@ -280,11 +294,9 @@ export function PlayerTracksPanel({
     });
   };
 
-  const hasCombinableAudioFilters = panelModel.filters.length > 2;
   const showAudioSortControl =
     panelModel.totalCount > 2 || panelModel.hasMultipleResolutions || panelModel.hasTorrents;
   const hasSortDropdown = panelModel.hasTorrents;
-  const showAudioFilterRow = hasCombinableAudioFilters || showAudioSortControl;
   const audioFilterGroups = groupTrackFilterChipsByCategory(panelModel.filters);
   const audioFilterButtonLabel = formatTrackFilterButtonLabel(
     effectiveAudioFilters,
@@ -299,7 +311,6 @@ export function PlayerTracksPanel({
         );
   const visibleAudioCards = sortAudioServerCards(filteredAudioCards, effectiveSortMode);
 
-  const showSubFilterRow = subtitleModel.filters.length > 2;
   const subFilterGroups = groupTrackFilterChipsByCategory(subtitleModel.filters);
   const subFilterButtonLabel = formatTrackFilterButtonLabel(
     effectiveSubFilters,
@@ -377,307 +388,313 @@ export function PlayerTracksPanel({
       className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden"
       data-player-audio-section="true"
     >
-      {showAudioFilterRow && (
-        <div
-          ref={audioToolbarRef}
-          className="relative z-20 flex shrink-0 items-center justify-between gap-2"
-        >
-          {hasCombinableAudioFilters ? (
-            <div className="relative flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={openMenu === 'audio-filter'}
-                data-audio-filter-trigger="true"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpenMenu((prev) => (prev === 'audio-filter' ? null : 'audio-filter'));
-                }}
-                className={`inline-flex min-h-[32px] max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
-                  effectiveAudioFilters.length > 0 || openMenu === 'audio-filter'
-                    ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
-                    : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
-                }`}
-              >
-                <Filter className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{audioFilterButtonLabel}</span>
-                <ChevronDown
-                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${
-                    openMenu === 'audio-filter' ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
+      <div
+        ref={audioToolbarRef}
+        className="relative z-20 flex shrink-0 items-center justify-between gap-2"
+      >
+        <div className="relative flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'audio-filter'}
+            data-audio-filter-trigger="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpenMenu((prev) => (prev === 'audio-filter' ? null : 'audio-filter'));
+            }}
+            className={`inline-flex min-h-[32px] max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
+              effectiveAudioFilters.length > 0 || openMenu === 'audio-filter'
+                ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
+                : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
+            }`}
+          >
+            <Filter className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{audioFilterButtonLabel}</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                openMenu === 'audio-filter' ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
 
-              {effectiveAudioFilters.length > 0 && (
-                <button
-                  type="button"
-                  aria-label="Limpar filtros de áudio"
-                  title="Limpar filtros"
-                  data-audio-filter-clear="true"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setAudioFilters([]);
-                  }}
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#11151e] text-slate-400 transition-colors hover:border-white/25 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-
-              {openMenu === 'audio-filter' && (
-                <div
-                  role="menu"
-                  aria-label="Filtros de áudio e servidores"
-                  data-audio-filter-menu="true"
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] shadow-2xl shadow-black/70"
-                >
-                  <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-                    <span className="min-w-0">
-                      <span className="block text-[11.5px] font-semibold text-white">
-                        Combinar filtros
-                      </span>
-                      <span className="block text-[10.5px] text-slate-400">
-                        {audioCombineMode ? 'Vários filtros juntos' : 'Seleção rápida (1 toque)'}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={audioCombineMode}
-                      aria-label="Combinar filtros de áudio"
-                      data-audio-combine-btn="true"
-                      data-audio-combine-mode={audioCombineMode ? 'on' : 'off'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleAudioCombineMode();
-                      }}
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                        audioCombineMode
-                          ? 'border-[#f97316] bg-[#f97316]'
-                          : 'border-white/15 bg-white/10'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-                          audioCombineMode ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  <div className="max-h-[245px] overflow-y-auto p-1.5">
-                    {(() => {
-                      const renderAudioFilterOption = (chip: AudioServerFilterChip) => {
-                        const selected =
-                          chip.id === 'ALL'
-                            ? effectiveAudioFilters.length === 0
-                            : effectiveAudioFilters.includes(chip.id);
-                        const showCheckbox = audioCombineMode && chip.id !== 'ALL';
-                        return (
-                          <button
-                            key={chip.id}
-                            type="button"
-                            role={audioCombineMode ? 'menuitemcheckbox' : 'menuitemradio'}
-                            aria-checked={selected}
-                            data-audio-filter-chip={chip.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setAudioFilters((prev) =>
-                                toggleTrackFilterSelection(
-                                  sanitizeActiveTrackFilters(prev, validAudioFilterIds),
-                                  chip.id,
-                                  audioCombineMode
-                                )
-                              );
-                              if (!audioCombineMode || chip.id === 'ALL') {
-                                setOpenMenu(null);
-                              }
-                            }}
-                            className={`flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                              selected
-                                ? 'bg-[#f97316]/14 font-semibold text-[#fb923c]'
-                                : 'font-medium text-slate-200 hover:bg-white/[0.06] hover:text-white'
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-2">
-                              {showCheckbox ? (
-                                <span
-                                  aria-hidden="true"
-                                  className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
-                                    selected
-                                      ? 'border-[#f97316] bg-[#f97316] text-[#0b0d12]'
-                                      : 'border-white/25 bg-transparent'
-                                  }`}
-                                >
-                                  {selected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-                                </span>
-                              ) : (
-                                <Check
-                                  className={`h-3.5 w-3.5 shrink-0 ${
-                                    selected ? 'text-[#f97316] opacity-100' : 'opacity-0'
-                                  }`}
-                                />
-                              )}
-                              <span className="truncate">{chip.label}</span>
-                            </span>
-                            <span className="shrink-0 text-[11px] tabular-nums text-slate-400">
-                              {chip.count}
-                            </span>
-                          </button>
-                        );
-                      };
-
-                      return (
-                        <>
-                          {audioFilterGroups.allChip && (
-                            <div className="space-y-0.5">
-                              {renderAudioFilterOption(audioFilterGroups.allChip)}
-                            </div>
-                          )}
-                          {audioFilterGroups.groups.map((group) => (
-                            <div
-                              key={group.id}
-                              data-audio-filter-category={group.id}
-                              className="mt-1.5 border-t border-white/[0.08] pt-1.5"
-                            >
-                              <p className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                                {group.label}
-                              </p>
-                              <div className="space-y-0.5">
-                                {group.chips.map(renderAudioFilterOption)}
-                              </div>
-                            </div>
-                          ))}
-                        </>
-                      );
-                    })()}
-                  </div>
-
-                  {audioCombineMode && (
-                    <div className="flex items-center justify-between gap-2 border-t border-white/10 px-2.5 py-1.5">
-                      <button
-                        type="button"
-                        disabled={effectiveAudioFilters.length === 0}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setAudioFilters([]);
-                        }}
-                        className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-40"
-                      >
-                        Limpar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenMenu(null);
-                        }}
-                        className="rounded-md bg-[#f97316] px-2.5 py-1 text-[11px] font-semibold text-[#0b0d12] transition-colors hover:bg-[#fb923c]"
-                      >
-                        Concluir
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
-            <span />
+          {effectiveAudioFilters.length > 0 && (
+            <button
+              type="button"
+              aria-label="Limpar filtros de áudio"
+              title="Limpar filtros"
+              data-audio-filter-clear="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                setAudioFilters([]);
+              }}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#11151e] text-slate-400 transition-colors hover:border-white/25 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           )}
 
-          {showAudioSortControl && (
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                aria-haspopup={hasSortDropdown ? 'menu' : undefined}
-                aria-expanded={hasSortDropdown ? openMenu === 'audio-sort' : undefined}
-                data-audio-sort-btn="true"
-                data-audio-sort-mode={effectiveSortMode}
-                data-audio-sort-kind={hasSortDropdown ? 'menu' : 'toggle'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (hasSortDropdown) {
-                    setOpenMenu((prev) => (prev === 'audio-sort' ? null : 'audio-sort'));
-                  } else {
-                    setOpenMenu(null);
-                    setSortMode((prev) =>
-                      prev === 'quality-asc' ? 'quality-desc' : 'quality-asc'
-                    );
-                  }
-                }}
-                title={getSortLabel(effectiveSortMode, hasSortDropdown)}
-                aria-label={getSortLabel(effectiveSortMode, hasSortDropdown)}
-                className={`inline-flex min-h-[32px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
-                  effectiveSortMode !== 'quality-desc' || openMenu === 'audio-sort'
-                    ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
-                    : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
-                }`}
-              >
-                {effectiveSortMode === 'quality-asc' ? (
-                  <ArrowUpNarrowWide className="h-3.5 w-3.5 shrink-0" />
-                ) : effectiveSortMode === 'seeds' ? (
-                  <ArrowUpDown className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ArrowDownWideNarrow className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span>{getSortShortText(effectiveSortMode)}</span>
-                {hasSortDropdown && (
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 shrink-0 transition-transform ${
-                      openMenu === 'audio-sort' ? 'rotate-180' : ''
+          {openMenu === 'audio-filter' && audioNothingToFilter && (
+            <div
+              role="status"
+              data-audio-filter-menu="true"
+              data-filter-nothing="true"
+              onClick={(e) => e.stopPropagation()}
+              className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] rounded-xl border border-white/15 bg-[#121620] px-3 py-2.5 text-[11.5px] leading-snug text-slate-300 shadow-2xl shadow-black/70"
+            >
+              {audioNothingToFilter}
+            </div>
+          )}
+
+          {openMenu === 'audio-filter' && !audioNothingToFilter && (
+            <div
+              role="menu"
+              aria-label="Filtros de áudio e servidores"
+              data-audio-filter-menu="true"
+              onClick={(e) => e.stopPropagation()}
+              className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] shadow-2xl shadow-black/70"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+                <span className="min-w-0">
+                  <span className="block text-[11.5px] font-semibold text-white">
+                    Combinar filtros
+                  </span>
+                  <span className="block text-[10.5px] text-slate-400">
+                    {audioCombineMode ? 'Vários filtros juntos' : 'Seleção rápida (1 toque)'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={audioCombineMode}
+                  aria-label="Combinar filtros de áudio"
+                  data-audio-combine-btn="true"
+                  data-audio-combine-mode={audioCombineMode ? 'on' : 'off'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleAudioCombineMode();
+                  }}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                    audioCombineMode
+                      ? 'border-[#f97316] bg-[#f97316]'
+                      : 'border-white/15 bg-white/10'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                      audioCombineMode ? 'translate-x-[18px]' : 'translate-x-[2px]'
                     }`}
                   />
-                )}
-              </button>
+                </button>
+              </div>
 
-              {hasSortDropdown && openMenu === 'audio-sort' && (
-                <div
-                  role="menu"
-                  aria-label="Ordenar servidores"
-                  data-audio-sort-menu="true"
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute right-0 top-full z-30 mt-1.5 w-[225px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] p-1.5 shadow-2xl shadow-black/70"
-                >
-                  {sortOptions.map((opt) => {
-                    const selected = effectiveSortMode === opt.id;
+              <div className="max-h-[245px] overflow-y-auto p-1.5">
+                {(() => {
+                  const renderAudioFilterOption = (chip: AudioServerFilterChip) => {
+                    const selected =
+                      chip.id === 'ALL'
+                        ? effectiveAudioFilters.length === 0
+                        : effectiveAudioFilters.includes(chip.id);
+                    const showCheckbox = audioCombineMode && chip.id !== 'ALL';
                     return (
                       <button
-                        key={opt.id}
+                        key={chip.id}
                         type="button"
-                        role="menuitemradio"
+                        role={audioCombineMode ? 'menuitemcheckbox' : 'menuitemradio'}
                         aria-checked={selected}
-                        data-audio-sort-option={opt.id}
+                        data-audio-filter-chip={chip.id}
                         onClick={(e) => {
                           e.stopPropagation();
-                          setSortMode(opt.id);
-                          setOpenMenu(null);
+                          setAudioFilters((prev) =>
+                            toggleTrackFilterSelection(
+                              sanitizeActiveTrackFilters(prev, validAudioFilterIds),
+                              chip.id,
+                              audioCombineMode
+                            )
+                          );
+                          if (!audioCombineMode || chip.id === 'ALL') {
+                            setOpenMenu(null);
+                          }
                         }}
-                        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        className={`flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                           selected
-                            ? 'bg-[#f97316]/14 text-[#fb923c]'
-                            : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+                            ? 'bg-[#f97316]/14 font-semibold text-[#fb923c]'
+                            : 'font-medium text-slate-200 hover:bg-white/[0.06] hover:text-white'
                         }`}
                       >
-                        <span className="min-w-0">
-                          <span className="block text-xs font-semibold leading-tight">
-                            {opt.label}
-                          </span>
-                          <span className="mt-0.5 block text-[10.5px] leading-snug text-slate-400">
-                            {opt.description}
-                          </span>
+                        <span className="flex min-w-0 items-center gap-2">
+                          {showCheckbox ? (
+                            <span
+                              aria-hidden="true"
+                              className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                                selected
+                                  ? 'border-[#f97316] bg-[#f97316] text-[#0b0d12]'
+                                  : 'border-white/25 bg-transparent'
+                              }`}
+                            >
+                              {selected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                            </span>
+                          ) : (
+                            <Check
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                selected ? 'text-[#f97316] opacity-100' : 'opacity-0'
+                              }`}
+                            />
+                          )}
+                          <span className="truncate">{chip.label}</span>
                         </span>
-                        {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#f97316]" />}
+                        <span className="shrink-0 text-[11px] tabular-nums text-slate-400">
+                          {chip.count}
+                        </span>
                       </button>
                     );
-                  })}
+                  };
+
+                  return (
+                    <>
+                      {audioFilterGroups.allChip && (
+                        <div className="space-y-0.5">
+                          {renderAudioFilterOption(audioFilterGroups.allChip)}
+                        </div>
+                      )}
+                      {audioFilterGroups.groups.map((group) => (
+                        <div
+                          key={group.id}
+                          data-audio-filter-category={group.id}
+                          className="mt-1.5 border-t border-white/[0.08] pt-1.5"
+                        >
+                          <p className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            {group.label}
+                          </p>
+                          <div className="space-y-0.5">
+                            {group.chips.map(renderAudioFilterOption)}
+                          </div>
+                        </div>
+                      ))}
+                    </>
+                  );
+                })()}
+              </div>
+
+              {audioCombineMode && (
+                <div className="flex items-center justify-between gap-2 border-t border-white/10 px-2.5 py-1.5">
+                  <button
+                    type="button"
+                    disabled={effectiveAudioFilters.length === 0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setAudioFilters([]);
+                    }}
+                    className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-40"
+                  >
+                    Limpar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpenMenu(null);
+                    }}
+                    className="rounded-md bg-[#f97316] px-2.5 py-1 text-[11px] font-semibold text-[#0b0d12] transition-colors hover:bg-[#fb923c]"
+                  >
+                    Concluir
+                  </button>
                 </div>
               )}
             </div>
           )}
         </div>
-      )}
+
+        {showAudioSortControl && (
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              aria-haspopup={hasSortDropdown ? 'menu' : undefined}
+              aria-expanded={hasSortDropdown ? openMenu === 'audio-sort' : undefined}
+              data-audio-sort-btn="true"
+              data-audio-sort-mode={effectiveSortMode}
+              data-audio-sort-kind={hasSortDropdown ? 'menu' : 'toggle'}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (hasSortDropdown) {
+                  setOpenMenu((prev) => (prev === 'audio-sort' ? null : 'audio-sort'));
+                } else {
+                  setOpenMenu(null);
+                  setSortMode((prev) =>
+                    prev === 'quality-asc' ? 'quality-desc' : 'quality-asc'
+                  );
+                }
+              }}
+              title={getSortLabel(effectiveSortMode, hasSortDropdown)}
+              aria-label={getSortLabel(effectiveSortMode, hasSortDropdown)}
+              className={`inline-flex min-h-[32px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
+                effectiveSortMode !== 'quality-desc' || openMenu === 'audio-sort'
+                  ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
+                  : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
+              }`}
+            >
+              {effectiveSortMode === 'quality-asc' ? (
+                <ArrowUpNarrowWide className="h-3.5 w-3.5 shrink-0" />
+              ) : effectiveSortMode === 'seeds' ? (
+                <ArrowUpDown className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ArrowDownWideNarrow className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{getSortShortText(effectiveSortMode)}</span>
+              {hasSortDropdown && (
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                    openMenu === 'audio-sort' ? 'rotate-180' : ''
+                  }`}
+                />
+              )}
+            </button>
+
+            {hasSortDropdown && openMenu === 'audio-sort' && (
+              <div
+                role="menu"
+                aria-label="Ordenar servidores"
+                data-audio-sort-menu="true"
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full z-30 mt-1.5 w-[225px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] p-1.5 shadow-2xl shadow-black/70"
+              >
+                {sortOptions.map((opt) => {
+                  const selected = effectiveSortMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      data-audio-sort-option={opt.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSortMode(opt.id);
+                        setOpenMenu(null);
+                      }}
+                      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        selected
+                          ? 'bg-[#f97316]/14 text-[#fb923c]'
+                          : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+                      }`}
+                    >
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold leading-tight">
+                          {opt.label}
+                        </span>
+                        <span className="mt-0.5 block text-[10.5px] leading-snug text-slate-400">
+                          {opt.description}
+                        </span>
+                      </span>
+                      {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#f97316]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div
         data-panel-scroll-area="audio"
@@ -934,213 +951,223 @@ export function PlayerTracksPanel({
       className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden"
       data-player-subs-section="true"
     >
-      {showSubFilterRow && (
-        <div
-          ref={subToolbarRef}
-          className="relative z-20 flex shrink-0 items-center justify-between gap-2"
-        >
-          <div className="relative flex min-w-0 items-center gap-1.5">
+      <div
+        ref={subToolbarRef}
+        className="relative z-20 flex shrink-0 items-center justify-between gap-2"
+      >
+        <div className="relative flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'sub-filter'}
+            data-sub-filter-trigger="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpenMenu((prev) => (prev === 'sub-filter' ? null : 'sub-filter'));
+            }}
+            className={`inline-flex min-h-[32px] max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
+              effectiveSubFilters.length > 0 || openMenu === 'sub-filter'
+                ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
+                : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
+            }`}
+          >
+            <Filter className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{subFilterButtonLabel}</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                openMenu === 'sub-filter' ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {effectiveSubFilters.length > 0 && (
             <button
               type="button"
-              aria-haspopup="menu"
-              aria-expanded={openMenu === 'sub-filter'}
-              data-sub-filter-trigger="true"
+              aria-label="Limpar filtros de legendas"
+              title="Limpar filtros"
+              data-sub-filter-clear="true"
               onClick={(e) => {
                 e.stopPropagation();
-                setOpenMenu((prev) => (prev === 'sub-filter' ? null : 'sub-filter'));
+                setSubFilters([]);
               }}
-              className={`inline-flex min-h-[32px] max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] leading-tight transition-colors ${
-                effectiveSubFilters.length > 0 || openMenu === 'sub-filter'
-                  ? 'border-[#f97316] bg-[#f97316]/12 font-semibold text-[#fb923c]'
-                  : 'border-white/12 bg-[#11151e] font-medium text-slate-200 hover:border-white/25 hover:text-white'
-              }`}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#11151e] text-slate-400 transition-colors hover:border-white/25 hover:text-white"
             >
-              <Filter className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{subFilterButtonLabel}</span>
-              <ChevronDown
-                className={`h-3.5 w-3.5 shrink-0 transition-transform ${
-                  openMenu === 'sub-filter' ? 'rotate-180' : ''
-                }`}
-              />
+              <X className="h-3.5 w-3.5" />
             </button>
+          )}
 
-            {effectiveSubFilters.length > 0 && (
-              <button
-                type="button"
-                aria-label="Limpar filtros de legendas"
-                title="Limpar filtros"
-                data-sub-filter-clear="true"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSubFilters([]);
-                }}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#11151e] text-slate-400 transition-colors hover:border-white/25 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
+          {openMenu === 'sub-filter' && subNothingToFilter && (
+            <div
+              role="status"
+              data-sub-filter-menu="true"
+              data-filter-nothing="true"
+              onClick={(e) => e.stopPropagation()}
+              className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] rounded-xl border border-white/15 bg-[#121620] px-3 py-2.5 text-[11.5px] leading-snug text-slate-300 shadow-2xl shadow-black/70"
+            >
+              {subNothingToFilter}
+            </div>
+          )}
 
-            {openMenu === 'sub-filter' && (
-              <div
-                role="menu"
-                aria-label="Filtros de legendas"
-                data-sub-filter-menu="true"
-                onClick={(e) => e.stopPropagation()}
-                className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] shadow-2xl shadow-black/70"
-              >
-                <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-                  <span className="min-w-0">
-                    <span className="block text-[11.5px] font-semibold text-white">
-                      Combinar filtros
-                    </span>
-                    <span className="block text-[10.5px] text-slate-400">
-                      {subCombineMode ? 'Vários filtros juntos' : 'Seleção rápida (1 toque)'}
-                    </span>
+          {openMenu === 'sub-filter' && !subNothingToFilter && (
+            <div
+              role="menu"
+              aria-label="Filtros de legendas"
+              data-sub-filter-menu="true"
+              onClick={(e) => e.stopPropagation()}
+              className="absolute left-0 top-full z-30 mt-1.5 w-[235px] max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-white/15 bg-[#121620] shadow-2xl shadow-black/70"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+                <span className="min-w-0">
+                  <span className="block text-[11.5px] font-semibold text-white">
+                    Combinar filtros
                   </span>
+                  <span className="block text-[10.5px] text-slate-400">
+                    {subCombineMode ? 'Vários filtros juntos' : 'Seleção rápida (1 toque)'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={subCombineMode}
+                  aria-label="Combinar filtros de legendas"
+                  data-sub-combine-btn="true"
+                  data-sub-combine-mode={subCombineMode ? 'on' : 'off'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSubCombineMode();
+                  }}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                    subCombineMode
+                      ? 'border-[#f97316] bg-[#f97316]'
+                      : 'border-white/15 bg-white/10'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                      subCombineMode ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="max-h-[245px] overflow-y-auto p-1.5">
+                {(() => {
+                  const renderSubFilterOption = (chip: AudioServerFilterChip) => {
+                    const selected =
+                      chip.id === 'ALL'
+                        ? effectiveSubFilters.length === 0
+                        : effectiveSubFilters.includes(chip.id);
+                    const showCheckbox = subCombineMode && chip.id !== 'ALL';
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        role={subCombineMode ? 'menuitemcheckbox' : 'menuitemradio'}
+                        aria-checked={selected}
+                        data-sub-filter-chip={chip.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSubFilters((prev) =>
+                            toggleTrackFilterSelection(
+                              sanitizeActiveTrackFilters(prev, validSubFilterIds),
+                              chip.id,
+                              subCombineMode
+                            )
+                          );
+                          if (!subCombineMode || chip.id === 'ALL') {
+                            setOpenMenu(null);
+                          }
+                        }}
+                        className={`flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          selected
+                            ? 'bg-[#f97316]/14 font-semibold text-[#fb923c]'
+                            : 'font-medium text-slate-200 hover:bg-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          {showCheckbox ? (
+                            <span
+                              aria-hidden="true"
+                              className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                                selected
+                                  ? 'border-[#f97316] bg-[#f97316] text-[#0b0d12]'
+                                  : 'border-white/25 bg-transparent'
+                              }`}
+                            >
+                              {selected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                            </span>
+                          ) : (
+                            <Check
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                selected ? 'text-[#f97316] opacity-100' : 'opacity-0'
+                              }`}
+                            />
+                          )}
+                          <span className="truncate">{chip.label}</span>
+                        </span>
+                        <span className="shrink-0 text-[11px] tabular-nums text-slate-400">
+                          {chip.count}
+                        </span>
+                      </button>
+                    );
+                  };
+
+                  return (
+                    <>
+                      {subFilterGroups.allChip && (
+                        <div className="space-y-0.5">
+                          {renderSubFilterOption(subFilterGroups.allChip)}
+                        </div>
+                      )}
+                      {subFilterGroups.groups.map((group) => (
+                        <div
+                          key={group.id}
+                          data-sub-filter-category={group.id}
+                          className="mt-1.5 border-t border-white/[0.08] pt-1.5"
+                        >
+                          <p className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                            {group.label}
+                          </p>
+                          <div className="space-y-0.5">
+                            {group.chips.map(renderSubFilterOption)}
+                          </div>
+                        </div>
+                      ))}
+                    </>
+                  );
+                })()}
+              </div>
+
+              {subCombineMode && (
+                <div className="flex items-center justify-between gap-2 border-t border-white/10 px-2.5 py-1.5">
                   <button
                     type="button"
-                    role="switch"
-                    aria-checked={subCombineMode}
-                    aria-label="Combinar filtros de legendas"
-                    data-sub-combine-btn="true"
-                    data-sub-combine-mode={subCombineMode ? 'on' : 'off'}
+                    disabled={effectiveSubFilters.length === 0}
                     onClick={(e) => {
                       e.stopPropagation();
-                      toggleSubCombineMode();
+                      setSubFilters([]);
                     }}
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                      subCombineMode
-                        ? 'border-[#f97316] bg-[#f97316]'
-                        : 'border-white/15 bg-white/10'
-                    }`}
+                    className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-40"
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-                        subCombineMode ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                      }`}
-                    />
+                    Limpar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpenMenu(null);
+                    }}
+                    className="rounded-md bg-[#f97316] px-2.5 py-1 text-[11px] font-semibold text-[#0b0d12] transition-colors hover:bg-[#fb923c]"
+                  >
+                    Concluir
                   </button>
                 </div>
-
-                <div className="max-h-[245px] overflow-y-auto p-1.5">
-                  {(() => {
-                    const renderSubFilterOption = (chip: AudioServerFilterChip) => {
-                      const selected =
-                        chip.id === 'ALL'
-                          ? effectiveSubFilters.length === 0
-                          : effectiveSubFilters.includes(chip.id);
-                      const showCheckbox = subCombineMode && chip.id !== 'ALL';
-                      return (
-                        <button
-                          key={chip.id}
-                          type="button"
-                          role={subCombineMode ? 'menuitemcheckbox' : 'menuitemradio'}
-                          aria-checked={selected}
-                          data-sub-filter-chip={chip.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSubFilters((prev) =>
-                              toggleTrackFilterSelection(
-                                sanitizeActiveTrackFilters(prev, validSubFilterIds),
-                                chip.id,
-                                subCombineMode
-                              )
-                            );
-                            if (!subCombineMode || chip.id === 'ALL') {
-                              setOpenMenu(null);
-                            }
-                          }}
-                          className={`flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                            selected
-                              ? 'bg-[#f97316]/14 font-semibold text-[#fb923c]'
-                              : 'font-medium text-slate-200 hover:bg-white/[0.06] hover:text-white'
-                          }`}
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            {showCheckbox ? (
-                              <span
-                                aria-hidden="true"
-                                className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
-                                  selected
-                                    ? 'border-[#f97316] bg-[#f97316] text-[#0b0d12]'
-                                    : 'border-white/25 bg-transparent'
-                                }`}
-                              >
-                                {selected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-                              </span>
-                            ) : (
-                              <Check
-                                className={`h-3.5 w-3.5 shrink-0 ${
-                                  selected ? 'text-[#f97316] opacity-100' : 'opacity-0'
-                                }`}
-                              />
-                            )}
-                            <span className="truncate">{chip.label}</span>
-                          </span>
-                          <span className="shrink-0 text-[11px] tabular-nums text-slate-400">
-                            {chip.count}
-                          </span>
-                        </button>
-                      );
-                    };
-
-                    return (
-                      <>
-                        {subFilterGroups.allChip && (
-                          <div className="space-y-0.5">
-                            {renderSubFilterOption(subFilterGroups.allChip)}
-                          </div>
-                        )}
-                        {subFilterGroups.groups.map((group) => (
-                          <div
-                            key={group.id}
-                            data-sub-filter-category={group.id}
-                            className="mt-1.5 border-t border-white/[0.08] pt-1.5"
-                          >
-                            <p className="px-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                              {group.label}
-                            </p>
-                            <div className="space-y-0.5">
-                              {group.chips.map(renderSubFilterOption)}
-                            </div>
-                          </div>
-                        ))}
-                      </>
-                    );
-                  })()}
-                </div>
-
-                {subCombineMode && (
-                  <div className="flex items-center justify-between gap-2 border-t border-white/10 px-2.5 py-1.5">
-                    <button
-                      type="button"
-                      disabled={effectiveSubFilters.length === 0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSubFilters([]);
-                      }}
-                      className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-40"
-                    >
-                      Limpar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setOpenMenu(null);
-                      }}
-                      className="rounded-md bg-[#f97316] px-2.5 py-1 text-[11px] font-semibold text-[#0b0d12] transition-colors hover:bg-[#fb923c]"
-                    >
-                      Concluir
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       <div
         data-panel-scroll-area="subs"

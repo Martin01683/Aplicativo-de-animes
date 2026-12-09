@@ -3,6 +3,7 @@ package com.topanimes.player;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -42,6 +43,11 @@ public class PlayerMenuModelTest {
         assertEquals("serverWithAudio", findCard(m, "torrent:erai:2").chips.get(0).action.kind);
         assertEquals(7, m.audio.order.get("seeds").size());
         assertEquals("PT", m.main.audioLabel);
+        // The Filtrar buttons always show; the list says why when it has no option.
+        assertTrue(m.audio.showFilter);
+        assertEquals("", m.audio.nothingToFilter);
+        assertTrue(m.subtitles.showFilter);
+        assertEquals("Nada para filtrar: só há 1 legenda.", m.subtitles.nothingToFilter);
     }
 
     @Test

@@ -447,6 +447,8 @@ final class PlayerMenuModel {
         final Map<String, List<String>> order;
         final FilterSet filterSet;
         final boolean showFilter;
+        /** Why the Filtrar list has no option ("Nada para filtrar: ..."), or "" when it has. */
+        final String nothingToFilter;
         final boolean showSort;
         final boolean sortIsDropdown;
         final List<SortMode> sortModes;
@@ -458,6 +460,7 @@ final class PlayerMenuModel {
             Map<String, List<String>> order,
             FilterSet filterSet,
             boolean showFilter,
+            String nothingToFilter,
             boolean showSort,
             boolean sortIsDropdown,
             List<SortMode> sortModes,
@@ -468,6 +471,7 @@ final class PlayerMenuModel {
             this.order = order;
             this.filterSet = filterSet;
             this.showFilter = showFilter;
+            this.nothingToFilter = nothingToFilter;
             this.showSort = showSort;
             this.sortIsDropdown = sortIsDropdown;
             this.sortModes = sortModes;
@@ -508,6 +512,7 @@ final class PlayerMenuModel {
                 Collections.unmodifiableMap(order),
                 FilterSet.from(o.optJSONObject("filterSet")),
                 o.optBoolean("showFilter", false),
+                text(o, "nothingToFilter"),
                 o.optBoolean("showSort", false),
                 o.optBoolean("sortIsDropdown", false),
                 Collections.unmodifiableList(sortModes),
@@ -522,13 +527,22 @@ final class PlayerMenuModel {
         final List<SubtitleItem> otherItems;
         final FilterSet filterSet;
         final boolean showFilter;
+        final String nothingToFilter;
 
-        Subtitles(int totalCount, List<SubtitleItem> priorityItems, List<SubtitleItem> otherItems, FilterSet filterSet, boolean showFilter) {
+        Subtitles(
+            int totalCount,
+            List<SubtitleItem> priorityItems,
+            List<SubtitleItem> otherItems,
+            FilterSet filterSet,
+            boolean showFilter,
+            String nothingToFilter
+        ) {
             this.totalCount = totalCount;
             this.priorityItems = priorityItems;
             this.otherItems = otherItems;
             this.filterSet = filterSet;
             this.showFilter = showFilter;
+            this.nothingToFilter = nothingToFilter;
         }
 
         static Subtitles from(JSONObject o) {
@@ -537,7 +551,8 @@ final class PlayerMenuModel {
                 subtitleItems(o.optJSONArray("priorityItems")),
                 subtitleItems(o.optJSONArray("otherItems")),
                 FilterSet.from(o.optJSONObject("filterSet")),
-                o.optBoolean("showFilter", false)
+                o.optBoolean("showFilter", false),
+                text(o, "nothingToFilter")
             );
         }
 

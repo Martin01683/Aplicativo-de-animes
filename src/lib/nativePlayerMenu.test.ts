@@ -153,6 +153,21 @@ describe('buildNativePlayerMenuModel', () => {
     expect(m.audio.sortIsDropdown).toBe(true);
   });
 
+  it('always shows the Filtrar buttons and says why when there is nothing to filter', () => {
+    const mixed = buildNativePlayerMenuModel(input({ activeServerNume: 'topanimes:DUB:1' }));
+    expect(mixed.audio.showFilter).toBe(true);
+    expect(mixed.audio.nothingToFilter).toBe('');
+
+    const subbed = ['KojimaCDN', 'Zuplay', 'Ruplay'].map((name, i) =>
+      opt({ nume: `topanimes:LEG:${i + 1}`, label: `TopAnimes [LEG] · ${name}`, sourceId: 'topanimes', sourceName: 'TopAnimes', audioType: 'LEG', qualityLabel: '1080p' })
+    );
+    const m = buildNativePlayerMenuModel({ options: subbed, fallbackAudio: 'LEG', state: state({ activeServerNume: 'topanimes:LEG:1' }) });
+    expect(m.audio.showFilter).toBe(true);
+    expect(m.audio.nothingToFilter).toBe('Nada para filtrar: todos os 3 servidores deste episódio são legendados.');
+    expect(m.subtitles.showFilter).toBe(true);
+    expect(m.subtitles.nothingToFilter).toBe('Nada para filtrar: este episódio não tem legendas.');
+  });
+
   it('turns chips into LibVLC track actions on the active card and into server actions elsewhere', () => {
     const tracks = [track(1, 'Japonês', 'jpn'), track(2, 'Português (Brasil)', 'por')];
     const onJudas = buildNativePlayerMenuModel(input({ activeServerNume: 'torrent:judas:1', audioTracks: tracks, activeAudioTrackId: 2 }));

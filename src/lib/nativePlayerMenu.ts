@@ -5,9 +5,11 @@ import {
   canonicalizeServerOptionKey,
   formatCompactAudioBarLabel,
   formatLanguageShortCode,
+  describeNothingToFilter,
   getTrackFilterCategory,
   groupEpisodeServersByAudio,
   groupTrackFilterChipsByCategory,
+  hasTrackFilterChoices,
   matchPendingAudioTrack,
   sortAudioServerCards,
   type AudioLanguageTone,
@@ -185,7 +187,10 @@ export interface NativeMenuModel {
     cards: NativeMenuAudioCard[];
     order: Record<AudioServerSortMode, string[]>;
     filterSet: NativeMenuFilterSet;
+    /** Always true: the Filtrar button keeps its place. */
     showFilter: boolean;
+    /** Why the Filtrar list has no option ("Nada para filtrar: ..."), or '' when it has. */
+    nothingToFilter: string;
     showSort: boolean;
     sortIsDropdown: boolean;
     sortModes: AudioSortModeOption[];
@@ -197,6 +202,7 @@ export interface NativeMenuModel {
     otherItems: NativeMenuSubtitleItem[];
     filterSet: NativeMenuFilterSet;
     showFilter: boolean;
+    nothingToFilter: string;
   };
   scaleModes: NativeMenuScaleMode[];
   applySelection: { audioTrackId: number | null } | null;
@@ -503,7 +509,11 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
       cards,
       order,
       filterSet: toFilterSet(panel.filters),
-      showFilter: panel.filters.length > 2,
+      // Like the web: the button always shows, and with no option its list says why.
+      showFilter: true,
+      nothingToFilter: hasTrackFilterChoices(panel.filters, panel.totalCount)
+        ? ''
+        : describeNothingToFilter('audio', panel.filters, panel.totalCount),
       showSort: panel.totalCount > 2 || panel.hasMultipleResolutions || panel.hasTorrents,
       sortIsDropdown: panel.hasTorrents,
       sortModes: listAudioSortModes(panel.hasTorrents),
@@ -514,7 +524,10 @@ export function buildNativePlayerMenuModel(input: NativeMenuBuildInput): NativeM
       priorityItems: subtitleModel.priorityItems.map(toSubtitleItem),
       otherItems: subtitleModel.otherItems.map(toSubtitleItem),
       filterSet: toFilterSet(subtitleModel.filters),
-      showFilter: subtitleModel.filters.length > 2,
+      showFilter: true,
+      nothingToFilter: hasTrackFilterChoices(subtitleModel.filters, subtitleModel.totalCount)
+        ? ''
+        : describeNothingToFilter('subtitles', subtitleModel.filters, subtitleModel.totalCount),
     },
     scaleModes: VIDEO_SCALE_OPTIONS.map((o) => ({
       id: o.id,

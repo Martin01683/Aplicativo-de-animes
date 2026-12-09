@@ -156,6 +156,8 @@ final class PlayerMenuComposer {
         /** The active server's tracks, listed when there is no card. */
         final List<ChipView> embeddedTracks;
         final boolean showFilter;
+        /** Shown in the Filtrar list when it has no option; "" when it has. */
+        final String nothingToFilter;
         final boolean showSort;
         final boolean sortIsDropdown;
         final String sortMode;
@@ -169,6 +171,7 @@ final class PlayerMenuComposer {
             List<CardView> cards,
             List<ChipView> embeddedTracks,
             boolean showFilter,
+            String nothingToFilter,
             boolean showSort,
             boolean sortIsDropdown,
             String sortMode,
@@ -180,6 +183,7 @@ final class PlayerMenuComposer {
             this.cards = cards;
             this.embeddedTracks = embeddedTracks;
             this.showFilter = showFilter;
+            this.nothingToFilter = nothingToFilter;
             this.showSort = showSort;
             this.sortIsDropdown = sortIsDropdown;
             this.sortMode = sortMode;
@@ -196,6 +200,7 @@ final class PlayerMenuComposer {
         final List<SubtitleView> others;
         final boolean offActive;
         final boolean showFilter;
+        final String nothingToFilter;
         final String filterButtonLabel;
         final PlayerMenuModel.FilterSet filterSet;
 
@@ -205,6 +210,7 @@ final class PlayerMenuComposer {
             List<SubtitleView> others,
             boolean offActive,
             boolean showFilter,
+            String nothingToFilter,
             String filterButtonLabel,
             PlayerMenuModel.FilterSet filterSet
         ) {
@@ -213,6 +219,7 @@ final class PlayerMenuComposer {
             this.others = others;
             this.offActive = offActive;
             this.showFilter = showFilter;
+            this.nothingToFilter = nothingToFilter;
             this.filterButtonLabel = filterButtonLabel;
             this.filterSet = filterSet;
         }
@@ -331,6 +338,7 @@ final class PlayerMenuComposer {
                 Collections.unmodifiableList(cards),
                 embeddedTracks(null, s),
                 false,
+                "",
                 false,
                 false,
                 DEFAULT_SORT_MODE,
@@ -341,7 +349,8 @@ final class PlayerMenuComposer {
         }
 
         PlayerMenuModel.FilterSet filterSet = m.audio.filterSet;
-        sanitizeFilters(ui.audioFilters, filterIds(filterSet));
+        // With nothing to filter, a choice kept from another list no longer applies (as on the web).
+        sanitizeFilters(ui.audioFilters, m.audio.nothingToFilter.isEmpty() ? filterIds(filterSet) : Collections.<String>emptySet());
         Map<String, String> categories = filterCategories(filterSet);
         String sortMode = effectiveSortMode(m, ui.sortMode);
 
@@ -380,6 +389,7 @@ final class PlayerMenuComposer {
             Collections.unmodifiableList(visible),
             embeddedTracks(m, s),
             m.audio.showFilter,
+            m.audio.nothingToFilter,
             m.audio.showSort,
             m.audio.sortIsDropdown,
             sortMode,
@@ -392,7 +402,8 @@ final class PlayerMenuComposer {
     static SubtitleTabView subtitleTab(PlayerMenuModel m, PlayerMenuSnapshot s, PlayerMenuUiState ui) {
         boolean useModel = builtForActiveServer(m, s);
         PlayerMenuModel.FilterSet filterSet = useModel ? m.subtitles.filterSet : PlayerMenuModel.FilterSet.EMPTY;
-        sanitizeFilters(ui.subFilters, filterIds(filterSet));
+        String nothingToFilter = useModel ? m.subtitles.nothingToFilter : "";
+        sanitizeFilters(ui.subFilters, nothingToFilter.isEmpty() ? filterIds(filterSet) : Collections.<String>emptySet());
         Map<String, String> categories = filterCategories(filterSet);
 
         List<SubtitleView> priority = new ArrayList<>();
@@ -416,6 +427,7 @@ final class PlayerMenuComposer {
             Collections.unmodifiableList(others),
             s.activeSubtitleTrackId == -1,
             useModel && m.subtitles.showFilter,
+            nothingToFilter,
             formatFilterButtonLabel(ui.subFilters, filterSet.filters),
             filterSet
         );

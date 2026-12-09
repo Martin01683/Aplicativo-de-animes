@@ -349,6 +349,7 @@
       ]
     },
     "showFilter": true,
+    "nothingToFilter": "",
     "showSort": true,
     "sortIsDropdown": true,
     "sortModes": [
@@ -413,7 +414,8 @@
         }
       ]
     },
-    "showFilter": false
+    "showFilter": true,
+    "nothingToFilter": "Nada para filtrar: só há 1 legenda."
   },
   "scaleModes": [
     {

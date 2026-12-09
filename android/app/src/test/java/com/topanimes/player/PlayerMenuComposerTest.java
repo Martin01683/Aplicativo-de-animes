@@ -220,6 +220,29 @@ public class PlayerMenuComposerTest {
         assertEquals("Áudio e legendas", PlayerMenuComposer.barLabel(withMainAudioLabel(""), judas()));
     }
 
+    @Test
+    public void withNothingToFilterTheTabsSayWhyAndListEverything() throws Exception {
+        org.json.JSONObject json = new org.json.JSONObject(PlayerMenuModelTest.readResource("player-menu-model.json"));
+        json.getJSONObject("audio").put("nothingToFilter", "Nada para filtrar: todos os 7 servidores deste episódio são legendados.");
+        PlayerMenuModel m = PlayerMenuModel.parse(EP, 7L, json.toString());
+        PlayerMenuUiState ui = new PlayerMenuUiState();
+        // A choice kept from another list no longer applies.
+        ui.audioFilters.add("TORRENT");
+        PlayerMenuComposer.AudioTabView audio = PlayerMenuComposer.audioTab(m, judas(), ui);
+        assertTrue(audio.showFilter);
+        assertEquals("Nada para filtrar: todos os 7 servidores deste episódio são legendados.", audio.nothingToFilter);
+        assertTrue(ui.audioFilters.isEmpty());
+        assertEquals(7, audio.cards.size());
+        assertEquals("Filtrar", audio.filterButtonLabel);
+        PlayerMenuComposer.SubtitleTabView subs = PlayerMenuComposer.subtitleTab(m, judas(), new PlayerMenuUiState());
+        assertTrue(subs.showFilter);
+        assertEquals("Nada para filtrar: só há 1 legenda.", subs.nothingToFilter);
+        // With options, nothing to say.
+        assertEquals("", PlayerMenuComposer.audioTab(m(), judas(), new PlayerMenuUiState()).nothingToFilter);
+        // The simple version (no model) has no filter at all.
+        assertEquals("", PlayerMenuComposer.audioTab(null, judas(), new PlayerMenuUiState()).nothingToFilter);
+    }
+
     static PlayerMenuModel withMainAudioLabel(String label) {
         try {
             org.json.JSONObject json = new org.json.JSONObject(PlayerMenuModelTest.readResource("player-menu-model.json"));

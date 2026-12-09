@@ -8,7 +8,9 @@ import {
   buildUnifiedSubtitleLanguageList,
   canonicalizeServerOptionKey,
   collapseTrackFilterSelectionForSingleMode,
+  describeNothingToFilter,
   formatTrackFilterButtonLabel,
+  hasTrackFilterChoices,
   groupTrackFilterChipsByCategory,
   matchesTrackFilterSelection,
   sanitizeActiveTrackFilters,
@@ -1070,6 +1072,49 @@ test('formatCleanServerOptionDisplay normalizes truncated TopAnimes server names
   assert.equal(odaCdn.serverName, 'OdaCDN');
 });
 
+const filterChips = (...chips: Array<[string, number]>) =>
+  chips.map(([id, count]) => ({ id, label: id, count }));
 
+test('the filter has choices only when an option keeps part of the list', () => {
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['JP', 5]), 5), false);
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 8], ['PT', 4], ['JP', 4]), 8), true);
+  // Two servers with unknown audio: "Dublado" keeps the other three.
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['PT', 3]), 5), true);
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['JP', 5], ['1080P', 3]), 5), true);
+  // Every option shows the same two servers.
+  assert.equal(
+    hasTrackFilterChoices(filterChips(['ALL', 2], ['JP', 2], ['EN', 2], ['MULTI', 2]), 2),
+    false
+  );
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 0]), 0), false);
+});
 
-
+test('with nothing to filter, the Filtrar list says why', () => {
+  const audio = (total: number, ...chips: Array<[string, number]>) =>
+    describeNothingToFilter('audio', filterChips(['ALL', total], ...chips), total);
+  const subtitles = (total: number, ...chips: Array<[string, number]>) =>
+    describeNothingToFilter('subtitles', filterChips(['ALL', total], ...chips), total);
+  assert.equal(
+    audio(5, ['JP', 5]),
+    'Nada para filtrar: todos os 5 servidores deste episódio são legendados.'
+  );
+  assert.equal(
+    audio(3, ['PT', 3]),
+    'Nada para filtrar: todos os 3 servidores deste episódio são dublados.'
+  );
+  assert.equal(
+    audio(2, ['EN', 2]),
+    'Nada para filtrar: todos os 2 servidores deste episódio estão em inglês.'
+  );
+  assert.equal(audio(1, ['JP', 1]), 'Nada para filtrar: este episódio tem só 1 servidor.');
+  assert.equal(audio(0), 'Nada para filtrar: este episódio ainda não tem servidores.');
+  assert.equal(audio(4), 'Nada para filtrar: os 4 servidores deste episódio não informam o áudio.');
+  assert.equal(
+    audio(2, ['JP', 2], ['EN', 2], ['MULTI', 2]),
+    'Nada para filtrar: nenhuma opção mudaria a lista.'
+  );
+  assert.equal(subtitles(3, ['PT', 3]), 'Nada para filtrar: todas as 3 legendas estão em português.');
+  assert.equal(subtitles(1, ['PT', 1]), 'Nada para filtrar: só há 1 legenda.');
+  assert.equal(subtitles(0), 'Nada para filtrar: este episódio não tem legendas.');
+  assert.equal(subtitles(2), 'Nada para filtrar: as 2 legendas não informam o idioma.');
+});
