@@ -117,7 +117,10 @@ import {
   prefetchHinataSoulAdScript,
   rememberHinataSoulEpisodePage,
 } from './sources/providers/hinatasoulSource.ts';
-import { hydrateDooPlayEpisodeOptions } from './sources/providers/topanimesSource.ts';
+import {
+  clearTopAnimesCaches,
+  hydrateDooPlayEpisodeOptions,
+} from './sources/providers/topanimesSource.ts';
 import {
   DEFAULT_EPISODE_SOURCES,
   HINATASOUL_BUILTIN_SOURCE,
@@ -320,6 +323,7 @@ export function clearAnisyncRouterCaches(): void {
   resolvedEmbedInFlight.clear();
   clearEpisodeSynopsisCache();
   clearAnimeSynopsisCache();
+  clearTopAnimesCaches();
   resetAniListRateLimiterForTests();
 }
 

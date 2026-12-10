@@ -1,7 +1,8 @@
 import type { StreamQuality, SubtitleTrack } from './types.ts';
 import { isSafeExternalHttpUrl } from './urlSafety.ts';
 
-const ABYSS_HOST_RE = /(?:^|\.)(?:abyssplayer\.com|abyss\.to|abysscdn\.com|short\.icu)$/i;
+const ABYSS_HOST_RE =
+  /(?:^|\.)(?:abyssplayer\.com|abyss\.to|abysscdn\.com|short\.icu|hydrax\.net|playhydrax\.com)$/i;
 const ABYSS_DATAS_RE = /\b(?:const|let|var)\s+datas\s*=\s*["']([A-Za-z0-9+/=_-]{24,})["']/;
 
 // ── Pure TypeScript RFC 1321 MD5 (works identically in Node & all browsers) ──

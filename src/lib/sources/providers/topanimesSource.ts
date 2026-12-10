@@ -28,11 +28,24 @@ import {
   splitAlternativeTitleString,
   stripSeasonFromTitle,
 } from '../../catalog/idCodec.ts';
+import {
+  clearTapProtectorCaches,
+  extractAntivirusCsrfSignRequest,
+  InMemoryCookieJar,
+  isTapProtectorUrl,
+  resolveTapProtectorUrl,
+} from '../../topanimesProtector.ts';
 import type {
   AggregatedServerOption,
   EpisodeSourceConfig,
   EpisodeSourceLookupQuery,
 } from '../types.ts';
+
+export function clearTopAnimesCaches(): void {
+  cachedNonce = null;
+  inFlightNonce = null;
+  clearTapProtectorCaches();
+}
 
 const TOPANIMES_DEFAULT_ORIGIN = 'https://topanimes.org';
 const TOPANIMES_LOOKUP_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -681,14 +694,63 @@ export async function resolveTopAnimesEmbed(
     };
   }
 
-  let fetchTarget = cleanEmbed;
-  if (/sk-boyceta\.booonceivu\.shop/i.test(cleanEmbed)) {
-    const u = new URL(cleanEmbed);
-    u.searchParams.set('mode', 'to-salvando-seu-ip');
-    fetchTarget = u.href;
-  }
+  let resolvedEmbedUrl = cleanEmbed;
 
   try {
+    if (isTapProtectorUrl(cleanEmbed)) {
+      const protectorResult = await resolveTapProtectorUrl(fetchHttp, cleanEmbed);
+      if (!protectorResult) {
+        return {
+          embedUrl: cleanEmbed,
+          provider: 'Servidor',
+          status: 'error',
+          streams: [],
+          subtitles: [],
+          referer: baseReferer,
+          errorMessage: 'Não foi possível liberar o protetor de links deste servidor.',
+        };
+      }
+      resolvedEmbedUrl = protectorResult.embedUrl;
+      if (
+        protectorResult.preSignedStreamUrl &&
+        isSafeExternalHttpUrl(protectorResult.preSignedStreamUrl)
+      ) {
+        const preUrl = protectorResult.preSignedStreamUrl;
+        const preIsHls = /\.m3u8(?:$|\?)/i.test(preUrl);
+        let prePoster: string | undefined;
+        try {
+          const imgParam = new URL(resolvedEmbedUrl).searchParams.get('img');
+          if (imgParam && isSafeExternalHttpUrl(imgParam)) prePoster = imgParam;
+        } catch {
+          // ignore malformed poster
+        }
+        return {
+          embedUrl: resolvedEmbedUrl,
+          provider: 'KojimaCDN',
+          status: 'resolved',
+          streams: [
+            {
+              label: preIsHls ? 'Auto (HLS)' : '1080p',
+              height: 1080,
+              url: preUrl,
+              format: preIsHls ? 'hls' : 'mp4',
+            },
+          ],
+          subtitles: [],
+          poster: prePoster,
+          referer: baseReferer,
+          preferDirect: false,
+        };
+      }
+    }
+
+    let fetchTarget = resolvedEmbedUrl;
+    if (/sk-boyceta\.booonceivu\.shop/i.test(resolvedEmbedUrl)) {
+      const u = new URL(resolvedEmbedUrl);
+      u.searchParams.set('mode', 'to-salvando-seu-ip');
+      fetchTarget = u.href;
+    }
+
     const res = await fetchHttp(fetchTarget, {
       referer: baseReferer,
       timeoutMs: 12000,
@@ -705,8 +767,8 @@ export async function resolveTopAnimesEmbed(
         }
       }
       return {
-        embedUrl: cleanEmbed,
-        provider: isAbyssEmbedUrl(cleanEmbed) ? 'Aniplay' : 'Servidor',
+        embedUrl: resolvedEmbedUrl,
+        provider: isAbyssEmbedUrl(resolvedEmbedUrl) ? 'Aniplay' : 'Servidor',
         status: 'error',
         streams: [],
         subtitles: [],
@@ -716,12 +778,58 @@ export async function resolveTopAnimesEmbed(
     }
 
     const effectiveEmbedUrl =
-      res.finalUrl && isSafeExternalHttpUrl(res.finalUrl) ? res.finalUrl : cleanEmbed;
+      res.finalUrl && isSafeExternalHttpUrl(res.finalUrl) ? res.finalUrl : resolvedEmbedUrl;
 
     let extracted = extractStreamsFromEmbed(effectiveEmbedUrl, res.body);
 
+    // KojimaCDN / antivirus2 dynamic CSRF signing (e.g. `animesfhdminhapika.php?id=...&csrf=...`)
     if (!extracted.streams.length) {
-      const zuplayPathMatch = cleanEmbed.match(/^https?:\/\/csst\.online\/embed\/(video\/[^?#]+)/i);
+      const csrfReq = extractAntivirusCsrfSignRequest(res.body, effectiveEmbedUrl);
+      if (csrfReq) {
+        const signJar = new InMemoryCookieJar();
+        signJar.storeFromSetCookies(effectiveEmbedUrl, res.setCookies);
+        const signCookie = signJar.getCookieHeader(csrfReq.signUrl);
+        const signRes = await fetchHttp(csrfReq.signUrl, {
+          referer: effectiveEmbedUrl,
+          accept: 'text/plain,*/*;q=0.9',
+          timeoutMs: 10000,
+          ...(signCookie ? { headers: { Cookie: signCookie } } : {}),
+        });
+        if (signRes.ok) {
+          const signedUrl = (signRes.body || '').trim();
+          if (signedUrl && isSafeExternalHttpUrl(signedUrl)) {
+            const isHls = /\.m3u8(?:$|\?)/i.test(signedUrl);
+            let csrfPoster = extracted.poster;
+            if (!csrfPoster) {
+              try {
+                const imgParam = new URL(effectiveEmbedUrl).searchParams.get('img');
+                if (imgParam && isSafeExternalHttpUrl(imgParam)) csrfPoster = imgParam;
+              } catch {
+                // ignore malformed poster
+              }
+            }
+            extracted = {
+              streams: [
+                {
+                  label: isHls ? 'Auto (HLS)' : '1080p',
+                  height: 1080,
+                  url: signedUrl,
+                  format: isHls ? 'hls' : 'mp4',
+                },
+              ],
+              subtitles: extracted.subtitles,
+              poster: csrfPoster,
+              provider: 'KojimaCDN',
+            };
+          }
+        }
+      }
+    }
+
+    if (!extracted.streams.length) {
+      const zuplayPathMatch = resolvedEmbedUrl.match(
+        /^https?:\/\/(?:csst|fsst)\.online\/embed\/(video\/[^?#]+)/i
+      );
       if (zuplayPathMatch?.[1]) {
         const zuplayFallbackUrl = `https://ru-boyceta.booonceivu.shop/?id=${encodeURIComponent(
           zuplayPathMatch[1]
@@ -738,7 +846,7 @@ export async function resolveTopAnimesEmbed(
 
     if (!extracted.streams.length) {
       return {
-        embedUrl: cleanEmbed,
+        embedUrl: resolvedEmbedUrl,
         provider: extracted.provider,
         status: 'embed-only',
         streams: [],
@@ -751,12 +859,15 @@ export async function resolveTopAnimesEmbed(
     }
 
     const isAbyss = isAbyssEmbedUrl(effectiveEmbedUrl) || extracted.provider === 'Aniplay';
+    const effectiveOrigin = new URL(effectiveEmbedUrl).origin;
     const streamReferer = isAbyss
-      ? `${new URL(effectiveEmbedUrl).origin}/`
-      : /csst\.online/i.test(effectiveEmbedUrl)
-        ? 'https://www.incvideo1.online/'
+      ? `${effectiveOrigin}/`
+      : /(?:csst|fsst)\.online|incvideo|secvideo/i.test(effectiveEmbedUrl)
+        ? /incvideo|secvideo/i.test(effectiveOrigin)
+          ? `${effectiveOrigin}/`
+          : 'https://www.incvideo1.online/'
         : isMixDropEmbedUrl(effectiveEmbedUrl)
-          ? `${new URL(effectiveEmbedUrl).origin}/`
+          ? `${effectiveOrigin}/`
           : /antivirus|booonceivu/i.test(effectiveEmbedUrl)
             ? baseReferer
             : effectiveEmbedUrl;
@@ -769,7 +880,7 @@ export async function resolveTopAnimesEmbed(
       );
 
     return {
-      embedUrl: cleanEmbed,
+      embedUrl: resolvedEmbedUrl,
       provider: extracted.provider,
       status: 'resolved',
       streams: extracted.streams,
@@ -780,7 +891,7 @@ export async function resolveTopAnimesEmbed(
     };
   } catch (err) {
     return {
-      embedUrl: cleanEmbed,
+      embedUrl: resolvedEmbedUrl,
       provider: 'Servidor',
       status: 'error',
       streams: [],

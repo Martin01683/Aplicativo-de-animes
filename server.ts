@@ -101,6 +101,7 @@ async function safeFetch(
     body?: string;
     contentType?: string;
     headers?: Record<string, string>;
+    redirect?: 'follow' | 'manual';
   } = {}
 ): Promise<globalThis.Response> {
   let currentUrl = rawUrl;
@@ -111,7 +112,7 @@ async function safeFetch(
         ? 'PROPFIND'
         : 'GET';
   let currentBody = currentMethod === 'POST' ? options.body : undefined;
-  const maxRedirects = 4;
+  const maxRedirects = options.redirect === 'manual' ? 0 : 4;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const validated = await assertPublicTarget(currentUrl);
@@ -126,7 +127,7 @@ async function safeFetch(
     if (
       options.referer &&
       isSafeExternalHttpUrl(options.referer) &&
-      !(isFileVideo && /csst\.online/i.test(options.referer)) &&
+      !(isFileVideo && /(?:csst|fsst)\.online/i.test(options.referer)) &&
       !isTikTokCdn
     ) {
       headers.Referer = options.referer;
@@ -178,6 +179,7 @@ async function safeFetch(
     }
 
     if (res.status >= 300 && res.status < 400) {
+      if (options.redirect === 'manual') return res;
       const loc = res.headers.get('location');
       if (!loc) return res;
       if (res.status !== 307 && res.status !== 308 && currentMethod === 'POST') {
@@ -194,6 +196,15 @@ async function safeFetch(
   throw new Error('Excesso de redirecionamentos ao acessar fonte externa.');
 }
 
+function readSetCookiesFromHeaders(headers: Headers): string[] {
+  const maybeGetSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof maybeGetSetCookie === 'function') {
+    return maybeGetSetCookie.call(headers).filter((c) => typeof c === 'string' && c.trim().length > 0);
+  }
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
 const rawNodeHttpFetcher: HttpFetcher = async (url, options = {}) => {
   const res = await safeFetch(url, {
     method: options.method,
@@ -203,15 +214,20 @@ const rawNodeHttpFetcher: HttpFetcher = async (url, options = {}) => {
     body: options.body,
     headers: options.headers,
     timeoutMs: options.timeoutMs,
+    redirect: options.redirect,
   });
   const body = await res.text();
   const retryAfter = res.headers.get('retry-after') || undefined;
+  const location = res.headers.get('location') || undefined;
+  const setCookies = readSetCookiesFromHeaders(res.headers);
   return {
     status: res.status,
     ok: res.ok,
     finalUrl: res.url || url,
     body,
     ...(retryAfter ? { retryAfter } : {}),
+    ...(location ? { location } : {}),
+    ...(setCookies.length > 0 ? { setCookies } : {}),
   };
 };
 
@@ -425,7 +441,19 @@ async function createAppServer(): Promise<void> {
           DEFAULT_STREAM_REFERER
       ).trim();
 
-      if (fallbackEmbedUrl && isSafeExternalHttpUrl(fallbackEmbedUrl)) {
+      const isTapProtectorWrapper =
+        /[?&]action=tap_secure_issue\b/i.test(fallbackEmbedUrl) ||
+        /(?:^|\.)(?:metilinksemvoce\.site|subsbr\.net)$/i.test(
+          (() => {
+            try {
+              return new URL(fallbackEmbedUrl).hostname;
+            } catch {
+              return '';
+            }
+          })()
+        );
+
+      if (fallbackEmbedUrl && !isTapProtectorWrapper && isSafeExternalHttpUrl(fallbackEmbedUrl)) {
         try {
           await assertPublicTarget(fallbackEmbedUrl);
           const ytResolved = await resolveEmbedWithServerYtDlp(fallbackEmbedUrl, fallbackReferer);

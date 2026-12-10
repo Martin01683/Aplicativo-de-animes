@@ -22,10 +22,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -56,6 +58,68 @@ public final class TopAnimesEpisodeResolver {
     private static final Pattern ABYSS_DATAS_PATTERN = Pattern.compile(
         "\\b(?:const|let|var)\\s+datas\\s*=\\s*[\"']([A-Za-z0-9+/=_-]{24,})[\"']"
     );
+    private static final long TAP_INLINE_CACHE_TTL_MS = 90L * 60L * 1000L;
+    private static final Map<String, TapCacheEntry> TAP_INLINE_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, AntivirusSeriesTemplate> ANTIVIRUS_SERIES_TEMPLATES = new ConcurrentHashMap<>();
+    private static final Map<String, String> PERSISTENT_PROTECTOR_COOKIES = new ConcurrentHashMap<>();
+
+    private static final class TapCacheEntry {
+        final String embedUrl;
+        final String proplayerUrl;
+        final long expiresAtMs;
+
+        TapCacheEntry(String embedUrl, String proplayerUrl, long expiresAtMs) {
+            this.embedUrl = embedUrl;
+            this.proplayerUrl = proplayerUrl;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    static final class TapIssueConfig {
+        final String ajaxUrl;
+        final String episode;
+        final String nonce;
+
+        TapIssueConfig(String ajaxUrl, String episode, String nonce) {
+            this.ajaxUrl = ajaxUrl;
+            this.episode = episode;
+            this.nonce = nonce;
+        }
+    }
+
+    static final class TapButton {
+        final String num;
+        final String label;
+
+        TapButton(String num, String label) {
+            this.num = num;
+            this.label = label;
+        }
+    }
+
+    static final class AntivirusSeriesTemplate {
+        final String baseEmbedUrl;
+        final String idPrefix;
+        final String idSuffix;
+        final int padLength;
+
+        AntivirusSeriesTemplate(String baseEmbedUrl, String idPrefix, String idSuffix, int padLength) {
+            this.baseEmbedUrl = baseEmbedUrl;
+            this.idPrefix = idPrefix;
+            this.idSuffix = idSuffix;
+            this.padLength = padLength;
+        }
+    }
+
+    private static final class TapProtectorResult {
+        final String embedUrl;
+        final String preSignedStreamUrl;
+
+        TapProtectorResult(String embedUrl, String preSignedStreamUrl) {
+            this.embedUrl = embedUrl;
+            this.preSignedStreamUrl = preSignedStreamUrl;
+        }
+    }
 
     public static final class StreamCandidate {
         public final String label;
@@ -331,6 +395,9 @@ public final class TopAnimesEpisodeResolver {
         if (ctx == null || rawEmbedUrl == null || !isSafeHttpUrl(rawEmbedUrl.trim())) {
             return primary;
         }
+        if (isTapProtectorUrl(rawEmbedUrl.trim())) {
+            return primary;
+        }
         if (!DownloadEngineManager.isPythonRuntimeAvailable(ctx)) {
             return primary;
         }
@@ -386,24 +453,85 @@ public final class TopAnimesEpisodeResolver {
             return new ResolvedEmbedData(false, "Servidor", baseReferer, false, Collections.emptyList(), Collections.emptyList(), "URL do servidor bloqueada.");
         }
 
-        String lowerEmbed = cleanEmbed.toLowerCase(Locale.ROOT);
-        String fetchTarget = cleanEmbed;
-        if (lowerEmbed.contains("sk-boyceta.booonceivu.shop")) {
-            fetchTarget = cleanEmbed.contains("?")
-                ? cleanEmbed + "&mode=to-salvando-seu-ip"
-                : cleanEmbed + "?mode=to-salvando-seu-ip";
-        }
+        String resolvedEmbed = cleanEmbed;
 
         try {
+            if (isTapProtectorUrl(cleanEmbed)) {
+                TapProtectorResult tapRes = resolveTapProtectorUrl(cleanEmbed);
+                if (tapRes == null || tapRes.embedUrl == null || tapRes.embedUrl.isEmpty()) {
+                    return new ResolvedEmbedData(
+                        false,
+                        "Servidor",
+                        baseReferer,
+                        false,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        "Não foi possível liberar o protetor de links deste servidor."
+                    );
+                }
+                resolvedEmbed = tapRes.embedUrl;
+                if (tapRes.preSignedStreamUrl != null && isSafeHttpUrl(tapRes.preSignedStreamUrl)) {
+                    boolean preHls = tapRes.preSignedStreamUrl.toLowerCase(Locale.ROOT).contains(".m3u8");
+                    List<StreamCandidate> preStreams = Collections.singletonList(
+                        new StreamCandidate(preHls ? "Auto (HLS)" : "1080p", 1080, tapRes.preSignedStreamUrl, preHls ? "hls" : "mp4")
+                    );
+                    return new ResolvedEmbedData(
+                        true,
+                        "KojimaCDN",
+                        baseReferer,
+                        false,
+                        preStreams,
+                        Collections.emptyList(),
+                        ""
+                    );
+                }
+            }
+
+            String lowerEmbed = resolvedEmbed.toLowerCase(Locale.ROOT);
+            String fetchTarget = resolvedEmbed;
+            if (lowerEmbed.contains("sk-boyceta.booonceivu.shop")) {
+                fetchTarget = resolvedEmbed.contains("?")
+                    ? resolvedEmbed + "&mode=to-salvando-seu-ip"
+                    : resolvedEmbed + "?mode=to-salvando-seu-ip";
+            }
+
             FetchResult fetched = fetchTextWithFinalUrl(fetchTarget, baseReferer, 12000);
             String effectiveEmbedUrl = (fetched.finalUrl != null && isSafeHttpUrl(fetched.finalUrl))
                 ? fetched.finalUrl
-                : cleanEmbed;
+                : resolvedEmbed;
             String lowerEffective = effectiveEmbedUrl.toLowerCase(Locale.ROOT);
             ExtractedResult extracted = extractStreamsFromEmbed(effectiveEmbedUrl, fetched.body);
 
+            // KojimaCDN / antivirus2 dynamic CSRF signing
             if (extracted.streams.isEmpty()) {
-                Matcher zuplayMatcher = Pattern.compile("^https?://csst\\.online/embed/(video/[^?#]+)", Pattern.CASE_INSENSITIVE).matcher(cleanEmbed);
+                String signUrl = extractAntivirusCsrfSignUrl(fetched.body, effectiveEmbedUrl);
+                if (!signUrl.isEmpty()) {
+                    SimpleCookieJar signJar = new SimpleCookieJar();
+                    signJar.absorb(effectiveEmbedUrl, fetched.setCookies);
+                    FetchResult signRes = fetchHttpRaw(
+                        "GET",
+                        signUrl,
+                        effectiveEmbedUrl,
+                        null,
+                        signJar.getHeaderFor(signUrl),
+                        true,
+                        10000
+                    );
+                    if (signRes.statusCode >= 200 && signRes.statusCode < 300) {
+                        String signedUrl = signRes.body != null ? signRes.body.trim() : "";
+                        if (isSafeHttpUrl(signedUrl)) {
+                            boolean isHls = signedUrl.toLowerCase(Locale.ROOT).contains(".m3u8");
+                            List<StreamCandidate> signedStreams = Collections.singletonList(
+                                new StreamCandidate(isHls ? "Auto (HLS)" : "1080p", 1080, signedUrl, isHls ? "hls" : "mp4")
+                            );
+                            extracted = new ExtractedResult(signedStreams, extracted.subtitles, "KojimaCDN");
+                        }
+                    }
+                }
+            }
+
+            if (extracted.streams.isEmpty()) {
+                Matcher zuplayMatcher = Pattern.compile("^https?://(?:csst|fsst)\\.online/embed/(video/[^?#]+)", Pattern.CASE_INSENSITIVE).matcher(resolvedEmbed);
                 if (zuplayMatcher.find()) {
                     String videoPath = zuplayMatcher.group(1);
                     String fallbackUrl = "https://ru-boyceta.booonceivu.shop/?id=" + URLEncoder.encode(videoPath, "UTF-8");
@@ -425,10 +553,17 @@ public final class TopAnimesEpisodeResolver {
             }
 
             boolean isAbyss = isAbyssEmbedUrl(effectiveEmbedUrl) || "Aniplay".equals(extracted.provider);
+            String effectiveOrigin = extractOriginWithSlash(effectiveEmbedUrl, baseReferer);
             String streamReferer = isAbyss
-                ? extractOriginWithSlash(effectiveEmbedUrl, baseReferer)
-                : lowerEffective.contains("csst.online")
-                    ? "https://www.incvideo1.online/"
+                ? effectiveOrigin
+                : (lowerEffective.contains("csst.online")
+                    || lowerEffective.contains("fsst.online")
+                    || lowerEffective.contains("incvideo")
+                    || lowerEffective.contains("secvideo"))
+                    ? ((effectiveOrigin.toLowerCase(Locale.ROOT).contains("incvideo")
+                        || effectiveOrigin.toLowerCase(Locale.ROOT).contains("secvideo"))
+                        ? effectiveOrigin
+                        : "https://www.incvideo1.online/")
                     : (lowerEffective.contains("antivirus") || lowerEffective.contains("booonceivu"))
                         ? baseReferer
                         : effectiveEmbedUrl;
@@ -642,11 +777,16 @@ public final class TopAnimesEpisodeResolver {
             String t = cleanHtmlText(his.group(1));
             if (!t.isEmpty()) return t;
         }
+        Matcher tapTitle = Pattern.compile("class=[\"'][^\"']*tap-episode-title[^\"']*[\"'][^>]*>([\\s\\S]*?)</", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (tapTitle.find()) {
+            String t = cleanHtmlText(tapTitle.group(1));
+            if (!t.isEmpty()) return t;
+        }
         Matcher h1 = Pattern.compile("<h1[^>]*>([\\s\\S]*?)</h1>", Pattern.CASE_INSENSITIVE).matcher(html);
         if (h1.find()) {
             String t = cleanHtmlText(h1.group(1))
                 .replaceFirst("(?i)^Assistir\\s+", "")
-                .replaceFirst("(?i)\\s*-\\s*TopAnimes\\.net\\s*$", "")
+                .replaceFirst("(?i)\\s*[-–—]\\s*TopAnimes\\.(?:net|org)\\s*$", "")
                 .trim();
             if (!t.isEmpty()) return t;
         }
@@ -847,6 +987,29 @@ public final class TopAnimesEpisodeResolver {
         }
 
         if (options.isEmpty()) {
+            TapIssueConfig tapCfg = parseTapEpisodeIssueConfig(html, baseUrl);
+            List<TapButton> tapBtns = extractTapEpisodeButtons(html);
+            if (tapCfg != null && !tapBtns.isEmpty()) {
+                String epPath = "";
+                try {
+                    URI epUri = URI.create(baseUrl);
+                    if (epUri.getPath() != null) epPath = epUri.getPath();
+                } catch (Exception ignored) {
+                }
+                for (TapButton btn : tapBtns) {
+                    String fallbackLabel = "Servidor " + btn.num;
+                    String initialLabel = formatServerLabel(btn.label, fallbackLabel);
+                    String kind = classifyProviderKind(initialLabel, "");
+                    String label = formatServerLabel(btn.label, fallbackLabel, kind);
+                    String deferredUrl = buildTapSecureEmbedUrl(tapCfg, btn.num, epPath, label);
+                    if (!deferredUrl.isEmpty()) {
+                        options.add(new ServerOption(btn.num, label, deferredUrl, kind));
+                    }
+                }
+            }
+        }
+
+        if (options.isEmpty()) {
             Matcher protectM = Pattern.compile("data-player-url=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(html);
             if (protectM.find()) {
                 String url = unwrapAvisoUrl(resolveRelativeUrl(baseUrl, protectM.group(1)));
@@ -896,11 +1059,13 @@ public final class TopAnimesEpisodeResolver {
     private static String classifyProviderKind(String label, String embedUrl) {
         String lu = embedUrl.toLowerCase(Locale.ROOT);
         String ll = label.toLowerCase(Locale.ROOT);
-        if (lu.contains("/antivirus") || ll.contains("kojima")) return "kojima";
+        if (lu.contains("/antivirus") || ll.contains("kojima") || ll.contains("oda")) return "kojima";
         if (lu.contains("sk-boyceta") || ll.contains("vidstreaming")) return "vidstreaming";
         if (lu.contains("booonceivu") || ll.contains("zuplay")) return "zuplay";
-        if (lu.contains("csst.online") || ll.contains("ruplay")) return "playerjs";
-        if (lu.contains("abyss") || lu.contains("short.icu") || ll.contains("aniplay")) return "abyss";
+        if (lu.contains("csst.online") || lu.contains("fsst.online")
+            || lu.contains("incvideo") || lu.contains("secvideo") || ll.contains("ruplay")) return "playerjs";
+        if (lu.contains("abyss") || lu.contains("short.icu")
+            || lu.contains("hydrax.net") || lu.contains("playhydrax.com") || ll.contains("aniplay")) return "abyss";
         if (lu.contains("blogger.com/video.g") || "bg".equals(ll)) return "blogger";
         return "other";
     }
@@ -926,7 +1091,9 @@ public final class TopAnimesEpisodeResolver {
             return "abyssplayer.com".equals(lh) || lh.endsWith(".abyssplayer.com")
                 || "abyss.to".equals(lh) || lh.endsWith(".abyss.to")
                 || "abysscdn.com".equals(lh) || lh.endsWith(".abysscdn.com")
-                || "short.icu".equals(lh) || lh.endsWith(".short.icu");
+                || "short.icu".equals(lh) || lh.endsWith(".short.icu")
+                || "hydrax.net".equals(lh) || lh.endsWith(".hydrax.net")
+                || "playhydrax.com".equals(lh) || lh.endsWith(".playhydrax.com");
         } catch (Exception e) {
             return false;
         }
@@ -1431,12 +1598,108 @@ public final class TopAnimesEpisodeResolver {
     }
 
     private static final class FetchResult {
+        final int statusCode;
         final String finalUrl;
+        final String location;
         final String body;
+        final List<String> setCookies;
 
-        FetchResult(String finalUrl, String body) {
+        FetchResult(int statusCode, String finalUrl, String location, String body, List<String> setCookies) {
+            this.statusCode = statusCode;
             this.finalUrl = finalUrl;
-            this.body = body;
+            this.location = location != null ? location : "";
+            this.body = body != null ? body : "";
+            this.setCookies = setCookies != null ? setCookies : Collections.emptyList();
+        }
+    }
+
+    private static final class SimpleCookieJar {
+        private final Map<String, Map<String, String>> byHost = new HashMap<>();
+
+        void absorb(String requestUrl, List<String> setCookies) {
+            if (setCookies == null || setCookies.isEmpty()) return;
+            String host = hostOfUrl(requestUrl);
+            if (host.isEmpty()) return;
+            for (String raw : setCookies) {
+                if (raw == null || raw.trim().isEmpty()) continue;
+                String[] parts = raw.split(";");
+                if (parts.length == 0) continue;
+                int eq = parts[0].indexOf('=');
+                if (eq <= 0) continue;
+                String name = parts[0].substring(0, eq).trim();
+                String value = parts[0].substring(eq + 1).trim();
+                String domain = host;
+                for (int i = 1; i < parts.length; i++) {
+                    String attr = parts[i].trim();
+                    if (attr.toLowerCase(Locale.ROOT).startsWith("domain=")) {
+                        String d = attr.substring(7).trim().toLowerCase(Locale.ROOT);
+                        while (d.startsWith(".")) d = d.substring(1);
+                        if (!d.isEmpty()) domain = d;
+                    }
+                }
+                Map<String, String> bucket = byHost.get(domain);
+                if (bucket == null) {
+                    bucket = new LinkedHashMap<>();
+                    byHost.put(domain, bucket);
+                }
+                if (value.isEmpty() || "deleted".equalsIgnoreCase(value)) {
+                    bucket.remove(name);
+                } else {
+                    bucket.put(name, value);
+                }
+            }
+        }
+
+        void set(String domain, String name, String value) {
+            if (domain == null || domain.isEmpty() || name == null || name.isEmpty() || value == null || value.isEmpty()) return;
+            String d = domain.toLowerCase(Locale.ROOT);
+            while (d.startsWith(".")) d = d.substring(1);
+            Map<String, String> bucket = byHost.get(d);
+            if (bucket == null) {
+                bucket = new LinkedHashMap<>();
+                byHost.put(d, bucket);
+            }
+            bucket.put(name, value);
+        }
+
+        String getValue(String domain, String name) {
+            String d = domain != null ? domain.toLowerCase(Locale.ROOT) : "";
+            for (Map.Entry<String, Map<String, String>> entry : byHost.entrySet()) {
+                String k = entry.getKey();
+                if (d.equals(k) || d.endsWith("." + k)) {
+                    String v = entry.getValue().get(name);
+                    if (v != null && !v.isEmpty()) return v;
+                }
+            }
+            return "";
+        }
+
+        String getHeaderFor(String targetUrl) {
+            String host = hostOfUrl(targetUrl);
+            if (host.isEmpty()) return "";
+            Map<String, String> merged = new LinkedHashMap<>();
+            for (Map.Entry<String, Map<String, String>> entry : byHost.entrySet()) {
+                String k = entry.getKey();
+                if (host.equals(k) || host.endsWith("." + k)) {
+                    merged.putAll(entry.getValue());
+                }
+            }
+            if (merged.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> kv : merged.entrySet()) {
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(kv.getKey()).append('=').append(kv.getValue());
+            }
+            return sb.toString();
+        }
+    }
+
+    private static String hostOfUrl(String rawUrl) {
+        try {
+            String h = URI.create(rawUrl.trim()).getHost();
+            return h != null ? h.toLowerCase(Locale.ROOT) : "";
+        } catch (Exception e) {
+            return "";
         }
     }
 
@@ -1445,10 +1708,38 @@ public final class TopAnimesEpisodeResolver {
     }
 
     private static FetchResult fetchTextWithFinalUrl(String rawUrl, String referer, int timeoutMs) throws IOException {
+        FetchResult res = fetchHttpRaw("GET", rawUrl, referer, null, null, true, timeoutMs);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            throw new IOException("Servidor retornou HTTP " + res.statusCode);
+        }
+        return res;
+    }
+
+    private static String postFormText(String rawUrl, String referer, String formBody, int timeoutMs) throws IOException {
+        FetchResult res = fetchHttpRaw("POST", rawUrl, referer, formBody, null, false, timeoutMs);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            throw new IOException("Servidor retornou HTTP " + res.statusCode);
+        }
+        return res.body;
+    }
+
+    private static FetchResult fetchHttpRaw(
+        String method,
+        String rawUrl,
+        String referer,
+        String formBody,
+        String cookieHeader,
+        boolean followRedirects,
+        int timeoutMs
+    ) throws IOException {
         String currentUrl = rawUrl;
+        String currentMethod = method != null ? method : "GET";
+        String currentBody = formBody;
+        List<String> collectedCookies = new ArrayList<>();
         HttpURLConnection conn = null;
         try {
-            for (int hop = 0; hop <= 4; hop++) {
+            int maxHops = followRedirects ? 4 : 0;
+            for (int hop = 0; hop <= maxHops; hop++) {
                 if (!isSafeHttpUrl(currentUrl)) {
                     throw new IOException("URL bloqueada.");
                 }
@@ -1457,36 +1748,77 @@ public final class TopAnimesEpisodeResolver {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(timeoutMs);
                 conn.setReadTimeout(timeoutMs);
+                conn.setRequestMethod(currentMethod);
                 conn.setRequestProperty("User-Agent", DEFAULT_UA);
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*;q=0.9");
                 conn.setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9,en;q=0.8");
                 if (referer != null && isSafeHttpUrl(referer)) {
                     conn.setRequestProperty("Referer", referer);
                 }
+                if (cookieHeader != null && !cookieHeader.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookieHeader);
+                }
+                if ("POST".equalsIgnoreCase(currentMethod)) {
+                    conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+                    conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+                    byte[] payload = (currentBody != null ? currentBody : "").getBytes(StandardCharsets.UTF_8);
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(payload.length);
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(payload);
+                    }
+                }
 
                 int code = conn.getResponseCode();
-                if (code >= 300 && code < 400) {
-                    String loc = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    if (loc == null || loc.isEmpty()) {
-                        throw new IOException("Redirecionamento vazio.");
+                Map<String, List<String>> headers = conn.getHeaderFields();
+                if (headers != null) {
+                    for (Map.Entry<String, List<String>> h : headers.entrySet()) {
+                        if (h.getKey() != null && "set-cookie".equalsIgnoreCase(h.getKey()) && h.getValue() != null) {
+                            collectedCookies.addAll(h.getValue());
+                        }
                     }
-                    currentUrl = new URL(parsed, loc).toString();
-                    continue;
                 }
-                if (code < 200 || code >= 300) {
-                    throw new IOException("Servidor retornou HTTP " + code);
+                String loc = conn.getHeaderField("Location");
+                String resolvedLoc = "";
+                if (loc != null && !loc.trim().isEmpty()) {
+                    try {
+                        resolvedLoc = new URL(parsed, loc.trim()).toString();
+                    } catch (Exception ignored) {
+                        resolvedLoc = loc.trim();
+                    }
                 }
 
+                if (code >= 300 && code < 400 && followRedirects) {
+                    conn.disconnect();
+                    if (resolvedLoc.isEmpty()) {
+                        throw new IOException("Redirecionamento vazio.");
+                    }
+                    currentUrl = resolvedLoc;
+                    if (code == 301 || code == 302 || code == 303) {
+                        currentMethod = "GET";
+                        currentBody = null;
+                    }
+                    continue;
+                }
+
+                InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
-                try (InputStream in = conn.getInputStream()) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
+                if (stream != null) {
+                    try (InputStream in = stream) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
                     }
                 }
-                return new FetchResult(parsed.toString(), out.toString(StandardCharsets.UTF_8.name()));
+                return new FetchResult(
+                    code,
+                    parsed.toString(),
+                    resolvedLoc,
+                    out.toString(StandardCharsets.UTF_8.name()),
+                    collectedCookies
+                );
             }
             throw new IOException("Excesso de redirecionamentos.");
         } finally {
@@ -1494,50 +1826,497 @@ public final class TopAnimesEpisodeResolver {
         }
     }
 
-    private static String postFormText(String rawUrl, String referer, String formBody, int timeoutMs) throws IOException {
-        if (!isSafeHttpUrl(rawUrl)) {
-            throw new IOException("URL bloqueada.");
+    // ── TopAnimes TAP episode player + protector chain + antivirus2 CSRF ─────
+
+    static String decodeBasicEntities(String input) {
+        if (input == null || input.isEmpty()) return "";
+        String out = input;
+        for (int pass = 0; pass < 3; pass++) {
+            String prev = out;
+            out = out.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace("&nbsp;", " ")
+                .replace("&ndash;", "–")
+                .replace("&mdash;", "—");
+            if (out.equals(prev)) break;
         }
-        HttpURLConnection conn = null;
+        return out;
+    }
+
+    static TapIssueConfig parseTapEpisodeIssueConfig(String html, String pageUrl) {
+        if (html == null || !html.contains("tap_secure_issue")) return null;
+        int idx = html.indexOf("tap_secure_issue");
+        String slice = html.substring(Math.max(0, idx - 400), Math.min(html.length(), idx + 1400));
+
+        Matcher epM = Pattern.compile("\\bepisode\\s*:\\s*['\"](\\d+)['\"]", Pattern.CASE_INSENSITIVE).matcher(slice);
+        if (!epM.find()) {
+            epM = Pattern.compile("\\.set\\(\\s*['\"]episode['\"]\\s*,\\s*['\"](\\d+)['\"]\\s*\\)", Pattern.CASE_INSENSITIVE).matcher(slice);
+            if (!epM.find()) return null;
+        }
+        Matcher nonceM = Pattern.compile("\\bnonce\\s*:\\s*['\"]([a-zA-Z0-9_-]{4,})['\"]", Pattern.CASE_INSENSITIVE).matcher(slice);
+        if (!nonceM.find()) {
+            nonceM = Pattern.compile("\\.set\\(\\s*['\"]nonce['\"]\\s*,\\s*['\"]([a-zA-Z0-9_-]{4,})['\"]\\s*\\)", Pattern.CASE_INSENSITIVE).matcher(slice);
+            if (!nonceM.find()) return null;
+        }
+
+        String ajaxUrl = TOPANIMES_ORIGIN + "/wp-admin/admin-ajax.php";
+        Matcher ajaxM = Pattern.compile("fetch\\(\\s*['\"]([^'\"]*admin-ajax\\.php[^'\"]*)['\"]", Pattern.CASE_INSENSITIVE).matcher(slice);
+        if (ajaxM.find()) {
+            String norm = normalizeTopAnimesUrl(resolveRelativeUrl(pageUrl, ajaxM.group(1).replace("\\/", "/")));
+            if (!norm.isEmpty()) ajaxUrl = norm.replace("://topanimes.net", "://topanimes.org").replace("://www.topanimes.net", "://topanimes.org");
+        }
+        return new TapIssueConfig(ajaxUrl, epM.group(1).trim(), nonceM.group(1).trim());
+    }
+
+    static List<TapButton> extractTapEpisodeButtons(String html) {
+        List<TapButton> out = new ArrayList<>();
+        if (html == null || html.isEmpty()) return out;
+        Set<String> seen = new HashSet<>();
+        Matcher btnM = Pattern.compile(
+            "<button\\b([^>]*\\btap-open\\b[^>]*)>([\\s\\S]*?)</button>",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(html);
+        while (btnM.find()) {
+            String attrs = btnM.group(1);
+            String inner = btnM.group(2);
+            Matcher numM = Pattern.compile("data-num\\s*=\\s*[\"']?(\\d+)[\"']?", Pattern.CASE_INSENSITIVE).matcher(attrs);
+            if (!numM.find()) continue;
+            String num = numM.group(1).trim();
+            if (num.isEmpty() || !seen.add(num)) continue;
+            String text = decodeBasicEntities(TAG_STRIP_PATTERN.matcher(inner).replaceAll(" "))
+                .replaceAll("\\s+", " ")
+                .trim();
+            text = text.replaceFirst("^[^A-Za-z0-9À-ÿ]+", "").trim();
+            if (text.isEmpty()) text = "Servidor " + num;
+            out.add(new TapButton(num, text));
+        }
+        return out;
+    }
+
+    static String buildTapSecureEmbedUrl(TapIssueConfig cfg, String num, String epPath, String serverName) {
+        if (cfg == null || num == null || num.isEmpty()) return "";
         try {
-            URL parsed = new URL(rawUrl);
-            conn = (HttpURLConnection) parsed.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("User-Agent", DEFAULT_UA);
-            conn.setRequestProperty("Accept", "application/json,text/html,*/*;q=0.9");
-            conn.setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9,en;q=0.8");
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
-            if (referer != null && isSafeHttpUrl(referer)) {
-                conn.setRequestProperty("Referer", referer);
+            StringBuilder sb = new StringBuilder(cfg.ajaxUrl);
+            sb.append(cfg.ajaxUrl.contains("?") ? "&" : "?");
+            sb.append("action=tap_secure_issue");
+            sb.append("&episode=").append(URLEncoder.encode(cfg.episode, "UTF-8"));
+            sb.append("&num=").append(URLEncoder.encode(num, "UTF-8"));
+            sb.append("&nonce=").append(URLEncoder.encode(cfg.nonce, "UTF-8"));
+            if (epPath != null && !epPath.isEmpty()) {
+                sb.append("&epPath=").append(URLEncoder.encode(epPath, "UTF-8"));
             }
-            byte[] payload = (formBody != null ? formBody : "").getBytes(StandardCharsets.UTF_8);
-            conn.setDoOutput(true);
-            conn.setFixedLengthStreamingMode(payload.length);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload);
+            if (serverName != null && !serverName.isEmpty()) {
+                sb.append("&server=").append(URLEncoder.encode(serverName, "UTF-8"));
             }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
 
-            int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) {
-                throw new IOException("Servidor retornou HTTP " + code);
+    static boolean isTapProtectorUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String lower = rawUrl.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("admin-ajax.php") && lower.contains("action=tap_secure_issue")) return true;
+        String host = hostOfUrl(rawUrl);
+        if (host.equals("metilinksemvoce.site") || host.endsWith(".metilinksemvoce.site")) return true;
+        if (host.equals("subsbr.net") || host.endsWith(".subsbr.net")) return true;
+        if (isTopAnimesHost(host)) {
+            try {
+                String path = URI.create(rawUrl.trim()).getPath();
+                if (path != null && "/player.php".equalsIgnoreCase(path)) return true;
+            } catch (Exception ignored) {
             }
+        }
+        return false;
+    }
 
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
+    static String extractProPlayerIframeSrc(String html, String baseUrl) {
+        if (html == null || html.isEmpty()) return "";
+        Matcher m1 = Pattern.compile("<iframe\\b[^>]*\\bid\\s*=\\s*[\"']ppFrame[\"'][^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(html);
+        String raw = m1.find() ? m1.group(1) : "";
+        if (raw.isEmpty()) {
+            Matcher m2 = Pattern.compile("<iframe\\b[^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"'][^>]*\\bid\\s*=\\s*[\"']ppFrame[\"']", Pattern.CASE_INSENSITIVE).matcher(html);
+            if (m2.find()) raw = m2.group(1);
+        }
+        if (raw.isEmpty()) return "";
+        String decoded = decodeBasicEntities(raw).trim();
+        String resolved = resolveRelativeUrl(baseUrl, decoded);
+        String unwrapped = unwrapAvisoUrl(resolved);
+        String candidate = !unwrapped.isEmpty() ? unwrapped : resolved;
+        return isSafeHttpUrl(candidate) ? candidate : "";
+    }
+
+    static String extractAntivirusCsrfSignUrl(String html, String embedUrl) {
+        if (html == null || html.isEmpty() || embedUrl == null || embedUrl.isEmpty()) return "";
+        Matcher csrfM = Pattern.compile("\\bcsrfToken\\s*=\\s*[\"']([a-f0-9]{8,})[\"']", Pattern.CASE_INSENSITIVE).matcher(html);
+        Matcher phpM = Pattern.compile("\\bfetch\\s*\\(\\s*[\"']([^\"']+\\.php)\\?id=", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (!csrfM.find() || !phpM.find()) return "";
+        try {
+            String videoId = getQueryParam(embedUrl, "id");
+            if (videoId.isEmpty()) return "";
+            String signPath = phpM.group(1).trim()
+                + "?id=" + URLEncoder.encode(videoId, "UTF-8")
+                + "&csrf=" + URLEncoder.encode(csrfM.group(1).trim(), "UTF-8");
+            URL base = new URL(embedUrl);
+            URL resolved = new URL(base, signPath);
+            if (!base.getProtocol().equalsIgnoreCase(resolved.getProtocol())
+                || !base.getHost().equalsIgnoreCase(resolved.getHost())
+                || base.getPort() != resolved.getPort()) {
+                return "";
+            }
+            return isSafeHttpUrl(resolved.toString()) ? resolved.toString() : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    static AntivirusSeriesTemplate extractAntivirusSeriesTemplate(String embedUrl, int episodeNum) {
+        if (embedUrl == null || episodeNum <= 0) return null;
+        try {
+            URI uri = URI.create(embedUrl.trim());
+            String path = uri.getPath() != null ? uri.getPath() : "";
+            if (!path.toLowerCase(Locale.ROOT).contains("/antivirus2/")) return null;
+            String idVal = getQueryParam(embedUrl, "id");
+            if (idVal.isEmpty() || !idVal.contains("/")) return null;
+            String[] segments = idVal.split("/");
+            int matchIdx = -1;
+            String matchedDigits = "";
+            String matchedRest = "";
+            for (int i = segments.length - 1; i >= 0; i--) {
+                String seg = segments[i];
+                if (seg.matches(".*\\.[a-zA-Z0-9]{2,5}$")) continue;
+                Matcher sm = Pattern.compile("^(\\d+)(-[a-zA-Z0-9_-]+)?$").matcher(seg);
+                if (!sm.matches()) continue;
+                int numVal = Integer.parseInt(sm.group(1));
+                if (numVal == episodeNum) {
+                    matchIdx = i;
+                    matchedDigits = sm.group(1);
+                    matchedRest = sm.group(2) != null ? sm.group(2) : "";
+                    break;
                 }
             }
-            return out.toString(StandardCharsets.UTF_8.name());
-        } finally {
-            if (conn != null) conn.disconnect();
+            if (matchIdx < 0) return null;
+            StringBuilder prefix = new StringBuilder();
+            for (int i = 0; i < matchIdx; i++) {
+                if (i > 0) prefix.append('/');
+                prefix.append(segments[i]);
+            }
+            prefix.append('/');
+            StringBuilder suffix = new StringBuilder(matchedRest);
+            for (int i = matchIdx + 1; i < segments.length; i++) {
+                suffix.append('/').append(segments[i]);
+            }
+            int padLength = (matchedDigits.length() >= 2 && matchedDigits.startsWith("0")) ? matchedDigits.length() : 0;
+            String baseEmbed = extractOriginWithSlash(embedUrl, TOPANIMES_ORIGIN + "/").replaceAll("/+$", "") + path;
+            return new AntivirusSeriesTemplate(baseEmbed, prefix.toString(), suffix.toString(), padLength);
+        } catch (Exception e) {
+            return null;
         }
+    }
+
+    static String buildEpisodeEmbedFromTemplate(AntivirusSeriesTemplate tpl, int episodeNum) {
+        if (tpl == null || episodeNum <= 0) return "";
+        try {
+            String epStr = String.valueOf(episodeNum);
+            if (tpl.padLength > epStr.length()) {
+                StringBuilder pad = new StringBuilder();
+                for (int i = epStr.length(); i < tpl.padLength; i++) pad.append('0');
+                epStr = pad.toString() + epStr;
+            }
+            String fullId = tpl.idPrefix + epStr + tpl.idSuffix;
+            return tpl.baseEmbedUrl + "?id=" + URLEncoder.encode(fullId, "UTF-8").replace("%2F", "/");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String getQueryParam(String rawUrl, String key) {
+        try {
+            String query = URI.create(rawUrl.trim()).getRawQuery();
+            if (query == null || query.isEmpty()) return "";
+            for (String pair : query.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                if (key.equals(URLDecoder.decode(pair.substring(0, eq), "UTF-8"))) {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private static String[] parseEpisodeSlugAndNum(String epPath) {
+        if (epPath == null || epPath.isEmpty()) return null;
+        String clean = epPath.replaceAll("[?#].*$", "").replaceAll("/+$", "");
+        Matcher m = Pattern.compile("/episodio/(.+?)-(?:episodio|ep)-0*(\\d+)(?:-[a-z0-9-]+)?$", Pattern.CASE_INSENSITIVE).matcher(clean);
+        if (!m.find()) return null;
+        return new String[] { m.group(1).toLowerCase(Locale.ROOT), m.group(2) };
+    }
+
+    private static TapProtectorResult resolveTapProtectorUrl(String rawUrl) {
+        long now = System.currentTimeMillis();
+        String epPath = getQueryParam(rawUrl, "epPath");
+        String num = getQueryParam(rawUrl, "num");
+        String serverName = getQueryParam(rawUrl, "server");
+        String cacheKey = (!epPath.isEmpty() && !num.isEmpty()) ? (epPath + "::" + num) : rawUrl;
+
+        TapCacheEntry cached = TAP_INLINE_CACHE.get(cacheKey);
+        if (cached != null && cached.expiresAtMs > now && isSafeHttpUrl(cached.embedUrl)) {
+            return new TapProtectorResult(cached.embedUrl, null);
+        }
+
+        String[] slugInfo = parseEpisodeSlugAndNum(epPath);
+        String seriesSlug = slugInfo != null ? slugInfo[0] : "";
+        int epNum = 0;
+        if (slugInfo != null) {
+            try {
+                epNum = Integer.parseInt(slugInfo[1]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        // Fast path: 0s antivirus2 template prediction
+        if (!seriesSlug.isEmpty() && epNum > 0
+            && (serverName.isEmpty() || serverName.toLowerCase(Locale.ROOT).contains("kojima") || serverName.toLowerCase(Locale.ROOT).contains("oda"))) {
+            AntivirusSeriesTemplate tpl = ANTIVIRUS_SERIES_TEMPLATES.get(seriesSlug);
+            if (tpl != null) {
+                String predicted = buildEpisodeEmbedFromTemplate(tpl, epNum);
+                if (!predicted.isEmpty()) {
+                    try {
+                        FetchResult pRes = fetchHttpRaw("GET", predicted, TOPANIMES_ORIGIN + "/", null, null, true, 9000);
+                        if (pRes.statusCode >= 200 && pRes.statusCode < 300) {
+                            String signUrl = extractAntivirusCsrfSignUrl(pRes.body, predicted);
+                            if (!signUrl.isEmpty()) {
+                                SimpleCookieJar sj = new SimpleCookieJar();
+                                sj.absorb(predicted, pRes.setCookies);
+                                FetchResult sRes = fetchHttpRaw("GET", signUrl, predicted, null, sj.getHeaderFor(signUrl), true, 9000);
+                                String signedUrl = sRes.body != null ? sRes.body.trim() : "";
+                                if (sRes.statusCode >= 200 && sRes.statusCode < 300 && isSafeHttpUrl(signedUrl)) {
+                                    FetchResult m3uRes = fetchHttpRaw("GET", signedUrl, TOPANIMES_ORIGIN + "/", null, null, true, 7000);
+                                    if (m3uRes.statusCode >= 200 && m3uRes.statusCode < 300 && m3uRes.body.contains("#EXTM3U")) {
+                                        TAP_INLINE_CACHE.put(cacheKey, new TapCacheEntry(predicted, "", now + TAP_INLINE_CACHE_TTL_MS));
+                                        return new TapProtectorResult(predicted, signedUrl);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        try {
+            SimpleCookieJar jar = new SimpleCookieJar();
+            String savedMeti = PERSISTENT_PROTECTOR_COOKIES.get("xbr_mp_verified_v1");
+            if (savedMeti != null && !savedMeti.isEmpty()) jar.set("metilinksemvoce.site", "xbr_mp_verified_v1", savedMeti);
+            String savedTimer = PERSISTENT_PROTECTOR_COOKIES.get("mr_jmg_timer24h");
+            if (savedTimer != null && !savedTimer.isEmpty()) jar.set("subsbr.net", "mr_jmg_timer24h", savedTimer);
+
+            String currentUrl = rawUrl;
+            String currentReferer = !epPath.isEmpty() ? (TOPANIMES_ORIGIN + epPath) : (TOPANIMES_ORIGIN + "/");
+
+            // Step 1: tap_secure_issue AJAX
+            if (currentUrl.toLowerCase(Locale.ROOT).contains("action=tap_secure_issue")) {
+                String episodeId = getQueryParam(currentUrl, "episode");
+                String nonce = getQueryParam(currentUrl, "nonce");
+                String ajaxBase = currentUrl.split("\\?")[0];
+                String form = "action=tap_secure_issue&episode=" + URLEncoder.encode(episodeId, "UTF-8")
+                    + "&num=" + URLEncoder.encode(num, "UTF-8")
+                    + "&nonce=" + URLEncoder.encode(nonce, "UTF-8");
+                FetchResult ajaxRes = fetchHttpRaw("POST", ajaxBase, currentReferer, form, jar.getHeaderFor(ajaxBase), false, 12000);
+                if (ajaxRes.statusCode < 200 || ajaxRes.statusCode >= 300) return null;
+                JSONObject json = new JSONObject(ajaxRes.body.trim());
+                if (!json.optBoolean("success", false)) return null;
+                JSONObject dataObj = json.optJSONObject("data");
+                String issued = dataObj != null ? dataObj.optString("url", "").trim() : "";
+                if (!isSafeHttpUrl(issued)) return null;
+                currentUrl = issued;
+            }
+
+            // Step 2: metilinksemvoce.site challenge
+            String host = hostOfUrl(currentUrl);
+            if (host.equals("metilinksemvoce.site") || host.endsWith(".metilinksemvoce.site")) {
+                FetchResult mRes = fetchHttpRaw("GET", currentUrl, currentReferer, null, jar.getHeaderFor(currentUrl), false, 12000);
+                jar.absorb(currentUrl, mRes.setCookies);
+                String nextDest = "";
+                if (mRes.statusCode >= 300 && mRes.statusCode < 400 && !mRes.location.isEmpty()) {
+                    nextDest = unwrapMetilinkBridgeUrl(mRes.location);
+                } else {
+                    nextDest = extractMetilinkDestination(mRes.body, currentUrl);
+                    if (nextDest.isEmpty()) {
+                        String chUrl = "";
+                        long delayMs = 1500L;
+                        Matcher baseM = Pattern.compile("\\bconst\\s+base\\s*=\\s*([\"'])((?:\\\\.|(?!\\1)[^\\\\])+)\\1").matcher(mRes.body);
+                        if (baseM.find()) {
+                            String rawBase = decodeBasicEntities(baseM.group(2).replace("\\u0026", "&").replace("\\/", "/"));
+                            if (rawBase.contains("__mpc")) {
+                                String sep = rawBase.contains("?") ? "&" : "?";
+                                chUrl = resolveRelativeUrl(currentUrl, rawBase + sep + "__mpc_evt=1&__mpc_wd=0");
+                                Matcher dM = Pattern.compile("\\bconst\\s+delay\\s*=\\s*(\\d+)").matcher(mRes.body);
+                                if (dM.find()) {
+                                    try {
+                                        delayMs = Math.min(8000L, Math.max(500L, Long.parseLong(dM.group(1))));
+                                    } catch (NumberFormatException ignored) {
+                                    }
+                                }
+                            }
+                        }
+                        if (chUrl.isEmpty()) {
+                            Matcher chM = Pattern.compile("var\\s+nextUrl\\s*=\\s*[\"']([^\"']*__mpc=[^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(mRes.body);
+                            if (chM.find()) {
+                                chUrl = resolveRelativeUrl(currentUrl, decodeBasicEntities(chM.group(1)));
+                                delayMs = 300L;
+                            }
+                        }
+                        if (!chUrl.isEmpty() && isSafeHttpUrl(chUrl)) {
+                            if (delayMs > 0) Thread.sleep(delayMs);
+                            FetchResult cRes = fetchHttpRaw("GET", chUrl, currentUrl, null, jar.getHeaderFor(chUrl), false, 12000);
+                            jar.absorb(chUrl, cRes.setCookies);
+                            if (cRes.statusCode >= 300 && cRes.statusCode < 400 && !cRes.location.isEmpty()) {
+                                nextDest = unwrapMetilinkBridgeUrl(cRes.location);
+                            } else {
+                                nextDest = extractMetilinkDestination(cRes.body, chUrl);
+                            }
+                            if (nextDest.isEmpty() || nextDest.contains("metilinksemvoce.site")) {
+                                FetchResult fRes = fetchHttpRaw("GET", !nextDest.isEmpty() ? nextDest : currentUrl, chUrl, null, jar.getHeaderFor(currentUrl), false, 12000);
+                                jar.absorb(currentUrl, fRes.setCookies);
+                                nextDest = (fRes.statusCode >= 300 && fRes.statusCode < 400 && !fRes.location.isEmpty())
+                                    ? unwrapMetilinkBridgeUrl(fRes.location)
+                                    : extractMetilinkDestination(fRes.body, currentUrl);
+                            }
+                        }
+                    }
+                }
+                String verifiedMeti = jar.getValue("metilinksemvoce.site", "xbr_mp_verified_v1");
+                if (!verifiedMeti.isEmpty()) PERSISTENT_PROTECTOR_COOKIES.put("xbr_mp_verified_v1", verifiedMeti);
+                if (!isSafeHttpUrl(nextDest)) return null;
+                currentReferer = currentUrl;
+                currentUrl = nextDest;
+                host = hostOfUrl(currentUrl);
+            }
+
+            // Step 3: subsbr.net timer & unlock
+            if (host.equals("subsbr.net") || host.endsWith(".subsbr.net")) {
+                FetchResult sRes = fetchHttpRaw("GET", currentUrl, currentReferer, null, jar.getHeaderFor(currentUrl), true, 12000);
+                jar.absorb(sRes.finalUrl, sRes.setCookies);
+                String proplayer = "";
+                Matcher directPro = Pattern.compile("https?://(?:www\\.)?topanimes\\.(?:org|net)/player\\.php\\?[^\"'\\s<>]+", Pattern.CASE_INSENSITIVE).matcher(sRes.body);
+                if (directPro.find()) {
+                    proplayer = decodeBasicEntities(directPro.group(0));
+                }
+                if (proplayer.isEmpty()) {
+                    String token = getQueryParam(sRes.finalUrl, "token");
+                    Matcher tokM = Pattern.compile("searchParams\\.set\\(\\s*['\"]token['\"]\\s*,\\s*[\"']([^\"']{16,})[\"']\\s*\\)").matcher(sRes.body);
+                    if (tokM.find()) token = tokM.group(1);
+                    String endpointPath = "/topanimeshd.php";
+                    Matcher epPathM = Pattern.compile("new\\s+URL\\(\\s*['\"]([^'\"]+\\.php)['\"]\\s*,\\s*location\\.origin\\s*\\)").matcher(sRes.body);
+                    if (epPathM.find()) endpointPath = epPathM.group(1);
+                    int waitSec = 10;
+                    Matcher wM = Pattern.compile("\\bconst\\s+total\\s*=\\s*Math\\.max\\(\\s*0\\s*,\\s*parseInt\\(\\s*['\"](\\d+)['\"]").matcher(sRes.body);
+                    if (wM.find()) {
+                        try {
+                            waitSec = Math.min(60, Math.max(0, Integer.parseInt(wM.group(1))));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    if (!token.isEmpty()) {
+                        if (waitSec > 0) Thread.sleep((waitSec + 1L) * 1000L);
+                        String unlockUrl = extractOriginWithSlash(sRes.finalUrl, "https://subsbr.net/").replaceAll("/+$", "")
+                            + (endpointPath.startsWith("/") ? endpointPath : ("/" + endpointPath))
+                            + "?token=" + URLEncoder.encode(token, "UTF-8") + "&unlock=1";
+                        for (int attempt = 0; attempt < 8; attempt++) {
+                            FetchResult uRes = fetchHttpRaw("GET", unlockUrl, sRes.finalUrl, null, jar.getHeaderFor(unlockUrl), true, 12000);
+                            jar.absorb(unlockUrl, uRes.setCookies);
+                            if (uRes.statusCode == 425 || (uRes.statusCode >= 200 && uRes.statusCode < 300)) {
+                                try {
+                                    JSONObject uJson = new JSONObject(uRes.body.trim());
+                                    if (uJson.optBoolean("ok", false)) {
+                                        String pp = uJson.optString("proplayer", "").trim();
+                                        if (isSafeHttpUrl(pp)) {
+                                            proplayer = pp;
+                                            break;
+                                        }
+                                    }
+                                    int waitAgain = uJson.optInt("wait", uJson.optInt("remaining", 0));
+                                    if (uRes.statusCode == 425 && waitAgain > 0 && attempt < 7) {
+                                        Thread.sleep(Math.min(45, Math.max(1, waitAgain)) * 1000L + 200L);
+                                        continue;
+                                    }
+                                    break;
+                                } catch (Exception ignored) {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                String timerCookie = jar.getValue("subsbr.net", "mr_jmg_timer24h");
+                if (!timerCookie.isEmpty()) PERSISTENT_PROTECTOR_COOKIES.put("mr_jmg_timer24h", timerCookie);
+                if (!isSafeHttpUrl(proplayer)) return null;
+                currentReferer = currentUrl;
+                currentUrl = proplayer;
+            }
+
+            // Step 4: topanimes.org/player.php -> #ppFrame
+            String proplayerUrl = currentUrl;
+            if (isTopAnimesHost(hostOfUrl(currentUrl)) && currentUrl.toLowerCase(Locale.ROOT).contains("/player.php")) {
+                String livePp = currentUrl.replace("://topanimes.net", "://topanimes.org").replace("://www.topanimes.net", "://topanimes.org");
+                FetchResult ppRes = fetchHttpRaw("GET", livePp, currentReferer, null, jar.getHeaderFor(livePp), true, 12000);
+                if (ppRes.statusCode < 200 || ppRes.statusCode >= 300) return null;
+                String iframeSrc = extractProPlayerIframeSrc(ppRes.body, ppRes.finalUrl);
+                if (iframeSrc.isEmpty()) return null;
+                TAP_INLINE_CACHE.put(cacheKey, new TapCacheEntry(iframeSrc, livePp, System.currentTimeMillis() + TAP_INLINE_CACHE_TTL_MS));
+                if (!seriesSlug.isEmpty() && epNum > 0) {
+                    AntivirusSeriesTemplate tpl = extractAntivirusSeriesTemplate(iframeSrc, epNum);
+                    if (tpl != null) ANTIVIRUS_SERIES_TEMPLATES.put(seriesSlug, tpl);
+                }
+                return new TapProtectorResult(iframeSrc, null);
+            }
+
+            return isSafeHttpUrl(proplayerUrl) ? new TapProtectorResult(proplayerUrl, null) : null;
+        } catch (Exception e) {
+            Log.w(TAG, "TAP protector resolution failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static String unwrapMetilinkBridgeUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String decoded = decodeBasicEntities(raw).trim();
+        if (decoded.toLowerCase(Locale.ROOT).contains("/bridge.php")) {
+            String u = getQueryParam(decoded, "u");
+            if (!u.isEmpty() && isSafeHttpUrl(u)) return u;
+        }
+        return isSafeHttpUrl(decoded) ? decoded : "";
+    }
+
+    private static String extractMetilinkDestination(String html, String baseUrl) {
+        if (html == null || html.isEmpty()) return "";
+        Matcher jsM = Pattern.compile("\\b(?:var|let|const)\\s+destination\\s*=\\s*([\"'])((?:\\\\.|(?!\\1)[^\\\\])+)\\1", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (jsM.find()) {
+            String u = unwrapMetilinkBridgeUrl(resolveRelativeUrl(baseUrl, jsM.group(2).replace("\\/", "/")));
+            if (!u.isEmpty()) return u;
+        }
+        Matcher metaM = Pattern.compile("<meta[^>]+http-equiv\\s*=\\s*[\"']?refresh[\"']?[^>]+content\\s*=\\s*[\"'][^\"']*url=([^\"'>\\s]+)", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (metaM.find()) {
+            String u = unwrapMetilinkBridgeUrl(resolveRelativeUrl(baseUrl, metaM.group(1)));
+            if (!u.isEmpty()) return u;
+        }
+        Matcher brM = Pattern.compile("/bridge\\.php\\?u=([^\"'\\s<>]+)", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (brM.find()) {
+            String u = unwrapMetilinkBridgeUrl(resolveRelativeUrl(baseUrl, "/bridge.php?u=" + brM.group(1)));
+            if (!u.isEmpty()) return u;
+        }
+        return "";
     }
 
     static String unwrapAvisoUrl(String rawUrl) {

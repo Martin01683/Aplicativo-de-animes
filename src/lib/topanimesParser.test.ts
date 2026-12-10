@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  classifyProviderKind,
   extractDooPlayAjaxConfig,
   extractDooPlayNonce,
   extractMissingDooPlayerOptions,
@@ -668,6 +669,76 @@ describe('topanimesParser', () => {
       normalizeAudioAgnosticSeriesUrlKey(orgSeries)
     );
   });
+
+  it('parses the new #tap-episode-player layout with en-dash title, cover poster, and deferred TAP server URLs', () => {
+    const html = `
+      <html><body>
+        <div id="tap-episode-player">
+          <div class="tap-episode-title">Tsuihou sareta Tensei Juukishi – Episódio 24</div>
+          <div class="tap-episode-cover">
+            <img src="https://image.tmdb.org/t/p/w780/juukishi24.jpg" alt="cover" />
+          </div>
+          <div class="tap-servers">
+            <button class="tap-open" data-num="1"><span>▶</span> KojimaCDN</button>
+            <button class="tap-open" data-num="2">Zuplay</button>
+            <button class="tap-open" data-num="3">Vidstreaming</button>
+            <button class="tap-open" data-num="4">Ruplay</button>
+            <button class="tap-open" data-num="5">Aniplay</button>
+          </div>
+          <script>
+            const params = new URLSearchParams();
+            params.set('action', 'tap_secure_issue');
+            params.set('episode', '55110');
+            params.set('nonce', 'tapnonce9988');
+            fetch('https://topanimes.org/wp-admin/admin-ajax.php', { method: 'POST', body: params });
+          </script>
+        </div>
+      </body></html>
+    `;
+
+    const ep = parseEpisodePageHtml(
+      html,
+      'https://topanimes.org/episodio/tsuihou-sareta-tensei-juukishi-episodio-24/'
+    );
+    assert.equal(ep.title, 'Tsuihou sareta Tensei Juukishi – Episódio 24');
+    assert.equal(ep.seriesTitle, 'Tsuihou sareta Tensei Juukishi');
+    assert.equal(ep.episodeLabel, 'Episódio 24');
+    assert.equal(ep.poster, 'https://image.tmdb.org/t/p/w780/juukishi24.jpg');
+    assert.equal(
+      ep.seriesUrl,
+      'https://topanimes.org/animes/tsuihou-sareta-tensei-juukishi/'
+    );
+    assert.equal(ep.options.length, 5);
+    assert.deepEqual(
+      ep.options.map((o) => [o.nume, o.label, o.providerKind]),
+      [
+        ['1', 'KojimaCDN', 'kojima'],
+        ['2', 'Zuplay', 'zuplay'],
+        ['3', 'Vidstreaming', 'vidstreaming'],
+        ['4', 'Ruplay', 'playerjs'],
+        ['5', 'Aniplay', 'abyss'],
+      ]
+    );
+    assert.match(ep.options[0].embedUrl, /action=tap_secure_issue/);
+    assert.match(ep.options[0].embedUrl, /episode=55110/);
+    assert.match(ep.options[0].embedUrl, /nonce=tapnonce9988/);
+    assert.match(ep.options[0].embedUrl, /num=1/);
+  });
+
+  it('classifies updated provider domains (OdaCDN, fsst.online, incvideo, hydrax)', () => {
+    assert.equal(classifyProviderKind('OdaCDN', ''), 'kojima');
+    assert.equal(classifyProviderKind('Servidor 4', 'https://fsst.online/embed/12345'), 'playerjs');
+    assert.equal(
+      classifyProviderKind('Servidor 4', 'https://www.incvideo1.online/embed/12345'),
+      'playerjs'
+    );
+    assert.equal(classifyProviderKind('Servidor 5', 'https://hydrax.net/watch?v=abc'), 'abyss');
+    assert.equal(
+      classifyProviderKind('Servidor 5', 'https://playhydrax.com/watch?v=abc'),
+      'abyss'
+    );
+  });
 });
+
 
 

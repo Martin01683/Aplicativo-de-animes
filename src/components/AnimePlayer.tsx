@@ -361,8 +361,26 @@ export function AnimePlayer({
   );
 
   type PlaybackMode = 'direct-cors' | 'proxy' | 'direct-nocors';
-  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>(
-    preferDirect || isLocalOfflineActive ? 'direct-cors' : 'proxy'
+  const isNoCorsDirectMp4Stream = useCallback(
+    (stream: { url: string; format?: string } | null | undefined): boolean => {
+      if (!preferDirect || !stream?.url) return false;
+      if (stream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(stream.url)) return false;
+      return /booonceivu\.shop|fsst\.online|csst\.online|incvideo|secvideo|\/sora\/\d+\/|[?&]X-Amz-(?:Signature|Algorithm)=/i.test(
+        stream.url
+      );
+    },
+    [preferDirect]
+  );
+  const resolveInitialPlaybackMode = useCallback(
+    (stream: { url: string; format?: string } | null | undefined, offline: boolean): PlaybackMode => {
+      if (offline) return 'direct-cors';
+      if (isNoCorsDirectMp4Stream(stream)) return 'direct-nocors';
+      return preferDirect ? 'direct-cors' : 'proxy';
+    },
+    [isNoCorsDirectMp4Stream, preferDirect]
+  );
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>(() =>
+    resolveInitialPlaybackMode(activeStream, isLocalOfflineActive)
   );
   const [retryToken, setRetryToken] = useState(0);
 
@@ -813,8 +831,8 @@ export function AnimePlayer({
 
   // Reset playback mode whenever stream or preferDirect changes
   useEffect(() => {
-    setPlaybackMode(preferDirect || isLocalOfflineActive ? 'direct-cors' : 'proxy');
-  }, [activeStream?.url, isLocalOfflineActive, preferDirect]);
+    setPlaybackMode(resolveInitialPlaybackMode(activeStream, isLocalOfflineActive));
+  }, [activeStream, isLocalOfflineActive, resolveInitialPlaybackMode]);
 
   // Reset speed per video
   useEffect(() => {
@@ -947,7 +965,12 @@ export function AnimePlayer({
       setErrorMsg('Não foi possível reproduzir o vídeo salvo offline. Tente baixar novamente.');
       return;
     }
+    const startedNoCorsDirect = isNoCorsDirectMp4Stream(activeStream);
     if (playbackMode === 'direct-cors') {
+      setPlaybackMode('proxy');
+      return;
+    }
+    if (playbackMode === 'direct-nocors' && startedNoCorsDirect) {
       setPlaybackMode('proxy');
       return;
     }
@@ -957,14 +980,19 @@ export function AnimePlayer({
       /googlevideo\.com|incvideo1\.|filevideo1\.|b-cdn\.net|sssrr\.org|iamcdn\.net|abyss/i.test(
         activeStream.url
       );
-    if (playbackMode === 'proxy' && !isHlsStream && !requiresProxyHeaders) {
+    if (
+      playbackMode === 'proxy' &&
+      !startedNoCorsDirect &&
+      !isHlsStream &&
+      !requiresProxyHeaders
+    ) {
       setPlaybackMode('direct-nocors');
       return;
     }
     if (serverRetryCountRef.current < 1) {
       serverRetryCountRef.current += 1;
       autoStartNextRef.current = true;
-      setPlaybackMode(preferDirect ? 'direct-cors' : 'proxy');
+      setPlaybackMode(resolveInitialPlaybackMode(activeStream, false));
       setRetryToken((n) => n + 1);
       return;
     }
@@ -980,10 +1008,11 @@ export function AnimePlayer({
   }, [
     activeStream,
     clearLoadWatchdog,
+    isNoCorsDirectMp4Stream,
     loadingEpisode,
     onServerPlaybackFailed,
     playbackMode,
-    preferDirect,
+    resolveInitialPlaybackMode,
     selectedServerNume,
   ]);
 

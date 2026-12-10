@@ -6,6 +6,7 @@ export interface HttpFetchOptions {
   body?: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  redirect?: 'follow' | 'manual';
 }
 
 export interface HttpFetchResult {
@@ -14,6 +15,8 @@ export interface HttpFetchResult {
   finalUrl: string;
   body: string;
   retryAfter?: string;
+  setCookies?: string[];
+  location?: string;
 }
 
 export type HttpFetcher = (url: string, options?: HttpFetchOptions) => Promise<HttpFetchResult>;

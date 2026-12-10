@@ -635,6 +635,8 @@ public class LocalProxyPlugin extends Plugin {
             }
         }
         int timeoutMs = call.getInt("timeoutMs", 12000);
+        String redirectMode = call.getString("redirect", "follow");
+        boolean followRedirects = !"manual".equalsIgnoreCase(redirectMode);
 
         if (executor == null || executor.isShutdown()) {
             startProxyServer();
@@ -650,10 +652,13 @@ public class LocalProxyPlugin extends Plugin {
                     accept,
                     null,
                     timeoutMs,
+                    timeoutMs,
                     method,
                     requestBody,
                     contentType,
-                    customHeaders
+                    customHeaders,
+                    null,
+                    followRedirects
                 );
                 conn = res.connection;
                 int status = conn.getResponseCode();
@@ -673,6 +678,26 @@ public class LocalProxyPlugin extends Plugin {
                 String retryAfter = conn.getHeaderField("Retry-After");
                 if (retryAfter != null && !retryAfter.trim().isEmpty()) {
                     ret.put("retryAfter", retryAfter.trim());
+                }
+                String location = conn.getHeaderField("Location");
+                if (location != null && !location.trim().isEmpty()) {
+                    ret.put("location", location.trim());
+                }
+                JSONArray setCookiesArr = new JSONArray();
+                Map<String, java.util.List<String>> allHeaders = conn.getHeaderFields();
+                if (allHeaders != null) {
+                    for (Map.Entry<String, java.util.List<String>> entry : allHeaders.entrySet()) {
+                        if (entry.getKey() != null && "set-cookie".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                            for (String sc : entry.getValue()) {
+                                if (sc != null && !sc.trim().isEmpty()) {
+                                    setCookiesArr.put(sc.trim());
+                                }
+                            }
+                        }
+                    }
+                }
+                if (setCookiesArr.length() > 0) {
+                    ret.put("setCookies", setCookiesArr);
                 }
                 call.resolve(ret);
             } catch (Exception e) {
@@ -2672,6 +2697,36 @@ public class LocalProxyPlugin extends Plugin {
         Map<String, String> customHeaders,
         ActiveProxyConnection proxyHandle
     ) throws IOException {
+        return openWithRedirects(
+            rawUrl,
+            referer,
+            accept,
+            rangeHeader,
+            connectTimeoutMs,
+            readTimeoutMs,
+            initialMethod,
+            requestBody,
+            contentType,
+            customHeaders,
+            proxyHandle,
+            true
+        );
+    }
+
+    private static RedirectResult openWithRedirects(
+        String rawUrl,
+        String referer,
+        String accept,
+        String rangeHeader,
+        int connectTimeoutMs,
+        int readTimeoutMs,
+        String initialMethod,
+        String requestBody,
+        String contentType,
+        Map<String, String> customHeaders,
+        ActiveProxyConnection proxyHandle,
+        boolean followRedirects
+    ) throws IOException {
         String currentUrl = rawUrl;
         String currentMethod = "POST".equalsIgnoreCase(initialMethod)
             ? "POST"
@@ -2681,7 +2736,8 @@ public class LocalProxyPlugin extends Plugin {
                     ? "HEAD"
                     : "GET";
         String currentBody = "POST".equals(currentMethod) ? requestBody : null;
-        for (int hop = 0; hop <= 4; hop++) {
+        int maxHops = followRedirects ? 4 : 0;
+        for (int hop = 0; hop <= maxHops; hop++) {
             if (proxyHandle != null && proxyHandle.cancelled.get()) {
                 throw new IOException("Sessão de proxy cancelada.");
             }
@@ -2715,7 +2771,8 @@ public class LocalProxyPlugin extends Plugin {
             if (referer != null
                 && !referer.isEmpty()
                 && isSafeHttpUrl(referer)
-                && !(isFileVideo && referer.toLowerCase(Locale.ROOT).contains("csst.online"))
+                && !(isFileVideo && (referer.toLowerCase(Locale.ROOT).contains("csst.online")
+                    || referer.toLowerCase(Locale.ROOT).contains("fsst.online")))
                 && !isTikTokCdn) {
                 conn.setRequestProperty("Referer", referer);
             }
@@ -2755,6 +2812,9 @@ public class LocalProxyPlugin extends Plugin {
 
             int code = conn.getResponseCode();
             if (code >= 300 && code < 400) {
+                if (!followRedirects) {
+                    return new RedirectResult(conn, parsed.toString());
+                }
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
                 if (loc == null || loc.isEmpty()) {

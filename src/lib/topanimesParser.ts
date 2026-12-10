@@ -23,6 +23,11 @@ import { isSafeExternalHttpUrl, normalizeTopAnimesUrl, unwrapAvisoUrl } from './
 import { isUncensoredEpisodeTitle } from './episodeAvailability.ts';
 import { decodeBasicHtmlEntities, splitAlternativeTitleString } from './catalog/idCodec.ts';
 import { formatServerLabel } from './serverLabel.ts';
+import {
+  buildTapSecureEmbedUrl,
+  extractTapEpisodeButtons,
+  parseTapEpisodeIssueScript,
+} from './topanimesProtector.ts';
 
 export { formatServerLabel };
 
@@ -1083,11 +1088,33 @@ export function classifyProviderKind(
 ): PlayerOption['providerKind'] {
   const lowerUrl = embedUrl.toLowerCase();
   const lowerLabel = label.toLowerCase();
-  if (lowerUrl.includes('/antivirus') || lowerLabel.includes('kojima')) return 'kojima';
+  if (
+    lowerUrl.includes('/antivirus') ||
+    lowerLabel.includes('kojima') ||
+    lowerLabel.includes('oda')
+  ) {
+    return 'kojima';
+  }
   if (lowerUrl.includes('sk-boyceta') || lowerLabel.includes('vidstreaming')) return 'vidstreaming';
   if (lowerUrl.includes('booonceivu') || lowerLabel.includes('zuplay')) return 'zuplay';
-  if (lowerUrl.includes('csst.online') || lowerLabel.includes('ruplay')) return 'playerjs';
-  if (lowerUrl.includes('abyss') || lowerUrl.includes('short.icu') || lowerLabel.includes('aniplay')) return 'abyss';
+  if (
+    lowerUrl.includes('csst.online') ||
+    lowerUrl.includes('fsst.online') ||
+    lowerUrl.includes('incvideo') ||
+    lowerUrl.includes('secvideo') ||
+    lowerLabel.includes('ruplay')
+  ) {
+    return 'playerjs';
+  }
+  if (
+    lowerUrl.includes('abyss') ||
+    lowerUrl.includes('short.icu') ||
+    lowerUrl.includes('hydrax.net') ||
+    lowerUrl.includes('playhydrax.com') ||
+    lowerLabel.includes('aniplay')
+  ) {
+    return 'abyss';
+  }
   if (lowerUrl.includes('blogger.com/video.g') || lowerLabel === 'bg') return 'blogger';
   return 'other';
 }
@@ -1098,12 +1125,13 @@ export function parseEpisodePageHtml(html: string, pageUrl: string): EpisodeDeta
   const isMovie = /\/filmes\//i.test(canonicalUrl);
 
   const hisTitle = cleanText($('#titleHis').text());
+  const tapTitle = cleanText($('.tap-episode-title, .pp-info strong').first().text());
   const h1Title = cleanText($('.sbox .data h1, .sheader .data h1, h1').first().text())
     .replace(/^\s*Assistir\s+/i, '')
-    .replace(/\s*-\s*TopAnimes\.net\s*$/i, '')
+    .replace(/\s*[-–—]\s*TopAnimes\.(?:net|org)\s*$/i, '')
     .trim();
 
-  const title = hisTitle || h1Title || 'Episódio';
+  const title = hisTitle || tapTitle || h1Title || 'Episódio';
 
   // Build iframe map keyed by `source-player-<nume>`
   const sourceMap = new Map<string, string>();
@@ -1138,7 +1166,48 @@ export function parseEpisodePageHtml(html: string, pageUrl: string): EpisodeDeta
     });
   });
 
-  // If no #playeroptionsul options matched but `.mega-protect-card[data-player-url]` exists, include it
+  // New TopAnimes TAP episode player (#tap-episode-player + .tap-open[data-num] + tap_secure_issue)
+  if (!options.length) {
+    const tapCfg = parseTapEpisodeIssueScript(html, canonicalUrl);
+    const tapButtons = extractTapEpisodeButtons(html);
+    if (tapCfg && tapButtons.length > 0) {
+      const tapCoverImg = $('.tap-episode-cover img').first();
+      const rawTapCover =
+        tapCoverImg.attr('data-src') ||
+        tapCoverImg.attr('data-lazy-src') ||
+        tapCoverImg.attr('src');
+      const tapCoverUrl = upgradeImageUrl(rawTapCover);
+      let epPath = '';
+      try {
+        epPath = new URL(canonicalUrl).pathname;
+      } catch {
+        // ignore invalid canonical URL
+      }
+      for (const btn of tapButtons) {
+        const initialLabel = formatServerLabel(btn.label, `Servidor ${btn.num}`);
+        const providerKind = classifyProviderKind(initialLabel, '');
+        const label = formatServerLabel(btn.label, `Servidor ${btn.num}`, providerKind);
+        const embedUrl = buildTapSecureEmbedUrl({
+          ajaxUrl: tapCfg.ajaxUrl,
+          episode: tapCfg.episode,
+          num: btn.num,
+          nonce: tapCfg.nonce,
+          epPath: epPath || undefined,
+          serverName: label,
+          coverUrl: tapCoverUrl || undefined,
+        });
+        if (!embedUrl) continue;
+        options.push({
+          nume: btn.num,
+          label,
+          embedUrl,
+          providerKind,
+        });
+      }
+    }
+  }
+
+  // If no #playeroptionsul or TAP options matched but `.mega-protect-card[data-player-url]` exists, include it
   if (!options.length) {
     const protectUrl = unwrapAvisoUrl($('.mega-protect-card[data-player-url]').attr('data-player-url') || '');
     if (protectUrl) {
@@ -1193,12 +1262,12 @@ export function parseEpisodePageHtml(html: string, pageUrl: string): EpisodeDeta
     }
   }
 
-  const epSplit = title.split(/\s+-\s+(?:EP\s*\d+|Epis[oó]dio\s*\d+)/i);
+  const epSplit = title.split(/\s+[-–—]\s+(?:EP\s*\d+|Epis[oó]dio\s*\d+)/i);
   const seriesTitle = cleanText(epSplit[0]) || title;
   const epMatch = title.match(/(?:EP|Epis[oó]dio)\s*(\d+)/i);
   const episodeLabel = epMatch ? `Episódio ${epMatch[1]}` : isMovie ? 'Filme Completo' : undefined;
 
-  const posterImg = $('.poster img').first();
+  const posterImg = $('.poster img, .tap-episode-cover img').first();
   const rawPoster =
     posterImg.attr('data-src') ||
     posterImg.attr('data-lazy-src') ||
@@ -1704,8 +1773,10 @@ export function extractStreamsFromEmbed(
       ? 'MixDrop'
       : embedUrl.includes('booonceivu.shop')
         ? 'Zuplay'
-        : embedUrl.includes('antivirus')
-          ? 'KojimaCDN'
-          : 'Direto',
+        : /(?:csst|fsst)\.online|incvideo|secvideo/i.test(embedUrl)
+          ? 'Ruplay'
+          : embedUrl.includes('antivirus')
+            ? 'KojimaCDN'
+            : 'Direto',
   };
 }

@@ -316,6 +316,7 @@ const rawNativePageFetcher: PageFetcher = async (url, options = {}) => {
     body: options.body,
     contentType: options.contentType,
     headers: options.headers,
+    redirect: options.redirect,
   });
 };
 
