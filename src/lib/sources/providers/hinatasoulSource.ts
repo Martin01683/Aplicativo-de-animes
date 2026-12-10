@@ -119,7 +119,11 @@ export function isHinataSoulEmbedUrl(rawUrl: string): boolean {
     if (/(?:^|\.)anitube22\.vip$/i.test(host) && /playerricas/i.test(parsed.pathname)) {
       return true;
     }
-    if (/(?:^|\.)fatshark\.xyz$/i.test(host) || /(?:^|\.)rs12fbv\.lol$/i.test(host)) {
+    if (
+      /(?:^|\.)fatshark\.xyz$/i.test(host) ||
+      /(?:^|\.)rs12fbv\.lol$/i.test(host) ||
+      /(?:^|\.)coempregos\.com\.br$/i.test(host)
+    ) {
       return true;
     }
     if (
@@ -787,7 +791,7 @@ async function followHinataSoulRedirectForVid(
 ): Promise<string | null> {
   let currentUrl = startUrl;
   let currentRef = referer;
-  for (let hop = 0; hop < 4; hop += 1) {
+  for (let hop = 0; hop < 5; hop += 1) {
     if (!isSafeExternalHttpUrl(currentUrl)) return null;
     const directVid = extractVidUrlFromPlayerPage(currentUrl);
     if (directVid) return directVid;
@@ -800,9 +804,13 @@ async function followHinataSoulRedirectForVid(
       const bodyVid = extractVidUrlFromPlayerPage(res.finalUrl || currentUrl, res.body);
       if (bodyVid) return bodyVid;
 
-      const metaRefresh = res.body.match(
-        /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i
-      );
+      const metaRefresh =
+        res.body.match(
+          /<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)/i
+        ) ||
+        res.body.match(
+          /<meta[^>]+content=["'][^"']*url=([^"'\s>]+)[^>]+http-equiv=["']?refresh["']?/i
+        );
       if (metaRefresh?.[1]) {
         currentRef = currentUrl;
         currentUrl = new URL(metaRefresh[1].replace(/&amp;/g, '&'), currentUrl).href;

@@ -17,6 +17,7 @@ import {
 } from './sources/sourceAggregator';
 import {
   clearHinataSoulCaches,
+  isHinataSoulEmbedUrl,
   resolveFromHinataSoulSource,
 } from './sources/providers/hinatasoulSource';
 import { resolveFromTopAnimesSource } from './sources/providers/topanimesSource';
@@ -680,5 +681,80 @@ test('isCloudflareBlockResponse and testEpisodeSource report clear diagnostics f
   assert.equal(embedRes.status, 'error');
   assert.match(embedRes.errorMessage || '', /Cloudflare \(HTTP 403\)/i);
 });
+
+test('Hinata Soul recognizes coempregos.com.br and follows fatshark -> rs12fbv -> coempregos -> playerricas fallback chain', async () => {
+  assert.equal(isHinataSoulEmbedUrl('https://www.coempregos.com.br/?token=abc'), true);
+  assert.equal(isHinataSoulEmbedUrl('https://fatshark.xyz/filez5.php?t=abc'), true);
+  assert.equal(isHinataSoulEmbedUrl('https://rs12fbv.lol/data15.php?token=abc'), true);
+  assert.equal(isHinataSoulEmbedUrl('https://example.com/video'), false);
+
+  clearHinataSoulCaches();
+  const r2Url = 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/zful/590377.mp4';
+  const mockFetcher: HttpFetcher = async (url, opts) => {
+    if (url.startsWith('https://fatshark.xyz/filez5.php')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: '<meta content="0; url=https://rs12fbv.lol/data15.php?token=tok1" http-equiv="refresh">',
+      };
+    }
+    if (url.startsWith('https://rs12fbv.lol/data15.php')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: '<meta http-equiv="refresh" content="0; url=https://www.coempregos.com.br/?token=tok1">',
+      };
+    }
+    if (url.startsWith('https://www.coempregos.com.br/')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <script>var url = 'https://api.anivideo.fun/videohls.php?d=dummy.m3u8';</script>
+          <div id="player">
+            <iframe src="https://www.anitube22.vip/playerricas.php?name=apphd/590377.mp4&amp;pais=BR&amp;url=${r2Url}"></iframe>
+          </div>`,
+      };
+    }
+    if (url === 'https://cdn.taboola.com/libtrc/unpkg/tfa.js') {
+      return { status: 200, ok: true, finalUrl: url, body: 'x'.repeat(500) };
+    }
+    if (url.startsWith('https://ads.animeyabu.net/adblock2.php')) {
+      if (opts?.method === 'POST') {
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify([{ ads: 'OK', publicidade: '?wmsAuthSign=tok123' }]),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=signed590377' }]),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const fromChain = await resolveEmbedByUrl(mockFetcher, 'https://fatshark.xyz/filez5.php?t=tok1');
+  assert.equal(fromChain.status, 'resolved');
+  assert.equal(fromChain.provider, 'Hinata Soul');
+  assert.equal(fromChain.streams.length, 1);
+  assert.equal(fromChain.streams[0].height, 1080);
+  assert.equal(fromChain.streams[0].url, `${r2Url}?X-Amz-Signature=signed590377`);
+
+  const fromCoempregos = await resolveEmbedByUrl(
+    mockFetcher,
+    'https://www.coempregos.com.br/?token=tok1'
+  );
+  assert.equal(fromCoempregos.status, 'resolved');
+  assert.equal(fromCoempregos.streams[0].url, `${r2Url}?X-Amz-Signature=signed590377`);
+});
+
 
 
