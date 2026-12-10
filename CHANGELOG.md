@@ -2,34 +2,43 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
-## [v1.0.61] — 2026-12-10
+## [v1.0.62] — 2026-12-10
 
 ### Correções
-- Episódios aparecem sempre como "EP N" (`32190c5`)
-- Título do catálogo não abre mais um anime parecido de outra obra (`bdc5ebf`)
-- Marcador "SUB" dos cards passa a ser "LEG" (`c6330f2`)
-- Textos do aria2c e do yt-dlp mais simples (`b6ec07d`)
-- Episódios assistidos no player nativo mostram a própria imagem (`dbb30ea`)
-- Aniplay volta a aparecer em "Transmitir para TV" (`2982c64`)
-- Títulos do AniList que existem nos provedores deixam de aparecer como Indisponível (`758a796`)
-- A notificação de nova versão rola a tela até o fim do caminho (`4dff2d8`)
-- Rótulo Dublado só aparece quando é mesmo a versão dublada (`c142573`)
-- Alinha as tags exibidas com o site público do AniList (`0df7c2d`)
-- Mostra "Sem censura" só no servidor que tem a versão sem censura (`4e207af`)
-- Arrastar e soltar volta a funcionar no Android (`27a533e`)
-- Botão de apagar não muda de lugar ao pedir confirmação (`a6749ba`)
-- Mostra todas as tags do AniList na página do anime (`97d2f70`)
-- Borda da barra de notificações não mexe no brilho nem no volume (`5ce770c`)
-- Mantém os filtros do Catálogo durante a sessão (`fdbccde`)
-- Corrige animes que apareciam na temporada errada (`fcf4996`)
+- Solução temporária para novo layout e protetor dos servidores (`90b5b9a`)
+- Traduz as tags que ainda estavam sem tradução (`68196c1`)
 
 ### Melhorias e Manutenção
-- Remove os 2 avisos do ESLint (`844fe38`)
+- Desliga a atribuição do Claude em commits e pull requests (`e9d8d34`)
+
+## [v1.0.61] — 2026-12-09
+
+### Correções
+- Episódios aparecem sempre como "EP N" (`8476719`)
+- Título do catálogo não abre mais um anime parecido de outra obra (`20479df`)
+- Marcador "SUB" dos cards passa a ser "LEG" (`3fb359c`)
+- Textos do aria2c e do yt-dlp mais simples (`3689ca3`)
+- Episódios assistidos no player nativo mostram a própria imagem (`3182604`)
+- Aniplay volta a aparecer em "Transmitir para TV" (`63db927`)
+- Títulos do AniList que existem nos provedores deixam de aparecer como Indisponível (`2ca3bf5`)
+- A notificação de nova versão rola a tela até o fim do caminho (`f64b833`)
+- Rótulo Dublado só aparece quando é mesmo a versão dublada (`60ced6e`)
+- Alinha as tags exibidas com o site público do AniList (`9e78672`)
+- Mostra "Sem censura" só no servidor que tem a versão sem censura (`ed4f348`)
+- Arrastar e soltar volta a funcionar no Android (`8880f2d`)
+- Botão de apagar não muda de lugar ao pedir confirmação (`b80c02a`)
+- Mostra todas as tags do AniList na página do anime (`5e7996c`)
+- Borda da barra de notificações não mexe no brilho nem no volume (`bf9360a`)
+- Mantém os filtros do Catálogo durante a sessão (`1f7e869`)
+- Corrige animes que apareciam na temporada errada (`a8f2103`)
+
+### Melhorias e Manutenção
+- Remove os 2 avisos do ESLint (`476f954`)
 
 ## [v1.0.60] — 2026-12-09
 
 ### Correções
-- Player nativo volta a aceitar os links .org do TopAnimes (`5e8f8cc`)
+- Player nativo volta a aceitar os links .org do TopAnimes (`fe7c2ce`)
 - Pre-push explica e não trava quando o Node é antigo para o Capacitor 9 (`08b0a31`)
 
 ### Melhorias e Manutenção
