@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.63] — 2026-12-10
+
+### Correções
+- Corrige cabeçalhos do proxy e adiciona alerta de saúde dos servidores (`44afbc9`)
+
 ## [v1.0.62] — 2026-12-10
 
 ### Correções
