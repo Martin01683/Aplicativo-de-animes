@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'vitest';
 import type { HttpFetcher } from '../httpTypes';
 import { dispatchAnisyncApiRequest, clearAnisyncRouterCaches } from '../anisyncApiRouter';
@@ -1083,6 +1085,64 @@ test('mapRawAniListMediaTags translates tags, preserves spoiler flags and keeps 
     ]
   );
   assert.equal(mapped[0].category, 'Conteúdo Sexual');
+});
+
+test('mapRawAniListMediaTags translates adult tags to PT-BR like the other tags', () => {
+  const mapped = mapRawAniListMediaTags([
+    {
+      name: 'Large Breasts',
+      category: 'Sexual Content',
+      description: 'Features a character with larger-than-average breasts.',
+      rank: 80,
+      isMediaSpoiler: false,
+      isGeneralSpoiler: false,
+      isAdult: true,
+    },
+    {
+      name: 'Omegaverse',
+      category: 'Setting-Universe',
+      description: 'Alternative universe that prominently features dynamics modeled after wolves.',
+      rank: 60,
+      isMediaSpoiler: false,
+      isGeneralSpoiler: false,
+      isAdult: true,
+    },
+  ]);
+
+  assert.deepEqual(
+    mapped.map((t) => [t.name, t.label, t.category]),
+    [
+      ['Large Breasts', 'Seios Grandes', 'Conteúdo Sexual'],
+      ['Omegaverse', 'Omegaverse', 'Universo'],
+    ]
+  );
+  // A descrição em português substitui a do AniList, que vem em inglês
+  assert.ok(mapped[0].description?.includes('seios maiores que a média'));
+  assert.ok(mapped[1].description?.includes('alfas, betas e ômegas'));
+});
+
+test('every AniList tag, adult ones included, has a PT-BR label and description', async () => {
+  const { ANILIST_TAG_PT_TRANSLATIONS } = await import('./providers/anilistTaxonomyPt');
+  const { ANILIST_TAG_PT_DESCRIPTIONS } = await import('./providers/anilistTagDescriptionsPt');
+  // Lista de tags do AniList (MediaTagCollection). Uma tag fora dos dicionários aparece em inglês.
+  const { tags } = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), 'tests/fixtures/anilist/media-tag-collection.json'), 'utf8')
+  ) as { tags: Array<{ name: string; isAdult: boolean }> };
+  assert.ok(tags.some((t) => t.isAdult));
+
+  assert.deepEqual(
+    tags.filter((t) => !Object.hasOwn(ANILIST_TAG_PT_TRANSLATIONS, t.name)).map((t) => t.name),
+    []
+  );
+  assert.deepEqual(
+    tags.filter((t) => !Object.hasOwn(ANILIST_TAG_PT_DESCRIPTIONS, t.name)).map((t) => t.name),
+    []
+  );
+  // Os dois dicionários têm exatamente as mesmas tags
+  assert.deepEqual(
+    Object.keys(ANILIST_TAG_PT_TRANSLATIONS).sort(),
+    Object.keys(ANILIST_TAG_PT_DESCRIPTIONS).sort()
+  );
 });
 
 test('mapRawAniListMediaTags keeps every AniList tag, without the old 18-tag limit', () => {

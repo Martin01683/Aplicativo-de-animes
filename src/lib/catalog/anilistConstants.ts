@@ -258,7 +258,7 @@ export function sanitizeAniListTagName(raw: string): string | null {
 
 /**
  * Lightweight fallback formatter for client components that do not bundle the full
- * 363-tag PT-BR dictionary (live taxonomy already supplies translated labels).
+ * PT-BR tag dictionary (live taxonomy already supplies translated labels).
  */
 export function formatPopularAniListTagLabel(name: string): string {
   return Object.hasOwn(POPULAR_TAG_LABEL_MAP, name) ? POPULAR_TAG_LABEL_MAP[name] : name;
