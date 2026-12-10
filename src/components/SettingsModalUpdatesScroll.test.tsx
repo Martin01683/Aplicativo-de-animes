@@ -94,4 +94,44 @@ describe('keepUpdatesPanelInView', () => {
     expect(scrollTo).toHaveBeenCalledTimes(1);
     expect(observers[0].disconnect).toHaveBeenCalled();
   });
+
+  it('scrolls far enough to make the update download button visible when the panel is taller than the viewport', () => {
+    const { scroller, panel, scrollTo } = setup(500);
+    scroller.getBoundingClientRect = () => ({ top: 100, height: 600 }) as DOMRect;
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+
+    const btn = document.createElement('button');
+    btn.setAttribute('data-update-download-button', 'true');
+    btn.getBoundingClientRect = () => ({ top: 100 + 1180, height: 40 }) as DOMRect;
+    panel.appendChild(btn);
+
+    keepUpdatesPanelInView(scroller, panel);
+    // Button bottom is at 1180 + 40 = 1220; with 600px viewport and 28px bottom margin -> 1220 - 600 + 28 = 648
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 648, behavior: 'smooth' });
+  });
+
+  it('re-scrolls to reveal the download button when release info arrives asynchronously after opening', () => {
+    const { scroller, panel, scrollTo } = setup(500);
+    scroller.getBoundingClientRect = () => ({ top: 100, height: 600 }) as DOMRect;
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+
+    keepUpdatesPanelInView(scroller, panel);
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 500, behavior: 'smooth' });
+
+    // First ResizeObserver callback is skipped
+    resize();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+
+    // Release details arrive and render the download button below the viewport
+    scroller.scrollTop = 500;
+    panel.getBoundingClientRect = () => ({ top: 100 }) as DOMRect;
+    const btn = document.createElement('button');
+    btn.setAttribute('data-update-download-button', 'true');
+    btn.getBoundingClientRect = () => ({ top: 100 + 720, height: 40 }) as DOMRect;
+    panel.appendChild(btn);
+    resize();
+
+    // btnTop in content coords = 720 + 500 = 1220, btnBottom = 1260 -> 1260 - 600 + 28 = 688
+    expect(scrollTo).toHaveBeenLastCalledWith({ top: 688, behavior: 'auto' });
+  });
 });

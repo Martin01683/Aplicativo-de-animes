@@ -3,6 +3,7 @@ import {
   isAllowedGitHubDownloadUrl,
   normalizeSha256Digest,
   type ApkDownloadProgressState,
+  type CachedUpdateApkInfo,
 } from './appUpdater.ts';
 import type { HttpFetchOptions, HttpFetchResult, HttpFetcher } from './httpTypes.ts';
 import { createResilientHttpFetcher } from './hostResilience.ts';
@@ -44,7 +45,26 @@ export interface LocalProxyPlugin {
     url: string;
     filename?: string;
     expectedSha256?: string;
-  }): Promise<{ started: boolean; cancelled?: boolean; needsPermission?: boolean; message?: string }>;
+    releaseKey?: string;
+    tagName?: string;
+  }): Promise<{
+    started: boolean;
+    cancelled?: boolean;
+    needsPermission?: boolean;
+    fromCache?: boolean;
+    cachedApk?: CachedUpdateApkInfo;
+    message?: string;
+  }>;
+  getCachedUpdateApk(options?: {
+    releaseKey?: string;
+    url?: string;
+    expectedSha256?: string;
+  }): Promise<Partial<CachedUpdateApkInfo> & { available: boolean }>;
+  shareCachedUpdateApk(options?: {
+    releaseKey?: string;
+    url?: string;
+    expectedSha256?: string;
+  }): Promise<{ shared: boolean; filename?: string; sizeBytes?: number; message?: string }>;
   cancelApkDownload(): Promise<{ cancelled: boolean }>;
   exportBackupFile(options: {
     filename: string;
@@ -242,12 +262,67 @@ export async function cancelAppUpdateDownload(): Promise<boolean> {
   }
 }
 
+export async function getCachedUpdateApk(options?: {
+  releaseKey?: string;
+  url?: string;
+  expectedSha256?: string;
+}): Promise<CachedUpdateApkInfo | null> {
+  if (!isNativeAndroidApp()) return null;
+  try {
+    const cleanSha256 = normalizeSha256Digest(options?.expectedSha256);
+    const res = await LocalProxy.getCachedUpdateApk({
+      releaseKey: options?.releaseKey || undefined,
+      url: options?.url || undefined,
+      expectedSha256: cleanSha256 || undefined,
+    });
+    if (!res?.available) return null;
+    return {
+      available: true,
+      releaseKey: typeof res.releaseKey === 'string' ? res.releaseKey : '',
+      tagName: typeof res.tagName === 'string' ? res.tagName : '',
+      filename: typeof res.filename === 'string' && res.filename ? res.filename : 'Anisync.apk',
+      sizeBytes: typeof res.sizeBytes === 'number' && Number.isFinite(res.sizeBytes) ? res.sizeBytes : 0,
+      savedAt: typeof res.savedAt === 'number' && Number.isFinite(res.savedAt) ? res.savedAt : 0,
+      expiresAt: typeof res.expiresAt === 'number' && Number.isFinite(res.expiresAt) ? res.expiresAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function shareCachedUpdateApk(options?: {
+  releaseKey?: string;
+  url?: string;
+  expectedSha256?: string;
+}): Promise<{ shared: boolean; filename?: string; message?: string }> {
+  if (!isNativeAndroidApp()) {
+    return {
+      shared: false,
+      message: 'Compartilhamento de APK salvo disponível apenas no aplicativo Android.',
+    };
+  }
+  const cleanSha256 = normalizeSha256Digest(options?.expectedSha256);
+  const res = await LocalProxy.shareCachedUpdateApk({
+    releaseKey: options?.releaseKey || undefined,
+    url: options?.url || undefined,
+    expectedSha256: cleanSha256 || undefined,
+  });
+  return {
+    shared: Boolean(res?.shared),
+    filename: res?.filename,
+    message: res?.message,
+  };
+}
+
 export async function downloadAppUpdateApk(
   downloadUrl: string,
   filename = 'Anisync.apk',
-  expectedSha256?: string
+  expectedSha256?: string,
+  metadata?: { releaseKey?: string; tagName?: string }
 ): Promise<{
   mode: 'native-installer' | 'permission-required' | 'browser-download' | 'cancelled';
+  fromCache?: boolean;
+  cachedApk?: CachedUpdateApkInfo | null;
   message?: string;
 }> {
   if (!isAllowedGitHubDownloadUrl(downloadUrl)) {
@@ -259,6 +334,8 @@ export async function downloadAppUpdateApk(
       url: downloadUrl,
       filename,
       expectedSha256: cleanSha256 || undefined,
+      releaseKey: metadata?.releaseKey || undefined,
+      tagName: metadata?.tagName || undefined,
     });
     if (res?.cancelled) {
       return {
@@ -274,7 +351,11 @@ export async function downloadAppUpdateApk(
           "Ative 'Permitir desta fonte' nas configurações do Android e tente novamente.",
       };
     }
-    return { mode: 'native-installer' };
+    return {
+      mode: 'native-installer',
+      fromCache: Boolean(res?.fromCache),
+      cachedApk: res?.cachedApk?.available ? res.cachedApk : null,
+    };
   }
 
   const anchor = document.createElement('a');

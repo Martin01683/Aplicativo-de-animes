@@ -53,11 +53,13 @@ import {
   consumePendingNotificationTarget,
   downloadAppUpdateApk,
   exportBackupJsonFile,
+  getCachedUpdateApk,
   getDeviceNotificationPermission,
   getNativeAppBuildInfo,
   getStreamProxyUrlAsync,
   isNativeAndroidApp,
   requestDeviceNotificationPermission,
+  shareCachedUpdateApk,
   showNativeLocalNotification,
   type ApkDownloadProgressEvent,
 } from './lib/apiClient';
@@ -72,9 +74,11 @@ import {
   buildReleaseIdentityKey,
   evaluateUpdateStatus,
   getAppBuildInfo,
+  isApkUpdateBusy,
   reduceApkDownloadProgress,
   type AppBuildInfo,
   type AppUpdateCheckResult,
+  type CachedUpdateApkInfo,
   type RemoteAppRelease,
 } from './lib/appUpdater';
 import {
@@ -634,9 +638,15 @@ export default function App() {
   const [apkDownloadProgress, setApkDownloadProgress] = useState<ApkDownloadProgressEvent | null>(
     null
   );
+  const [cachedUpdateApk, setCachedUpdateApk] = useState<CachedUpdateApkInfo | null>(null);
+  const [sharingCachedUpdateApk, setSharingCachedUpdateApk] = useState(false);
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   const waitingSwRef = useRef<ServiceWorker | null>(null);
   const pendingUpdateReleaseRef = useRef<RemoteAppRelease | null>(null);
+  const downloadingAppUpdateRef = useRef(downloadingAppUpdate);
+  const apkDownloadProgressRef = useRef(apkDownloadProgress);
+  downloadingAppUpdateRef.current = downloadingAppUpdate;
+  apkDownloadProgressRef.current = apkDownloadProgress;
   const apkUpdateRequestTokenRef = useRef(0);
   const apkInstalledClearTimerRef = useRef<number | null>(null);
 
@@ -1503,14 +1513,56 @@ export default function App() {
       window.clearTimeout(apkInstalledClearTimerRef.current);
       apkInstalledClearTimerRef.current = null;
     }
+    downloadingAppUpdateRef.current = false;
+    apkDownloadProgressRef.current = null;
     setDownloadingAppUpdate(false);
     setApkDownloadProgress(null);
     showToast('Atualização cancelada.');
     void cancelAppUpdateDownload();
   }, [showToast]);
 
+  const refreshCachedUpdateApk = useCallback(async (release?: RemoteAppRelease | null) => {
+    if (!isNativeAndroidApp() || !release?.apkAsset?.downloadUrl) {
+      setCachedUpdateApk(null);
+      return;
+    }
+    const info = await getCachedUpdateApk({
+      releaseKey: buildReleaseIdentityKey(release),
+      url: release.apkAsset.downloadUrl,
+      expectedSha256: release.apkAsset.digest,
+    });
+    setCachedUpdateApk(info);
+  }, []);
+
+  const handleShareCachedUpdateApk = useCallback(async () => {
+    const targetRelease = appUpdateResultRef.current?.latestRelease;
+    const asset = targetRelease?.apkAsset;
+    if (!targetRelease || !asset?.downloadUrl || sharingCachedUpdateApk) return;
+    setSharingCachedUpdateApk(true);
+    try {
+      const res = await shareCachedUpdateApk({
+        releaseKey: buildReleaseIdentityKey(targetRelease),
+        url: asset.downloadUrl,
+        expectedSha256: asset.digest,
+      });
+      if (res.message) {
+        showToast(res.message);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Não foi possível compartilhar o APK salvo.';
+      showToast(msg);
+      void refreshCachedUpdateApk(targetRelease);
+    } finally {
+      setSharingCachedUpdateApk(false);
+    }
+  }, [refreshCachedUpdateApk, sharingCachedUpdateApk, showToast]);
+
   const handleDownloadAppUpdate = useCallback(
     async (explicitRelease?: RemoteAppRelease | null) => {
+      if (isApkUpdateBusy(downloadingAppUpdateRef.current, apkDownloadProgressRef.current)) {
+        return;
+      }
       const targetRelease = explicitRelease || appUpdateResultRef.current?.latestRelease;
       const asset = targetRelease?.apkAsset;
       if (!asset?.downloadUrl) {
@@ -1523,25 +1575,35 @@ export default function App() {
         apkInstalledClearTimerRef.current = null;
       }
       pendingUpdateReleaseRef.current = targetRelease || null;
+      downloadingAppUpdateRef.current = true;
       setDownloadingAppUpdate(true);
       if (isNativeAndroidApp()) {
         setToasts([]);
       }
-      setApkDownloadProgress(
-        isNativeAndroidApp()
-          ? { downloadedBytes: 0, totalBytes: asset.sizeBytes || 0, percent: 0, stage: 'downloading' }
-          : null
-      );
+      const initialProgress: ApkDownloadProgressEvent | null = isNativeAndroidApp()
+        ? { downloadedBytes: 0, totalBytes: asset.sizeBytes || 0, percent: 0, stage: 'downloading' }
+        : null;
+      apkDownloadProgressRef.current = initialProgress;
+      setApkDownloadProgress(initialProgress);
+      let handedOffToNativeInstaller = false;
       try {
         const result = await downloadAppUpdateApk(
           asset.downloadUrl,
           asset.name || 'Anisync.apk',
-          asset.digest
+          asset.digest,
+          targetRelease
+            ? {
+                releaseKey: buildReleaseIdentityKey(targetRelease),
+                tagName: targetRelease.tagName,
+              }
+            : undefined
         );
         if (apkUpdateRequestTokenRef.current !== token) return;
         if (result.mode === 'cancelled') {
+          apkDownloadProgressRef.current = null;
           setApkDownloadProgress(null);
           showToast(result.message || 'Atualização cancelada.');
+          void refreshCachedUpdateApk(targetRelease);
           return;
         }
         if (result.mode === 'permission-required') {
@@ -1549,6 +1611,7 @@ export default function App() {
             result.message ||
               "Ative 'Permitir desta fonte' nas configurações do Android e tente novamente."
           );
+          apkDownloadProgressRef.current = null;
           setApkDownloadProgress(null);
           return;
         }
@@ -1557,7 +1620,32 @@ export default function App() {
           showToast(`Download iniciado: ${asset.name}`);
           return;
         }
-        showToast('Verificação concluída — confirme a instalação no sistema Android.');
+        if (result.cachedApk) {
+          setCachedUpdateApk(result.cachedApk);
+        } else {
+          void refreshCachedUpdateApk(targetRelease);
+        }
+        const currentStage = apkDownloadProgressRef.current?.stage;
+        const alreadyTerminal =
+          currentStage === 'installed' ||
+          currentStage === 'cancelled' ||
+          currentStage === 'error';
+        if (!alreadyTerminal) {
+          handedOffToNativeInstaller = true;
+          const installingProgress: ApkDownloadProgressEvent = {
+            downloadedBytes: apkDownloadProgressRef.current?.downloadedBytes || asset.sizeBytes || 0,
+            totalBytes: apkDownloadProgressRef.current?.totalBytes || asset.sizeBytes || 0,
+            percent: 100,
+            stage: 'installing',
+          };
+          apkDownloadProgressRef.current = installingProgress;
+          setApkDownloadProgress(installingProgress);
+        }
+        showToast(
+          result.fromCache
+            ? 'Usando atualização salva — confirme a instalação no sistema Android.'
+            : 'Verificação concluída — confirme a instalação no sistema Android.'
+        );
       } catch (err) {
         if (apkUpdateRequestTokenRef.current !== token) return;
         const msg = err instanceof Error ? err.message : 'Falha ao iniciar download da atualização.';
@@ -1568,15 +1656,17 @@ export default function App() {
           stage: 'error',
           message: msg,
         });
+        apkDownloadProgressRef.current = reduced.progress;
         setApkDownloadProgress(reduced.progress);
         showToast(reduced.toastMessage || msg);
       } finally {
-        if (apkUpdateRequestTokenRef.current === token) {
+        if (apkUpdateRequestTokenRef.current === token && !handedOffToNativeInstaller) {
+          downloadingAppUpdateRef.current = false;
           setDownloadingAppUpdate(false);
         }
       }
     },
-    [markReleaseAcknowledged, showToast]
+    [markReleaseAcknowledged, refreshCachedUpdateApk, showToast]
   );
 
   const checkForAppUpdates = useCallback(
@@ -1956,8 +2046,20 @@ export default function App() {
         apkInstalledClearTimerRef.current = null;
       }
       const reduced = reduceApkDownloadProgress(event);
+      apkDownloadProgressRef.current = reduced.progress;
+      downloadingAppUpdateRef.current = reduced.downloading;
       setApkDownloadProgress(reduced.progress);
       setDownloadingAppUpdate(reduced.downloading);
+      if (
+        event.stage === 'installing' ||
+        event.stage === 'installed' ||
+        event.stage === 'cancelled' ||
+        event.stage === 'error'
+      ) {
+        void refreshCachedUpdateApk(
+          pendingUpdateReleaseRef.current || appUpdateResultRef.current?.latestRelease
+        );
+      }
       if (reduced.acknowledgeRelease) {
         markReleaseAcknowledged(pendingUpdateReleaseRef.current);
         apkInstalledClearTimerRef.current = window.setTimeout(() => {
@@ -1980,7 +2082,11 @@ export default function App() {
       }
       void handlePromise.then((handle) => handle?.remove());
     };
-  }, [markReleaseAcknowledged, showToast]);
+  }, [markReleaseAcknowledged, refreshCachedUpdateApk, showToast]);
+
+  useEffect(() => {
+    void refreshCachedUpdateApk(appUpdateResult?.latestRelease);
+  }, [appUpdateResult?.latestRelease, settingsOpen, refreshCachedUpdateApk]);
 
   // Periodic background check for GitHub app updates when interval > 0
   useEffect(() => {
@@ -6448,9 +6554,12 @@ export default function App() {
             appUpdateError={appUpdateError}
             downloadingAppUpdate={downloadingAppUpdate}
             apkDownloadProgress={apkDownloadProgress}
+            cachedUpdateApk={cachedUpdateApk}
+            sharingCachedUpdateApk={sharingCachedUpdateApk}
             swUpdateAvailable={swUpdateAvailable}
             onCheckAppUpdateNow={() => void checkForAppUpdates({ manual: true })}
             onDownloadAppUpdate={() => void handleDownloadAppUpdate()}
+            onShareCachedUpdateApk={() => void handleShareCachedUpdateApk()}
             onCancelAppUpdate={handleCancelAppUpdate}
             onDismissApkProgress={handleDismissApkProgress}
             onApplySwUpdate={handleApplySwUpdate}

@@ -643,6 +643,61 @@ export function isCancelledApkProgressEvent(
   return false;
 }
 
+export const CACHED_APK_RETENTION_HOURS = 72;
+
+export interface CachedUpdateApkInfo {
+  available: boolean;
+  releaseKey: string;
+  tagName: string;
+  filename: string;
+  sizeBytes: number;
+  savedAt: number;
+  expiresAt: number;
+}
+
+export function isApkUpdateBusy(
+  downloading: boolean,
+  progress: Pick<ApkDownloadProgressState, 'stage'> | null | undefined
+): boolean {
+  if (downloading) return true;
+  if (!progress) return false;
+  return (
+    progress.stage === 'downloading' ||
+    progress.stage === 'verifying' ||
+    progress.stage === 'installing'
+  );
+}
+
+export function isCachedApkMatchingRelease(
+  cached: CachedUpdateApkInfo | null | undefined,
+  release: RemoteAppRelease | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!cached || !cached.available || !release) return false;
+  if (cached.expiresAt <= nowMs) return false;
+  const expectedKey = buildReleaseIdentityKey(release);
+  if (cached.releaseKey && expectedKey) {
+    return cached.releaseKey === expectedKey;
+  }
+  return Boolean(cached.tagName && cached.tagName === release.tagName);
+}
+
+export function formatCachedApkRemaining(expiresAtMs: number, nowMs = Date.now()): string {
+  const remainingMs = expiresAtMs - nowMs;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 'expirando em breve';
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+  if (totalMinutes < 60) {
+    return `${totalMinutes} min`;
+  }
+  const totalHours = Math.round(remainingMs / 3_600_000);
+  if (totalHours < 24) {
+    return `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
 export function reduceApkDownloadProgress(
   event: ApkDownloadProgressState | null
 ): {

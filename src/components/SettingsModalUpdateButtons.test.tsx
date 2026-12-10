@@ -1,8 +1,8 @@
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, fireEvent, render } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApkDownloadProgressEvent } from '../lib/apiClient';
-import type { AppUpdateCheckResult } from '../lib/appUpdater';
+import { buildReleaseIdentityKey, type AppUpdateCheckResult } from '../lib/appUpdater';
 import { DEFAULT_APP_SETTINGS } from '../lib/settings';
 import { SettingsModal } from './SettingsModal';
 
@@ -121,8 +121,9 @@ function fakeLayout(initial: { scrollTop: number; rowOffset: number }) {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
     this: HTMLElement
   ) {
-    const holdsDownloadButton = Array.from(this.querySelectorAll('button')).some((b) =>
-      /Baixar Anisync\.apk/.test(b.textContent || '')
+    const holdsDownloadButton = Array.from(this.querySelectorAll('button')).some(
+      (b) =>
+        b.hasAttribute('data-update-download-button') || /Baixar Anisync\.apk/.test(b.textContent || '')
     );
     const isButtonsRow = holdsDownloadButton && !this.querySelector('[data-release-changelog]');
     const top = isButtonsRow
@@ -257,5 +258,132 @@ describe('SettingsModal app update buttons while the APK downloads', () => {
     expect(containerScrollTop).toBe(544 + 88);
     // Document scroller was not touched because the overlay ancestor was picked instead.
     expect(layout.scrollTop).toBe(544);
+  });
+
+  it('disables the update button across downloading, verifying, and installing stages even if downloadingAppUpdate flips false', () => {
+    const onDownload = vi.fn();
+    const { container, rerender } = render(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          onDownloadAppUpdate: onDownload,
+        })}
+      />
+    );
+
+    const getBtn = () =>
+      container.querySelector<HTMLButtonElement>('[data-update-download-button="true"]')!;
+
+    expect(getBtn().disabled).toBe(false);
+    expect(getBtn().textContent).toContain('Baixar atualização (Anisync.apk)');
+
+    rerender(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          downloadingAppUpdate: true,
+          apkDownloadProgress: downloadingWithBytes,
+          onDownloadAppUpdate: onDownload,
+        })}
+      />
+    );
+    expect(getBtn().disabled).toBe(true);
+    expect(getBtn().textContent).toContain('Baixando atualização');
+
+    rerender(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          downloadingAppUpdate: false,
+          apkDownloadProgress: {
+            stage: 'verifying',
+            percent: 100,
+            downloadedBytes: TOTAL_BYTES,
+            totalBytes: TOTAL_BYTES,
+          },
+          onDownloadAppUpdate: onDownload,
+        })}
+      />
+    );
+    expect(getBtn().disabled).toBe(true);
+    expect(getBtn().textContent).toContain('Verificando atualização');
+
+    rerender(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          downloadingAppUpdate: false,
+          apkDownloadProgress: {
+            stage: 'installing',
+            percent: 100,
+            downloadedBytes: TOTAL_BYTES,
+            totalBytes: TOTAL_BYTES,
+          },
+          onDownloadAppUpdate: onDownload,
+        })}
+      />
+    );
+    expect(getBtn().disabled).toBe(true);
+    expect(getBtn().textContent).toContain('Instalando atualização');
+
+    fireEvent.click(getBtn());
+    expect(onDownload).not.toHaveBeenCalled();
+
+    rerender(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          downloadingAppUpdate: false,
+          apkDownloadProgress: {
+            stage: 'error',
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: TOTAL_BYTES,
+            message: 'Falha temporária',
+          },
+          onDownloadAppUpdate: onDownload,
+        })}
+      />
+    );
+    expect(getBtn().disabled).toBe(false);
+  });
+
+  it('shows cached APK status, reinstall label, and share button when matching APK is cached', () => {
+    const onShare = vi.fn();
+    const release = appUpdateResult.latestRelease!;
+    const now = Date.now();
+    const { container } = render(
+      <SettingsModal
+        {...modalProps({
+          appUpdateResult: { ...appUpdateResult, hasUpdate: true, reason: 'newer-version' },
+          cachedUpdateApk: {
+            available: true,
+            releaseKey: buildReleaseIdentityKey(release),
+            tagName: release.tagName,
+            filename: 'Anisync.apk',
+            sizeBytes: TOTAL_BYTES,
+            savedAt: now - 60_000,
+            expiresAt: now + 71 * 3_600_000,
+          },
+          onShareCachedUpdateApk: onShare,
+        })}
+      />
+    );
+
+    const banner = container.querySelector('[data-cached-apk-banner="true"]');
+    expect(banner?.textContent).toContain('APK salvo no app');
+
+    const downloadBtn = container.querySelector<HTMLButtonElement>(
+      '[data-update-download-button="true"]'
+    )!;
+    expect(downloadBtn.textContent).toContain('Instalar atualização salva (Anisync.apk)');
+
+    const shareBtn = container.querySelector<HTMLButtonElement>(
+      '[data-share-cached-apk-button="true"]'
+    )!;
+    expect(shareBtn).toBeTruthy();
+    expect(shareBtn.textContent).toContain('Compartilhar APK');
+    fireEvent.click(shareBtn);
+    expect(onShare).toHaveBeenCalledTimes(1);
   });
 });

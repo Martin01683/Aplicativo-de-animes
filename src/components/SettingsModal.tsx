@@ -26,10 +26,14 @@ import {
 import { apiFetch, type ApkDownloadProgressEvent } from '../lib/apiClient';
 import {
   formatBytes,
+  formatCachedApkRemaining,
   formatShortSha,
   GITHUB_RELEASES_PAGE_URL,
+  isApkUpdateBusy,
+  isCachedApkMatchingRelease,
   type AppBuildInfo,
   type AppUpdateCheckResult,
+  type CachedUpdateApkInfo,
 } from '../lib/appUpdater';
 import {
   parseAnisyncBackupJson,
@@ -102,9 +106,12 @@ interface SettingsModalProps {
   appUpdateError: string;
   downloadingAppUpdate: boolean;
   apkDownloadProgress: ApkDownloadProgressEvent | null;
+  cachedUpdateApk?: CachedUpdateApkInfo | null;
+  sharingCachedUpdateApk?: boolean;
   swUpdateAvailable: boolean;
   onCheckAppUpdateNow: () => void;
   onDownloadAppUpdate: () => void;
+  onShareCachedUpdateApk?: () => void;
   onCancelAppUpdate: () => void;
   onDismissApkProgress: () => void;
   onApplySwUpdate: () => void;
@@ -168,11 +175,10 @@ const AUDIO_LABELS: Record<DefaultAudioFilter, string> = {
 export const UPDATES_PANEL_FOLLOW_MS = 15_000;
 
 /**
- * Rola as Configurações até o painel "Atualizações do aplicativo" (quem chega pela notificação
- * de nova versão) e o mantém no topo enquanto o conteúdo ainda muda. Quando o app abre a partir
- * da notificação, o resultado da busca por atualização chega depois da rolagem: o painel cresce,
- * mas a rolagem tinha parado no fim da página de antes, e a nova versão ficava abaixo da tela.
- * Para de seguir assim que a pessoa mexe na tela ou depois de UPDATES_PANEL_FOLLOW_MS.
+ * Rola as Configurações até o painel "Atualizações do aplicativo" e garante que o botão
+ * de baixar/instalar atualização fique visível na tela (quem chega pela notificação
+ * de nova versão). Quando o resultado da busca chega depois da rolagem, o painel cresce
+ * e o botão aparece — acompanhamos o layout até que a pessoa interaja ou termine o prazo.
  */
 export function keepUpdatesPanelInView(
   scroller: HTMLElement | null,
@@ -182,14 +188,34 @@ export function keepUpdatesPanelInView(
   let stopped = false;
   let raf1 = 0;
   let raf2 = 0;
-  let observer: ResizeObserver | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+  let mutationObserver: MutationObserver | null = null;
   let timer = 0;
 
-  const scrollToPanel = (behavior: ScrollBehavior) => {
+  const computeTargetScrollTop = (): number => {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const panelTop = panel.getBoundingClientRect().top - scrollerRect.top + scroller.scrollTop;
+    const downloadButton = panel.querySelector<HTMLElement>('[data-update-download-button="true"]');
+    const viewportHeight = scroller.clientHeight || scrollerRect.height || 0;
+
+    if (downloadButton && viewportHeight > 0) {
+      const btnRect = downloadButton.getBoundingClientRect();
+      const btnTop = btnRect.top - scrollerRect.top + scroller.scrollTop;
+      const btnHeight = btnRect.height || downloadButton.offsetHeight || 40;
+      const btnBottom = btnTop + btnHeight;
+      const bottomMargin = 28;
+      const desiredToRevealButton = btnBottom - viewportHeight + bottomMargin;
+      const target = Math.max(panelTop, desiredToRevealButton);
+      const maxTopSoButtonTopStaysVisible = Math.max(0, btnTop - 16);
+      return Math.max(0, Math.round(Math.min(target, maxTopSoButtonTopStaysVisible)));
+    }
+
+    return Math.max(0, Math.round(panelTop));
+  };
+
+  const scrollToTarget = (behavior: ScrollBehavior) => {
     if (stopped) return;
-    const top =
-      panel.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-    scroller.scrollTo({ top: Math.max(0, Math.round(top)), behavior });
+    scroller.scrollTo({ top: computeTargetScrollTop(), behavior });
   };
 
   const stop = () => {
@@ -197,32 +223,44 @@ export function keepUpdatesPanelInView(
     stopped = true;
     window.cancelAnimationFrame(raf1);
     if (raf2) window.cancelAnimationFrame(raf2);
-    observer?.disconnect();
+    resizeObserver?.disconnect();
+    mutationObserver?.disconnect();
     window.clearTimeout(timer);
     scroller.removeEventListener('touchstart', stop);
+    scroller.removeEventListener('pointerdown', stop);
     scroller.removeEventListener('wheel', stop);
     scroller.removeEventListener('keydown', stop);
   };
 
   raf1 = window.requestAnimationFrame(() => {
     raf2 = window.requestAnimationFrame(() => {
-      scrollToPanel('smooth');
-      if (typeof ResizeObserver === 'undefined') return;
-      let firstCallback = true;
-      observer = new ResizeObserver(() => {
-        // A primeira chamada só informa o tamanho atual; a rolagem suave já está a caminho.
-        if (firstCallback) {
-          firstCallback = false;
-          return;
-        }
-        scrollToPanel('auto');
-      });
-      const content = scroller.firstElementChild;
-      if (content) observer.observe(content);
-      observer.observe(panel);
+      scrollToTarget('smooth');
+      if (typeof ResizeObserver !== 'undefined') {
+        let firstCallback = true;
+        resizeObserver = new ResizeObserver(() => {
+          // A primeira chamada só informa o tamanho atual; a rolagem suave já está a caminho.
+          if (firstCallback) {
+            firstCallback = false;
+            return;
+          }
+          scrollToTarget('auto');
+        });
+        const content = scroller.firstElementChild;
+        if (content) resizeObserver.observe(content);
+        resizeObserver.observe(panel);
+      }
+      if (typeof MutationObserver !== 'undefined') {
+        mutationObserver = new MutationObserver(() => {
+          if (panel.querySelector('[data-update-download-button="true"]')) {
+            scrollToTarget('auto');
+          }
+        });
+        mutationObserver.observe(panel, { childList: true, subtree: true });
+      }
     });
   });
   scroller.addEventListener('touchstart', stop, { passive: true });
+  scroller.addEventListener('pointerdown', stop, { passive: true });
   scroller.addEventListener('wheel', stop, { passive: true });
   scroller.addEventListener('keydown', stop);
   timer = window.setTimeout(stop, UPDATES_PANEL_FOLLOW_MS);
@@ -252,9 +290,12 @@ export function SettingsModal({
   appUpdateError,
   downloadingAppUpdate,
   apkDownloadProgress,
+  cachedUpdateApk = null,
+  sharingCachedUpdateApk = false,
   swUpdateAvailable,
   onCheckAppUpdateNow,
   onDownloadAppUpdate,
+  onShareCachedUpdateApk,
   onCancelAppUpdate,
   onDismissApkProgress,
   onApplySwUpdate,
@@ -1711,137 +1752,209 @@ export function SettingsModal({
                       </div>
                     )}
 
-                    {(downloadingAppUpdate ||
-                      (apkDownloadProgress && apkDownloadProgress.stage !== 'cancelled')) && (
-                      <div className="space-y-2 rounded-lg border border-white/8 bg-[#0d0f12] p-3 md:bg-[#151921]">
-                        <div className="flex items-center justify-between gap-2.5 text-xs">
-                          <span className="min-w-0 flex-1 font-medium leading-snug text-slate-200">
-                            {apkDownloadProgress?.stage === 'verifying'
-                              ? 'Verificando integridade SHA-256 e assinatura...'
-                              : apkDownloadProgress?.stage === 'installing'
-                                ? 'Abrindo instalador do sistema Android...'
-                                : apkDownloadProgress?.stage === 'installed'
-                                  ? 'Atualização concluída!'
-                                  : apkDownloadProgress?.stage === 'error'
-                                    ? apkDownloadProgress.message || 'Falha ao atualizar APK.'
-                                    : `Baixando atualização... ${apkDownloadProgress?.percent ?? 0}%`}
-                          </span>
-                          {apkDownloadProgress?.stage === 'error' ||
-                          apkDownloadProgress?.stage === 'installed' ? (
-                            <button
-                              type="button"
-                              onClick={onDismissApkProgress}
-                              aria-label="Fechar aviso de atualização"
-                              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/10 bg-[#151921] text-slate-400 transition-colors hover:border-white/25 hover:text-white md:bg-[#0d0f12]"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={onCancelAppUpdate}
-                              className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-white/12 bg-[#151921] px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-rose-500/45 hover:text-rose-200 md:bg-[#0d0f12]"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                              <span>Cancelar</span>
-                            </button>
+                    {(() => {
+                      const isUpdateBusy = isApkUpdateBusy(
+                        downloadingAppUpdate,
+                        apkDownloadProgress
+                      );
+                      const hasCachedApkForRelease = isCachedApkMatchingRelease(
+                        cachedUpdateApk,
+                        latestRelease
+                      );
+                      const assetName = latestRelease.apkAsset?.name || 'Anisync.apk';
+                      const primaryButtonLabel = isUpdateBusy
+                        ? apkDownloadProgress?.stage === 'installing'
+                          ? hasUpdate
+                            ? `Instalando atualização (${assetName})...`
+                            : `Instalando ${assetName}...`
+                          : apkDownloadProgress?.stage === 'verifying'
+                            ? hasUpdate
+                              ? `Verificando atualização (${assetName})...`
+                              : `Verificando ${assetName}...`
+                            : hasUpdate
+                              ? `Baixando atualização (${assetName})...`
+                              : `Baixando ${assetName}...`
+                        : hasCachedApkForRelease
+                          ? hasUpdate
+                            ? `Instalar atualização salva (${assetName})`
+                            : `Instalar ${assetName} salvo`
+                          : hasUpdate
+                            ? `Baixar atualização (${assetName})`
+                            : `Baixar ${assetName}`;
+
+                      return (
+                        <>
+                          {(isUpdateBusy ||
+                            (apkDownloadProgress && apkDownloadProgress.stage !== 'cancelled')) && (
+                            <div className="space-y-2 rounded-lg border border-white/8 bg-[#0d0f12] p-3 md:bg-[#151921]">
+                              <div className="flex items-center justify-between gap-2.5 text-xs">
+                                <span className="min-w-0 flex-1 font-medium leading-snug text-slate-200">
+                                  {apkDownloadProgress?.stage === 'verifying'
+                                    ? 'Verificando integridade SHA-256 e assinatura...'
+                                    : apkDownloadProgress?.stage === 'installing'
+                                      ? 'Abrindo instalador do sistema Android...'
+                                      : apkDownloadProgress?.stage === 'installed'
+                                        ? 'Atualização concluída!'
+                                        : apkDownloadProgress?.stage === 'error'
+                                          ? apkDownloadProgress.message || 'Falha ao atualizar APK.'
+                                          : `Baixando atualização... ${apkDownloadProgress?.percent ?? 0}%`}
+                                </span>
+                                {apkDownloadProgress?.stage === 'error' ||
+                                apkDownloadProgress?.stage === 'installed' ? (
+                                  <button
+                                    type="button"
+                                    onClick={onDismissApkProgress}
+                                    aria-label="Fechar aviso de atualização"
+                                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/10 bg-[#151921] text-slate-400 transition-colors hover:border-white/25 hover:text-white md:bg-[#0d0f12]"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={onCancelAppUpdate}
+                                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-md border border-white/12 bg-[#151921] px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-rose-500/45 hover:text-rose-200 md:bg-[#0d0f12]"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                    <span>Cancelar</span>
+                                  </button>
+                                )}
+                              </div>
+                              <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-200 ${
+                                    apkDownloadProgress?.stage === 'error'
+                                      ? 'bg-red-500'
+                                      : apkDownloadProgress?.stage === 'installed'
+                                        ? 'bg-emerald-400'
+                                        : 'bg-[#f97316]'
+                                  }`}
+                                  style={{
+                                    width: `${Math.min(
+                                      100,
+                                      Math.max(
+                                        apkDownloadProgress?.stage === 'verifying' ||
+                                          apkDownloadProgress?.stage === 'installing' ||
+                                          apkDownloadProgress?.stage === 'installed'
+                                          ? 100
+                                          : 6,
+                                        apkDownloadProgress?.percent ?? 6
+                                      )
+                                    )}%`,
+                                  }}
+                                />
+                              </div>
+                              {apkDownloadProgress &&
+                                (apkDownloadProgress.downloadedBytes > 0 ||
+                                  (apkDownloadProgress.speedBytesPerSec ?? 0) > 0) && (
+                                  <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-400">
+                                    <span>
+                                      {apkDownloadProgress.stage === 'downloading' &&
+                                      (apkDownloadProgress.speedBytesPerSec ?? 0) > 0
+                                        ? `${formatBytes(apkDownloadProgress.speedBytesPerSec!)}/s${
+                                            apkDownloadProgress.engine
+                                              ? ` · ${apkDownloadProgress.engine}`
+                                              : ''
+                                          }`
+                                        : apkDownloadProgress.engine &&
+                                            apkDownloadProgress.stage === 'downloading'
+                                          ? apkDownloadProgress.engine
+                                          : ''}
+                                    </span>
+                                    <span>
+                                      {apkDownloadProgress.downloadedBytes > 0
+                                        ? `${formatBytes(apkDownloadProgress.downloadedBytes)}${
+                                            apkDownloadProgress.totalBytes > 0
+                                              ? ` / ${formatBytes(apkDownloadProgress.totalBytes)}`
+                                              : ''
+                                          }`
+                                        : ''}
+                                    </span>
+                                  </div>
+                                )}
+                            </div>
                           )}
-                        </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                          <div
-                            className={`h-full rounded-full transition-all duration-200 ${
-                              apkDownloadProgress?.stage === 'error'
-                                ? 'bg-red-500'
-                                : apkDownloadProgress?.stage === 'installed'
-                                  ? 'bg-emerald-400'
-                                  : 'bg-[#f97316]'
-                            }`}
-                            style={{
-                              width: `${Math.min(
-                                100,
-                                Math.max(
-                                  apkDownloadProgress?.stage === 'verifying' ||
-                                    apkDownloadProgress?.stage === 'installing' ||
-                                    apkDownloadProgress?.stage === 'installed'
-                                    ? 100
-                                    : 6,
-                                  apkDownloadProgress?.percent ?? 6
-                                )
-                              )}%`,
-                            }}
-                          />
-                        </div>
-                        {apkDownloadProgress &&
-                          (apkDownloadProgress.downloadedBytes > 0 ||
-                            (apkDownloadProgress.speedBytesPerSec ?? 0) > 0) && (
-                            <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-400">
-                              <span>
-                                {apkDownloadProgress.stage === 'downloading' &&
-                                (apkDownloadProgress.speedBytesPerSec ?? 0) > 0
-                                  ? `${formatBytes(apkDownloadProgress.speedBytesPerSec!)}/s${
-                                      apkDownloadProgress.engine
-                                        ? ` · ${apkDownloadProgress.engine}`
-                                        : ''
-                                    }`
-                                  : apkDownloadProgress.engine &&
-                                      apkDownloadProgress.stage === 'downloading'
-                                    ? apkDownloadProgress.engine
-                                    : ''}
-                              </span>
-                              <span>
-                                {apkDownloadProgress.downloadedBytes > 0
-                                  ? `${formatBytes(apkDownloadProgress.downloadedBytes)}${
-                                      apkDownloadProgress.totalBytes > 0
-                                        ? ` / ${formatBytes(apkDownloadProgress.totalBytes)}`
-                                        : ''
-                                    }`
-                                  : ''}
+
+                          {hasCachedApkForRelease && cachedUpdateApk && !isUpdateBusy && (
+                            <div
+                              data-cached-apk-banner="true"
+                              className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
+                            >
+                              <HardDrive className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <span className="min-w-0 flex-1">
+                                APK salvo no app
+                                {cachedUpdateApk.sizeBytes > 0
+                                  ? ` (${formatBytes(cachedUpdateApk.sizeBytes)})`
+                                  : ''}{' '}
+                                · disponível por{' '}
+                                {formatCachedApkRemaining(cachedUpdateApk.expiresAt)} para
+                                reinstalar ou compartilhar.
                               </span>
                             </div>
                           )}
-                      </div>
-                    )}
 
-                    {/* The progress card above appears, grows and goes away while the
-                        APK downloads: keep these buttons still under the finger. */}
-                    <KeepInPlace
-                      watch={JSON.stringify([downloadingAppUpdate, apkDownloadProgress])}
-                      className="flex flex-wrap items-center gap-2"
-                    >
-                      {latestRelease.apkAsset && (
-                        <button
-                          type="button"
-                          disabled={downloadingAppUpdate}
-                          onClick={onDownloadAppUpdate}
-                          className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                            hasUpdate
-                              ? 'bg-[#f97316] text-[#0d0f12] hover:bg-[#fb923c]'
-                              : 'border border-white/12 bg-[#0d0f12] text-slate-200 hover:border-[#f97316]/60 hover:text-white md:bg-[#151921]'
-                          }`}
-                        >
-                          {downloadingAppUpdate ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5" />
-                          )}
-                          <span>
-                            {hasUpdate
-                              ? `Baixar atualização (${latestRelease.apkAsset.name})`
-                              : `Baixar ${latestRelease.apkAsset.name}`}
-                          </span>
-                        </button>
-                      )}
+                          {/* The progress card above appears, grows and goes away while the
+                              APK downloads: keep these buttons still under the finger. */}
+                          <KeepInPlace
+                            watch={JSON.stringify([isUpdateBusy, apkDownloadProgress])}
+                            className="flex flex-wrap items-center gap-2"
+                          >
+                            {latestRelease.apkAsset && (
+                              <button
+                                type="button"
+                                data-update-download-button="true"
+                                disabled={isUpdateBusy}
+                                aria-busy={isUpdateBusy || undefined}
+                                onClick={onDownloadAppUpdate}
+                                className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                  hasUpdate
+                                    ? 'bg-[#f97316] text-[#0d0f12] hover:bg-[#fb923c]'
+                                    : 'border border-white/12 bg-[#0d0f12] text-slate-200 hover:border-[#f97316]/60 hover:text-white md:bg-[#151921]'
+                                }`}
+                              >
+                                {isUpdateBusy ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="h-3.5 w-3.5" />
+                                )}
+                                <span>{primaryButtonLabel}</span>
+                              </button>
+                            )}
 
-                      <a
-                        href={latestRelease.htmlUrl || GITHUB_RELEASES_PAGE_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white md:bg-[#151921]"
-                      >
-                        <span>Ver release no GitHub</span>
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                    </KeepInPlace>
+                            {hasCachedApkForRelease && onShareCachedUpdateApk && (
+                              <button
+                                type="button"
+                                data-share-cached-apk-button="true"
+                                disabled={sharingCachedUpdateApk || isUpdateBusy}
+                                onClick={onShareCachedUpdateApk}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 md:bg-[#151921]"
+                              >
+                                {sharingCachedUpdateApk ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Share2 className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {sharingCachedUpdateApk
+                                    ? 'Compartilhando...'
+                                    : 'Compartilhar APK'}
+                                </span>
+                              </button>
+                            )}
+
+                            <a
+                              href={latestRelease.htmlUrl || GITHUB_RELEASES_PAGE_URL}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white md:bg-[#151921]"
+                            >
+                              <span>Ver release no GitHub</span>
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </a>
+                          </KeepInPlace>
+                        </>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400">

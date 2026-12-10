@@ -94,6 +94,9 @@ public class LocalProxyPlugin extends Plugin {
     private static final int APK_DOWNLOAD_MAX_ATTEMPTS = 4;
     private static final long APK_RETRY_INITIAL_DELAY_MS = 800L;
     private static final long APK_RETRY_MAX_DELAY_MS = 6000L;
+    private static final String APK_CACHE_DIR_NAME = "apk-updates";
+    private static final String APK_CACHE_META_NAME = "cached-apk-meta.json";
+    private static final long CACHED_APK_TTL_MS = 72L * 60L * 60L * 1000L;
     private static final Pattern APK_ARIA2_PERCENT_PATTERN = Pattern.compile("\\((\\d{1,3})%\\)");
     private static final Pattern APK_ARIA2_SPEED_PATTERN = Pattern.compile(
         "DL:([0-9.]+)(KiB|MiB|GiB|B)",
@@ -289,6 +292,7 @@ public class LocalProxyPlugin extends Plugin {
     private static volatile boolean activeSessionRequestedSilent = false;
     private static volatile boolean activeSessionUserActionShown = false;
     private static volatile File activeVerifiedStagingApk = null;
+    private static volatile boolean activeVerifiedApkIsCached = false;
     private static volatile long activeInstallDownloadId = 0L;
     private static ServerSocket sharedServerSocket;
     private static volatile int sharedProxyPort = -1;
@@ -308,8 +312,10 @@ public class LocalProxyPlugin extends Plugin {
 
     private static void cleanupVerifiedStagingApk() {
         File staging = activeVerifiedStagingApk;
+        boolean isCached = activeVerifiedApkIsCached;
         activeVerifiedStagingApk = null;
-        if (staging != null && staging.exists()) {
+        activeVerifiedApkIsCached = false;
+        if (!isCached && staging != null && staging.exists()) {
             //noinspection ResultOfMethodCallIgnored
             staging.delete();
         }
@@ -1818,10 +1824,294 @@ public class LocalProxyPlugin extends Plugin {
         }
     }
 
+    private static final class CachedApkEntry {
+        final File apkFile;
+        final String releaseKey;
+        final String tagName;
+        final String url;
+        final String sha256;
+        final String filename;
+        final long sizeBytes;
+        final long savedAt;
+        final long expiresAt;
+
+        CachedApkEntry(
+            File apkFile,
+            String releaseKey,
+            String tagName,
+            String url,
+            String sha256,
+            String filename,
+            long sizeBytes,
+            long savedAt,
+            long expiresAt
+        ) {
+            this.apkFile = apkFile;
+            this.releaseKey = releaseKey;
+            this.tagName = tagName;
+            this.url = url;
+            this.sha256 = sha256;
+            this.filename = filename;
+            this.sizeBytes = sizeBytes;
+            this.savedAt = savedAt;
+            this.expiresAt = expiresAt;
+        }
+
+        JSObject toJSObject() {
+            JSObject obj = new JSObject();
+            obj.put("available", true);
+            obj.put("releaseKey", releaseKey);
+            obj.put("tagName", tagName);
+            obj.put("filename", filename);
+            obj.put("sizeBytes", sizeBytes);
+            obj.put("savedAt", savedAt);
+            obj.put("expiresAt", expiresAt);
+            return obj;
+        }
+    }
+
+    private static File getApkCacheDir(Context ctx) {
+        return new File(ctx.getCacheDir(), APK_CACHE_DIR_NAME);
+    }
+
+    private static String sanitizeApkFilename(String rawName) {
+        String base = rawName != null ? rawName.trim() : "";
+        int slashIdx = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+        if (slashIdx >= 0) {
+            base = base.substring(slashIdx + 1);
+        }
+        String cleaned = base.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
+            cleaned = "Anisync.apk";
+        }
+        if (!cleaned.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            cleaned = cleaned + ".apk";
+        }
+        return cleaned;
+    }
+
+    private static synchronized void clearCachedApkDir(Context ctx) {
+        if (ctx == null) return;
+        File dir = getApkCacheDir(ctx);
+        if (!dir.exists() || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f != null && f.isFile()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        }
+    }
+
+    private static synchronized CachedApkEntry readValidCachedApk(
+        Context ctx,
+        String expectedReleaseKey,
+        String expectedUrl,
+        String expectedSha256
+    ) {
+        if (ctx == null) return null;
+        File dir = getApkCacheDir(ctx);
+        File metaFile = new File(dir, APK_CACHE_META_NAME);
+        if (!metaFile.exists() || !metaFile.isFile()) {
+            return null;
+        }
+        try {
+            String rawJson;
+            try (InputStream in = new BufferedInputStream(new FileInputStream(metaFile))) {
+                rawJson = readStreamAsString(in);
+            }
+            JSONObject meta = new JSONObject(rawJson);
+            long savedAt = meta.optLong("savedAt", 0L);
+            long expiresAt = meta.optLong("expiresAt", 0L);
+            long now = System.currentTimeMillis();
+            if (expiresAt <= now) {
+                clearCachedApkDir(ctx);
+                return null;
+            }
+            String filename = sanitizeApkFilename(meta.optString("filename", "Anisync.apk"));
+            File apkFile = new File(dir, filename);
+            if (!apkFile.exists() || !apkFile.isFile() || apkFile.length() <= 0L) {
+                clearCachedApkDir(ctx);
+                return null;
+            }
+            String releaseKey = meta.optString("releaseKey", "").trim();
+            String tagName = meta.optString("tagName", "").trim();
+            String url = meta.optString("url", "").trim();
+            String sha256 = normalizeSha256Hex(meta.optString("sha256", ""));
+
+            String cleanExpectedKey = expectedReleaseKey != null ? expectedReleaseKey.trim() : "";
+            String cleanExpectedUrl = expectedUrl != null ? expectedUrl.trim() : "";
+            String cleanExpectedSha = normalizeSha256Hex(expectedSha256);
+
+            if (!cleanExpectedKey.isEmpty() && !cleanExpectedKey.equals(releaseKey)) {
+                return null;
+            }
+            if (cleanExpectedKey.isEmpty() && !cleanExpectedUrl.isEmpty() && !cleanExpectedUrl.equals(url)) {
+                return null;
+            }
+            if (!cleanExpectedSha.isEmpty() && !sha256.isEmpty() && !cleanExpectedSha.equalsIgnoreCase(sha256)) {
+                return null;
+            }
+
+            return new CachedApkEntry(
+                apkFile,
+                releaseKey,
+                tagName,
+                url,
+                sha256,
+                filename,
+                apkFile.length(),
+                savedAt,
+                expiresAt
+            );
+        } catch (Exception e) {
+            Log.w(TAG, "Failed reading cached APK metadata: " + e.getMessage());
+            clearCachedApkDir(ctx);
+            return null;
+        }
+    }
+
+    private static synchronized CachedApkEntry promoteStagingApkToCache(
+        Context ctx,
+        File stagingApk,
+        String releaseKey,
+        String tagName,
+        String url,
+        String sha256,
+        String filename
+    ) throws IOException {
+        File dir = getApkCacheDir(ctx);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException("Não foi possível criar diretório de cache da atualização.");
+        }
+        clearCachedApkDir(ctx);
+        String safeName = sanitizeApkFilename(filename);
+        File destApk = new File(dir, safeName);
+        if (!stagingApk.renameTo(destApk)) {
+            byte[] buf = new byte[32768];
+            try (InputStream in = new BufferedInputStream(new FileInputStream(stagingApk));
+                 FileOutputStream out = new FileOutputStream(destApk, false)) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.getFD().sync();
+            }
+            if (stagingApk.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                stagingApk.delete();
+            }
+        }
+        long now = System.currentTimeMillis();
+        long expiresAt = now + CACHED_APK_TTL_MS;
+        long sizeBytes = destApk.length();
+        String cleanKey = releaseKey != null ? releaseKey.trim() : "";
+        String cleanTag = tagName != null ? tagName.trim() : "";
+        String cleanUrl = url != null ? url.trim() : "";
+        String cleanSha = normalizeSha256Hex(sha256);
+
+        try {
+            JSONObject meta = new JSONObject();
+            meta.put("releaseKey", cleanKey);
+            meta.put("tagName", cleanTag);
+            meta.put("url", cleanUrl);
+            meta.put("sha256", cleanSha);
+            meta.put("filename", safeName);
+            meta.put("sizeBytes", sizeBytes);
+            meta.put("savedAt", now);
+            meta.put("expiresAt", expiresAt);
+            File metaFile = new File(dir, APK_CACHE_META_NAME);
+            try (FileOutputStream fos = new FileOutputStream(metaFile, false)) {
+                fos.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            }
+        } catch (Exception e) {
+            throw new IOException("Não foi possível salvar metadados da atualização em cache.", e);
+        }
+
+        return new CachedApkEntry(
+            destApk,
+            cleanKey,
+            cleanTag,
+            cleanUrl,
+            cleanSha,
+            safeName,
+            sizeBytes,
+            now,
+            expiresAt
+        );
+    }
+
+    @PluginMethod
+    public void getCachedUpdateApk(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject ret = new JSObject();
+            ret.put("available", false);
+            call.resolve(ret);
+            return;
+        }
+        String releaseKey = call.getString("releaseKey", "");
+        String url = call.getString("url", "");
+        String expectedSha256 = call.getString("expectedSha256", "");
+        CachedApkEntry cached = readValidCachedApk(ctx, releaseKey, url, expectedSha256);
+        if (cached == null) {
+            JSObject ret = new JSObject();
+            ret.put("available", false);
+            call.resolve(ret);
+            return;
+        }
+        call.resolve(cached.toJSObject());
+    }
+
+    @PluginMethod
+    public void shareCachedUpdateApk(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Contexto Android indisponível.");
+            return;
+        }
+        String releaseKey = call.getString("releaseKey", "");
+        String url = call.getString("url", "");
+        String expectedSha256 = call.getString("expectedSha256", "");
+        CachedApkEntry cached = readValidCachedApk(ctx, releaseKey, url, expectedSha256);
+        if (cached == null || !cached.apkFile.exists()) {
+            call.reject("Nenhum APK salvo disponível para compartilhar.");
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", cached.apkFile);
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType("application/vnd.android.package-archive");
+            shareIntent.putExtra(Intent.EXTRA_STREAM, uri);
+            shareIntent.putExtra(Intent.EXTRA_SUBJECT, cached.filename);
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            Intent chooser = Intent.createChooser(shareIntent, "Compartilhar atualização do Anisync");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(chooser);
+
+            JSObject ret = new JSObject();
+            ret.put("shared", true);
+            ret.put("filename", cached.filename);
+            ret.put("sizeBytes", cached.sizeBytes);
+            ret.put("message", "Escolha onde compartilhar " + cached.filename + ".");
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed sharing cached update APK", e);
+            call.reject("Não foi possível compartilhar o APK salvo.");
+        }
+    }
+
     @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
         String rawUrl = call.getString("url", "");
+        String filename = sanitizeApkFilename(call.getString("filename", "Anisync.apk"));
         String expectedSha256 = normalizeSha256Hex(call.getString("expectedSha256", ""));
+        String releaseKey = call.getString("releaseKey", "");
+        String tagName = call.getString("tagName", "");
         if (!isAllowedInitialGitHubApkUrl(rawUrl)) {
             call.reject("URL de download do GitHub inválida ou não permitida.");
             return;
@@ -1863,6 +2153,42 @@ public class LocalProxyPlugin extends Plugin {
             }
             try {
                 ensureApkDownloadActive(downloadId);
+
+                CachedApkEntry reusableCached = readValidCachedApk(ctx, releaseKey, rawUrl.trim(), expectedSha256);
+                if (reusableCached != null) {
+                    try {
+                        emitDownloadProgress(reusableCached.sizeBytes, reusableCached.sizeBytes, 100, "verifying", null);
+                        if (!expectedSha256.isEmpty()) {
+                            String cachedSha = computeFileSha256(reusableCached.apkFile);
+                            if (!expectedSha256.equalsIgnoreCase(cachedSha)) {
+                                throw new IOException("SHA-256 do APK em cache divergente.");
+                            }
+                        }
+                        verifySelfUpdateArchive(ctx, reusableCached.apkFile);
+                        ensureApkDownloadActive(downloadId);
+                        emitDownloadProgress(reusableCached.sizeBytes, reusableCached.sizeBytes, 100, "installing", null);
+
+                        activeVerifiedStagingApk = reusableCached.apkFile;
+                        activeVerifiedApkIsCached = true;
+                        activeInstallDownloadId = downloadId;
+                        commitApkSession(ctx, reusableCached.apkFile, downloadId, false);
+
+                        JSObject ret = new JSObject();
+                        ret.put("started", true);
+                        ret.put("needsPermission", false);
+                        ret.put("fromCache", true);
+                        ret.put("cachedApk", reusableCached.toJSObject());
+                        call.resolve(ret);
+                        return;
+                    } catch (CancellationException ce) {
+                        throw ce;
+                    } catch (Exception cacheErr) {
+                        Log.w(TAG, "Cached APK failed re-verification; downloading fresh copy: " + cacheErr.getMessage());
+                        clearCachedApkDir(ctx);
+                    }
+                }
+
+                ensureApkDownloadActive(downloadId);
                 emitDownloadProgress(0L, 0L, 0, "downloading", null);
 
                 long[] stats;
@@ -1888,8 +2214,9 @@ public class LocalProxyPlugin extends Plugin {
                 ensureApkDownloadActive(downloadId);
                 emitDownloadProgress(downloaded, totalBytes, 100, "verifying", null);
 
+                String actualSha256 = expectedSha256;
                 if (!expectedSha256.isEmpty()) {
-                    String actualSha256 = computeFileSha256(stagingApk);
+                    actualSha256 = computeFileSha256(stagingApk);
                     if (!expectedSha256.equalsIgnoreCase(actualSha256)) {
                         throw new IOException("Falha na verificação SHA-256 do APK baixado.");
                     }
@@ -1897,16 +2224,40 @@ public class LocalProxyPlugin extends Plugin {
 
                 verifySelfUpdateArchive(ctx, stagingApk);
 
+                File installApk = stagingApk;
+                boolean cachedReady = false;
+                CachedApkEntry promotedCache = null;
+                try {
+                    promotedCache = promoteStagingApkToCache(
+                        ctx,
+                        stagingApk,
+                        releaseKey,
+                        tagName,
+                        rawUrl.trim(),
+                        actualSha256,
+                        filename
+                    );
+                    installApk = promotedCache.apkFile;
+                    cachedReady = true;
+                } catch (Exception cacheSaveErr) {
+                    Log.w(TAG, "Could not retain update APK in cache; continuing with staging file: " + cacheSaveErr.getMessage());
+                }
+
                 ensureApkDownloadActive(downloadId);
                 emitDownloadProgress(downloaded, totalBytes, 100, "installing", null);
 
-                activeVerifiedStagingApk = stagingApk;
+                activeVerifiedStagingApk = installApk;
+                activeVerifiedApkIsCached = cachedReady;
                 activeInstallDownloadId = downloadId;
-                commitApkSession(ctx, stagingApk, downloadId, false);
+                commitApkSession(ctx, installApk, downloadId, false);
 
                 JSObject ret = new JSObject();
                 ret.put("started", true);
                 ret.put("needsPermission", false);
+                ret.put("fromCache", false);
+                if (promotedCache != null) {
+                    ret.put("cachedApk", promotedCache.toJSObject());
+                }
                 call.resolve(ret);
             } catch (CancellationException ce) {
                 Log.i(TAG, "Self-update cancelled by user");

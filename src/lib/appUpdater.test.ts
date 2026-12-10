@@ -7,8 +7,11 @@ import {
   evaluateUpdateStatus,
   extractCommitShaFromNotes,
   formatBytes,
+  formatCachedApkRemaining,
   isAllowedGitHubDownloadUrl,
   isAllowedRepoReleaseDownloadUrl,
+  isApkUpdateBusy,
+  isCachedApkMatchingRelease,
   isCancelledApkProgressEvent,
   normalizeSha256Digest,
   parseGitHubExpandedAssetsHtml,
@@ -429,4 +432,79 @@ test('extracts full 40-char commit SHA from GitHub Atom autolinked <a href=".../
   });
   assert.equal(genuineNewer.hasUpdate, true);
   assert.equal(genuineNewer.reason, 'newer-version');
+});
+
+test('isApkUpdateBusy stays true across downloading, verifying, and installing stages', () => {
+  assert.equal(isApkUpdateBusy(false, null), false);
+  assert.equal(isApkUpdateBusy(true, null), true);
+  assert.equal(isApkUpdateBusy(false, { stage: 'downloading' }), true);
+  assert.equal(isApkUpdateBusy(false, { stage: 'verifying' }), true);
+  assert.equal(isApkUpdateBusy(false, { stage: 'installing' }), true);
+  assert.equal(isApkUpdateBusy(false, { stage: 'installed' }), false);
+  assert.equal(isApkUpdateBusy(false, { stage: 'cancelled' }), false);
+  assert.equal(isApkUpdateBusy(false, { stage: 'error' }), false);
+});
+
+test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release identity and expiry', () => {
+  const release = parseGitHubReleasePayload(SAMPLE_RELEASE_PAYLOAD)!;
+  const key = buildReleaseIdentityKey(release);
+  const now = 1_765_000_000_000;
+
+  assert.equal(
+    isCachedApkMatchingRelease(
+      {
+        available: true,
+        releaseKey: key,
+        tagName: release.tagName,
+        filename: 'Anisync.apk',
+        sizeBytes: 92_044_913,
+        savedAt: now - 3_600_000,
+        expiresAt: now + 71 * 3_600_000,
+      },
+      release,
+      now
+    ),
+    true
+  );
+
+  // Expired cache is rejected
+  assert.equal(
+    isCachedApkMatchingRelease(
+      {
+        available: true,
+        releaseKey: key,
+        tagName: release.tagName,
+        filename: 'Anisync.apk',
+        sizeBytes: 92_044_913,
+        savedAt: now - 73 * 3_600_000,
+        expiresAt: now - 1000,
+      },
+      release,
+      now
+    ),
+    false
+  );
+
+  // Different release key is rejected
+  assert.equal(
+    isCachedApkMatchingRelease(
+      {
+        available: true,
+        releaseKey: 'v1.0.99::other',
+        tagName: 'v1.0.99',
+        filename: 'Anisync.apk',
+        sizeBytes: 92_044_913,
+        savedAt: now,
+        expiresAt: now + 72 * 3_600_000,
+      },
+      release,
+      now
+    ),
+    false
+  );
+
+  assert.equal(formatCachedApkRemaining(now + 45 * 60_000, now), '45 min');
+  assert.equal(formatCachedApkRemaining(now + 5 * 3_600_000, now), '5h');
+  assert.equal(formatCachedApkRemaining(now + 50 * 3_600_000, now), '2d 2h');
+  assert.equal(formatCachedApkRemaining(now + 72 * 3_600_000, now), '3d');
 });
