@@ -232,6 +232,18 @@ describe('.github/workflows/test.yml - CI, secret scan, and Android APK build', 
       assert.match(publish.run, /## Changelog/);
       assert.match(publish.run, /--notes-file "\$NOTES_FILE"/);
       assert.match(publish.run, />\s*CHANGELOG\.md/);
+      assert.match(publish.run, /commit_affects_app/);
+      assert.match(publish.run, /ci:\*\|ci\\\(/);
+      assert.match(publish.run, /\.github\/\*\|/);
+    });
+
+    it('runs live server health checks manually only (never automatically on push/PR or schedule)', () => {
+      assert.equal(workflow.jobs['server-health'], undefined);
+      const serverHealthRaw = readFileSync(resolve(WORKFLOWS_DIR, 'server-health.yml'), 'utf8');
+      assert.match(serverHealthRaw, /\bworkflow_dispatch:/);
+      assert.doesNotMatch(serverHealthRaw, /\bschedule:/);
+      assert.doesNotMatch(serverHealthRaw, /\bpush:/);
+      assert.doesNotMatch(serverHealthRaw, /\bpull_request:/);
     });
   });
 });

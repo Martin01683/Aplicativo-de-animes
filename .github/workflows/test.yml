@@ -78,28 +78,6 @@ jobs:
       - name: Build Web Bundle
         run: npm run build
 
-  server-health:
-    name: Server Health Alert (non-blocking)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js 26
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-          cache: npm
-
-      - name: Install npm dependencies
-        run: npm install
-
-      - name: Check live video servers (alert only)
-        continue-on-error: true
-        run: npm run test:servers
-
   build-apk:
     name: Build Anisync APK (release)
     needs: validate-and-test
@@ -312,6 +290,27 @@ jobs:
           # Versões antigas publicavam TopAnimes-debug.apk no release legado; garante limpeza sem apagar APKs assinados anteriores.
           gh release delete-asset "latest-apk" TopAnimes-debug.apk --yes 2>/dev/null || true
 
+          commit_affects_app() {
+            local commit_hash="$1"
+            local file
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                .github/*|.husky/*|.claude/*|.vscode/*|scripts/*|docs/*|*.md|*/README.md|*/CHANGELOG.md)
+                  continue ;;
+                *.test.ts|*.test.tsx|*.test.js|*.test.mjs|*.spec.ts|*.spec.tsx|*.spec.js|*.spec.mjs)
+                  continue ;;
+                android/*/src/test/*|android/*/src/androidTest/*)
+                  continue ;;
+                .gitignore|.editorconfig|.prettierrc*|eslint.config.*|vitest.config.*|tsconfig*.json|.gitleaks*|.env.example)
+                  continue ;;
+                *)
+                  return 0 ;;
+              esac
+            done < <(git diff-tree --no-commit-id --name-only -r --root "$commit_hash")
+            return 1
+          }
+
           format_commits_section() {
             local range="$1"
             local feats=""
@@ -320,8 +319,13 @@ jobs:
             while IFS=$'\x1f' read -r hash subject; do
               [ -z "$hash" ] && continue
               case "$subject" in
-                "chore(release): update CHANGELOG.md"*|"chore: update CHANGELOG.md"*) continue ;;
+                *"[skip changelog]"*|*"[no changelog]"*) continue ;;
+                ci:*|ci\(*\):*|chore:*|chore\(*\):*|docs:*|docs\(*\):*|test:*|test\(*\):*|build:*|build\(*\):*)
+                  continue ;;
               esac
+              if ! commit_affects_app "$hash"; then
+                continue
+              fi
               local clean
               clean="$(printf '%s' "$subject" | sed -E 's/^[a-zA-Z]+(\([^)]+\))?!?:[[:space:]]*//')"
               clean="$(printf '%s' "$clean" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
@@ -352,7 +356,7 @@ jobs:
               printf '%s\n' "$others"
             fi
             if [ -z "$feats" ] && [ -z "$fixes" ] && [ -z "$others" ]; then
-              echo "- Build de manutenção sem novos commits desde a versão anterior."
+              echo "- Build de manutenção sem novos commits relevantes para o aplicativo desde a versão anterior."
               echo ""
             fi
           }
