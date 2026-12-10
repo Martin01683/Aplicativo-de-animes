@@ -124,6 +124,7 @@ async function safeFetch(
 
     const isFileVideo = /filevideo1\.com/i.test(validated.hostname);
     const isTikTokCdn = /(?:^|\.)tiktokcdn\.com$/i.test(validated.hostname);
+    const isBooonceivu = /(?:^|\.)booonceivu\.shop$/i.test(validated.hostname);
     if (
       options.referer &&
       isSafeExternalHttpUrl(options.referer) &&
@@ -131,6 +132,15 @@ async function safeFetch(
       !isTikTokCdn
     ) {
       headers.Referer = options.referer;
+    } else if (isBooonceivu && (options.range || options.accept === '*/*')) {
+      headers.Referer = 'https://ru-boyceta.booonceivu.shop/';
+    }
+    if (isBooonceivu && (options.range || options.accept === '*/*')) {
+      headers['Sec-Fetch-Dest'] = 'video';
+      headers['Sec-Fetch-Mode'] = 'no-cors';
+      headers['Sec-Fetch-Site'] = /booonceivu\.shop/i.test(headers.Referer || '')
+        ? 'same-site'
+        : 'cross-site';
     }
     if (options.range && currentMethod === 'GET') {
       headers.Range = options.range;
@@ -274,7 +284,7 @@ const nodeSnapshotReader: SnapshotAssetReader = async (assetFileName: string) =>
 };
 
 const DIRECT_SEGMENT_HOSTS_RE =
-  /(?:^|\.)(?:tiktokcdn\.com|booonceivu\.shop|123flmsfree\.com|321moviesfree\.com)$/i;
+  /(?:^|\.)(?:tiktokcdn\.com|123flmsfree\.com|321moviesfree\.com)$/i;
 
 function rewriteM3u8Playlist(manifest: string, baseManifestUrl: string, referer: string): string {
   const lines = manifest.split(/\r?\n/);

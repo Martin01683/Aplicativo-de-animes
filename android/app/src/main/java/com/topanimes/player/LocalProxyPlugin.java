@@ -103,7 +103,7 @@ public class LocalProxyPlugin extends Plugin {
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
     private static final Pattern DIRECT_HOSTS_PATTERN = Pattern.compile(
-        "(?:^|\\.)(?:booonceivu\\.shop|123flmsfree\\.com|321moviesfree\\.com)$",
+        "(?:^|\\.)(?:123flmsfree\\.com|321moviesfree\\.com)$",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern DISGUISED_SEGMENT_PATH_PATTERN = Pattern.compile(
@@ -2767,14 +2767,30 @@ public class LocalProxyPlugin extends Plugin {
             String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.ROOT) : "";
             boolean isFileVideo = host.contains("filevideo1.com");
             boolean isTikTokCdn = host.equals("tiktokcdn.com") || host.endsWith(".tiktokcdn.com");
+            boolean isBooonceivu = host.equals("booonceivu.shop") || host.endsWith(".booonceivu.shop");
             boolean isDeepl = host.equals("deepl.com") || host.endsWith(".deepl.com");
+            String appliedReferer = null;
             if (referer != null
                 && !referer.isEmpty()
                 && isSafeHttpUrl(referer)
                 && !(isFileVideo && (referer.toLowerCase(Locale.ROOT).contains("csst.online")
                     || referer.toLowerCase(Locale.ROOT).contains("fsst.online")))
                 && !isTikTokCdn) {
+                appliedReferer = referer;
                 conn.setRequestProperty("Referer", referer);
+            } else if (isBooonceivu && ("*/*".equals(accept) || rangeHeader != null)) {
+                appliedReferer = "https://ru-boyceta.booonceivu.shop/";
+                conn.setRequestProperty("Referer", appliedReferer);
+            }
+            if (isBooonceivu && ("*/*".equals(accept) || rangeHeader != null)) {
+                conn.setRequestProperty("Sec-Fetch-Dest", "video");
+                conn.setRequestProperty("Sec-Fetch-Mode", "no-cors");
+                conn.setRequestProperty(
+                    "Sec-Fetch-Site",
+                    appliedReferer != null && appliedReferer.toLowerCase(Locale.ROOT).contains("booonceivu.shop")
+                        ? "same-site"
+                        : "cross-site"
+                );
             }
             if (rangeHeader != null && !rangeHeader.isEmpty() && "GET".equals(currentMethod)) {
                 conn.setRequestProperty("Range", rangeHeader);

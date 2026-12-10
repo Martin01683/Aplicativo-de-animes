@@ -365,7 +365,8 @@ export function AnimePlayer({
     (stream: { url: string; format?: string } | null | undefined): boolean => {
       if (!preferDirect || !stream?.url) return false;
       if (stream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(stream.url)) return false;
-      return /booonceivu\.shop|fsst\.online|csst\.online|incvideo|secvideo|\/sora\/\d+\/|[?&]X-Amz-(?:Signature|Algorithm)=/i.test(
+      if (/booonceivu\.shop/i.test(stream.url)) return false;
+      return /fsst\.online|csst\.online|incvideo|secvideo|\/sora\/\d+\/|[?&]X-Amz-(?:Signature|Algorithm)=/i.test(
         stream.url
       );
     },
@@ -977,7 +978,7 @@ export function AnimePlayer({
     const isHlsStream =
       activeStream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(activeStream.url);
     const requiresProxyHeaders =
-      /googlevideo\.com|incvideo1\.|filevideo1\.|b-cdn\.net|sssrr\.org|iamcdn\.net|abyss/i.test(
+      /googlevideo\.com|incvideo1\.|filevideo1\.|b-cdn\.net|sssrr\.org|iamcdn\.net|abyss|booonceivu\.shop/i.test(
         activeStream.url
       );
     if (

@@ -18,6 +18,7 @@
     "test:vitest": "vitest run",
     "test:watch": "vitest",
     "test:node": "node scripts/run-node-tests.mjs",
+    "test:servers": "node scripts/check-all-servers.mjs",
     "format": "prettier --write .",
     "validate": "npx gitleaks detect --redact && npm run typecheck && npm run lint && npm run test && npm run build",
     "prepare": "husky",

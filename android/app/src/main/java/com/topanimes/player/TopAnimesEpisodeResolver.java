@@ -564,9 +564,11 @@ public final class TopAnimesEpisodeResolver {
                         || effectiveOrigin.toLowerCase(Locale.ROOT).contains("secvideo"))
                         ? effectiveOrigin
                         : "https://www.incvideo1.online/")
-                    : (lowerEffective.contains("antivirus") || lowerEffective.contains("booonceivu"))
-                        ? baseReferer
-                        : effectiveEmbedUrl;
+                    : lowerEffective.contains("booonceivu")
+                        ? effectiveOrigin
+                        : lowerEffective.contains("antivirus")
+                            ? baseReferer
+                            : effectiveEmbedUrl;
 
             boolean preferDirect = false;
             if (!isAbyss) {
@@ -574,8 +576,7 @@ public final class TopAnimesEpisodeResolver {
                     String host = URI.create(extracted.streams.get(0).url).getHost();
                     if (host != null) {
                         String lh = host.toLowerCase(Locale.ROOT);
-                        preferDirect = lh.endsWith("booonceivu.shop")
-                            || lh.endsWith("123flmsfree.com")
+                        preferDirect = lh.endsWith("123flmsfree.com")
                             || lh.endsWith("321moviesfree.com");
                     }
                 } catch (Exception ignored) {

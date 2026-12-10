@@ -866,18 +866,16 @@ export async function resolveTopAnimesEmbed(
         ? /incvideo|secvideo/i.test(effectiveOrigin)
           ? `${effectiveOrigin}/`
           : 'https://www.incvideo1.online/'
-        : isMixDropEmbedUrl(effectiveEmbedUrl)
+        : isMixDropEmbedUrl(effectiveEmbedUrl) || /booonceivu/i.test(effectiveEmbedUrl)
           ? `${effectiveOrigin}/`
-          : /antivirus|booonceivu/i.test(effectiveEmbedUrl)
+          : /antivirus/i.test(effectiveEmbedUrl)
             ? baseReferer
             : effectiveEmbedUrl;
 
     const firstUrl = extracted.streams[0]?.url || '';
     const preferDirect =
       !isAbyss &&
-      /(?:^|\.)(?:booonceivu\.shop|123flmsfree\.com|321moviesfree\.com)$/i.test(
-        new URL(firstUrl).hostname
-      );
+      /(?:^|\.)(?:123flmsfree\.com|321moviesfree\.com)$/i.test(new URL(firstUrl).hostname);
 
     return {
       embedUrl: resolvedEmbedUrl,

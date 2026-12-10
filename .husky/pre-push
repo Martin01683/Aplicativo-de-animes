@@ -1,2 +1,5 @@
 npm run prepush:check || exit 1
+if [ "${SKIP_SERVER_HEALTH_CHECK:-0}" != "1" ]; then
+  npm run test:servers || true
+fi
 echo "✅ All checks passed! Proceeding with push..."
