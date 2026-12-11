@@ -1,5 +1,7 @@
 import type { HttpFetcher } from '../../httpTypes.ts';
+import { formatFetchErrorMessage } from '../../httpBodyGuard.ts';
 import { isAbyssEmbedUrl } from '../../abyssDecoder.ts';
+import { isNewplayHubUrl, resolveNewplayHubStreams } from '../../newplayDecoder.ts';
 import {
   classifyProviderKind,
   extractDooPlayAjaxConfig,
@@ -671,6 +673,18 @@ export async function resolveFromTopAnimesSource(
   };
 }
 
+function buildMirrorEmbedFallbackUrl(rawUrl: string): string | null {
+  const videoMatch = rawUrl.match(/^https?:\/\/(?:csst|fsst)\.online\/embed\/(video\/[^?#]+)/i);
+  if (videoMatch?.[1]) {
+    return `https://ru-boyceta.booonceivu.shop/?id=${encodeURIComponent(videoMatch[1])}`;
+  }
+  const embedMatch = rawUrl.match(/^https?:\/\/(?:csst|fsst)\.online\/embed\/([^?#]+)/i);
+  if (embedMatch?.[1]) {
+    return `https://incvideo1.online/embed/${embedMatch[1]}`;
+  }
+  return null;
+}
+
 /**
  * Resolves a video embed URL (KojimaCDN, Zuplay, Vidstreaming, PlayerJS, Blogger, etc.)
  * into direct playable HLS/MP4 streams and subtitles.
@@ -751,10 +765,44 @@ export async function resolveTopAnimesEmbed(
       fetchTarget = u.href;
     }
 
-    const res = await fetchHttp(fetchTarget, {
-      referer: baseReferer,
-      timeoutMs: 12000,
-    });
+    const mirrorFallbackUrl = buildMirrorEmbedFallbackUrl(fetchTarget);
+    const embedFetchTimeoutMs = isNewplayHubUrl(fetchTarget) ? 35000 : 12000;
+    let usedMirrorFallback = false;
+    let res;
+    try {
+      res = await fetchHttp(fetchTarget, {
+        referer: baseReferer,
+        timeoutMs: embedFetchTimeoutMs,
+      });
+    } catch (primaryErr) {
+      if (mirrorFallbackUrl) {
+        usedMirrorFallback = true;
+        fetchTarget = mirrorFallbackUrl;
+        res = await fetchHttp(mirrorFallbackUrl, {
+          referer: baseReferer,
+          timeoutMs: 12000,
+        });
+      } else {
+        throw primaryErr;
+      }
+    }
+
+    if (!res.ok && mirrorFallbackUrl && !usedMirrorFallback) {
+      try {
+        const mirrorRes = await fetchHttp(mirrorFallbackUrl, {
+          referer: baseReferer,
+          timeoutMs: 12000,
+        });
+        if (mirrorRes.ok) {
+          usedMirrorFallback = true;
+          fetchTarget = mirrorFallbackUrl;
+          res = mirrorRes;
+        }
+      } catch {
+        // keep primary non-OK response
+      }
+    }
+
     if (!res.ok) {
       let upstreamReason = '';
       if (res.body && res.body.trim().startsWith('{')) {
@@ -777,10 +825,29 @@ export async function resolveTopAnimesEmbed(
       };
     }
 
-    const effectiveEmbedUrl =
-      res.finalUrl && isSafeExternalHttpUrl(res.finalUrl) ? res.finalUrl : resolvedEmbedUrl;
+    let effectiveEmbedUrl =
+      res.finalUrl && isSafeExternalHttpUrl(res.finalUrl) ? res.finalUrl : fetchTarget;
 
     let extracted = extractStreamsFromEmbed(effectiveEmbedUrl, res.body);
+
+    // Newplay hub (*.js.booonceivu.shop) with Brotli-encoded /e/<payload> configs
+    if (!extracted.streams.length && isNewplayHubUrl(effectiveEmbedUrl)) {
+      const preferDub = /\bdublado\b|-dub\b/i.test(`${baseReferer} ${rawEmbedUrl}`);
+      const newplayResolved = await resolveNewplayHubStreams(
+        fetchHttp,
+        effectiveEmbedUrl,
+        res.body,
+        { preferDub }
+      );
+      if (newplayResolved.streams.length) {
+        extracted = {
+          streams: newplayResolved.streams,
+          subtitles: newplayResolved.subtitles,
+          poster: extracted.poster,
+          provider: newplayResolved.provider,
+        };
+      }
+    }
 
     // KojimaCDN / antivirus2 dynamic CSRF signing (e.g. `animesfhdminhapika.php?id=...&csrf=...`)
     if (!extracted.streams.length) {
@@ -826,21 +893,21 @@ export async function resolveTopAnimesEmbed(
       }
     }
 
-    if (!extracted.streams.length) {
-      const zuplayPathMatch = resolvedEmbedUrl.match(
-        /^https?:\/\/(?:csst|fsst)\.online\/embed\/(video\/[^?#]+)/i
-      );
-      if (zuplayPathMatch?.[1]) {
-        const zuplayFallbackUrl = `https://ru-boyceta.booonceivu.shop/?id=${encodeURIComponent(
-          zuplayPathMatch[1]
-        )}`;
-        const zRes = await fetchHttp(zuplayFallbackUrl, {
+    if (!extracted.streams.length && mirrorFallbackUrl && !usedMirrorFallback) {
+      try {
+        const zRes = await fetchHttp(mirrorFallbackUrl, {
           referer: baseReferer,
           timeoutMs: 12000,
         });
         if (zRes.ok) {
-          extracted = extractStreamsFromEmbed(zuplayFallbackUrl, zRes.body);
+          effectiveEmbedUrl =
+            zRes.finalUrl && isSafeExternalHttpUrl(zRes.finalUrl)
+              ? zRes.finalUrl
+              : mirrorFallbackUrl;
+          extracted = extractStreamsFromEmbed(effectiveEmbedUrl, zRes.body);
         }
+      } catch {
+        // ignore mirror fallback error when primary already returned a page
       }
     }
 
@@ -895,7 +962,10 @@ export async function resolveTopAnimesEmbed(
       streams: [],
       subtitles: [],
       referer: baseReferer,
-      errorMessage: err instanceof Error ? err.message : 'Falha ao consultar o servidor.',
+      errorMessage:
+        err instanceof Error
+          ? formatFetchErrorMessage(err)
+          : 'Falha ao consultar o servidor.',
     };
   }
 }

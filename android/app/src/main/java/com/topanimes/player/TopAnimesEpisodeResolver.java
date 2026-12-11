@@ -4,9 +4,11 @@ import android.text.Html;
 import android.util.Base64;
 import android.util.Log;
 
+import org.brotli.dec.BrotliInputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -441,6 +444,26 @@ public final class TopAnimesEpisodeResolver {
         return primary;
     }
 
+    private static String buildMirrorEmbedFallbackUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return null;
+        try {
+            Matcher videoMatcher = Pattern
+                .compile("^https?://(?:csst|fsst)\\.online/embed/(video/[^?#]+)", Pattern.CASE_INSENSITIVE)
+                .matcher(rawUrl);
+            if (videoMatcher.find()) {
+                return "https://ru-boyceta.booonceivu.shop/?id=" + URLEncoder.encode(videoMatcher.group(1), "UTF-8");
+            }
+            Matcher embedMatcher = Pattern
+                .compile("^https?://(?:csst|fsst)\\.online/embed/([^?#]+)", Pattern.CASE_INSENSITIVE)
+                .matcher(rawUrl);
+            if (embedMatcher.find()) {
+                return "https://incvideo1.online/embed/" + embedMatcher.group(1);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     public static ResolvedEmbedData resolveEmbed(String rawEmbedUrl) {
         if (isHinataSoulEmbedUrl(rawEmbedUrl)) {
             return resolveHinataSoulEmbed(rawEmbedUrl);
@@ -495,12 +518,36 @@ public final class TopAnimesEpisodeResolver {
                     : resolvedEmbed + "?mode=to-salvando-seu-ip";
             }
 
-            FetchResult fetched = fetchTextWithFinalUrl(fetchTarget, baseReferer, 12000);
+            String mirrorFallbackUrl = buildMirrorEmbedFallbackUrl(fetchTarget);
+            int embedFetchTimeoutMs = isNewplayHubUrl(fetchTarget) ? 35000 : 12000;
+            boolean usedMirrorFallback = false;
+            FetchResult fetched;
+            try {
+                fetched = fetchTextWithFinalUrl(fetchTarget, baseReferer, embedFetchTimeoutMs);
+            } catch (Exception primaryErr) {
+                if (mirrorFallbackUrl != null && !mirrorFallbackUrl.isEmpty()) {
+                    usedMirrorFallback = true;
+                    fetchTarget = mirrorFallbackUrl;
+                    fetched = fetchTextWithFinalUrl(mirrorFallbackUrl, baseReferer, 12000);
+                } else {
+                    throw primaryErr;
+                }
+            }
             String effectiveEmbedUrl = (fetched.finalUrl != null && isSafeHttpUrl(fetched.finalUrl))
                 ? fetched.finalUrl
-                : resolvedEmbed;
+                : fetchTarget;
             String lowerEffective = effectiveEmbedUrl.toLowerCase(Locale.ROOT);
             ExtractedResult extracted = extractStreamsFromEmbed(effectiveEmbedUrl, fetched.body);
+
+            // Newplay hub (*.js.booonceivu.shop) with Brotli-encoded /e/<payload> configs
+            if (extracted.streams.isEmpty() && isNewplayHubUrl(effectiveEmbedUrl)) {
+                String audioHint = (baseReferer + " " + rawEmbedUrl).toLowerCase(Locale.ROOT);
+                boolean preferDub = audioHint.contains("dublado") || audioHint.contains("-dub");
+                ExtractedResult newplayRes = resolveNewplayHubStreams(effectiveEmbedUrl, fetched.body, preferDub);
+                if (newplayRes != null && !newplayRes.streams.isEmpty()) {
+                    extracted = newplayRes;
+                }
+            }
 
             // KojimaCDN / antivirus2 dynamic CSRF signing
             if (extracted.streams.isEmpty()) {
@@ -530,13 +577,15 @@ public final class TopAnimesEpisodeResolver {
                 }
             }
 
-            if (extracted.streams.isEmpty()) {
-                Matcher zuplayMatcher = Pattern.compile("^https?://(?:csst|fsst)\\.online/embed/(video/[^?#]+)", Pattern.CASE_INSENSITIVE).matcher(resolvedEmbed);
-                if (zuplayMatcher.find()) {
-                    String videoPath = zuplayMatcher.group(1);
-                    String fallbackUrl = "https://ru-boyceta.booonceivu.shop/?id=" + URLEncoder.encode(videoPath, "UTF-8");
-                    String zBody = fetchText(fallbackUrl, baseReferer, 12000);
-                    extracted = extractStreamsFromEmbed(fallbackUrl, zBody);
+            if (extracted.streams.isEmpty() && mirrorFallbackUrl != null && !mirrorFallbackUrl.isEmpty() && !usedMirrorFallback) {
+                try {
+                    FetchResult zRes = fetchTextWithFinalUrl(mirrorFallbackUrl, baseReferer, 12000);
+                    effectiveEmbedUrl = (zRes.finalUrl != null && isSafeHttpUrl(zRes.finalUrl))
+                        ? zRes.finalUrl
+                        : mirrorFallbackUrl;
+                    lowerEffective = effectiveEmbedUrl.toLowerCase(Locale.ROOT);
+                    extracted = extractStreamsFromEmbed(effectiveEmbedUrl, zRes.body);
+                } catch (Exception ignored) {
                 }
             }
 
@@ -1069,6 +1118,221 @@ public final class TopAnimesEpisodeResolver {
             || lu.contains("hydrax.net") || lu.contains("playhydrax.com") || ll.contains("aniplay")) return "abyss";
         if (lu.contains("blogger.com/video.g") || "bg".equals(ll)) return "blogger";
         return "other";
+    }
+
+    private static boolean isNewplayHubUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String host = hostOfUrl(rawUrl);
+        return host.equals("js.booonceivu.shop") || host.endsWith(".js.booonceivu.shop");
+    }
+
+    private static String rewriteNewplayProxyUrl(String rawUrl, String hubOrigin) {
+        if (rawUrl == null) return "";
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return "";
+        String cleanOrigin = hubOrigin.endsWith("/") ? hubOrigin.substring(0, hubOrigin.length() - 1) : hubOrigin;
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https://api.anikage.workers.dev/")) {
+            return cleanOrigin + trimmed.substring("https://api.anikage.workers.dev".length());
+        }
+        if (lower.startsWith("https://plyr.anikage.cc.cd/")) {
+            return cleanOrigin + trimmed.substring("https://plyr.anikage.cc.cd".length());
+        }
+        return trimmed;
+    }
+
+    private static String extractNewplayDataJson(String html) {
+        if (html == null || !html.contains("DATA")) return null;
+        Matcher m = Pattern.compile("var\\s+DATA\\s*=\\s*\\{").matcher(html);
+        if (!m.find()) return null;
+        int openIdx = m.end() - 1;
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        for (int i = openIdx; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (inStr) {
+                if (esc) {
+                    esc = false;
+                } else if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    inStr = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inStr = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return html.substring(openIdx, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject decodeNewplayBrotliPayload(String encoded) {
+        if (encoded == null || encoded.trim().isEmpty()) return null;
+        try {
+            String clean = URLDecoder.decode(encoded.trim(), "UTF-8")
+                .replace('-', '+')
+                .replace('_', '/');
+            while (clean.length() % 4 != 0) clean += "=";
+            byte[] compressed = Base64.decode(clean, Base64.DEFAULT);
+            if (compressed == null || compressed.length < 2) return null;
+            try (BrotliInputStream bis = new BrotliInputStream(new ByteArrayInputStream(compressed));
+                 ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                int total = 0;
+                while ((n = bis.read(buf)) != -1) {
+                    total += n;
+                    if (total > 512 * 1024) break;
+                    baos.write(buf, 0, n);
+                }
+                return new JSONObject(baos.toString("UTF-8"));
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static int scoreNewplayServer(String group, String name) {
+        String lower = name != null ? name.toLowerCase(Locale.ROOT) : "";
+        int score = ("s-sub".equals(group) || "dub".equals(group)) ? 50 : 20;
+        if (lower.contains("koto") || lower.contains("vidstream")) score += 40;
+        else if (lower.contains("flix") && lower.contains("hd-2")) score += 35;
+        else if (lower.contains("flix") && lower.contains("hd-1")) score += 30;
+        else if (lower.contains("flix")) score += 25;
+        else if (lower.contains("ani.pm") || lower.contains("settlar")) score -= 30;
+        return score;
+    }
+
+    private static ExtractedResult resolveNewplayHubStreams(String hubUrl, String html, boolean preferDub) {
+        try {
+            String dataJsonStr = extractNewplayDataJson(html);
+            if (dataJsonStr == null) return null;
+            JSONObject data = new JSONObject(dataJsonStr);
+            JSONObject serversObj = data.optJSONObject("servers");
+            if (serversObj == null) return null;
+
+            String hubOrigin = extractOriginWithSlash(hubUrl, hubUrl);
+            String[] groups = preferDub
+                ? new String[] { "dub", "s-sub", "h-sub" }
+                : new String[] { "s-sub", "h-sub", "dub" };
+
+            final class NewplayEntry {
+                final String name;
+                final String streamUrl;
+                final List<SubtitleCandidate> subs;
+                final int score;
+                NewplayEntry(String name, String streamUrl, List<SubtitleCandidate> subs, int score) {
+                    this.name = name;
+                    this.streamUrl = streamUrl;
+                    this.subs = subs;
+                    this.score = score;
+                }
+            }
+
+            List<NewplayEntry> entries = new ArrayList<>();
+            Set<String> seenStreams = new HashSet<>();
+
+            for (String grp : groups) {
+                JSONObject grpObj = serversObj.optJSONObject(grp);
+                if (grpObj == null) continue;
+                Iterator<String> keys = grpObj.keys();
+                while (keys.hasNext()) {
+                    String name = keys.next();
+                    String entryUrl = grpObj.optString(name, "");
+                    int eIdx = entryUrl.indexOf("/e/");
+                    if (eIdx < 0) continue;
+                    String payload = entryUrl.substring(eIdx + 3);
+                    int qIdx = payload.indexOf('?');
+                    if (qIdx >= 0) payload = payload.substring(0, qIdx);
+                    JSONObject cfg = decodeNewplayBrotliPayload(payload);
+                    if (cfg == null) continue;
+                    JSONObject vid = cfg.optJSONObject("vid");
+                    String rawStream = vid != null ? vid.optString("stream", "").trim() : "";
+                    String streamUrl = rewriteNewplayProxyUrl(rawStream, hubOrigin);
+                    if (!isSafeHttpUrl(streamUrl) || !seenStreams.add(streamUrl)) continue;
+
+                    List<SubtitleCandidate> subs = new ArrayList<>();
+                    JSONObject subsObj = cfg.optJSONObject("subs");
+                    JSONArray tracks = subsObj != null ? subsObj.optJSONArray("tracks") : null;
+                    if (tracks != null) {
+                        for (int i = 0; i < tracks.length(); i++) {
+                            JSONObject tr = tracks.optJSONObject(i);
+                            if (tr == null) continue;
+                            String label = tr.optString("label", tr.optString("lang", "Legenda")).trim();
+                            String id = tr.optString("id", "").trim();
+                            String combined = (label + " " + id).toLowerCase(Locale.ROOT);
+                            boolean isPtBr = combined.contains("brazil") || combined.contains("pt-br") || combined.contains("pt_br");
+                            boolean isPt = isPtBr || combined.contains("portug");
+                            boolean isEn = combined.contains("english");
+                            if (!isPt && !isEn) continue;
+                            if (combined.contains("forced") && !isPtBr) continue;
+                            String sUrl = rewriteNewplayProxyUrl(tr.optString("url", tr.optString("file", "")), hubOrigin);
+                            if (isSafeHttpUrl(sUrl)) {
+                                if (isPtBr) {
+                                    subs.add(0, new SubtitleCandidate(label, sUrl, true));
+                                } else {
+                                    subs.add(new SubtitleCandidate(label, sUrl, isPt && subs.isEmpty()));
+                                }
+                            }
+                        }
+                    }
+                    entries.add(new NewplayEntry(name, streamUrl, subs, scoreNewplayServer(grp, name)));
+                }
+            }
+
+            if (entries.isEmpty()) return null;
+            Collections.sort(entries, (a, b) -> Integer.compare(b.score, a.score));
+
+            List<StreamCandidate> streams = new ArrayList<>();
+            List<SubtitleCandidate> bestSubs = new ArrayList<>();
+            int probed = 0;
+            for (NewplayEntry entry : entries) {
+                if (probed >= 4) break;
+                probed++;
+                try {
+                    FetchResult pr = fetchHttpRaw("GET", entry.streamUrl, hubOrigin, null, null, true, 8000);
+                    if (pr.statusCode < 200 || pr.statusCode >= 300 || pr.body == null || !pr.body.contains("#EXTM3U")) {
+                        continue;
+                    }
+                    List<SubtitleCandidate> verifiedSubs = new ArrayList<>();
+                    for (SubtitleCandidate sub : entry.subs) {
+                        if (verifiedSubs.size() >= 2) break;
+                        try {
+                            FetchResult sr = fetchHttpRaw("GET", sub.url, hubOrigin, null, null, true, 5000);
+                            String sb = sr.body != null ? sr.body.trim() : "";
+                            if (sr.statusCode >= 200 && sr.statusCode < 300 && sb.length() > 40 && !sb.startsWith("{") && !sb.startsWith("<!")) {
+                                verifiedSubs.add(sub);
+                                if (sub.isDefault) break;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    String lbl = streams.isEmpty() ? "1080p (HLS)" : ("HLS (" + entry.name + ")");
+                    if (!verifiedSubs.isEmpty() && bestSubs.isEmpty()) {
+                        bestSubs.addAll(verifiedSubs);
+                        streams.add(0, new StreamCandidate("1080p (HLS)", 1080, entry.streamUrl, "hls"));
+                    } else {
+                        streams.add(new StreamCandidate(lbl, 1080, entry.streamUrl, "hls"));
+                    }
+                    if (!bestSubs.isEmpty() && streams.size() >= 2) break;
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (streams.isEmpty()) return null;
+            return new ExtractedResult(streams, dedupeSubtitles(bestSubs), "Newplay");
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static final class ExtractedResult {

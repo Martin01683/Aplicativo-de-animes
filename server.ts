@@ -2,7 +2,6 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
@@ -11,6 +10,7 @@ import type { SnapshotAssetReader } from './src/lib/catalog/serverCatalog.ts';
 import type { HttpFetcher } from './src/lib/httpTypes.ts';
 import { dispatchAnisyncApiRequest } from './src/lib/anisyncApiRouter.ts';
 import { isDeeplHost, mergeForwardedHeaders } from './src/lib/forwardedHeaders.ts';
+import { readBoundedResponseText } from './src/lib/httpBodyGuard.ts';
 import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
 import { fetchDeeplHttps } from './src/lib/serverDeeplTransport.ts';
 import {
@@ -27,6 +27,15 @@ import {
   looksLikeM3u8Manifest,
   TS_PROBE_BUFFER_SIZE,
 } from './src/lib/mpegTsUnmask.ts';
+import {
+  buildResumeByteRange,
+  isAbyssSoraUrl,
+  isMidFileRangeIgnoredAs200,
+  parseByteRangeRequest,
+  resolveMediaStreamReferer,
+  resolveStreamProxyChunkBytes,
+  shouldRetryIgnoredRangeResponse,
+} from './src/lib/streamProxyStability.ts';
 import type { CatalogPreferences, VlcPlaylistEntry } from './src/lib/types.ts';
 import { isPrivateOrReservedIp, isSafeExternalHttpUrl } from './src/lib/urlSafety.ts';
 import {
@@ -125,17 +134,24 @@ async function safeFetch(
     const isFileVideo = /filevideo1\.com/i.test(validated.hostname);
     const isTikTokCdn = /(?:^|\.)tiktokcdn\.com$/i.test(validated.hostname);
     const isBooonceivu = /(?:^|\.)booonceivu\.shop$/i.test(validated.hostname);
+    const isAbyssMedia = isAbyssSoraUrl(validated.href);
+    const isMediaRequest = Boolean(options.range || options.accept === '*/*');
+    if (isMediaRequest) {
+      headers['Accept-Encoding'] = 'identity';
+    }
+    const effectiveReferer = isMediaRequest
+      ? resolveMediaStreamReferer(validated.href, options.referer)
+      : options.referer && isSafeExternalHttpUrl(options.referer)
+        ? options.referer
+        : undefined;
     if (
-      options.referer &&
-      isSafeExternalHttpUrl(options.referer) &&
-      !(isFileVideo && /(?:csst|fsst)\.online/i.test(options.referer)) &&
+      effectiveReferer &&
+      !(isFileVideo && /(?:csst|fsst)\.online/i.test(effectiveReferer)) &&
       !isTikTokCdn
     ) {
-      headers.Referer = options.referer;
-    } else if (isBooonceivu && (options.range || options.accept === '*/*')) {
-      headers.Referer = 'https://ru-boyceta.booonceivu.shop/';
+      headers.Referer = effectiveReferer;
     }
-    if (isBooonceivu && (options.range || options.accept === '*/*')) {
+    if (isBooonceivu && isMediaRequest) {
       headers['Sec-Fetch-Dest'] = 'video';
       headers['Sec-Fetch-Mode'] = 'no-cors';
       headers['Sec-Fetch-Site'] = /booonceivu\.shop/i.test(headers.Referer || '')
@@ -153,6 +169,11 @@ async function safeFetch(
       }
     }
     mergeForwardedHeaders(headers, options.headers, validated.hostname);
+    if (isAbyssMedia) {
+      // sssrr.org /sora/ returns HTTP 404 whenever an Origin header is sent
+      delete headers.Origin;
+      delete headers.origin;
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15000);
@@ -206,6 +227,165 @@ async function safeFetch(
   throw new Error('Excesso de redirecionamentos ao acessar fonte externa.');
 }
 
+async function fetchMediaUpstreamWithRangeGuard(
+  targetUrl: string,
+  options: {
+    referer?: string;
+    range?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<globalThis.Response> {
+  const maxAttempts = options.range ? 3 : 2;
+  let lastError: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (options.signal?.aborted) {
+      throw new Error('Conexão cancelada.');
+    }
+    try {
+      const upstream = await safeFetch(targetUrl, {
+        referer: options.referer,
+        range: options.range,
+        accept: '*/*',
+        timeoutMs: options.timeoutMs ?? 20000,
+        signal: options.signal,
+      });
+
+      if (
+        attempt < maxAttempts &&
+        shouldRetryIgnoredRangeResponse(options.range, upstream.status, targetUrl)
+      ) {
+        await upstream.body?.cancel().catch(() => {});
+        continue;
+      }
+
+      return upstream;
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || options.signal?.aborted) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Erro ao conectar ao servidor de vídeo.');
+}
+
+function parseContentRangeStart(contentRange: string | null): number | null {
+  if (!contentRange) return null;
+  const match = contentRange.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!match) return null;
+  const start = Number.parseInt(match[1], 10);
+  return Number.isFinite(start) && start >= 0 ? start : null;
+}
+
+async function pipeUpstreamBodyWithResume(
+  res: Response,
+  initialUpstream: globalThis.Response,
+  options: {
+    targetUrl: string;
+    referer?: string;
+    signal: AbortSignal;
+    rangeStart: number | null;
+    expectedLength: number;
+    supportsRangeResume: boolean;
+  }
+): Promise<void> {
+  let currentUpstream: globalThis.Response | null = initialUpstream;
+  let totalSent = 0;
+  const maxResumes = 4;
+  let resumeCount = 0;
+
+  while (currentUpstream && !options.signal.aborted && !res.writableEnded) {
+    const body = currentUpstream.body;
+    if (!body) break;
+    const reader = body.getReader();
+    const onAbort = () => {
+      reader.cancel().catch(() => {});
+    };
+    options.signal.addEventListener('abort', onAbort, { once: true });
+
+    let streamFailed = false;
+    try {
+      while (!options.signal.aborted && !res.writableEnded) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          let buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          if (options.expectedLength > 0 && totalSent + buf.length > options.expectedLength) {
+            buf = buf.subarray(0, Math.max(0, options.expectedLength - totalSent));
+          }
+          if (buf.length > 0) {
+            totalSent += buf.length;
+            if (!res.write(buf)) {
+              await new Promise<void>((resolve) => {
+                const cleanup = () => {
+                  res.off('drain', onDone);
+                  res.off('close', onDone);
+                  options.signal.removeEventListener('abort', onDone);
+                };
+                const onDone = () => {
+                  cleanup();
+                  resolve();
+                };
+                res.once('drain', onDone);
+                res.once('close', onDone);
+                options.signal.addEventListener('abort', onDone, { once: true });
+              });
+            }
+          }
+          if (options.expectedLength > 0 && totalSent >= options.expectedLength) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+        }
+      }
+    } catch {
+      streamFailed = true;
+    } finally {
+      options.signal.removeEventListener('abort', onAbort);
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (options.signal.aborted || res.writableEnded) break;
+    if (options.expectedLength <= 0 || totalSent >= options.expectedLength) break;
+    if (!options.supportsRangeResume || options.rangeStart === null || resumeCount >= maxResumes) {
+      break;
+    }
+
+    const nextRange = buildResumeByteRange(options.rangeStart, totalSent, options.expectedLength);
+    if (!nextRange) break;
+
+    resumeCount += 1;
+    try {
+      const nextUpstream = await fetchMediaUpstreamWithRangeGuard(options.targetUrl, {
+        referer: options.referer,
+        range: nextRange,
+        timeoutMs: 20000,
+        signal: options.signal,
+      });
+      if (nextUpstream.status !== 206 || !nextUpstream.body) {
+        await nextUpstream.body?.cancel().catch(() => {});
+        break;
+      }
+      currentUpstream = nextUpstream;
+    } catch {
+      if (streamFailed) break;
+      break;
+    }
+  }
+
+  if (!res.writableEnded) {
+    res.end();
+  }
+}
+
 function readSetCookiesFromHeaders(headers: Headers): string[] {
   const maybeGetSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
   if (typeof maybeGetSetCookie === 'function') {
@@ -226,7 +406,7 @@ const rawNodeHttpFetcher: HttpFetcher = async (url, options = {}) => {
     timeoutMs: options.timeoutMs,
     redirect: options.redirect,
   });
-  const body = await res.text();
+  const body = await readBoundedResponseText(res);
   const retryAfter = res.headers.get('retry-after') || undefined;
   const location = res.headers.get('location') || undefined;
   const setCookies = readSetCookiesFromHeaders(res.headers);
@@ -866,13 +1046,18 @@ async function createAppServer(): Promise<void> {
           : typeof req.headers.range === 'string'
             ? req.headers.range
             : undefined;
-      const upstream = await safeFetch(targetUrl, {
+      const upstream = await fetchMediaUpstreamWithRangeGuard(targetUrl, {
         referer,
         range: rangeHeader,
-        accept: '*/*',
         timeoutMs: 20000,
         signal: streamAbort.signal,
       });
+
+      if (!isHeadReq && isMidFileRangeIgnoredAs200(rangeHeader, upstream.status)) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).send('Servidor de vídeo ignorou o intervalo solicitado.');
+        return;
+      }
 
       const contentType = upstream.headers.get('content-type') || '';
       const isPlaylist =
@@ -1036,12 +1221,21 @@ async function createAppServer(): Promise<void> {
         res.end();
         return;
       }
-      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
-      nodeStream.on('error', () => {
-        if (!res.headersSent) res.status(502);
-        res.end();
+      const rawLength = upstream.headers.get('content-length');
+      const expectedLength = rawLength ? Number.parseInt(rawLength, 10) : -1;
+      const contentRangeHeader = upstream.headers.get('content-range');
+      const rangeStart =
+        parseContentRangeStart(contentRangeHeader) ??
+        (upstream.status === 200 ? 0 : parseByteRangeRequest(rangeHeader)?.start ?? null);
+      const acceptRangesVal = upstream.headers.get('accept-ranges') || 'bytes';
+      await pipeUpstreamBodyWithResume(res, upstream, {
+        targetUrl: upstream.url || targetUrl,
+        referer,
+        signal: streamAbort.signal,
+        rangeStart,
+        expectedLength: Number.isFinite(expectedLength) ? expectedLength : -1,
+        supportsRangeResume: upstream.status === 206 || /bytes/i.test(acceptRangesVal),
       });
-      nodeStream.pipe(res);
     } catch (err) {
       if (!res.headersSent && !streamAbort.signal.aborted) {
         res.status(502).send(err instanceof Error ? err.message : 'Erro no stream para TV');
@@ -1118,19 +1312,25 @@ async function createAppServer(): Promise<void> {
         if (rangeMatch) {
           const start = Number.parseInt(rangeMatch[1], 10);
           const rawEnd = rangeMatch[2] ? Number.parseInt(rangeMatch[2], 10) : null;
-          const maxEnd = start + PROXY_RANGE_CHUNK_BYTES - 1;
+          const chunkLimit = resolveStreamProxyChunkBytes(targetUrl, PROXY_RANGE_CHUNK_BYTES);
+          const maxEnd = start + chunkLimit - 1;
           const clampedEnd = rawEnd === null ? maxEnd : Math.min(rawEnd, maxEnd);
           rangeHeader = `bytes=${start}-${clampedEnd}`;
         }
       }
 
-      const upstream = await safeFetch(targetUrl, {
+      const upstream = await fetchMediaUpstreamWithRangeGuard(targetUrl, {
         referer,
         range: rangeHeader,
-        accept: '*/*',
         timeoutMs: 20000,
         signal: streamAbort.signal,
       });
+
+      if (isMidFileRangeIgnoredAs200(rangeHeader, upstream.status)) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).send('Servidor de vídeo ignorou o intervalo solicitado.');
+        return;
+      }
 
       const contentType = upstream.headers.get('content-type') || '';
       const isPlaylist =
@@ -1267,6 +1467,9 @@ async function createAppServer(): Promise<void> {
         const val = upstream.headers.get(h);
         if (val) res.setHeader(h, val);
       }
+      if (!upstream.headers.get('accept-ranges') && upstream.status === 206) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
       res.setHeader('Access-Control-Allow-Origin', '*');
       if (isDownload) {
         res.setHeader('Content-Disposition', 'attachment');
@@ -1277,12 +1480,21 @@ async function createAppServer(): Promise<void> {
         return;
       }
 
-      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
-      nodeStream.on('error', () => {
-        if (!res.headersSent) res.status(502);
-        res.end();
+      const rawLength = upstream.headers.get('content-length');
+      const expectedLength = rawLength ? Number.parseInt(rawLength, 10) : -1;
+      const contentRangeHeader = upstream.headers.get('content-range');
+      const rangeStart =
+        parseContentRangeStart(contentRangeHeader) ??
+        (upstream.status === 200 ? 0 : parseByteRangeRequest(rangeHeader)?.start ?? null);
+      const acceptRangesVal = upstream.headers.get('accept-ranges') || '';
+      await pipeUpstreamBodyWithResume(res, upstream, {
+        targetUrl: upstream.url || targetUrl,
+        referer,
+        signal: streamAbort.signal,
+        rangeStart,
+        expectedLength: Number.isFinite(expectedLength) ? expectedLength : -1,
+        supportsRangeResume: upstream.status === 206 || /bytes/i.test(acceptRangesVal),
       });
-      nodeStream.pipe(res);
     } catch (err) {
       if (!res.headersSent && !streamAbort.signal.aborted) {
         res.status(502).send(err instanceof Error ? err.message : 'Erro no proxy de mídia');

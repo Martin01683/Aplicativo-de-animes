@@ -31,6 +31,12 @@ import { parseHomeHtml, parseEpisodePageHtml } from './src/lib/topanimesParser.t
 import { resolveTopAnimesEmbed } from './src/lib/sources/providers/topanimesSource.ts';
 import { resolveHinataSoulEmbed } from './src/lib/sources/providers/hinatasoulSource.ts';
 import { parseHinataSoulHomeHtml, parseHinataSoulSearchHtml, parseHinataSoulAnimePageHtml } from './src/lib/hinatasoulParser.ts';
+import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
+import {
+  formatFetchErrorMessage,
+  readBoundedResponseText,
+  readMediaProbeChunk,
+} from './src/lib/httpBodyGuard.ts';
 import { isSafeExternalHttpUrl } from './src/lib/urlSafety.ts';
 
 const STRICT = ${strictMode ? 'true' : 'false'};
@@ -95,7 +101,7 @@ function readSetCookies(headers) {
   return single ? [single] : [];
 }
 
-async function fetchHttp(url, options = {}) {
+async function rawFetchHttp(url, options = {}) {
   let currentUrl = url;
   let currentMethod = options.method || 'GET';
   let currentBody = options.body;
@@ -140,7 +146,11 @@ async function fetchHttp(url, options = {}) {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     let res;
     try {
       res = await fetch(currentUrl, {
@@ -151,56 +161,88 @@ async function fetchHttp(url, options = {}) {
         signal: controller.signal,
       });
     } catch (err) {
-      if (err && err.name === 'AbortError') {
-        throw new Error('Timeout apos ' + fmtSec(timeoutMs) + ' em ' + parsed.hostname);
+      clearTimeout(timer);
+      if (timedOut || (err && err.name === 'AbortError')) {
+        throw new Error('Timeout apos ' + fmtSec(timeoutMs) + ' em ' + parsed.hostname, { cause: err });
       }
-      throw err;
+      throw new Error(formatFetchErrorMessage(err, parsed.hostname), { cause: err });
+    }
+
+    try {
+      if (res.status >= 300 && res.status < 400) {
+        if (options.redirect === 'manual') {
+          return {
+            ok: false,
+            status: res.status,
+            finalUrl: res.url || currentUrl,
+            body: await readBoundedResponseText(res, 128 * 1024, controller),
+            location: res.headers.get('location') || undefined,
+            setCookies: readSetCookies(res.headers),
+          };
+        }
+        const loc = res.headers.get('location');
+        if (!loc) {
+          return {
+            ok: false,
+            status: res.status,
+            finalUrl: res.url || currentUrl,
+            body: await readBoundedResponseText(res, 128 * 1024, controller),
+            setCookies: readSetCookies(res.headers),
+          };
+        }
+        await res.body?.cancel().catch(() => {});
+        if (res.status !== 307 && res.status !== 308 && currentMethod === 'POST') {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+        currentUrl = new URL(loc, currentUrl).href;
+        continue;
+      }
+
+      if (options.probeBytes && options.probeBytes > 0) {
+        const probe = await readMediaProbeChunk(res, options.probeBytes, controller);
+        return {
+          ok: res.ok,
+          status: res.status,
+          finalUrl: res.url || currentUrl,
+          body: '',
+          bytesRead: probe.bytesRead,
+          looksLikeHtml: probe.looksLikeHtml,
+          contentLength: probe.contentLength,
+          retryAfter: res.headers.get('retry-after') || undefined,
+          setCookies: readSetCookies(res.headers),
+          contentType: res.headers.get('content-type') || '',
+          contentRange: res.headers.get('content-range') || '',
+        };
+      }
+
+      return {
+        ok: res.ok,
+        status: res.status,
+        finalUrl: res.url || currentUrl,
+        body: await readBoundedResponseText(res, options.maxBodyBytes ?? 4 * 1024 * 1024, controller),
+        retryAfter: res.headers.get('retry-after') || undefined,
+        setCookies: readSetCookies(res.headers),
+        contentType: res.headers.get('content-type') || '',
+        contentRange: res.headers.get('content-range') || '',
+      };
+    } catch (err) {
+      if (timedOut) {
+        throw new Error('Timeout apos ' + fmtSec(timeoutMs) + ' em ' + parsed.hostname, { cause: err });
+      }
+      throw new Error(formatFetchErrorMessage(err, parsed.hostname), { cause: err });
     } finally {
       clearTimeout(timer);
     }
-
-    if (res.status >= 300 && res.status < 400) {
-      if (options.redirect === 'manual') {
-        return {
-          ok: false,
-          status: res.status,
-          finalUrl: res.url || currentUrl,
-          body: await res.text(),
-          location: res.headers.get('location') || undefined,
-          setCookies: readSetCookies(res.headers),
-        };
-      }
-      const loc = res.headers.get('location');
-      if (!loc) {
-        return {
-          ok: false,
-          status: res.status,
-          finalUrl: res.url || currentUrl,
-          body: await res.text(),
-          setCookies: readSetCookies(res.headers),
-        };
-      }
-      if (res.status !== 307 && res.status !== 308 && currentMethod === 'POST') {
-        currentMethod = 'GET';
-        currentBody = undefined;
-      }
-      currentUrl = new URL(loc, currentUrl).href;
-      continue;
-    }
-
-    return {
-      ok: res.ok,
-      status: res.status,
-      finalUrl: res.url || currentUrl,
-      body: await res.text(),
-      retryAfter: res.headers.get('retry-after') || undefined,
-      setCookies: readSetCookies(res.headers),
-      contentType: res.headers.get('content-type') || '',
-      contentRange: res.headers.get('content-range') || '',
-    };
   }
   throw new Error('Too many redirects');
 }
+
+const fetchHttp = createResilientHttpFetcher(rawFetchHttp, {
+  maxAttempts: 3,
+  initialDelayMs: 400,
+  maxDelayMs: 2500,
+});
 
 async function probeMedia(streamUrl, format, referer) {
   const isHls = format === 'hls' || /\\.m3u8(?:$|\\?)/i.test(streamUrl);
@@ -208,6 +250,8 @@ async function probeMedia(streamUrl, format, referer) {
     referer,
     accept: '*/*',
     range: isHls ? undefined : 'bytes=0-2047',
+    probeBytes: isHls ? undefined : 2048,
+    maxBodyBytes: isHls ? 1024 * 1024 : undefined,
     timeoutMs: 20000,
   });
   if (!res.ok) {
@@ -228,19 +272,32 @@ async function probeMedia(streamUrl, format, referer) {
       referer,
       accept: '*/*',
       range: 'bytes=0-2047',
+      probeBytes: 2048,
       timeoutMs: 20000,
     });
     if (!seg.ok) {
       return { ok: false, detail: 'Segmento 1 HLS falhou: HTTP ' + seg.status };
     }
+    if (seg.looksLikeHtml || !seg.bytesRead) {
+      return { ok: false, detail: 'Segmento 1 HLS retornou payload invalido' };
+    }
     return { ok: true, detail: 'HLS HTTP ' + res.status + ' + seg1 HTTP ' + seg.status };
   }
-  if (/text\\/html|text\\/plain/i.test(res.contentType || '')) {
-    return { ok: false, detail: 'Content-Type nao e midia: ' + res.contentType };
+  if (/text\\/html|text\\/plain/i.test(res.contentType || '') || res.looksLikeHtml) {
+    return { ok: false, detail: 'Content-Type nao e midia: ' + (res.contentType || 'html') };
   }
+  if (!res.bytesRead) {
+    return { ok: false, detail: 'Resposta de midia vazia (HTTP ' + res.status + ')' };
+  }
+  const ctShort = (res.contentType || '').split(';')[0];
+  const sizeDetail = res.contentRange
+    ? ' ' + res.contentRange
+    : res.contentLength
+      ? ' (' + res.contentLength + ' bytes, ' + res.bytesRead + 'B probed)'
+      : ' (' + res.bytesRead + 'B probed)';
   return {
     ok: true,
-    detail: 'MP4 HTTP ' + res.status + ' ' + (res.contentType || '').split(';')[0] + (res.contentRange ? ' ' + res.contentRange : ''),
+    detail: 'MP4 HTTP ' + res.status + ' ' + ctShort + sizeDetail,
   };
 }
 

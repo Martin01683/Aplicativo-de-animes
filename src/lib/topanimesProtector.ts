@@ -985,10 +985,13 @@ export async function resolveTapProtectorUrl(
           : '';
 
       if (!issueRes.ok || !issuedUrl || !isSafeExternalHttpUrl(issuedUrl)) {
-        const reason =
+        const rawReason =
           typeof issueJson?.data === 'string' && issueJson.data.trim()
             ? issueJson.data.trim()
             : `Falha ao emitir acesso (HTTP ${issueRes.status})`;
+        const reason = /tipo\s+ainda\s+n[aã]o\s+mapeado/i.test(rawReason)
+          ? 'Servidor legado indisponível no provedor.'
+          : rawReason;
         throw new Error(reason);
       }
       currentUrl = issuedUrl;

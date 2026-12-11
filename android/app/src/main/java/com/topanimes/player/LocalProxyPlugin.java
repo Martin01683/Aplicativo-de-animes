@@ -114,7 +114,7 @@ public class LocalProxyPlugin extends Plugin {
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern DISGUISED_CONTENT_TYPE_PATTERN = Pattern.compile(
-        "^(?:image/|text/(?:plain|html|css|javascript)|application/(?:javascript|x-javascript|octet-stream)|binary/octet-stream)",
+        "^(?:image/|text/(?:plain|html|css|javascript|vnd\\.trolltech\\.linguist)|application/(?:javascript|x-javascript|octet-stream)|binary/octet-stream)",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern ZERO_RANGE_PATTERN = Pattern.compile(
@@ -145,6 +145,11 @@ public class LocalProxyPlugin extends Plugin {
     private static final int HLS_SEGMENT_CONNECT_TIMEOUT_MS = 8000;
     private static final int HLS_SEGMENT_READ_TIMEOUT_MS = 12000;
     private static final int STREAM_DEFAULT_TIMEOUT_MS = 15000;
+    private static final int STREAM_MP4_READ_TIMEOUT_MS = 30000;
+    private static final long ABYSS_SORA_WINDOW_BYTES = 2L * 1024L * 1024L;
+    private static final int MAX_MID_STREAM_RESUMES = 6;
+    private static final String BOOONCEIVU_DEFAULT_REFERER = "https://ru-boyceta.booonceivu.shop/";
+    private static final String ABYSS_DEFAULT_REFERER = "https://abyssplayer.com/";
     private static final long BUFFER_REPORT_STEP_BYTES = 131072L;
 
     private static final class ActiveProxyConnection {
@@ -2515,21 +2520,40 @@ public class LocalProxyPlugin extends Plugin {
             }
 
             String rangeHeader = reqHeaders.get("range");
+            boolean isHeadMethod = "HEAD".equals(method);
+            boolean isAbyssSora = isAbyssSoraUrl(targetUrl);
             int connectTimeoutMs = isHlsSegment ? HLS_SEGMENT_CONNECT_TIMEOUT_MS : STREAM_DEFAULT_TIMEOUT_MS;
-            int readTimeoutMs = isHlsSegment ? HLS_SEGMENT_READ_TIMEOUT_MS : STREAM_DEFAULT_TIMEOUT_MS;
+            int readTimeoutMs = isHlsSegment ? HLS_SEGMENT_READ_TIMEOUT_MS : STREAM_MP4_READ_TIMEOUT_MS;
             HttpURLConnection conn = null;
             try {
-                RedirectResult upstream = openWithRedirects(
+                boolean isLikelyPlaylistUrl = M3U8_EXT_PATTERN.matcher(targetUrl).find();
+                String upstreamMethod = (isHeadMethod && !isLikelyPlaylistUrl) ? "HEAD" : "GET";
+                String effectiveRangeHeader = rangeHeader;
+                long abyssRequestedStart = -1L;
+                long abyssRequestedEnd = -1L;
+                boolean abyssWindowedMode = false;
+
+                if (isAbyssSora && !isDownload && !isHeadMethod && !isLikelyPlaylistUrl) {
+                    long[] parsedReq = parseByteRangeRequest(rangeHeader);
+                    if (rangeHeader == null || parsedReq != null) {
+                        abyssRequestedStart = parsedReq != null ? parsedReq[0] : 0L;
+                        abyssRequestedEnd = parsedReq != null ? parsedReq[1] : -1L;
+                        long firstWindowEnd = abyssRequestedEnd >= 0L
+                            ? Math.min(abyssRequestedEnd, abyssRequestedStart + ABYSS_SORA_WINDOW_BYTES - 1L)
+                            : (abyssRequestedStart + ABYSS_SORA_WINDOW_BYTES - 1L);
+                        effectiveRangeHeader = "bytes=" + abyssRequestedStart + "-" + firstWindowEnd;
+                        abyssWindowedMode = true;
+                    }
+                }
+
+                RedirectResult upstream = openStreamUpstreamWithRangeGuard(
                     targetUrl,
                     referer,
                     "*/*",
-                    rangeHeader,
+                    effectiveRangeHeader,
                     connectTimeoutMs,
                     readTimeoutMs,
-                    "GET",
-                    null,
-                    null,
-                    null,
+                    upstreamMethod,
                     proxyHandle
                 );
                 conn = upstream.connection;
@@ -2537,10 +2561,41 @@ public class LocalProxyPlugin extends Plugin {
                     return;
                 }
                 int status = conn.getResponseCode();
+                if ("HEAD".equals(upstreamMethod)
+                    && (status < 200 || status >= 300 || conn.getHeaderField("Content-Length") == null)) {
+                    conn.disconnect();
+                    conn = null;
+                    upstream = openStreamUpstreamWithRangeGuard(
+                        targetUrl,
+                        referer,
+                        "*/*",
+                        rangeHeader != null ? rangeHeader : "bytes=0-0",
+                        connectTimeoutMs,
+                        readTimeoutMs,
+                        "GET",
+                        proxyHandle
+                    );
+                    conn = upstream.connection;
+                    if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                        return;
+                    }
+                    status = conn.getResponseCode();
+                }
+
                 String contentType = conn.getContentType();
                 boolean isPlaylist = (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("mpegurl"))
                     || (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("m3u8"))
-                    || M3U8_EXT_PATTERN.matcher(targetUrl).find();
+                    || isLikelyPlaylistUrl;
+
+                if (!isPlaylist && isMidFileRangeIgnoredAs200(effectiveRangeHeader, status)) {
+                    writeSimpleResponse(
+                        out,
+                        502,
+                        "Bad Gateway",
+                        "Upstream ignored Range request and returned byte 0."
+                    );
+                    return;
+                }
 
                 if (isPlaylist && status >= 200 && status < 300) {
                     String rawManifest = readStreamAsString(conn.getInputStream());
@@ -2741,6 +2796,149 @@ public class LocalProxyPlugin extends Plugin {
                     return;
                 }
 
+                if (abyssWindowedMode
+                    && status == 206
+                    && bodyStream != null
+                    && totalBytes > 0L
+                    && rangeStart == abyssRequestedStart) {
+                    long clientStart = abyssRequestedStart;
+                    long clientEnd = abyssRequestedEnd >= 0L
+                        ? Math.min(abyssRequestedEnd, totalBytes - 1L)
+                        : (totalBytes - 1L);
+                    long clientExpectedLen = Math.max(0L, clientEnd - clientStart + 1L);
+                    boolean clientAskedRange = rangeHeader != null && !rangeHeader.trim().isEmpty();
+                    int clientStatus = clientAskedRange ? 206 : 200;
+                    String clientStatusText = clientAskedRange ? "Partial Content" : "OK";
+                    String clientContentRange = clientAskedRange
+                        ? ("bytes " + clientStart + "-" + clientEnd + "/" + totalBytes)
+                        : null;
+
+                    writeCorsHeaders(
+                        out,
+                        clientStatus,
+                        clientStatusText,
+                        contentType != null ? contentType : "video/mp4",
+                        clientExpectedLen,
+                        clientContentRange,
+                        "bytes",
+                        false
+                    );
+
+                    byte[] buf = new byte[65536];
+                    long totalSent = 0L;
+                    long lastReportedSent = 0L;
+                    InputStream currentBody = bodyStream;
+                    long currentWindowExpected = contentLength > 0L
+                        ? Math.min(contentLength, clientExpectedLen)
+                        : Math.min(ABYSS_SORA_WINDOW_BYTES, clientExpectedLen);
+                    long currentWindowSent = 0L;
+                    int consecutiveFailures = 0;
+
+                    while (totalSent < clientExpectedLen) {
+                        if (proxyHandle != null && proxyHandle.cancelled.get()) return;
+                        boolean windowInterrupted = false;
+                        boolean clientWriteFailed = false;
+                        try {
+                            while (currentWindowSent < currentWindowExpected && totalSent < clientExpectedLen) {
+                                int maxRead = (int) Math.min(buf.length, clientExpectedLen - totalSent);
+                                int read = currentBody.read(buf, 0, maxRead);
+                                if (read == -1) {
+                                    break;
+                                }
+                                if (proxyHandle != null && proxyHandle.cancelled.get()) return;
+                                clientWriteFailed = true;
+                                out.write(buf, 0, read);
+                                clientWriteFailed = false;
+                                totalSent += read;
+                                currentWindowSent += read;
+                                consecutiveFailures = 0;
+                                if (shouldReportBuffer && totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES) {
+                                    lastReportedSent = totalSent;
+                                    reportStreamChunkProgress(
+                                        sessionId, segStartMs, segEndMs, clientStart, totalBytes, totalSent, clientExpectedLen, false
+                                    );
+                                }
+                            }
+                        } catch (IOException readOrWriteErr) {
+                            if (clientWriteFailed
+                                || sock.isClosed()
+                                || sock.isOutputShutdown()
+                                || (proxyHandle != null && proxyHandle.cancelled.get())) {
+                                throw readOrWriteErr;
+                            }
+                            windowInterrupted = true;
+                        }
+
+                        if (conn != null) {
+                            conn.disconnect();
+                            conn = null;
+                        }
+                        if (totalSent >= clientExpectedLen) {
+                            break;
+                        }
+                        if (windowInterrupted || currentWindowSent == 0L) {
+                            consecutiveFailures++;
+                            if (consecutiveFailures > MAX_MID_STREAM_RESUMES) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(150L * consecutiveFailures);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        long nextStart = clientStart + totalSent;
+                        long nextEnd = Math.min(clientEnd, nextStart + ABYSS_SORA_WINDOW_BYTES - 1L);
+                        String nextRange = "bytes=" + nextStart + "-" + nextEnd;
+                        RedirectResult nextUpstream = openStreamUpstreamWithRangeGuard(
+                            upstream.finalUrl != null ? upstream.finalUrl : targetUrl,
+                            referer,
+                            "*/*",
+                            nextRange,
+                            connectTimeoutMs,
+                            readTimeoutMs,
+                            "GET",
+                            proxyHandle
+                        );
+                        conn = nextUpstream.connection;
+                        if (proxyHandle != null && proxyHandle.cancelled.get()) return;
+                        int nextStatus = conn.getResponseCode();
+                        long[] nextWindow = parseByteRangeWindow(
+                            nextStatus,
+                            conn.getHeaderField("Content-Range"),
+                            -1L
+                        );
+                        if (nextStatus != 206 || nextWindow == null || nextWindow[0] != nextStart) {
+                            consecutiveFailures++;
+                            conn.disconnect();
+                            conn = null;
+                            if (consecutiveFailures > MAX_MID_STREAM_RESUMES) {
+                                break;
+                            }
+                            continue;
+                        }
+                        long nextLen = -1L;
+                        try {
+                            String cl = conn.getHeaderField("Content-Length");
+                            if (cl != null) nextLen = Long.parseLong(cl.trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                        currentBody = conn.getInputStream();
+                        currentWindowExpected = nextLen > 0L
+                            ? Math.min(nextLen, clientExpectedLen - totalSent)
+                            : Math.min(nextEnd - nextStart + 1L, clientExpectedLen - totalSent);
+                        currentWindowSent = 0L;
+                    }
+                    if (shouldReportBuffer && totalSent > 0L) {
+                        reportStreamChunkProgress(
+                            sessionId, segStartMs, segEndMs, clientStart, totalBytes, totalSent, clientExpectedLen, true
+                        );
+                    }
+                    out.flush();
+                    return;
+                }
+
                 writeCorsHeaders(
                     out,
                     status,
@@ -2754,20 +2952,102 @@ public class LocalProxyPlugin extends Plugin {
 
                 if (bodyStream != null && !"HEAD".equals(method)) {
                     byte[] buf = new byte[65536];
-                    int read;
                     long totalSent = 0L;
                     long lastReportedSent = 0L;
-                    while ((read = bodyStream.read(buf)) != -1) {
-                        if (proxyHandle != null && proxyHandle.cancelled.get()) return;
-                        out.write(buf, 0, read);
-                        totalSent += read;
-                        if (shouldReportBuffer && totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES) {
-                            lastReportedSent = totalSent;
-                            reportStreamChunkProgress(
-                                sessionId, segStartMs, segEndMs, rangeStart, totalBytes, totalSent, contentLength, false
-                            );
+                    boolean canResumeMidStream = !isDownload
+                        && status >= 200
+                        && status < 300
+                        && contentLength > 0L
+                        && rangeStart >= 0L
+                        && (status == 206 || (acceptRanges != null && acceptRanges.toLowerCase(Locale.ROOT).contains("bytes")));
+                    InputStream activeBody = bodyStream;
+                    int resumeCount = 0;
+
+                    while (true) {
+                        boolean upstreamBroken = false;
+                        boolean clientWriteFailed = false;
+                        try {
+                            int read;
+                            while ((read = activeBody.read(buf)) != -1) {
+                                if (proxyHandle != null && proxyHandle.cancelled.get()) return;
+                                long remaining = contentLength > 0L ? (contentLength - totalSent) : read;
+                                int toWrite = contentLength > 0L ? (int) Math.min(read, remaining) : read;
+                                if (toWrite <= 0) {
+                                    break;
+                                }
+                                clientWriteFailed = true;
+                                out.write(buf, 0, toWrite);
+                                clientWriteFailed = false;
+                                totalSent += toWrite;
+                                if (shouldReportBuffer && totalSent - lastReportedSent >= BUFFER_REPORT_STEP_BYTES) {
+                                    lastReportedSent = totalSent;
+                                    reportStreamChunkProgress(
+                                        sessionId, segStartMs, segEndMs, rangeStart, totalBytes, totalSent, contentLength, false
+                                    );
+                                }
+                                if (contentLength > 0L && totalSent >= contentLength) {
+                                    break;
+                                }
+                            }
+                        } catch (IOException ioe) {
+                            if (clientWriteFailed
+                                || sock.isClosed()
+                                || sock.isOutputShutdown()
+                                || (proxyHandle != null && proxyHandle.cancelled.get())) {
+                                throw ioe;
+                            }
+                            upstreamBroken = true;
                         }
+
+                        if (!canResumeMidStream
+                            || totalSent >= contentLength
+                            || totalSent <= 0L
+                            || resumeCount >= MAX_MID_STREAM_RESUMES
+                            || (proxyHandle != null && proxyHandle.cancelled.get())) {
+                            if (upstreamBroken && totalSent < contentLength) {
+                                Log.d(TAG, "Upstream ended early at " + totalSent + "/" + contentLength);
+                            }
+                            break;
+                        }
+
+                        resumeCount++;
+                        if (conn != null) {
+                            conn.disconnect();
+                            conn = null;
+                        }
+                        try {
+                            Thread.sleep(150L * resumeCount);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                        long resumeStart = rangeStart + totalSent;
+                        long resumeEnd = rangeStart + contentLength - 1L;
+                        String resumeRange = "bytes=" + resumeStart + "-" + resumeEnd;
+                        RedirectResult resumed = openStreamUpstreamWithRangeGuard(
+                            upstream.finalUrl != null ? upstream.finalUrl : targetUrl,
+                            referer,
+                            "*/*",
+                            resumeRange,
+                            connectTimeoutMs,
+                            readTimeoutMs,
+                            "GET",
+                            proxyHandle
+                        );
+                        conn = resumed.connection;
+                        if (proxyHandle != null && proxyHandle.cancelled.get()) return;
+                        int resumedStatus = conn.getResponseCode();
+                        long[] resumedWindow = parseByteRangeWindow(
+                            resumedStatus,
+                            conn.getHeaderField("Content-Range"),
+                            -1L
+                        );
+                        if (resumedStatus != 206 || resumedWindow == null || resumedWindow[0] != resumeStart) {
+                            break;
+                        }
+                        activeBody = conn.getInputStream();
                     }
+
                     if (shouldReportBuffer && totalSent > 0L) {
                         reportStreamChunkProgress(
                             sessionId, segStartMs, segEndMs, rangeStart, totalBytes, totalSent, contentLength, true
@@ -3116,12 +3396,28 @@ public class LocalProxyPlugin extends Plugin {
             }
 
             String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.ROOT) : "";
+            String pathLower = parsed.getPath() != null ? parsed.getPath().toLowerCase(Locale.ROOT) : "";
             boolean isFileVideo = host.contains("filevideo1.com");
             boolean isTikTokCdn = host.equals("tiktokcdn.com") || host.endsWith(".tiktokcdn.com");
             boolean isBooonceivu = host.equals("booonceivu.shop") || host.endsWith(".booonceivu.shop");
+            boolean isAbyssSora = host.equals("sssrr.org")
+                || host.endsWith(".sssrr.org")
+                || pathLower.startsWith("/sora/")
+                || pathLower.contains("/sora/");
             boolean isDeepl = host.equals("deepl.com") || host.endsWith(".deepl.com");
+            boolean isMediaReq = "*/*".equals(accept) || rangeHeader != null;
             String appliedReferer = null;
-            if (referer != null
+            if (isBooonceivu && isMediaReq) {
+                appliedReferer = resolveMediaStreamReferer(parsed.toString(), referer);
+                if (appliedReferer != null && !appliedReferer.isEmpty()) {
+                    conn.setRequestProperty("Referer", appliedReferer);
+                }
+            } else if (isAbyssSora) {
+                appliedReferer = resolveMediaStreamReferer(parsed.toString(), referer);
+                if (appliedReferer != null && !appliedReferer.isEmpty()) {
+                    conn.setRequestProperty("Referer", appliedReferer);
+                }
+            } else if (referer != null
                 && !referer.isEmpty()
                 && isSafeHttpUrl(referer)
                 && !(isFileVideo && (referer.toLowerCase(Locale.ROOT).contains("csst.online")
@@ -3129,11 +3425,8 @@ public class LocalProxyPlugin extends Plugin {
                 && !isTikTokCdn) {
                 appliedReferer = referer;
                 conn.setRequestProperty("Referer", referer);
-            } else if (isBooonceivu && ("*/*".equals(accept) || rangeHeader != null)) {
-                appliedReferer = "https://ru-boyceta.booonceivu.shop/";
-                conn.setRequestProperty("Referer", appliedReferer);
             }
-            if (isBooonceivu && ("*/*".equals(accept) || rangeHeader != null)) {
+            if (isBooonceivu && isMediaReq) {
                 conn.setRequestProperty("Sec-Fetch-Dest", "video");
                 conn.setRequestProperty("Sec-Fetch-Mode", "no-cors");
                 conn.setRequestProperty(
@@ -3152,6 +3445,9 @@ public class LocalProxyPlugin extends Plugin {
                     String val = entry.getValue();
                     if (key == null || val == null || val.isEmpty()) continue;
                     String lowerKey = key.toLowerCase(Locale.ROOT);
+                    if (isAbyssSora && "origin".equals(lowerKey)) {
+                        continue;
+                    }
                     if ("authorization".equals(lowerKey)
                         || "origin".equals(lowerKey)
                         || "cookie".equals(lowerKey)
@@ -3208,6 +3504,145 @@ public class LocalProxyPlugin extends Plugin {
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    static boolean isBooonceivuUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            String host = new URL(rawUrl.trim()).getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return lower.equals("booonceivu.shop") || lower.endsWith(".booonceivu.shop");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static boolean isAbyssSoraUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL u = new URL(rawUrl.trim());
+            String host = u.getHost() != null ? u.getHost().toLowerCase(Locale.ROOT) : "";
+            String path = u.getPath() != null ? u.getPath().toLowerCase(Locale.ROOT) : "";
+            return host.equals("sssrr.org")
+                || host.endsWith(".sssrr.org")
+                || path.startsWith("/sora/")
+                || path.contains("/sora/");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static String resolveMediaStreamReferer(String targetUrl, String referer) {
+        String trimmed = referer != null ? referer.trim() : "";
+        boolean safeRef = !trimmed.isEmpty() && isSafeHttpUrl(trimmed);
+        if (isBooonceivuUrl(targetUrl)) {
+            if (safeRef && isBooonceivuUrl(trimmed)) {
+                return trimmed;
+            }
+            return BOOONCEIVU_DEFAULT_REFERER;
+        }
+        if (isAbyssSoraUrl(targetUrl)) {
+            return safeRef ? trimmed : ABYSS_DEFAULT_REFERER;
+        }
+        return safeRef ? trimmed : null;
+    }
+
+    static long[] parseByteRangeRequest(String rangeHeader) {
+        if (rangeHeader == null || rangeHeader.trim().isEmpty()) return null;
+        Matcher m = BYTE_RANGE_REQUEST_PATTERN.matcher(rangeHeader.trim());
+        if (!m.matches()) return null;
+        String startStr = m.group(1);
+        String endStr = m.group(2);
+        if (startStr == null || startStr.isEmpty()) return null;
+        try {
+            long start = Long.parseLong(startStr);
+            long end = (endStr != null && !endStr.isEmpty()) ? Long.parseLong(endStr) : -1L;
+            if (start < 0L) return null;
+            if (end >= 0L && end < start) return null;
+            return new long[] { start, end };
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    static boolean shouldRetryIgnoredRangeResponse(String rangeHeader, int status, String targetUrl) {
+        if (status != 200 || rangeHeader == null || rangeHeader.trim().isEmpty()) {
+            return false;
+        }
+        long[] parsed = parseByteRangeRequest(rangeHeader);
+        if (parsed == null) return false;
+        if (parsed[0] > 0L) return true;
+        return isBooonceivuUrl(targetUrl);
+    }
+
+    static boolean isMidFileRangeIgnoredAs200(String rangeHeader, int status) {
+        if (status != 200 || rangeHeader == null || rangeHeader.trim().isEmpty()) {
+            return false;
+        }
+        long[] parsed = parseByteRangeRequest(rangeHeader);
+        return parsed != null && parsed[0] > 0L;
+    }
+
+    private static RedirectResult openStreamUpstreamWithRangeGuard(
+        String targetUrl,
+        String referer,
+        String accept,
+        String rangeHeader,
+        int connectTimeoutMs,
+        int readTimeoutMs,
+        String method,
+        ActiveProxyConnection proxyHandle
+    ) throws IOException {
+        int maxAttempts = (rangeHeader != null && !rangeHeader.trim().isEmpty()) ? 3 : 2;
+        IOException lastErr = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                throw new IOException("Sessão de proxy cancelada.");
+            }
+            try {
+                RedirectResult res = openWithRedirects(
+                    targetUrl,
+                    referer,
+                    accept,
+                    rangeHeader,
+                    connectTimeoutMs,
+                    readTimeoutMs,
+                    method,
+                    null,
+                    null,
+                    null,
+                    proxyHandle
+                );
+                int code = res.connection.getResponseCode();
+                if (attempt < maxAttempts
+                    && shouldRetryIgnoredRangeResponse(rangeHeader, code, res.finalUrl != null ? res.finalUrl : targetUrl)) {
+                    res.connection.disconnect();
+                    try {
+                        Thread.sleep(150L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrompido ao tentar Range novamente.");
+                    }
+                    continue;
+                }
+                return res;
+            } catch (IOException ioe) {
+                lastErr = ioe;
+                if (proxyHandle != null && proxyHandle.cancelled.get()) {
+                    throw ioe;
+                }
+                if (attempt < maxAttempts) {
+                    try {
+                        Thread.sleep(200L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ioe;
+                    }
+                }
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("Falha ao abrir stream remoto.");
     }
 
     private static long[] parseByteRangeWindow(int status, String contentRange, long contentLength) {

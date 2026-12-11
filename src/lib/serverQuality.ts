@@ -1,4 +1,5 @@
 import type { AudioTrackOption, PlayerOption, ResolvedEmbed, StreamFormat, SubtitleTrack } from './types.ts';
+import { readBoundedResponseText } from './httpBodyGuard.ts';
 
 export interface ServerProbedMeta {
   qualityLabel?: string;
@@ -300,7 +301,7 @@ export async function probeHlsMasterResolution(
       signal: controller.signal,
     });
     if (!res.ok) return 0;
-    const text = (await res.text()).slice(0, 65_536);
+    const text = await readBoundedResponseText(res, 65_536, controller);
     return parseHlsMasterMaxHeight(text);
   } catch {
     return 0;

@@ -355,6 +355,12 @@ export function AnimePlayer({
 
   const [selectedStreamIdx, setSelectedStreamIdx] = useState(0);
   const activeStream = sortedStreams[selectedStreamIdx] || sortedStreams[0] || null;
+  const activeStreamUrl = activeStream?.url || '';
+  const activeStreamFormat = activeStream?.format || '';
+  const streamsSignature = useMemo(
+    () => sortedStreams.map((s) => `${s.url}|${s.format || ''}|${s.height || 0}`).join('\n'),
+    [sortedStreams]
+  );
 
   const isLocalOfflineActive = Boolean(
     activeStream && isLocalOfflinePlaybackUrl(activeStream.url)
@@ -825,15 +831,20 @@ export function AnimePlayer({
     }
   }, [resumeAfterFailover]);
 
-  // Reset stream index when stream list changes (keep saved resume position!)
+  // Reset stream index only when the actual stream list signature or episode changes (keep saved resume position!)
   useEffect(() => {
     setSelectedStreamIdx(0);
-  }, [streams, episodeUrl]);
+  }, [streamsSignature, episodeUrl]);
 
-  // Reset playback mode whenever stream or preferDirect changes
+  // Reset playback mode whenever the active stream URL/format or preferDirect changes
   useEffect(() => {
-    setPlaybackMode(resolveInitialPlaybackMode(activeStream, isLocalOfflineActive));
-  }, [activeStream, isLocalOfflineActive, resolveInitialPlaybackMode]);
+    setPlaybackMode(
+      resolveInitialPlaybackMode(
+        activeStreamUrl ? { url: activeStreamUrl, format: activeStreamFormat || undefined } : null,
+        isLocalOfflineActive
+      )
+    );
+  }, [activeStreamUrl, activeStreamFormat, isLocalOfflineActive, resolveInitialPlaybackMode]);
 
   // Reset speed per video
   useEffect(() => {
@@ -1029,6 +1040,12 @@ export function AnimePlayer({
   }, [advanceFallbackOrFail, loadingEpisode, useNativeVlc]);
 
   const disposedEffectRef = useRef(false);
+  const advanceFallbackOrFailRef = useRef(advanceFallbackOrFail);
+  const armLoadWatchdogRef = useRef(armLoadWatchdog);
+  const clearLoadWatchdogRef = useRef(clearLoadWatchdog);
+  advanceFallbackOrFailRef.current = advanceFallbackOrFail;
+  armLoadWatchdogRef.current = armLoadWatchdog;
+  clearLoadWatchdogRef.current = clearLoadWatchdog;
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
   const loopRef = useRef(loop);
@@ -1036,7 +1053,9 @@ export function AnimePlayer({
   mutedRef.current = muted;
   loopRef.current = loop;
 
-  // Initialize Video + HLS (Web player only; Android APK delegates to embedded LibVLC)
+  // Initialize Video + HLS (Web player only; Android APK delegates to embedded LibVLC).
+  // Keep callback refs out of the dependency array so background server quality probes
+  // (which refresh playerOptions / onServerPlaybackFailed) NEVER unload and restart active playback.
   useEffect(() => {
     if (useNativeVlc) return;
     const video = videoRef.current;
@@ -1047,8 +1066,8 @@ export function AnimePlayer({
       hlsRef.current = null;
     }
 
-    if (!activeMediaUrl || !activeStream || loadingEpisode) {
-      clearLoadWatchdog();
+    if (!activeMediaUrl || !activeStreamUrl || loadingEpisode) {
+      clearLoadWatchdogRef.current();
       disposedEffectRef.current = true;
       loadedMediaEpisodeUrlRef.current = null;
       hasPlaybackStartedRef.current = false;
@@ -1077,11 +1096,11 @@ export function AnimePlayer({
 
     const shouldAutoPlay = autoStartNextRef.current;
     if (shouldAutoPlay) {
-      armLoadWatchdog();
+      armLoadWatchdogRef.current();
     }
 
     const useHls =
-      activeStream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(activeStream.url);
+      activeStreamFormat === 'hls' || /\.m3u8(?:$|\?)/i.test(activeStreamUrl);
 
     video.volume = volumeRef.current;
     video.muted = mutedRef.current;
@@ -1195,19 +1214,19 @@ export function AnimePlayer({
             hls.destroy();
             if (hlsRef.current === hls) hlsRef.current = null;
             if (activeHls === hls) activeHls = null;
-            advanceFallbackOrFail();
+            advanceFallbackOrFailRef.current();
           });
         })
         .catch(() => {
           if (disposed) return;
-          advanceFallbackOrFail();
+          advanceFallbackOrFailRef.current();
         });
 
       return () => {
         disposed = true;
         disposedEffectRef.current = true;
         loadedMediaEpisodeUrlRef.current = null;
-        clearLoadWatchdog();
+        clearLoadWatchdogRef.current();
         if (activeHls) {
           activeHls.destroy();
           if (hlsRef.current === activeHls) hlsRef.current = null;
@@ -1225,16 +1244,14 @@ export function AnimePlayer({
       disposed = true;
       disposedEffectRef.current = true;
       loadedMediaEpisodeUrlRef.current = null;
-      clearLoadWatchdog();
+      clearLoadWatchdogRef.current();
       video.removeAttribute('src');
       video.load();
     };
   }, [
     activeMediaUrl,
-    activeStream,
-    advanceFallbackOrFail,
-    armLoadWatchdog,
-    clearLoadWatchdog,
+    activeStreamUrl,
+    activeStreamFormat,
     episodeUrl,
     loadingEpisode,
     useCorsAttr,

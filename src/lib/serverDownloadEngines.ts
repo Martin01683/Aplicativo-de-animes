@@ -6,6 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { StreamQuality, SubtitleTrack } from './types.ts';
+import {
+  isBooonceivuUrl,
+  resolveMediaStreamReferer,
+  shouldRetryIgnoredRangeResponse,
+} from './streamProxyStability.ts';
 import { isSafeExternalHttpUrl } from './urlSafety.ts';
 import { DEFAULT_BROWSER_UA } from './vlc.ts';
 
@@ -154,8 +159,18 @@ export function buildServerAria2Args(options: {
     `--dir=${options.outDir}`,
     `--out=${options.outFileName}`,
   ];
-  if (options.referer && isSafeExternalHttpUrl(options.referer)) {
-    args.push(`--referer=${options.referer}`);
+  const effectiveReferer = resolveMediaStreamReferer(options.url, options.referer);
+  if (effectiveReferer && isSafeExternalHttpUrl(effectiveReferer)) {
+    args.push(`--referer=${effectiveReferer}`);
+  }
+  if (isBooonceivuUrl(options.url)) {
+    args.push('--header=Accept: */*');
+    args.push('--header=Accept-Encoding: identity');
+    args.push('--header=Sec-Fetch-Dest: video');
+    args.push('--header=Sec-Fetch-Mode: no-cors');
+    args.push(
+      `--header=Sec-Fetch-Site: ${effectiveReferer && isBooonceivuUrl(effectiveReferer) ? 'same-site' : 'cross-site'}`
+    );
   }
   args.push(options.url);
   return args;
@@ -234,14 +249,22 @@ async function runServerAria2Download(
   return outPath;
 }
 
-function buildFetchHeaders(referer: string, range?: string): Record<string, string> {
+function buildFetchHeaders(url: string, referer: string, range?: string): Record<string, string> {
   const headers: Record<string, string> = {
     'User-Agent': DEFAULT_BROWSER_UA,
     Accept: '*/*',
     'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+    'Accept-Encoding': 'identity',
   };
-  if (referer && isSafeExternalHttpUrl(referer)) {
-    headers.Referer = referer;
+  const effectiveReferer = resolveMediaStreamReferer(url, referer);
+  if (effectiveReferer && isSafeExternalHttpUrl(effectiveReferer)) {
+    headers.Referer = effectiveReferer;
+  }
+  if (isBooonceivuUrl(url)) {
+    headers['Sec-Fetch-Dest'] = 'video';
+    headers['Sec-Fetch-Mode'] = 'no-cors';
+    headers['Sec-Fetch-Site'] =
+      effectiveReferer && isBooonceivuUrl(effectiveReferer) ? 'same-site' : 'cross-site';
   }
   if (range) {
     headers.Range = range;
@@ -255,12 +278,21 @@ async function runNodeParallelRangeDownload(
   outPath: string,
   signal?: AbortSignal
 ): Promise<{ sizeBytes: number; contentType: string; engine: 'node-parallel' | 'node-stream' }> {
-  const probeRes = await fetch(url, {
+  let probeRes = await fetch(url, {
     method: 'GET',
-    headers: buildFetchHeaders(referer, 'bytes=0-4095'),
+    headers: buildFetchHeaders(url, referer, 'bytes=0-4095'),
     redirect: 'follow',
     signal,
   });
+  if (shouldRetryIgnoredRangeResponse('bytes=0-4095', probeRes.status, url)) {
+    await probeRes.body?.cancel().catch(() => {});
+    probeRes = await fetch(url, {
+      method: 'GET',
+      headers: buildFetchHeaders(url, referer, 'bytes=0-4095'),
+      redirect: 'follow',
+      signal,
+    });
+  }
   if (!probeRes.ok) {
     throw new Error(`Servidor retornou HTTP ${probeRes.status} ao iniciar download.`);
   }
@@ -313,7 +345,7 @@ async function runNodeParallelRangeDownload(
               try {
                 const res = await fetch(finalUrl, {
                   method: 'GET',
-                  headers: buildFetchHeaders(referer, `bytes=${cursor}-${end}`),
+                  headers: buildFetchHeaders(finalUrl, referer, `bytes=${cursor}-${end}`),
                   redirect: 'follow',
                   signal,
                 });
@@ -355,7 +387,7 @@ async function runNodeParallelRangeDownload(
   // Fallback single-stream fetch
   const fullRes = await fetch(finalUrl, {
     method: 'GET',
-    headers: buildFetchHeaders(referer),
+    headers: buildFetchHeaders(finalUrl, referer),
     redirect: 'follow',
     signal,
   });
@@ -416,8 +448,18 @@ export function buildServerYtDlpDownloadArgs(options: {
     '-o',
     options.outPath,
   ];
-  if (options.referer && isSafeExternalHttpUrl(options.referer)) {
-    args.push('--referer', options.referer);
+  const effectiveReferer = resolveMediaStreamReferer(options.url, options.referer);
+  if (effectiveReferer && isSafeExternalHttpUrl(effectiveReferer)) {
+    args.push('--referer', effectiveReferer);
+  }
+  if (isBooonceivuUrl(options.url)) {
+    args.push('--add-header', 'Accept-Encoding:identity');
+    args.push('--add-header', 'Sec-Fetch-Dest:video');
+    args.push('--add-header', 'Sec-Fetch-Mode:no-cors');
+    args.push(
+      '--add-header',
+      `Sec-Fetch-Site:${effectiveReferer && isBooonceivuUrl(effectiveReferer) ? 'same-site' : 'cross-site'}`
+    );
   }
   if (!isHls && options.aria2Bin) {
     args.push(

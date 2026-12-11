@@ -223,4 +223,158 @@ describe('all servers health contract (TopAnimes + Hinata Soul)', () => {
     assert.match(androidResolverJava, /lowerEffective\.contains\("booonceivu"\)\s*\?\s*effectiveOrigin/);
     assert.doesNotMatch(androidResolverJava, /preferDirect\s*=\s*lh\.endsWith\("booonceivu\.shop"\)/);
   });
+
+  it('falls back from fsst.online directly to incvideo1.online when fsst.online throws fetch failed', async () => {
+    const embedUrl = 'https://fsst.online/embed/1102377';
+    const seenUrls: string[] = [];
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      seenUrls.push(url);
+      if (url === embedUrl) {
+        const cause = Object.assign(new Error('Connect Timeout Error'), {
+          code: 'UND_ERR_CONNECT_TIMEOUT',
+        });
+        throw new TypeError('fetch failed', { cause });
+      }
+      if (url === 'https://incvideo1.online/embed/1102377') {
+        return makeOk(
+          `<script>new Playerjs({ id: "player", file: "[1080p]https://www.incvideo1.online/get_file/8/demo/1102377.mp4/" });</script>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, embedUrl, 'https://topanimes.org/');
+    assert.deepEqual(seenUrls, [embedUrl, 'https://incvideo1.online/embed/1102377']);
+    assert.equal(res.status, 'resolved');
+    assert.equal(res.streams.length, 1);
+    assert.equal(res.streams[0].height, 1080);
+    assert.equal(res.referer, 'https://incvideo1.online/');
+    assert.equal(res.preferDirect, false);
+  });
+
+  it('falls back from fsst.online/embed/video/... to ru-boyceta.booonceivu.shop when fsst.online fails', async () => {
+    const embedUrl = 'https://fsst.online/embed/video/demo/ep6.mp4';
+    const expectedMirror =
+      'https://ru-boyceta.booonceivu.shop/?id=' + encodeURIComponent('video/demo/ep6.mp4');
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      if (url === embedUrl) {
+        throw new TypeError('fetch failed');
+      }
+      if (url === expectedMirror) {
+        return makeOk(
+          `<script>jwplayer("player").setup({ sources: [{"file":"https://cdn1-img.png.booonceivu.shop/video/demo/ep6.mp4?X-Amz-Signature=ok","type":"video/mp4","label":"1080p"}] });</script>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, embedUrl, 'https://topanimes.org/');
+    assert.equal(res.status, 'resolved');
+    assert.equal(res.provider, 'Zuplay');
+    assert.equal(res.streams.length, 1);
+    assert.equal(res.referer, 'https://ru-boyceta.booonceivu.shop/');
+  });
+
+  it('guards check-all-servers.mjs against unbounded res.text() and ensures resilient retries', () => {
+    const checkScript = fs.readFileSync(path.join(ROOT_DIR, 'scripts/check-all-servers.mjs'), 'utf8');
+    assert.match(checkScript, /readMediaProbeChunk/);
+    assert.match(checkScript, /readBoundedResponseText/);
+    assert.match(checkScript, /createResilientHttpFetcher/);
+    assert.doesNotMatch(checkScript, /\bres\.text\(\)/);
+  });
+
+  it('guards Zuplay and Aniplay playback stability across Web and Android', () => {
+    const serverTs = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+    const animePlayerTsx = fs.readFileSync(
+      path.join(ROOT_DIR, 'src/components/AnimePlayer.tsx'),
+      'utf8'
+    );
+    const serverDownloadsTs = fs.readFileSync(
+      path.join(ROOT_DIR, 'src/lib/serverDownloadEngines.ts'),
+      'utf8'
+    );
+    const localProxyJava = fs.readFileSync(
+      path.join(ROOT_DIR, 'android/app/src/main/java/com/topanimes/player/LocalProxyPlugin.java'),
+      'utf8'
+    );
+    const vlcPlayerJava = fs.readFileSync(
+      path.join(ROOT_DIR, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
+      'utf8'
+    );
+    const tvCastJava = fs.readFileSync(
+      path.join(ROOT_DIR, 'android/app/src/main/java/com/topanimes/player/TvCastService.java'),
+      'utf8'
+    );
+    const androidDownloadsJava = fs.readFileSync(
+      path.join(
+        ROOT_DIR,
+        'android/app/src/main/java/com/topanimes/player/DownloadEngineManager.java'
+      ),
+      'utf8'
+    );
+
+    // Web proxy: Accept-Encoding: identity, ignored-Range 200 retry, mid-stream resume, Abyss/Sora Origin strip & 2 MB chunks
+    assert.match(serverTs, /Accept-Encoding'\s*\]\s*=\s*'identity'/);
+    assert.match(serverTs, /shouldRetryIgnoredRangeResponse/);
+    assert.match(serverTs, /pipeUpstreamBodyWithResume/);
+    assert.match(serverTs, /resolveStreamProxyChunkBytes/);
+    assert.match(serverTs, /isAbyssMedia[\s\S]{0,160}delete\s+headers\.Origin/);
+
+    // Web player: <video> init effect must not depend on callback identities that change during background quality probes
+    assert.match(animePlayerTsx, /advanceFallbackOrFailRef\.current\s*=\s*advanceFallbackOrFail/);
+    assert.match(animePlayerTsx, /armLoadWatchdogRef\.current\s*=\s*armLoadWatchdog/);
+    assert.doesNotMatch(
+      animePlayerTsx,
+      /useEffect\(\(\)\s*=>\s*\{[\s\S]*?const\s+video\s*=\s*videoRef\.current;[\s\S]*?\},\s*\[[^\]]*advanceFallbackOrFail[^\]]*\]\)/
+    );
+
+    // Web + Android downloaders: booonceivu Sec-Fetch headers & referer normalization
+    assert.match(serverDownloadsTs, /Sec-Fetch-Dest:\s*video/);
+    assert.match(androidDownloadsJava, /Sec-Fetch-Dest:\s*video/);
+    assert.match(androidDownloadsJava, /resolveMediaStreamReferer/);
+
+    // Android proxy & cast & VLC player: ignored-Range 200 retry, Abyss/Sora 2 MB windows, mid-stream resume, skip direct fallback
+    assert.match(localProxyJava, /openStreamUpstreamWithRangeGuard/);
+    assert.match(localProxyJava, /isAbyssSoraUrl/);
+    assert.match(localProxyJava, /ABYSS_SORA_WINDOW_BYTES/);
+    assert.match(localProxyJava, /MAX_MID_STREAM_RESUMES/);
+    assert.match(localProxyJava, /resolveMediaStreamReferer/);
+    assert.match(tvCastJava, /shouldRetryIgnoredRangeResponse/);
+    assert.match(
+      vlcPlayerJava,
+      /shouldSkipDirectFallbackForUrl[\s\S]{0,600}booonceivu\.shop[\s\S]{0,200}sssrr\.org/
+    );
+
+    // Newplay (lapisazul.js.booonceivu.shop) + text/vnd.trolltech.linguist MPEG-TS unmask on Web and Android
+    const topanimesSourceTs = fs.readFileSync(
+      path.join(ROOT_DIR, 'src/lib/sources/providers/topanimesSource.ts'),
+      'utf8'
+    );
+    const mpegTsUnmaskTs = fs.readFileSync(
+      path.join(ROOT_DIR, 'src/lib/mpegTsUnmask.ts'),
+      'utf8'
+    );
+    const androidResolverJava = fs.readFileSync(
+      path.join(
+        ROOT_DIR,
+        'android/app/src/main/java/com/topanimes/player/TopAnimesEpisodeResolver.java'
+      ),
+      'utf8'
+    );
+    const androidGradle = fs.readFileSync(
+      path.join(ROOT_DIR, 'android/app/build.gradle'),
+      'utf8'
+    );
+
+    assert.match(topanimesSourceTs, /resolveNewplayHubStreams/);
+    assert.match(topanimesSourceTs, /isNewplayHubUrl\(fetchTarget\)\s*\?\s*35000/);
+    assert.match(mpegTsUnmaskTs, /vnd\\\.trolltech\\\.linguist/);
+    assert.match(localProxyJava, /vnd\\\\\.trolltech\\\\\.linguist/);
+    assert.match(androidResolverJava, /BrotliInputStream/);
+    assert.match(androidResolverJava, /resolveNewplayHubStreams/);
+    assert.match(androidGradle, /org\.brotli:dec:/);
+  });
 });
+

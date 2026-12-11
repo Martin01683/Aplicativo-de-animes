@@ -106,6 +106,7 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
     implementation "org.videolan.android:libvlc-all:3.7.8"
+    implementation "org.brotli:dec:0.1.2"
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1") {
         exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
         exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'

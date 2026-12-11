@@ -1899,7 +1899,11 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 || lower.contains("qooglecdn.com")
                 || lower.contains("/antivirus");
         }
-        return lower.contains("qooglecdn.com");
+        return lower.contains("qooglecdn.com")
+            || lower.contains("booonceivu.shop")
+            || lower.contains("sssrr.org")
+            || lower.contains("/sora/")
+            || lower.contains("iamcdn.net");
     }
 
     private void prepareAndPlayCurrentStream() {
@@ -2026,6 +2030,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         activePlaybackSessionGen = -1L;
         final long startGen = ++pendingPrepareGen;
         final String finalTargetUrl = targetUrl;
+        final String finalRawStreamUrl = item.url;
         final boolean finalIsLocalOffline = isLocalOffline;
         final boolean finalUseProxy = useProxyForAttempt;
         final String finalReferer = referer;
@@ -2051,7 +2056,13 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     media.addOption(":http-referrer=" + finalReferer);
                 }
                 media.addOption(":http-reconnect=true");
-                media.addOption(":network-caching=1500");
+                String rawLower = finalRawStreamUrl != null ? finalRawStreamUrl.toLowerCase(Locale.ROOT) : "";
+                int networkCachingMs = (rawLower.contains("booonceivu.shop")
+                    || rawLower.contains("sssrr.org")
+                    || rawLower.contains("/sora/"))
+                    ? 2500
+                    : 1500;
+                media.addOption(":network-caching=" + networkCachingMs);
             }
 
             mediaPlayer.setMedia(media);
@@ -2248,7 +2259,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             int bestSameAudio = -1;
             int bestQ = -1;
             int bestP = -1;
-            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(16);
 
             for (int received = 0; received < futures.size(); received++) {
                 long remainingMs = Math.max(100L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));

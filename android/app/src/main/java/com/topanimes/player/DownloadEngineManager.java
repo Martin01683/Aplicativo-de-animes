@@ -348,8 +348,15 @@ public final class DownloadEngineManager {
         cmd.add("--summary-interval=1");
         cmd.add("--console-log-level=notice");
         cmd.add("--user-agent=" + DEFAULT_UA);
-        if (referer != null && !referer.trim().isEmpty()) {
-            cmd.add("--referer=" + referer.trim());
+        String effectiveRef = LocalProxyPlugin.resolveMediaStreamReferer(url, referer);
+        if (effectiveRef != null && !effectiveRef.isEmpty()) {
+            cmd.add("--referer=" + effectiveRef);
+        }
+        if (LocalProxyPlugin.isBooonceivuUrl(url)) {
+            cmd.add("--header=Accept-Encoding: identity");
+            cmd.add("--header=Sec-Fetch-Dest: video");
+            cmd.add("--header=Sec-Fetch-Mode: no-cors");
+            cmd.add("--header=Sec-Fetch-Site: same-site");
         }
         File caBundle = ensureCaCertificateBundle(ctx);
         if (caBundle != null && caBundle.isFile()) {
@@ -768,8 +775,15 @@ public final class DownloadEngineManager {
         req.addOption("--retries", 5);
         req.addOption("--fragment-retries", 5);
         req.addOption("--user-agent", DEFAULT_UA);
-        if (referer != null && LocalProxyPlugin.isSafeHttpUrl(referer)) {
-            req.addOption("--referer", referer);
+        String effectiveRef = LocalProxyPlugin.resolveMediaStreamReferer(url, referer);
+        if (effectiveRef != null && !effectiveRef.isEmpty()) {
+            req.addOption("--referer", effectiveRef);
+        }
+        if (LocalProxyPlugin.isBooonceivuUrl(url)) {
+            req.addOption("--add-header", "Accept-Encoding: identity");
+            req.addOption("--add-header", "Sec-Fetch-Dest: video");
+            req.addOption("--add-header", "Sec-Fetch-Mode: no-cors");
+            req.addOption("--add-header", "Sec-Fetch-Site: same-site");
         }
         if (isAria2Available(ctx)) {
             String aria2Flags = "-x " + ARIA2_MAX_CONNECTIONS_PER_SERVER

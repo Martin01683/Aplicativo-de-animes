@@ -2523,10 +2523,11 @@ public class TvCastService extends Service {
         String rangeHeader,
         String method
     ) throws IOException {
+        int maxAttempts = (rangeHeader != null && !rangeHeader.trim().isEmpty()) ? 3 : 2;
         IOException lastErr = null;
-        for (int attempt = 1; attempt <= 2; attempt++) {
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                return LocalProxyPlugin.openWithRedirects(
+                LocalProxyPlugin.RedirectResult res = LocalProxyPlugin.openWithRedirects(
                     targetUrl,
                     safeRef,
                     "*/*",
@@ -2534,11 +2535,28 @@ public class TvCastService extends Service {
                     20000,
                     method
                 );
+                int code = res.connection.getResponseCode();
+                if (attempt < maxAttempts
+                    && LocalProxyPlugin.shouldRetryIgnoredRangeResponse(
+                        rangeHeader,
+                        code,
+                        res.finalUrl != null ? res.finalUrl : targetUrl
+                    )) {
+                    res.connection.disconnect();
+                    try {
+                        Thread.sleep(150L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrompido ao tentar Range novamente.");
+                    }
+                    continue;
+                }
+                return res;
             } catch (IOException ioe) {
                 lastErr = ioe;
-                if (attempt < 2) {
+                if (attempt < maxAttempts) {
                     try {
-                        Thread.sleep(300L);
+                        Thread.sleep(250L * attempt);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         throw ioe;

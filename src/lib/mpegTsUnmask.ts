@@ -6,7 +6,7 @@ const DISGUISED_SEGMENT_PATH_RE =
   /\.(?:image|png|jpe?g|gif|webp|bmp|ico|svg|js|css|html?|txt)(?:$|\?)/i;
 
 const DISGUISED_CONTENT_TYPE_RE =
-  /^(?:image\/|text\/(?:plain|html|css|javascript)|application\/(?:javascript|x-javascript|octet-stream)|binary\/octet-stream)/i;
+  /^(?:image\/|text\/(?:plain|html|css|javascript|vnd\.trolltech\.linguist)|application\/(?:javascript|x-javascript|octet-stream)|binary\/octet-stream)/i;
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
