@@ -2,6 +2,13 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.64] — 2026-12-11
+
+### Correções
+- Estabiliza Zuplay, Aniplay e Ruplay e adiciona suporte ao Newplay na Web e no Android (`cce9f40`)
+- Reconhece o domínio intermediário coempregos e reforça o fallback de redirecionamento (`dae7c4e`)
+- Rola ate botao de atualizacao, bloqueia cliques durante instalacao e mantem APK em cache (`3eb307d`)
+
 ## [v1.0.63] — 2026-12-10
 
 ### Correções
@@ -12,9 +19,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 ### Correções
 - Solução temporária para novo layout e protetor dos servidores (`90b5b9a`)
 - Traduz as tags que ainda estavam sem tradução (`68196c1`)
-
-### Melhorias e Manutenção
-- Desliga a atribuição do Claude em commits e pull requests (`e9d8d34`)
 
 ## [v1.0.61] — 2026-12-09
 
@@ -37,19 +41,11 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Mantém os filtros do Catálogo durante a sessão (`1f7e869`)
 - Corrige animes que apareciam na temporada errada (`a8f2103`)
 
-### Melhorias e Manutenção
-- Remove os 2 avisos do ESLint (`476f954`)
-
 ## [v1.0.60] — 2026-12-09
 
 ### Correções
 - Player nativo volta a aceitar os links .org do TopAnimes (`fe7c2ce`)
 - Pre-push explica e não trava quando o Node é antigo para o Capacitor 9 (`08b0a31`)
-
-### Melhorias e Manutenção
-- Liga o cache do npm no setup-node (`ac1ce32`)
-- Roda os testes Java (JUnit) do app no GitHub Actions (`db40837`)
-- Atualiza dependências para as últimas versões estáveis (`e55fec6`)
 
 ## [v1.0.59] — 2026-12-08
 
@@ -59,11 +55,7 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ## [v1.0.58] — 2026-12-08
 
-### Correções
-- Npm run dev volta a iniciar no Windows (`1721f21`)
-
-### Melhorias e Manutenção
-- Roda os testes do launcher também no Windows (`f3696a1`)
+- Build de manutenção sem novos commits relevantes para o aplicativo desde a versão anterior.
 
 ## [v1.0.57] — 2026-12-07
 
@@ -72,7 +64,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Idioma da dublagem no calendário e outros ajustes (`7d8b432`)
 
 ### Correções
-- Npm run dev volta a usar o PORT do .env (`37091d6`)
 - Npm start sobe o modo produção pelo tsx (`b8b3ec6`)
 - Página volta sozinha após reinícios seguidos e .env reinicia o servidor (`de708f5`)
 - Coloca entre aspas os globs do --exclude no script dev (`03a5384`)
@@ -82,11 +73,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Registra /api/schedule-notices no servidor web (`3a548f1`)
 - Endurece transporte HTTPS do DeepL contra exceções não tratadas e respostas abusivas (`95bcc53`)
 - Corrige erro 429 do DeepL no Node usando perfil TLS Safari (`a2c254d`)
-
-### Melhorias e Manutenção
-- Atualiza .env.example e allowlist do gitleaks (`beb5f9d`)
-- Plano de implementação da recarga automática no npm run dev (`8154c1d`)
-- Design da recarga automática no npm run dev e ajustes de configuração (`bd7090d`)
 
 ## [v1.0.56] — 2026-12-06
 
@@ -104,7 +90,7 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ## [v1.0.54] — 2026-12-04
 
-- Build de manutenção sem novos commits desde a versão anterior.
+- Build de manutenção sem novos commits relevantes para o aplicativo desde a versão anterior.
 
 ## [v1.0.52] — 2026-12-04
 
@@ -173,7 +159,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ### Melhorias e Manutenção
 - Fix desktop popover clipping, lock column width, and 360px mobile polish (`ca025af`)
-- Configura Vitest + Testing Library e migra suítes principais (`e2ec107`)
 
 ## [v1.0.44] — 2026-11-27
 
@@ -210,9 +195,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 ### Correções
 - Corrige falso positivo de nova versão no fallback Atom e na comparação SemVer (`b6f4099`)
 
-### Melhorias e Manutenção
-- Adiciona guarda de pre-push para workflows, scripts shell, OpenSSL e Java (`3d9b027`)
-
 ## [v1.0.38] — 2026-11-26
 
 ### Novidades
@@ -221,7 +203,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Switch TV cast skip to 5s, add 1% hold volume buttons, and save JSON backups to Android Downloads (`2c51fe2`)
 
 ### Correções
-- Remove flag no-docs incompatível com OpenSSL 3.0 ao compilar aria2c para Android (`dd6c97f`)
 - Sincroniza volume real da TV antes de iniciar e corrige bug de seek voltando ao 0:00 no Android (`2d0a248`)
 - Adiciona fallback anti-403/429 no verificador de atualizações e corrige posição do rodapé do changelog (`9be9e98`)
 - Keep TV cast controls accessible, support live server switching, and prevent DLNA clock reset after seek (`48cf033`)
@@ -236,7 +217,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Resolve CI lint and npm warnings, localize language/country to PT-BR, and fix TV cast seekbar scrubbing (`c0a3e7c`)
 
 ### Melhorias e Manutenção
-- Atualiza descrições de TheTVDB, MyAnimeList e LiveChart.me em Configurações (`0a840da`)
 - Exibe botão Ler sinopse completa apenas quando há texto truncado (`809102b`)
 - Unifica tags de mídia, áudio e gêneros do TheTVDB na página do episódio e remove botão Todas as temporadas (`c44830f`)
 
@@ -249,9 +229,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ### Correções
 - Eliminate +5s seek jump-back by blocking VLC 3.0 TimeCallback echo and stale mid-seek updates (`a33acf1`)
-
-### Melhorias e Manutenção
-- Upgrade Gradle wrapper to 9.9.2 and AGP to 9.5.2 (`010cbc8`)
 
 ## [v1.0.33] — 2026-11-24
 
@@ -327,9 +304,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 ### Correções
 - Upgrade Capacitor 8, Android SDK 36, latest dependencies, and fix build warnings (`447c977`)
 
-### Melhorias e Manutenção
-- Update libvlc-all from 3.6.5 to 3.7.8 (`861198c`)
-
 ## [v1.0.20] — 2026-11-23
 
 ### Melhorias e Manutenção
@@ -364,18 +338,13 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ## [v1.0.15] — 2026-11-22
 
-### Melhorias e Manutenção
-- Move test fixtures out of public/ and exclude public/assets/aistudio from Vite builds (`04374fd`)
+- Build de manutenção sem novos commits relevantes para o aplicativo desde a versão anterior.
 
 ## [v1.0.14] — 2026-11-22
 
 ### Correções
 - Serialize ServerOption embedUrl and providerKind in VlcPlayerActivity (`ee50478`)
 - Preserve active playback on screen-off reopen and reliably sync watch history (`95f675f`)
-
-### Melhorias e Manutenção
-- Remove unused AI Studio chat attachments and ignore future uploads (`10873cd`)
-- Add pre-push build checks and Android Java static guard tests (`9ed8e00`)
 
 ## [v1.0.13] — 2026-11-22
 
@@ -401,11 +370,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Unmask KojimaCDN MPEG-TS segments and prevent LibVLC black screen (`afb5312`)
 - Restore LibVLC video surface when returning from another app (`539f944`)
 
-### Melhorias e Manutenção
-- Suppress dev-dist glob warning in VitePWA devOptions (`d7bf4d8`)
-- Auto-regenerate CHANGELOG.md from git commits on every release (`a07741d`)
-- Fix Vite __dirname and deprecated server.hmr.server warnings (`5d76532`)
-
 ## [v1.0.10] — 2026-11-21
 
 ### Novidades
@@ -420,9 +384,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 
 ### Novidades
 - Implement custom back navigation and APK installer (`1b22494`)
-
-### Melhorias e Manutenção
-- Fix APK installation and update UI layout (`3e9cfb3`)
 
 ## [v1.0.7] — 2026-11-21
 
@@ -439,9 +400,6 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Add brightness/volume swipe, reliable double-tap +/-5s, and compact gesture hint (`5c3b254`)
 - Publish a signed release APK so updates install over the old app (`db645bb`)
 
-### Melhorias e Manutenção
-- Create a new versioned GitHub release per build instead of overwriting latest-apk (`9224e21`)
-
 ## [latest-apk] — 2026-11-21
 
 ### Novidades
@@ -450,12 +408,5 @@ Todas as alterações relevantes do **Anisync** são geradas automaticamente a p
 - Setup project structure and main application (`0408d19`)
 
 ### Correções
-- Grant contents: write to the release job in the reusable workflow (`d1f35f7`)
 - Resolve npm peer dependency conflict in GitHub Actions build (`1c5699d`)
-
-### Melhorias e Manutenção
-- Update workflow structure test for the separate publish job (`ea8b69f`)
-- Add husky, gitleaks, eslint, prettier, and reusable CI workflow (`3278368`)
-- Add GitHub Actions workflow for automatic Android APK build (`4075fea`)
-- Initial commit (`43319f8`)
 
