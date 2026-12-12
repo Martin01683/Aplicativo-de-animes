@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bell,
@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { registerAndroidBackOverlay } from '../lib/androidBackStack';
 import type { RemoteAppRelease } from '../lib/appUpdater';
 import { cleanDisplayTitle, inferAudioTypeFromText } from '../lib/libraryLists';
 import {
@@ -104,14 +105,24 @@ export function NotificationCenter({
     return () => mq.removeEventListener('change', sync);
   }, []);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
+    const unregisterBack = registerAndroidBackOverlay(() => {
+      onCloseRef.current();
+      return true;
+    });
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      unregisterBack();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
 
   const filteredAlerts = useMemo(() => filterFavoriteAlerts(alerts, activeTab), [alerts, activeTab]);
   const readCount = useMemo(() => alerts.filter((a) => a.read).length, [alerts]);
