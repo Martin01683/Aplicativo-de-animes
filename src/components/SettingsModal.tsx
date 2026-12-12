@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, type ApkDownloadProgressEvent } from '../lib/apiClient';
 import {
+  CACHED_APK_RETENTION_MS,
   formatBytes,
   formatCachedApkRemaining,
   formatShortSha,
@@ -108,10 +109,12 @@ interface SettingsModalProps {
   apkDownloadProgress: ApkDownloadProgressEvent | null;
   cachedUpdateApk?: CachedUpdateApkInfo | null;
   sharingCachedUpdateApk?: boolean;
+  clearingCachedUpdateApk?: boolean;
   swUpdateAvailable: boolean;
   onCheckAppUpdateNow: () => void;
   onDownloadAppUpdate: () => void;
   onShareCachedUpdateApk?: () => void;
+  onClearCachedUpdateApk?: () => void;
   onCancelAppUpdate: () => void;
   onDismissApkProgress: () => void;
   onApplySwUpdate: () => void;
@@ -292,10 +295,12 @@ export function SettingsModal({
   apkDownloadProgress,
   cachedUpdateApk = null,
   sharingCachedUpdateApk = false,
+  clearingCachedUpdateApk = false,
   swUpdateAvailable,
   onCheckAppUpdateNow,
   onDownloadAppUpdate,
   onShareCachedUpdateApk,
+  onClearCachedUpdateApk,
   onCancelAppUpdate,
   onDismissApkProgress,
   onApplySwUpdate,
@@ -1878,18 +1883,81 @@ export function SettingsModal({
                           {hasCachedApkForRelease && cachedUpdateApk && !isUpdateBusy && (
                             <div
                               data-cached-apk-banner="true"
-                              className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
+                              className="flex flex-col gap-2.5 rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-3 text-xs text-emerald-200 sm:flex-row sm:items-center sm:justify-between"
                             >
-                              <HardDrive className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                              <span className="min-w-0 flex-1">
-                                APK salvo no app
-                                {cachedUpdateApk.sizeBytes > 0
-                                  ? ` (${formatBytes(cachedUpdateApk.sizeBytes)})`
-                                  : ''}{' '}
-                                · disponível por{' '}
-                                {formatCachedApkRemaining(cachedUpdateApk.expiresAt)} para
-                                reinstalar ou compartilhar.
-                              </span>
+                              <div className="flex min-w-0 items-start gap-2.5 sm:items-center">
+                                <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400 sm:mt-0" />
+                                <div className="min-w-0 flex-1 leading-snug">
+                                  <p className="font-medium text-emerald-100">
+                                    APK salvo no app
+                                    {cachedUpdateApk.sizeBytes > 0
+                                      ? ` (${formatBytes(cachedUpdateApk.sizeBytes)})`
+                                      : ''}
+                                  </p>
+                                  <p className="mt-0.5 text-[11px] text-emerald-200/80">
+                                    Disponível por{' '}
+                                    {formatCachedApkRemaining(
+                                      cachedUpdateApk.savedAt > 0
+                                        ? Math.min(
+                                            cachedUpdateApk.expiresAt,
+                                            cachedUpdateApk.savedAt + CACHED_APK_RETENTION_MS
+                                          )
+                                        : cachedUpdateApk.expiresAt
+                                    )}{' '}
+                                    para reinstalar ou compartilhar.
+                                  </p>
+                                </div>
+                              </div>
+
+                              {(onShareCachedUpdateApk || onClearCachedUpdateApk) && (
+                                <div
+                                  className={`grid shrink-0 gap-2 sm:flex sm:items-center ${
+                                    onShareCachedUpdateApk && onClearCachedUpdateApk
+                                      ? 'grid-cols-2'
+                                      : 'grid-cols-1'
+                                  }`}
+                                >
+                                  {onShareCachedUpdateApk && (
+                                    <button
+                                      type="button"
+                                      data-share-cached-apk-button="true"
+                                      disabled={sharingCachedUpdateApk || isUpdateBusy}
+                                      onClick={onShareCachedUpdateApk}
+                                      className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg border border-emerald-400/25 bg-[#0d0f12]/75 px-3 py-1.5 text-[11px] font-medium text-emerald-100 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      {sharingCachedUpdateApk ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <Share2 className="h-3.5 w-3.5" />
+                                      )}
+                                      <span>
+                                        {sharingCachedUpdateApk
+                                          ? 'Compartilhando...'
+                                          : 'Compartilhar APK'}
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {onClearCachedUpdateApk && (
+                                    <button
+                                      type="button"
+                                      data-clear-cached-apk-button="true"
+                                      disabled={clearingCachedUpdateApk || isUpdateBusy}
+                                      onClick={onClearCachedUpdateApk}
+                                      className="inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg border border-emerald-400/25 bg-[#0d0f12]/75 px-3 py-1.5 text-[11px] font-medium text-emerald-100 transition-colors hover:border-red-400/50 hover:bg-red-500/15 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      {clearingCachedUpdateApk ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      )}
+                                      <span>
+                                        {clearingCachedUpdateApk ? 'Apagando...' : 'Apagar agora'}
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           )}
 
@@ -1897,7 +1965,7 @@ export function SettingsModal({
                               APK downloads: keep these buttons still under the finger. */}
                           <KeepInPlace
                             watch={JSON.stringify([isUpdateBusy, apkDownloadProgress])}
-                            className="flex flex-wrap items-center gap-2"
+                            className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center"
                           >
                             {latestRelease.apkAsset && (
                               <button
@@ -1906,39 +1974,18 @@ export function SettingsModal({
                                 disabled={isUpdateBusy}
                                 aria-busy={isUpdateBusy || undefined}
                                 onClick={onDownloadAppUpdate}
-                                className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                className={`inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto ${
                                   hasUpdate
                                     ? 'bg-[#f97316] text-[#0d0f12] hover:bg-[#fb923c]'
                                     : 'border border-white/12 bg-[#0d0f12] text-slate-200 hover:border-[#f97316]/60 hover:text-white md:bg-[#151921]'
                                 }`}
                               >
                                 {isUpdateBusy ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                                 ) : (
-                                  <Download className="h-3.5 w-3.5" />
+                                  <Download className="h-3.5 w-3.5 shrink-0" />
                                 )}
-                                <span>{primaryButtonLabel}</span>
-                              </button>
-                            )}
-
-                            {hasCachedApkForRelease && onShareCachedUpdateApk && (
-                              <button
-                                type="button"
-                                data-share-cached-apk-button="true"
-                                disabled={sharingCachedUpdateApk || isUpdateBusy}
-                                onClick={onShareCachedUpdateApk}
-                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:cursor-not-allowed disabled:opacity-50 md:bg-[#151921]"
-                              >
-                                {sharingCachedUpdateApk ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Share2 className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {sharingCachedUpdateApk
-                                    ? 'Compartilhando...'
-                                    : 'Compartilhar APK'}
-                                </span>
+                                <span className="truncate">{primaryButtonLabel}</span>
                               </button>
                             )}
 
@@ -1946,10 +1993,10 @@ export function SettingsModal({
                               href={latestRelease.htmlUrl || GITHUB_RELEASES_PAGE_URL}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white md:bg-[#151921]"
+                              className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-4 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/25 hover:text-white sm:w-auto md:bg-[#151921]"
                             >
                               <span>Ver release no GitHub</span>
-                              <ExternalLink className="h-3.5 w-3.5" />
+                              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                             </a>
                           </KeepInPlace>
                         </>

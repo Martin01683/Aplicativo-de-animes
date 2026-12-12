@@ -96,7 +96,7 @@ public class LocalProxyPlugin extends Plugin {
     private static final long APK_RETRY_MAX_DELAY_MS = 6000L;
     private static final String APK_CACHE_DIR_NAME = "apk-updates";
     private static final String APK_CACHE_META_NAME = "cached-apk-meta.json";
-    private static final long CACHED_APK_TTL_MS = 72L * 60L * 60L * 1000L;
+    private static final long CACHED_APK_TTL_MS = 10L * 60L * 1000L;
     private static final Pattern APK_ARIA2_PERCENT_PATTERN = Pattern.compile("\\((\\d{1,3})%\\)");
     private static final Pattern APK_ARIA2_SPEED_PATTERN = Pattern.compile(
         "DL:([0-9.]+)(KiB|MiB|GiB|B)",
@@ -1930,8 +1930,11 @@ public class LocalProxyPlugin extends Plugin {
             JSONObject meta = new JSONObject(rawJson);
             long savedAt = meta.optLong("savedAt", 0L);
             long expiresAt = meta.optLong("expiresAt", 0L);
+            long effectiveExpiresAt = savedAt > 0L
+                ? Math.min(expiresAt, savedAt + CACHED_APK_TTL_MS)
+                : expiresAt;
             long now = System.currentTimeMillis();
-            if (expiresAt <= now) {
+            if (effectiveExpiresAt <= now) {
                 clearCachedApkDir(ctx);
                 return null;
             }
@@ -1969,7 +1972,7 @@ public class LocalProxyPlugin extends Plugin {
                 filename,
                 apkFile.length(),
                 savedAt,
-                expiresAt
+                effectiveExpiresAt
             );
         } catch (Exception e) {
             Log.w(TAG, "Failed reading cached APK metadata: " + e.getMessage());
@@ -2108,6 +2111,17 @@ public class LocalProxyPlugin extends Plugin {
             Log.e(TAG, "Failed sharing cached update APK", e);
             call.reject("Não foi possível compartilhar o APK salvo.");
         }
+    }
+
+    @PluginMethod
+    public void clearCachedUpdateApk(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            clearCachedApkDir(ctx);
+        }
+        JSObject ret = new JSObject();
+        ret.put("cleared", true);
+        call.resolve(ret);
     }
 
     @PluginMethod

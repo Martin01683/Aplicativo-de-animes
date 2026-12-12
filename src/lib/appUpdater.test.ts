@@ -445,7 +445,7 @@ test('isApkUpdateBusy stays true across downloading, verifying, and installing s
   assert.equal(isApkUpdateBusy(false, { stage: 'error' }), false);
 });
 
-test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release identity and expiry', () => {
+test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release identity and 10-minute expiry cap', () => {
   const release = parseGitHubReleasePayload(SAMPLE_RELEASE_PAYLOAD)!;
   const key = buildReleaseIdentityKey(release);
   const now = 1_765_000_000_000;
@@ -458,13 +458,31 @@ test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release i
         tagName: release.tagName,
         filename: 'Anisync.apk',
         sizeBytes: 92_044_913,
-        savedAt: now - 3_600_000,
-        expiresAt: now + 71 * 3_600_000,
+        savedAt: now - 3 * 60_000,
+        expiresAt: now + 7 * 60_000,
       },
       release,
       now
     ),
     true
+  );
+
+  // Older than 10 minutes is rejected even if a legacy expiresAt is farther in the future
+  assert.equal(
+    isCachedApkMatchingRelease(
+      {
+        available: true,
+        releaseKey: key,
+        tagName: release.tagName,
+        filename: 'Anisync.apk',
+        sizeBytes: 92_044_913,
+        savedAt: now - 11 * 60_000,
+        expiresAt: now + 71 * 3_600_000,
+      },
+      release,
+      now
+    ),
+    false
   );
 
   // Expired cache is rejected
@@ -476,7 +494,7 @@ test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release i
         tagName: release.tagName,
         filename: 'Anisync.apk',
         sizeBytes: 92_044_913,
-        savedAt: now - 73 * 3_600_000,
+        savedAt: now - 12 * 60_000,
         expiresAt: now - 1000,
       },
       release,
@@ -495,7 +513,7 @@ test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release i
         filename: 'Anisync.apk',
         sizeBytes: 92_044_913,
         savedAt: now,
-        expiresAt: now + 72 * 3_600_000,
+        expiresAt: now + 10 * 60_000,
       },
       release,
       now

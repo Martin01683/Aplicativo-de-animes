@@ -348,8 +348,9 @@ describe('SettingsModal app update buttons while the APK downloads', () => {
     expect(getBtn().disabled).toBe(false);
   });
 
-  it('shows cached APK status, reinstall label, and share button when matching APK is cached', () => {
+  it('shows cached APK banner with 10-minute cap, instant delete button, reinstall label, and share button', () => {
     const onShare = vi.fn();
+    const onClear = vi.fn();
     const release = appUpdateResult.latestRelease!;
     const now = Date.now();
     const { container } = render(
@@ -363,15 +364,25 @@ describe('SettingsModal app update buttons while the APK downloads', () => {
             filename: 'Anisync.apk',
             sizeBytes: TOTAL_BYTES,
             savedAt: now - 60_000,
-            expiresAt: now + 71 * 3_600_000,
+            expiresAt: now + 9 * 60_000,
           },
           onShareCachedUpdateApk: onShare,
+          onClearCachedUpdateApk: onClear,
         })}
       />
     );
 
     const banner = container.querySelector('[data-cached-apk-banner="true"]');
     expect(banner?.textContent).toContain('APK salvo no app');
+    expect(banner?.textContent).toContain('9 min');
+
+    const clearBtn = container.querySelector<HTMLButtonElement>(
+      '[data-clear-cached-apk-button="true"]'
+    )!;
+    expect(clearBtn).toBeTruthy();
+    expect(clearBtn.textContent).toContain('Apagar');
+    fireEvent.click(clearBtn);
+    expect(onClear).toHaveBeenCalledTimes(1);
 
     const downloadBtn = container.querySelector<HTMLButtonElement>(
       '[data-update-download-button="true"]'

@@ -50,6 +50,7 @@ import {
   addApkDownloadProgressListener,
   apiFetch,
   cancelAppUpdateDownload,
+  clearCachedUpdateApk,
   consumePendingNotificationTarget,
   downloadAppUpdateApk,
   exportBackupJsonFile,
@@ -640,6 +641,7 @@ export default function App() {
   );
   const [cachedUpdateApk, setCachedUpdateApk] = useState<CachedUpdateApkInfo | null>(null);
   const [sharingCachedUpdateApk, setSharingCachedUpdateApk] = useState(false);
+  const [clearingCachedUpdateApk, setClearingCachedUpdateApk] = useState(false);
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   const waitingSwRef = useRef<ServiceWorker | null>(null);
   const pendingUpdateReleaseRef = useRef<RemoteAppRelease | null>(null);
@@ -1557,6 +1559,20 @@ export default function App() {
       setSharingCachedUpdateApk(false);
     }
   }, [refreshCachedUpdateApk, sharingCachedUpdateApk, showToast]);
+
+  const handleClearCachedUpdateApk = useCallback(async () => {
+    if (clearingCachedUpdateApk) return;
+    setClearingCachedUpdateApk(true);
+    try {
+      await clearCachedUpdateApk();
+      setCachedUpdateApk(null);
+      showToast('APK salvo removido do cache.');
+    } catch {
+      showToast('Não foi possível apagar o APK salvo.');
+    } finally {
+      setClearingCachedUpdateApk(false);
+    }
+  }, [clearingCachedUpdateApk, showToast]);
 
   const handleDownloadAppUpdate = useCallback(
     async (explicitRelease?: RemoteAppRelease | null) => {
@@ -6556,10 +6572,12 @@ export default function App() {
             apkDownloadProgress={apkDownloadProgress}
             cachedUpdateApk={cachedUpdateApk}
             sharingCachedUpdateApk={sharingCachedUpdateApk}
+            clearingCachedUpdateApk={clearingCachedUpdateApk}
             swUpdateAvailable={swUpdateAvailable}
             onCheckAppUpdateNow={() => void checkForAppUpdates({ manual: true })}
             onDownloadAppUpdate={() => void handleDownloadAppUpdate()}
             onShareCachedUpdateApk={() => void handleShareCachedUpdateApk()}
+            onClearCachedUpdateApk={() => void handleClearCachedUpdateApk()}
             onCancelAppUpdate={handleCancelAppUpdate}
             onDismissApkProgress={handleDismissApkProgress}
             onApplySwUpdate={handleApplySwUpdate}

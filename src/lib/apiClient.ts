@@ -65,6 +65,7 @@ export interface LocalProxyPlugin {
     url?: string;
     expectedSha256?: string;
   }): Promise<{ shared: boolean; filename?: string; sizeBytes?: number; message?: string }>;
+  clearCachedUpdateApk(): Promise<{ cleared: boolean }>;
   cancelApkDownload(): Promise<{ cancelled: boolean }>;
   exportBackupFile(options: {
     filename: string;
@@ -312,6 +313,16 @@ export async function shareCachedUpdateApk(options?: {
     filename: res?.filename,
     message: res?.message,
   };
+}
+
+export async function clearCachedUpdateApk(): Promise<boolean> {
+  if (!isNativeAndroidApp()) return true;
+  try {
+    const res = await LocalProxy.clearCachedUpdateApk();
+    return Boolean(res?.cleared);
+  } catch {
+    return false;
+  }
 }
 
 export async function downloadAppUpdateApk(

@@ -643,7 +643,8 @@ export function isCancelledApkProgressEvent(
   return false;
 }
 
-export const CACHED_APK_RETENTION_HOURS = 72;
+export const CACHED_APK_RETENTION_MINUTES = 10;
+export const CACHED_APK_RETENTION_MS = CACHED_APK_RETENTION_MINUTES * 60_000;
 
 export interface CachedUpdateApkInfo {
   available: boolean;
@@ -674,7 +675,11 @@ export function isCachedApkMatchingRelease(
   nowMs = Date.now()
 ): boolean {
   if (!cached || !cached.available || !release) return false;
-  if (cached.expiresAt <= nowMs) return false;
+  const effectiveExpiresAt =
+    cached.savedAt > 0
+      ? Math.min(cached.expiresAt, cached.savedAt + CACHED_APK_RETENTION_MS)
+      : cached.expiresAt;
+  if (effectiveExpiresAt <= nowMs) return false;
   const expectedKey = buildReleaseIdentityKey(release);
   if (cached.releaseKey && expectedKey) {
     return cached.releaseKey === expectedKey;
