@@ -72,10 +72,12 @@ import {
   mergeEpisodeServerOptionsAndReports,
 } from './lib/episodeServers';
 import {
+  APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY,
   buildReleaseIdentityKey,
   evaluateUpdateStatus,
   getAppBuildInfo,
   isApkUpdateBusy,
+  isCancelledApkProgressEvent,
   reduceApkDownloadProgress,
   type AppBuildInfo,
   type AppUpdateCheckResult,
@@ -650,6 +652,7 @@ export default function App() {
   downloadingAppUpdateRef.current = downloadingAppUpdate;
   apkDownloadProgressRef.current = apkDownloadProgress;
   const apkUpdateRequestTokenRef = useRef(0);
+  const apkUpdateCancelledToastShownRef = useRef(false);
   const apkInstalledClearTimerRef = useRef<number | null>(null);
 
   const catalogRef = useRef(catalog);
@@ -1510,6 +1513,7 @@ export default function App() {
 
   const handleCancelAppUpdate = useCallback(() => {
     apkUpdateRequestTokenRef.current += 1;
+    apkUpdateCancelledToastShownRef.current = true;
     pendingUpdateReleaseRef.current = null;
     if (apkInstalledClearTimerRef.current !== null) {
       window.clearTimeout(apkInstalledClearTimerRef.current);
@@ -1519,7 +1523,7 @@ export default function App() {
     apkDownloadProgressRef.current = null;
     setDownloadingAppUpdate(false);
     setApkDownloadProgress(null);
-    showToast('Atualização cancelada.');
+    showToast('Atualização cancelada.', { dedupeKey: APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY });
     void cancelAppUpdateDownload();
   }, [showToast]);
 
@@ -1586,6 +1590,7 @@ export default function App() {
         return;
       }
       const token = ++apkUpdateRequestTokenRef.current;
+      apkUpdateCancelledToastShownRef.current = false;
       if (apkInstalledClearTimerRef.current !== null) {
         window.clearTimeout(apkInstalledClearTimerRef.current);
         apkInstalledClearTimerRef.current = null;
@@ -1618,7 +1623,12 @@ export default function App() {
         if (result.mode === 'cancelled') {
           apkDownloadProgressRef.current = null;
           setApkDownloadProgress(null);
-          showToast(result.message || 'Atualização cancelada.');
+          if (!apkUpdateCancelledToastShownRef.current) {
+            apkUpdateCancelledToastShownRef.current = true;
+            showToast(result.message || 'Atualização cancelada.', {
+              dedupeKey: APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY,
+            });
+          }
           void refreshCachedUpdateApk(targetRelease);
           return;
         }
@@ -2057,11 +2067,23 @@ export default function App() {
     let active = true;
     const handlePromise = addApkDownloadProgressListener((event) => {
       if (!active) return;
+      const cancelledEvent = isCancelledApkProgressEvent(event);
+      if (
+        apkUpdateCancelledToastShownRef.current &&
+        (event.stage === 'downloading' || event.stage === 'verifying')
+      ) {
+        return;
+      }
       if (apkInstalledClearTimerRef.current !== null) {
         window.clearTimeout(apkInstalledClearTimerRef.current);
         apkInstalledClearTimerRef.current = null;
       }
-      const reduced = reduceApkDownloadProgress(event);
+      const reduced = reduceApkDownloadProgress(event, {
+        suppressCancelledToast: apkUpdateCancelledToastShownRef.current,
+      });
+      if (cancelledEvent) {
+        apkUpdateCancelledToastShownRef.current = true;
+      }
       apkDownloadProgressRef.current = reduced.progress;
       downloadingAppUpdateRef.current = reduced.downloading;
       setApkDownloadProgress(reduced.progress);
@@ -2086,7 +2108,10 @@ export default function App() {
         }, 4500);
       }
       if (reduced.toastMessage) {
-        showToast(reduced.toastMessage);
+        showToast(
+          reduced.toastMessage,
+          cancelledEvent ? { dedupeKey: APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY } : undefined
+        );
       }
     });
 

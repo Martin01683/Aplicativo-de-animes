@@ -1430,14 +1430,14 @@ export function SettingsModal({
                 data-backup-export-downloads="true"
                 disabled={exportingBackup !== null}
                 onClick={() => void handleExportBackupClick('downloads')}
-                className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-[#f97316]/45 bg-[#f97316]/12 px-2.5 py-2 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/20 hover:text-white disabled:opacity-50 sm:px-3.5 ${
+                className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-[#f97316] px-2.5 py-2 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c] disabled:opacity-50 sm:px-3.5 ${
                   isNativeAndroid ? 'col-span-2 sm:col-span-1' : ''
                 }`}
               >
                 {exportingBackup === 'downloads' ? (
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#f97316]" />
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : (
-                  <Download className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
+                  <Download className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span className="truncate">
                   {isNativeAndroid ? 'Salvar em Downloads' : 'Exportar backup'}

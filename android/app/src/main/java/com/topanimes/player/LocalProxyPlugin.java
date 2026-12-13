@@ -459,6 +459,10 @@ public class LocalProxyPlugin extends Plugin {
             if ("installed".equals(stage) || "cancelled".equals(stage) || "error".equals(stage)) {
                 instance.activeApkSessionId = -1;
             }
+            if ("cancelled".equals(stage) && activeInstallDownloadId > 0L) {
+                instance.emitDownloadCancelledOnce(activeInstallDownloadId, message);
+                return;
+            }
             instance.emitDownloadProgress(0L, 0L, percent, stage, message);
         }
     }
@@ -572,6 +576,8 @@ public class LocalProxyPlugin extends Plugin {
 
     private ExecutorService executor;
     private final AtomicLong activeApkDownloadId = new AtomicLong(0L);
+    private final AtomicLong lastNotifiedCancelledDownloadId = new AtomicLong(-1L);
+    private volatile long currentApkDownloadId = 0L;
     private volatile HttpURLConnection activeApkConnection = null;
     private volatile java.lang.Process activeApkProcess = null;
     private volatile PackageInstaller.Session activeApkSession = null;
@@ -1043,8 +1049,9 @@ public class LocalProxyPlugin extends Plugin {
 
     @PluginMethod
     public void cancelApkDownload(PluginCall call) {
+        long cancelledDownloadId = currentApkDownloadId;
         boolean cancelled = cancelActiveApkDownloadInternal();
-        emitDownloadProgress(0L, 0L, 0, "cancelled", "Atualização cancelada.");
+        emitDownloadCancelledOnce(cancelledDownloadId, "Atualização cancelada.");
         JSObject ret = new JSObject();
         ret.put("cancelled", cancelled);
         call.resolve(ret);
@@ -1055,6 +1062,7 @@ public class LocalProxyPlugin extends Plugin {
             || activeApkProcess != null
             || activeApkSession != null
             || activeApkSessionId >= 0;
+        currentApkDownloadId = 0L;
         activeApkDownloadId.incrementAndGet();
         clearPendingInstallConfirmation(getContext());
         cleanupVerifiedStagingApk();
@@ -1110,8 +1118,23 @@ public class LocalProxyPlugin extends Plugin {
     }
 
     private synchronized long prepareNewApkDownload() {
+        long previousDownloadId = currentApkDownloadId;
+        if (previousDownloadId > 0L) {
+            lastNotifiedCancelledDownloadId.set(previousDownloadId);
+        }
         cancelActiveApkDownloadInternal();
-        return activeApkDownloadId.incrementAndGet();
+        long nextId = activeApkDownloadId.incrementAndGet();
+        currentApkDownloadId = nextId;
+        return nextId;
+    }
+
+    private void emitDownloadCancelledOnce(long downloadId, String message) {
+        if (downloadId <= 0L) return;
+        if (lastNotifiedCancelledDownloadId.getAndSet(downloadId) == downloadId) {
+            return;
+        }
+        String safeMessage = (message != null && !message.isEmpty()) ? message : "Atualização cancelada.";
+        emitDownloadProgress(0L, 0L, 0, "cancelled", safeMessage);
     }
 
     private void ensureApkDownloadActive(long downloadId) {
@@ -1165,7 +1188,7 @@ public class LocalProxyPlugin extends Plugin {
                 commitApkSession(appCtx, stagingApk, downloadId, true);
             } catch (CancellationException ce) {
                 cleanupVerifiedStagingApk();
-                emitDownloadProgress(0L, 0L, 0, "cancelled", "Atualização cancelada.");
+                emitDownloadCancelledOnce(downloadId, "Atualização cancelada.");
             } catch (Exception e) {
                 Log.e(TAG, "Retry install with user action failed", e);
                 if (!launchLegacyApkInstallFallback(appCtx, stagingApk)) {
@@ -2284,7 +2307,7 @@ public class LocalProxyPlugin extends Plugin {
                 clearPendingInstallConfirmation(ctx);
                 activeApkSession = null;
                 activeApkSessionId = -1;
-                emitDownloadProgress(0L, 0L, 0, "cancelled", "Atualização cancelada.");
+                emitDownloadCancelledOnce(downloadId, "Atualização cancelada.");
                 JSObject ret = new JSObject();
                 ret.put("started", false);
                 ret.put("cancelled", true);
@@ -2298,7 +2321,7 @@ public class LocalProxyPlugin extends Plugin {
                 activeApkSessionId = -1;
                 if (activeApkDownloadId.get() != downloadId || Thread.currentThread().isInterrupted()) {
                     Log.i(TAG, "Self-update aborted due to cancellation");
-                    emitDownloadProgress(0L, 0L, 0, "cancelled", "Atualização cancelada.");
+                    emitDownloadCancelledOnce(downloadId, "Atualização cancelada.");
                     JSObject ret = new JSObject();
                     ret.put("started", false);
                     ret.put("cancelled", true);

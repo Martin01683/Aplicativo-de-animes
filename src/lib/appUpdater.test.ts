@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY,
   buildFallbackRemoteRelease,
   buildReleaseIdentityKey,
   compareSemver,
@@ -526,3 +527,36 @@ test('isCachedApkMatchingRelease and formatCachedApkRemaining validate release i
   assert.equal(formatCachedApkRemaining(now + 50 * 3_600_000, now), '2d 2h');
   assert.equal(formatCachedApkRemaining(now + 72 * 3_600_000, now), '3d');
 });
+
+test('reduceApkDownloadProgress suppresses duplicate cancelled toasts when already notified', () => {
+  assert.equal(APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY, 'app-update-cancelled');
+
+  const suppressed = reduceApkDownloadProgress(
+    {
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      stage: 'cancelled',
+      message: 'Atualização cancelada.',
+    },
+    { suppressCancelledToast: true }
+  );
+  assert.equal(suppressed.progress, null);
+  assert.equal(suppressed.downloading, false);
+  assert.equal(suppressed.toastMessage, undefined);
+
+  const notSuppressed = reduceApkDownloadProgress(
+    {
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      stage: 'cancelled',
+      message: 'Instalação cancelada pelo usuário.',
+    },
+    { suppressCancelledToast: false }
+  );
+  assert.equal(notSuppressed.progress, null);
+  assert.equal(notSuppressed.downloading, false);
+  assert.equal(notSuppressed.toastMessage, 'Instalação cancelada pelo usuário.');
+});
+

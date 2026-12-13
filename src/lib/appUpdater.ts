@@ -703,8 +703,11 @@ export function formatCachedApkRemaining(expiresAtMs: number, nowMs = Date.now()
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+export const APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY = 'app-update-cancelled';
+
 export function reduceApkDownloadProgress(
-  event: ApkDownloadProgressState | null
+  event: ApkDownloadProgressState | null,
+  options?: { suppressCancelledToast?: boolean }
 ): {
   progress: ApkDownloadProgressState | null;
   downloading: boolean;
@@ -718,7 +721,9 @@ export function reduceApkDownloadProgress(
     return {
       progress: null,
       downloading: false,
-      toastMessage: event.message || 'Atualização cancelada.',
+      toastMessage: options?.suppressCancelledToast
+        ? undefined
+        : event.message || 'Atualização cancelada.',
     };
   }
   if (event.stage === 'installed') {

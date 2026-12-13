@@ -397,4 +397,17 @@ describe('SettingsModal app update buttons while the APK downloads', () => {
     fireEvent.click(shareBtn);
     expect(onShare).toHaveBeenCalledTimes(1);
   });
+
+  it('styles "Salvar em Downloads" with the standard solid primary CTA color', () => {
+    const { container } = render(<SettingsModal {...modalProps({ isNativeAndroid: true })} />);
+    const saveBtn = container.querySelector<HTMLButtonElement>(
+      '[data-backup-export-downloads="true"]'
+    )!;
+    expect(saveBtn).toBeTruthy();
+    expect(saveBtn.textContent).toContain('Salvar em Downloads');
+    expect(saveBtn.className).toContain('bg-[#f97316]');
+    expect(saveBtn.className).toContain('text-[#0d0f12]');
+    expect(saveBtn.className).not.toContain('bg-[#f97316]/12');
+  });
 });
+
