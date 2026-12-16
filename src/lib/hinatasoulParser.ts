@@ -19,7 +19,7 @@ import { splitAlternativeTitleString } from './catalog/idCodec.ts';
 
 export const HINATASOUL_ORIGIN = 'https://www.hinatasoul.com';
 export const HINATASOUL_R2_ORIGIN =
-  'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com';
+  'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com';
 
 export interface HinataSoulQualityTab {
   target: string;
@@ -674,12 +674,15 @@ function formatQualityTabLabel(height: number, rawLabel: string): string {
  */
 export function deriveHinataSoulR2Candidates(
   contentUrl: string,
-  qualities: readonly HinataSoulQualityTab[]
+  qualities: readonly HinataSoulQualityTab[],
+  r2Origin = HINATASOUL_R2_ORIGIN
 ): HinataSoulR2Candidate[] {
   const cleanUrl = cleanText(contentUrl);
   const match = cleanUrl.match(/\/([a-z0-9_-]+)\/(\d+\.mp4)(?:$|\?)/i);
   if (!match) return [];
 
+  const normalizedOrigin =
+    (r2Origin || HINATASOUL_R2_ORIGIN).trim().replace(/\/+$/, '') || HINATASOUL_R2_ORIGIN;
   const sdPrefix = match[1].toLowerCase();
   const fileName = match[2];
 
@@ -710,7 +713,7 @@ export function deriveHinataSoulR2Candidates(
     } else {
       bucket = sdBucket;
     }
-    const r2Url = `${HINATASOUL_R2_ORIGIN}/${bucket}/${fileName}`;
+    const r2Url = `${normalizedOrigin}/${bucket}/${fileName}`;
     if (seenUrl.has(r2Url)) continue;
     seenUrl.add(r2Url);
     out.push({

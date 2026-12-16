@@ -689,7 +689,7 @@ test('Hinata Soul recognizes coempregos.com.br and follows fatshark -> rs12fbv -
   assert.equal(isHinataSoulEmbedUrl('https://example.com/video'), false);
 
   clearHinataSoulCaches();
-  const r2Url = 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/zful/590377.mp4';
+  const r2Url = 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590377.mp4';
   const mockFetcher: HttpFetcher = async (url, opts) => {
     if (url.startsWith('https://fatshark.xyz/filez5.php')) {
       return {
@@ -755,6 +755,134 @@ test('Hinata Soul recognizes coempregos.com.br and follows fatshark -> rs12fbv -
   assert.equal(fromCoempregos.status, 'resolved');
   assert.equal(fromCoempregos.streams[0].url, `${r2Url}?X-Amz-Signature=signed590377`);
 });
+
+test('Hinata Soul dynamically discovers rotated R2 account origin from episode wrapper link and falls back cleanly on wrapper failure', async () => {
+  clearHinataSoulCaches();
+  const rotatedOrigin = 'https://9999aaaa0000bbbb1111cccc2222dddd.r2.cloudflarestorage.com';
+  const epUrl = 'https://www.hinatasoul.com/videos/590530';
+  const epHtml = `
+    <html><body>
+      <h1 class="epTituloNome">Kusuriya no Hitorigoto 3rd Season - Dublado ep 8</h1>
+      <meta itemprop="contentURL" content="https://static.merceriadajoanasd21.online/iphonec/590530.mp4" />
+      <div class="AbasBox">
+        <div class="flickity-viewport"><div class="flickity-slider">
+          <div class="Aba is-selected" aba-type="0" data-target="0">SD</div>
+          <div class="Aba" aba-type="1" data-target="1">HD</div>
+          <div class="Aba active" aba-type="2" data-target="2">FULLHD</div>
+        </div></div>
+      </div>
+      <div class="videoBox">
+        <div class="playerContainer" id="0"><div id="jwContainer_0"></div><a href="https://fatshark.xyz/filez5.php?t=sd"></a></div>
+        <div class="playerContainer" id="1"><div id="jwContainer_1"></div><a href="https://fatshark.xyz/filez5.php?t=hd"></a></div>
+        <div class="playerContainer" id="2"><div id="jwContainer_2"></div><a href="https://fatshark.xyz/filez5.php?t=fhd"></a></div>
+      </div>
+    </body></html>
+  `;
+
+  let fatsharkCalls = 0;
+  const dynamicFetcher: HttpFetcher = async (url, opts) => {
+    if (url === epUrl) {
+      return { status: 200, ok: true, finalUrl: url, body: epHtml };
+    }
+    if (url.startsWith('https://fatshark.xyz/filez5.php?t=fhd')) {
+      fatsharkCalls += 1;
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: '<meta http-equiv="refresh" content="0; url=https://rs12fbv.lol/data15.php?token=fhd">',
+      };
+    }
+    if (url.startsWith('https://rs12fbv.lol/data15.php?token=fhd')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: '<meta http-equiv="refresh" content="0; url=https://www.coempregos.com.br/?token=fhd">',
+      };
+    }
+    if (url.startsWith('https://www.coempregos.com.br/?token=fhd')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `<iframe src="https://www.anitube23.vip/playerricas.php?name=apphd/590530.mp4&amp;url=${rotatedOrigin}/zful/590530.mp4"></iframe>`,
+      };
+    }
+    if (url === 'https://cdn.taboola.com/libtrc/unpkg/tfa.js') {
+      return { status: 200, ok: true, finalUrl: url, body: 't'.repeat(300) };
+    }
+    if (url.startsWith('https://ads.animeyabu.net/adblock2.php')) {
+      if (opts?.method === 'POST') {
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify([{ ads: 'OK', publicidade: '?step1tok' }]),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=rotated590530' }]),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const resolved = await resolveEmbedByUrl(dynamicFetcher, epUrl);
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(fatsharkCalls, 1, 'should probe only one quality tab to discover the live R2 origin');
+  assert.equal(resolved.referer, 'https://www.anitube23.vip/');
+  assert.deepEqual(
+    resolved.streams.map((s) => [s.height, s.url]),
+    [
+      [1080, `${rotatedOrigin}/zful/590530.mp4?X-Amz-Signature=rotated590530`],
+      [720, `${rotatedOrigin}/z333/590530.mp4?X-Amz-Signature=rotated590530`],
+      [480, `${rotatedOrigin}/ziphonec/590530.mp4?X-Amz-Signature=rotated590530`],
+    ]
+  );
+
+  // When wrapper host fails, falls back cleanly to the updated default R2 origin
+  clearHinataSoulCaches();
+  const fallbackFetcher: HttpFetcher = async (url, opts) => {
+    if (url === epUrl) {
+      return { status: 200, ok: true, finalUrl: url, body: epHtml };
+    }
+    if (url.startsWith('https://fatshark.xyz/')) {
+      throw new Error('wrapper timeout');
+    }
+    if (url === 'https://cdn.taboola.com/libtrc/unpkg/tfa.js') {
+      return { status: 200, ok: true, finalUrl: url, body: 't'.repeat(300) };
+    }
+    if (url.startsWith('https://ads.animeyabu.net/adblock2.php')) {
+      if (opts?.method === 'POST') {
+        return {
+          status: 200,
+          ok: true,
+          finalUrl: url,
+          body: JSON.stringify([{ ads: 'OK', publicidade: '?step1tok' }]),
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=default590530' }]),
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  const fallbackRes = await resolveEmbedByUrl(fallbackFetcher, epUrl);
+  assert.equal(fallbackRes.status, 'resolved');
+  assert.equal(
+    fallbackRes.streams[0].url,
+    'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590530.mp4?X-Amz-Signature=default590530'
+  );
+});
+
 
 
 

@@ -165,4 +165,45 @@ public class TopAnimesEpisodeResolverTest {
         assertTrue(TopAnimesEpisodeResolver.isTapProtectorUrl("https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.abcdef"));
         assertTrue(TopAnimesEpisodeResolver.isTapProtectorUrl("https://outro-intermediario.example/topanimes.php?go=abc"));
     }
+
+    @Test
+    public void recognisesHinataSoulR2AccountsWrappersAndNestedPlayerContainers() {
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl(
+            "https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590530.mp4"
+        ));
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl(
+            "https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/z333/590530.mp4"
+        ));
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl("https://fatshark.xyz/filez5.php?t=abc"));
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl("https://rs12fbv.lol/data15.php?token=abc"));
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl("https://www.coempregos.com.br/?token=abc"));
+        assertTrue(TopAnimesEpisodeResolver.isHinataSoulEmbedUrl("https://www.anitube23.vip/playerricas.php?url=x"));
+
+        String epHtml = "<div class=\"AbasBox\">"
+            + "<div class=\"Aba is-selected\" aba-type=\"0\" data-target=\"0\">SD</div>"
+            + "<div class=\"Aba\" aba-type=\"1\" data-target=\"1\">HD</div>"
+            + "<div class=\"Aba active\" aba-type=\"2\" data-target=\"2\">FULLHD</div>"
+            + "</div><div class=\"videoBox\">"
+            + "<div class=\"playerContainer\" id=\"0\"><div id=\"jwContainer_0\"></div><a href=\"https://fatshark.xyz/filez5.php?t=sd\"></a></div>"
+            + "<div class=\"playerContainer\" id=\"1\"><div id=\"jwContainer_1\"></div><a href=\"https://fatshark.xyz/filez5.php?t=hd\"></a></div>"
+            + "<div class=\"playerContainer\" id=\"2\"><div id=\"jwContainer_2\"></div><a href=\"https://fatshark.xyz/filez5.php?t=fhd\"></a></div>"
+            + "</div>";
+        java.util.Map<Integer, String> targets = TopAnimesEpisodeResolver.extractHinataSoulQualityTargets(epHtml);
+        assertEquals("https://fatshark.xyz/filez5.php?t=fhd", targets.get(1080));
+        assertEquals("https://fatshark.xyz/filez5.php?t=hd", targets.get(720));
+        assertEquals("https://fatshark.xyz/filez5.php?t=sd", targets.get(480));
+
+        String coempregosHtml = "<div id=\"player\">"
+            + "<iframe src=\"https://www.anitube22.vip/playerricas.php?name=apphd/590530.mp4&amp;url=https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590530.mp4\"></iframe>"
+            + "</div>";
+        TopAnimesEpisodeResolver.HinataSoulPlayerLink link = TopAnimesEpisodeResolver.extractHinataSoulPlayerLink(
+            "https://www.coempregos.com.br/?token=abc",
+            coempregosHtml
+        );
+        assertEquals(
+            "https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590530.mp4",
+            link.vidUrl
+        );
+        assertEquals("https://www.anitube22.vip/", link.playerReferer);
+    }
 }

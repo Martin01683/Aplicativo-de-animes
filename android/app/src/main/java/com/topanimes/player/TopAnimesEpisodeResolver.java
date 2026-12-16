@@ -44,12 +44,16 @@ public final class TopAnimesEpisodeResolver {
     private static final String TOPANIMES_ORIGIN = "https://topanimes.org";
     private static final String HINATASOUL_ORIGIN = "https://www.hinatasoul.com";
     private static final String HINATASOUL_R2_ORIGIN =
-        "https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com";
+        "https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com";
     private static final String TABOOLA_AD_SCRIPT_URL = "https://cdn.taboola.com/libtrc/unpkg/tfa.js";
     private static final String ADBLOCK2_SIGNER_URL = "https://ads.animeyabu.net/adblock2.php";
     private static final String HINATASOUL_PLAYER_REFERER = "https://www.anitube22.vip/";
     private static volatile String cachedTaboolaPayload = "";
     private static volatile long cachedTaboolaExpiresAtMs = 0L;
+    private static volatile String cachedHinataSoulR2Origin = "";
+    private static volatile long cachedHinataSoulR2OriginExpiresAtMs = 0L;
+    private static volatile String cachedHinataSoulPlayerReferer = "";
+    private static volatile long cachedHinataSoulPlayerRefererExpiresAtMs = 0L;
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -2674,10 +2678,18 @@ public final class TopAnimesEpisodeResolver {
             URI uri = URI.create(rawUrl.trim());
             String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
             String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.ROOT) : "";
-            if ((host.equals("anitube22.vip") || host.endsWith(".anitube22.vip")) && path.contains("playerricas")) {
+            if (host.matches("(?i)(?:^|.*\\.)anitube\\d*\\.vip$") && path.contains("playerricas")) {
                 return true;
             }
-            if (host.equals("173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com")) {
+            if (host.equals("fatshark.xyz") || host.endsWith(".fatshark.xyz")
+                || host.equals("rs12fbv.lol") || host.endsWith(".rs12fbv.lol")
+                || host.equals("coempregos.com.br") || host.endsWith(".coempregos.com.br")) {
+                return true;
+            }
+            if (host.equals("25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com")
+                || host.equals("173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com")
+                || (host.endsWith(".r2.cloudflarestorage.com")
+                    && path.matches("(?i)^/(?:ziphone[a-z]?|z\\d{3}|zful)/\\d+\\.mp4$"))) {
                 return true;
             }
         } catch (Exception ignored) {
@@ -2781,6 +2793,247 @@ public final class TopAnimesEpisodeResolver {
         );
     }
 
+    static final class HinataSoulPlayerLink {
+        final String vidUrl;
+        final String playerReferer;
+
+        HinataSoulPlayerLink(String vidUrl, String playerReferer) {
+            this.vidUrl = vidUrl != null ? vidUrl : "";
+            this.playerReferer = playerReferer != null ? playerReferer : "";
+        }
+    }
+
+    private static String stripQueryFromUrl(String rawUrl) {
+        if (rawUrl == null) return "";
+        int q = rawUrl.indexOf('?');
+        return q >= 0 ? rawUrl.substring(0, q) : rawUrl;
+    }
+
+    private static String extractOriginSlash(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) return "";
+            int port = uri.getPort();
+            return scheme + "://" + host + (port > 0 ? (":" + port) : "") + "/";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String extractOriginNoSlash(String rawUrl) {
+        String slash = extractOriginSlash(rawUrl);
+        return slash.endsWith("/") ? slash.substring(0, slash.length() - 1) : slash;
+    }
+
+    private static String getActiveHinataSoulR2Origin() {
+        long now = System.currentTimeMillis();
+        if (!cachedHinataSoulR2Origin.isEmpty() && cachedHinataSoulR2OriginExpiresAtMs > now) {
+            return cachedHinataSoulR2Origin;
+        }
+        return HINATASOUL_R2_ORIGIN;
+    }
+
+    private static String getActiveHinataSoulPlayerReferer() {
+        long now = System.currentTimeMillis();
+        if (!cachedHinataSoulPlayerReferer.isEmpty() && cachedHinataSoulPlayerRefererExpiresAtMs > now) {
+            return cachedHinataSoulPlayerReferer;
+        }
+        return HINATASOUL_PLAYER_REFERER;
+    }
+
+    private static String recordHinataSoulDiscoveredLink(HinataSoulPlayerLink link) {
+        if (link == null || link.vidUrl.isEmpty()) return "";
+        long expiresAt = System.currentTimeMillis() + 30L * 60L * 1000L;
+        if (!link.playerReferer.isEmpty() && isSafeHttpUrl(link.playerReferer)) {
+            cachedHinataSoulPlayerReferer = link.playerReferer;
+            cachedHinataSoulPlayerRefererExpiresAtMs = expiresAt;
+        }
+        try {
+            URI uri = URI.create(link.vidUrl);
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+            if (host.endsWith(".r2.cloudflarestorage.com")) {
+                String origin = extractOriginNoSlash(link.vidUrl);
+                if (!origin.isEmpty()) {
+                    cachedHinataSoulR2Origin = origin;
+                    cachedHinataSoulR2OriginExpiresAtMs = expiresAt;
+                    return origin;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    static HinataSoulPlayerLink extractHinataSoulPlayerLink(String rawUrl, String body) {
+        String cleanUrl = rawUrl != null ? rawUrl.trim() : "";
+        if (!cleanUrl.isEmpty()) {
+            Matcher um = Pattern.compile("[?&]url=([^&#]+)").matcher(cleanUrl);
+            if (um.find()) {
+                try {
+                    String decoded = URLDecoder.decode(um.group(1), "UTF-8").trim();
+                    if (isSafeHttpUrl(decoded)) {
+                        return new HinataSoulPlayerLink(stripQueryFromUrl(decoded), extractOriginSlash(cleanUrl));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (body != null && !body.isEmpty()) {
+            Matcher varVid = Pattern.compile(
+                "var\\s+vid\\s*=\\s*[\"'](https?://[^\"']+\\.mp4[^\"']*)[\"']",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(body);
+            if (varVid.find()) {
+                String vid = varVid.group(1).trim();
+                if (isSafeHttpUrl(vid)) {
+                    return new HinataSoulPlayerLink(stripQueryFromUrl(vid), extractOriginSlash(cleanUrl));
+                }
+            }
+            Matcher iframeM = Pattern.compile(
+                "<iframe[^>]+src=[\"'](https?://[^\"']*playerricas[^\"']+)[\"']",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(body);
+            if (iframeM.find()) {
+                String iframeSrc = iframeM.group(1).replace("&amp;", "&").trim();
+                HinataSoulPlayerLink nested = extractHinataSoulPlayerLink(iframeSrc, "");
+                if (nested != null) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static HinataSoulPlayerLink followHinataSoulRedirectForVid(String startUrl, String referer, int timeoutMs) {
+        String currentUrl = startUrl != null ? startUrl.trim() : "";
+        String currentRef = referer != null ? referer : (HINATASOUL_ORIGIN + "/");
+        for (int hop = 0; hop < 5; hop++) {
+            if (!isSafeHttpUrl(currentUrl)) return null;
+            HinataSoulPlayerLink direct = extractHinataSoulPlayerLink(currentUrl, "");
+            if (direct != null) return direct;
+
+            try {
+                FetchResult res = fetchTextWithFinalUrl(currentUrl, currentRef, timeoutMs);
+                String effectiveUrl = (res.finalUrl != null && !res.finalUrl.isEmpty()) ? res.finalUrl : currentUrl;
+                String body = res.body != null ? res.body : "";
+                HinataSoulPlayerLink fromBody = extractHinataSoulPlayerLink(effectiveUrl, body);
+                if (fromBody != null) return fromBody;
+
+                Matcher metaM = Pattern.compile(
+                    "<meta[^>]+http-equiv=[\"']?refresh[\"']?[^>]+content=[\"'][^\"']*url=([^\"'\\s>]+)",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(body);
+                if (!metaM.find()) {
+                    metaM = Pattern.compile(
+                        "<meta[^>]+content=[\"'][^\"']*url=([^\"'\\s>]+)[^>]+http-equiv=[\"']?refresh[\"']?",
+                        Pattern.CASE_INSENSITIVE
+                    ).matcher(body);
+                }
+                if (metaM.find()) {
+                    String nextRaw = metaM.group(1).replace("&amp;", "&").trim();
+                    String nextUrl = new URL(new URL(effectiveUrl), nextRaw).toString();
+                    currentRef = effectiveUrl;
+                    currentUrl = nextUrl;
+                    continue;
+                }
+
+                Matcher jsM = Pattern.compile(
+                    "(?:window\\.)?location(?:\\.href\\s*=|\\.replace\\s*\\()\\s*[\"'](https?://[^\"'\\s]+)[\"']",
+                    Pattern.CASE_INSENSITIVE
+                ).matcher(body);
+                if (jsM.find()) {
+                    String nextRaw = jsM.group(1).replace("&amp;", "&").trim();
+                    if (!nextRaw.toLowerCase(Locale.ROOT).contains("error.php") && isSafeHttpUrl(nextRaw)) {
+                        currentRef = effectiveUrl;
+                        currentUrl = nextRaw;
+                        continue;
+                    }
+                }
+                break;
+            } catch (Exception ignored) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    static Map<Integer, String> extractHinataSoulQualityTargets(String html) {
+        Map<String, Integer> targetHeight = new HashMap<>();
+        if (html == null || html.isEmpty()) return Collections.emptyMap();
+
+        Matcher abaM = Pattern.compile(
+            "<div([^>]*class=[\"'][^\"']*\\bAba\\b[^\"']*[\"'][^>]*)>([\\s\\S]*?)</div>",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(html);
+        int idx = 0;
+        while (abaM.find()) {
+            String attrs = abaM.group(1) != null ? abaM.group(1) : "";
+            String lbl = TAG_STRIP_PATTERN.matcher(abaM.group(2) != null ? abaM.group(2) : "")
+                .replaceAll("")
+                .toUpperCase(Locale.ROOT)
+                .replaceAll("\\s+", "");
+            String target = String.valueOf(idx);
+            Matcher tM = Pattern.compile("(?:data-target|aba-type)=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(attrs);
+            if (tM.find()) target = tM.group(1).trim();
+            int h = (lbl.contains("FULLHD") || lbl.contains("1080") || lbl.contains("FHD")) ? 1080
+                : ((lbl.contains("720") || "HD".equals(lbl)) ? 720
+                    : ((lbl.contains("480") || "SD".equals(lbl)) ? 480
+                        : ("2".equals(target) ? 1080 : ("1".equals(target) ? 720 : 480))));
+            targetHeight.put(target, h);
+            idx++;
+        }
+
+        Map<Integer, String> byHeight = new HashMap<>();
+        Matcher containerM = Pattern.compile(
+            "<div([^>]*class=[\"'][^\"']*\\bplayerContainer\\b[^\"']*[\"'][^>]*)>",
+            Pattern.CASE_INSENSITIVE
+        ).matcher(html);
+        Pattern divTagPattern = Pattern.compile("</?div\\b[^>]*>", Pattern.CASE_INSENSITIVE);
+        while (containerM.find()) {
+            String attrs = containerM.group(1) != null ? containerM.group(1) : "";
+            Matcher idM = Pattern.compile("\\bid=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(attrs);
+            if (!idM.find()) continue;
+            String id = idM.group(1).trim();
+            Integer hObj = targetHeight.get(id);
+            int height = hObj != null ? hObj : ("2".equals(id) ? 1080 : ("1".equals(id) ? 720 : 480));
+
+            int contentStart = containerM.end();
+            int contentEnd = Math.min(html.length(), contentStart + 4000);
+            Matcher tagMatcher = divTagPattern.matcher(html);
+            tagMatcher.region(contentStart, html.length());
+            int depth = 1;
+            while (tagMatcher.find()) {
+                String tag = tagMatcher.group().toLowerCase(Locale.ROOT);
+                if (tag.startsWith("</")) {
+                    depth--;
+                    if (depth == 0) {
+                        contentEnd = tagMatcher.start();
+                        break;
+                    }
+                } else {
+                    depth++;
+                }
+            }
+            String inner = html.substring(contentStart, contentEnd);
+
+            String link = "";
+            Matcher iframeM = Pattern.compile("<iframe[^>]+src=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(inner);
+            if (iframeM.find()) {
+                link = iframeM.group(1).replace("&amp;", "&").trim();
+            } else {
+                Matcher aM = Pattern.compile("<a[^>]+href=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE).matcher(inner);
+                if (aM.find()) {
+                    link = aM.group(1).replace("&amp;", "&").trim();
+                }
+            }
+            if (!link.isEmpty() && isSafeHttpUrl(link) && !byHeight.containsKey(height)) {
+                byHeight.put(height, link);
+            }
+        }
+        return byHeight;
+    }
+
     private static ResolvedEmbedData resolveHinataSoulEmbed(String rawEmbedUrl) {
         String clean = rawEmbedUrl != null ? rawEmbedUrl.trim() : "";
         if (!isSafeHttpUrl(clean)) {
@@ -2793,26 +3046,31 @@ public final class TopAnimesEpisodeResolver {
                 String html = fetchText(norm, HINATASOUL_ORIGIN + "/", 12000);
                 return resolveHinataSoulFromHtml(norm, html);
             }
-            String vid = clean;
-            if (clean.contains("playerricas")) {
-                Matcher um = Pattern.compile("[?&]url=([^&]+)").matcher(clean);
-                if (um.find()) {
-                    vid = URLDecoder.decode(um.group(1), "UTF-8");
-                }
+            String effectiveReferer = getActiveHinataSoulPlayerReferer();
+            HinataSoulPlayerLink link = extractHinataSoulPlayerLink(clean, "");
+            if (link == null && clean.contains(".r2.cloudflarestorage.com/")) {
+                link = new HinataSoulPlayerLink(stripQueryFromUrl(clean), effectiveReferer);
             }
-            if (!vid.contains(".r2.cloudflarestorage.com/")) {
-                return new ResolvedEmbedData(false, "Hinata Soul", HINATASOUL_PLAYER_REFERER, false,
+            if (link == null) {
+                link = followHinataSoulRedirectForVid(clean, HINATASOUL_ORIGIN + "/", 8000);
+            }
+            if (link == null || link.vidUrl.isEmpty()) {
+                return new ResolvedEmbedData(false, "Hinata Soul", effectiveReferer, false,
                     Collections.emptyList(), Collections.emptyList(), "Stream Hinata Soul não encontrado.");
             }
-            String baseVid = vid.contains("?") ? vid.substring(0, vid.indexOf('?')) : vid;
-            String adPayload = fetchTaboolaAdPayload();
+            recordHinataSoulDiscoveredLink(link);
+            if (!link.playerReferer.isEmpty() && isSafeHttpUrl(link.playerReferer)) {
+                effectiveReferer = link.playerReferer;
+            }
+            String baseVid = stripQueryFromUrl(link.vidUrl);
+            String adPayload = fetchTaboolaAdPayload(effectiveReferer);
             if (adPayload.isEmpty()) {
-                return new ResolvedEmbedData(false, "Hinata Soul", HINATASOUL_PLAYER_REFERER, false,
+                return new ResolvedEmbedData(false, "Hinata Soul", effectiveReferer, false,
                     Collections.emptyList(), Collections.emptyList(), "Falha ao validar player do Hinata Soul.");
             }
-            String signed = signHinataSoulR2Url(baseVid, adPayload);
+            String signed = signHinataSoulR2Url(baseVid, adPayload, effectiveReferer);
             if (signed.isEmpty()) {
-                return new ResolvedEmbedData(false, "Hinata Soul", HINATASOUL_PLAYER_REFERER, false,
+                return new ResolvedEmbedData(false, "Hinata Soul", effectiveReferer, false,
                     Collections.emptyList(), Collections.emptyList(), "Falha ao assinar stream do Hinata Soul.");
             }
             int h = baseVid.contains("/zful/") ? 1080 : (baseVid.matches("(?i).*/z(?:111|222|333|444)/.*") ? 720 : 480);
@@ -2820,7 +3078,7 @@ public final class TopAnimesEpisodeResolver {
             return new ResolvedEmbedData(
                 true,
                 "Hinata Soul",
-                HINATASOUL_PLAYER_REFERER,
+                effectiveReferer,
                 false,
                 Collections.singletonList(new StreamCandidate(lbl, h, signed, "mp4")),
                 Collections.emptyList(),
@@ -2834,80 +3092,156 @@ public final class TopAnimesEpisodeResolver {
     }
 
     private static ResolvedEmbedData resolveHinataSoulFromHtml(String pageUrl, String html) {
+        String contentUrl = "";
         Matcher contentM = Pattern.compile(
             "itemprop=[\"']contentURL[\"'][^>]+content=[\"']([^\"']+)[\"']",
             Pattern.CASE_INSENSITIVE
         ).matcher(html);
-        if (!contentM.find()) {
+        if (contentM.find()) {
+            contentUrl = contentM.group(1).trim();
+        } else {
             contentM = Pattern.compile(
                 "content=[\"']([^\"']+)[\"'][^>]+itemprop=[\"']contentURL[\"']",
                 Pattern.CASE_INSENSITIVE
             ).matcher(html);
-            if (!contentM.find()) {
-                return new ResolvedEmbedData(false, "Hinata Soul", pageUrl, false,
-                    Collections.emptyList(), Collections.emptyList(), "Nenhum vídeo encontrado no Hinata Soul.");
+            if (contentM.find()) {
+                contentUrl = contentM.group(1).trim();
             }
         }
-        String contentUrl = contentM.group(1).trim();
+
+        Map<Integer, String> qualityTargets = extractHinataSoulQualityTargets(html);
+        int probedHeight = -1;
+        String probeTargetUrl = "";
+        int[] probeOrder = new int[] { 1080, 720, 480 };
+        for (int candidateHeight : probeOrder) {
+            String target = qualityTargets.get(candidateHeight);
+            if (target != null && !target.isEmpty()) {
+                probedHeight = candidateHeight;
+                probeTargetUrl = target;
+                break;
+            }
+        }
+
+        // Probe one quality tab via the live wrapper chain to discover the exact R2 account origin for this episode.
+        HinataSoulPlayerLink probedLink = null;
+        if (!probeTargetUrl.isEmpty()) {
+            probedLink = followHinataSoulRedirectForVid(
+                probeTargetUrl,
+                pageUrl,
+                !contentUrl.isEmpty() ? 5000 : 8000
+            );
+        }
+
+        String liveR2Origin = recordHinataSoulDiscoveredLink(probedLink);
+        String effectiveR2Origin = !liveR2Origin.isEmpty() ? liveR2Origin : getActiveHinataSoulR2Origin();
+        String effectiveReferer = (probedLink != null && !probedLink.playerReferer.isEmpty() && isSafeHttpUrl(probedLink.playerReferer))
+            ? probedLink.playerReferer
+            : getActiveHinataSoulPlayerReferer();
+
+        List<int[]> candidateHeights = new ArrayList<>();
+        List<String> candidateLabels = new ArrayList<>();
+        List<String> candidateUrls = new ArrayList<>();
+
         Matcher pathM = Pattern.compile("/([a-z0-9_-]+)/(\\d+\\.mp4)(?:$|\\?)", Pattern.CASE_INSENSITIVE).matcher(contentUrl);
-        if (!pathM.find()) {
+        if (pathM.find()) {
+            String sdPrefix = pathM.group(1).toLowerCase(Locale.ROOT);
+            String fileName = pathM.group(2);
+            String sdBucket = sdPrefix.startsWith("z") ? sdPrefix : ("z" + sdPrefix);
+            String hdBucket = "iphoneb".equals(sdPrefix) ? "z222"
+                : (("iphonea".equals(sdPrefix) || "iphone".equals(sdPrefix)) ? "z111"
+                    : ("iphoned".equals(sdPrefix) ? "z444" : "z333"));
+
+            boolean hasFhd = false;
+            boolean hasHd = false;
+            boolean hasSd = false;
+            Matcher abaM = Pattern.compile(
+                "<div[^>]*class=[\"'][^\"']*\\bAba\\b[^\"']*[\"'][^>]*>([\\s\\S]*?)</div>",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(html);
+            while (abaM.find()) {
+                String lbl = TAG_STRIP_PATTERN.matcher(abaM.group(1) != null ? abaM.group(1) : "")
+                    .replaceAll("")
+                    .toUpperCase(Locale.ROOT)
+                    .replaceAll("\\s+", "");
+                if (lbl.contains("FULLHD") || lbl.contains("1080") || lbl.contains("FHD")) hasFhd = true;
+                else if (lbl.contains("720") || "HD".equals(lbl)) hasHd = true;
+                else if (lbl.contains("480") || "SD".equals(lbl)) hasSd = true;
+            }
+            if (!hasFhd && !hasHd && !hasSd) {
+                hasHd = true;
+                hasSd = true;
+            }
+
+            if (hasFhd) {
+                String r2Url = (probedLink != null && probedHeight == 1080 && !probedLink.vidUrl.isEmpty())
+                    ? probedLink.vidUrl
+                    : (effectiveR2Origin + "/zful/" + fileName);
+                candidateHeights.add(new int[] { 1080 });
+                candidateLabels.add("1080p (Full HD)");
+                candidateUrls.add(r2Url);
+            }
+            if (hasHd) {
+                String r2Url = (probedLink != null && probedHeight == 720 && !probedLink.vidUrl.isEmpty())
+                    ? probedLink.vidUrl
+                    : (effectiveR2Origin + "/" + hdBucket + "/" + fileName);
+                candidateHeights.add(new int[] { 720 });
+                candidateLabels.add("720p (HD)");
+                candidateUrls.add(r2Url);
+            }
+            if (hasSd) {
+                String r2Url = (probedLink != null && probedHeight == 480 && !probedLink.vidUrl.isEmpty())
+                    ? probedLink.vidUrl
+                    : (effectiveR2Origin + "/" + sdBucket + "/" + fileName);
+                candidateHeights.add(new int[] { 480 });
+                candidateLabels.add("480p (SD)");
+                candidateUrls.add(r2Url);
+            }
+        } else if (!qualityTargets.isEmpty()) {
+            for (int h : probeOrder) {
+                String target = qualityTargets.get(h);
+                if (target == null || target.isEmpty()) continue;
+                HinataSoulPlayerLink link = (h == probedHeight)
+                    ? probedLink
+                    : followHinataSoulRedirectForVid(target, pageUrl, 8000);
+                if (link == null || link.vidUrl.isEmpty()) continue;
+                recordHinataSoulDiscoveredLink(link);
+                if (!link.playerReferer.isEmpty() && isSafeHttpUrl(link.playerReferer)) {
+                    effectiveReferer = link.playerReferer;
+                }
+                candidateHeights.add(new int[] { h });
+                candidateLabels.add(h >= 1080 ? "1080p (Full HD)" : (h >= 720 ? "720p (HD)" : "480p (SD)"));
+                candidateUrls.add(link.vidUrl);
+            }
+        }
+
+        if (candidateUrls.isEmpty()) {
             return new ResolvedEmbedData(false, "Hinata Soul", pageUrl, false,
-                Collections.emptyList(), Collections.emptyList(), "Formato de vídeo Hinata Soul não reconhecido.");
-        }
-        String sdPrefix = pathM.group(1).toLowerCase(Locale.ROOT);
-        String fileName = pathM.group(2);
-        String sdBucket = sdPrefix.startsWith("z") ? sdPrefix : ("z" + sdPrefix);
-        String hdBucket = "iphoneb".equals(sdPrefix) ? "z222"
-            : (("iphonea".equals(sdPrefix) || "iphone".equals(sdPrefix)) ? "z111"
-                : ("iphoned".equals(sdPrefix) ? "z444" : "z333"));
-
-        boolean hasFhd = false;
-        boolean hasHd = false;
-        boolean hasSd = false;
-        Matcher abaM = Pattern.compile(
-            "<div[^>]*class=[\"'][^\"']*\\bAba\\b[^\"']*[\"'][^>]*>([\\s\\S]*?)</div>",
-            Pattern.CASE_INSENSITIVE
-        ).matcher(html);
-        while (abaM.find()) {
-            String lbl = cleanHtmlText(abaM.group(1)).toUpperCase(Locale.ROOT).replaceAll("\\s+", "");
-            if (lbl.contains("FULLHD") || lbl.contains("1080") || lbl.contains("FHD")) hasFhd = true;
-            else if (lbl.contains("720") || "HD".equals(lbl)) hasHd = true;
-            else if (lbl.contains("480") || "SD".equals(lbl)) hasSd = true;
-        }
-        if (!hasFhd && !hasHd && !hasSd) {
-            hasHd = true;
-            hasSd = true;
+                Collections.emptyList(), Collections.emptyList(), "Nenhum vídeo encontrado no Hinata Soul.");
         }
 
-        String adPayload = fetchTaboolaAdPayload();
+        String adPayload = fetchTaboolaAdPayload(effectiveReferer);
         if (adPayload.isEmpty()) {
-            return new ResolvedEmbedData(false, "Hinata Soul", HINATASOUL_PLAYER_REFERER, false,
+            return new ResolvedEmbedData(false, "Hinata Soul", effectiveReferer, false,
                 Collections.emptyList(), Collections.emptyList(), "Falha ao validar player do Hinata Soul.");
         }
 
         List<StreamCandidate> streams = new ArrayList<>();
-        if (hasFhd) {
-            String signed = signHinataSoulR2Url(HINATASOUL_R2_ORIGIN + "/zful/" + fileName, adPayload);
-            if (!signed.isEmpty()) streams.add(new StreamCandidate("1080p (Full HD)", 1080, signed, "mp4"));
-        }
-        if (hasHd) {
-            String signed = signHinataSoulR2Url(HINATASOUL_R2_ORIGIN + "/" + hdBucket + "/" + fileName, adPayload);
-            if (!signed.isEmpty()) streams.add(new StreamCandidate("720p (HD)", 720, signed, "mp4"));
-        }
-        if (hasSd) {
-            String signed = signHinataSoulR2Url(HINATASOUL_R2_ORIGIN + "/" + sdBucket + "/" + fileName, adPayload);
-            if (!signed.isEmpty()) streams.add(new StreamCandidate("480p (SD)", 480, signed, "mp4"));
+        for (int i = 0; i < candidateUrls.size(); i++) {
+            String signed = signHinataSoulR2Url(candidateUrls.get(i), adPayload, effectiveReferer);
+            if (!signed.isEmpty()) {
+                streams.add(new StreamCandidate(candidateLabels.get(i), candidateHeights.get(i)[0], signed, "mp4"));
+            }
         }
 
         if (streams.isEmpty()) {
-            return new ResolvedEmbedData(false, "Hinata Soul", HINATASOUL_PLAYER_REFERER, false,
+            return new ResolvedEmbedData(false, "Hinata Soul", effectiveReferer, false,
                 Collections.emptyList(), Collections.emptyList(), "Não foi possível assinar os streams do Hinata Soul.");
         }
 
         return new ResolvedEmbedData(
             true,
             "Hinata Soul",
-            HINATASOUL_PLAYER_REFERER,
+            effectiveReferer,
             false,
             streams,
             Collections.emptyList(),
@@ -2915,13 +3249,14 @@ public final class TopAnimesEpisodeResolver {
         );
     }
 
-    private static String fetchTaboolaAdPayload() {
+    private static String fetchTaboolaAdPayload(String playerReferer) {
         long now = System.currentTimeMillis();
         if (!cachedTaboolaPayload.isEmpty() && cachedTaboolaExpiresAtMs > now) {
             return cachedTaboolaPayload;
         }
+        String ref = (playerReferer != null && !playerReferer.isEmpty()) ? playerReferer : HINATASOUL_PLAYER_REFERER;
         try {
-            String body = fetchText(TABOOLA_AD_SCRIPT_URL, HINATASOUL_PLAYER_REFERER, 8000);
+            String body = fetchText(TABOOLA_AD_SCRIPT_URL, ref, 8000);
             if (body != null && body.length() > 100) {
                 cachedTaboolaPayload = body;
                 cachedTaboolaExpiresAtMs = now + 30L * 60L * 1000L;
@@ -2949,18 +3284,19 @@ public final class TopAnimesEpisodeResolver {
         return "";
     }
 
-    private static String signHinataSoulR2Url(String r2Url, String adPayload) {
+    private static String signHinataSoulR2Url(String r2Url, String adPayload, String playerReferer) {
+        String ref = (playerReferer != null && !playerReferer.isEmpty()) ? playerReferer : HINATASOUL_PLAYER_REFERER;
         try {
             String form = "category=client&type=premium&ad=" + URLEncoder.encode(adPayload, "UTF-8")
                 + "&url=" + URLEncoder.encode(r2Url, "UTF-8");
-            String step1 = postFormText(ADBLOCK2_SIGNER_URL, HINATASOUL_PLAYER_REFERER, form, 10000);
+            String step1 = postFormText(ADBLOCK2_SIGNER_URL, ref, form, 10000);
             String token = parseAdblock2Publicidade(step1);
             if (token.isEmpty()) return "";
 
             String step2Url = ADBLOCK2_SIGNER_URL
                 + "?token=" + URLEncoder.encode(token, "UTF-8")
                 + "&url=" + URLEncoder.encode(r2Url, "UTF-8");
-            String step2 = fetchText(step2Url, HINATASOUL_PLAYER_REFERER, 10000);
+            String step2 = fetchText(step2Url, ref, 10000);
             String suffix = parseAdblock2Publicidade(step2);
             if (suffix.isEmpty()) return "";
             String finalUrl = r2Url + suffix;

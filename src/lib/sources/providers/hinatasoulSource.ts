@@ -1,11 +1,13 @@
 import type { HttpFetcher } from '../../httpTypes.ts';
 import {
   HINATASOUL_ORIGIN,
+  HINATASOUL_R2_ORIGIN,
   deriveHinataSoulR2Candidates,
   extractHinataSoulSeasonNumber,
   parseHinataSoulAnimePageHtml,
   parseHinataSoulEpisodePageHtml,
   parseHinataSoulSearchHtml,
+  type HinataSoulQualityTab,
   type HinataSoulR2Candidate,
 } from '../../hinatasoulParser.ts';
 import {
@@ -37,6 +39,7 @@ const TABOOLA_AD_SCRIPT_URL = 'https://cdn.taboola.com/libtrc/unpkg/tfa.js';
 const ADBLOCK2_SIGNER_URL = 'https://ads.animeyabu.net/adblock2.php';
 const HINATASOUL_PLAYER_REFERER = 'https://www.anitube22.vip/';
 const TABOOLA_CACHE_TTL_MS = 30 * 60 * 1000;
+const R2_ORIGIN_CACHE_TTL_MS = 30 * 60 * 1000;
 const LOOKUP_CACHE_TTL_MS = 10 * 60 * 1000;
 const EPISODE_PAGE_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -47,11 +50,21 @@ interface CachedLookupEntry<T> {
 
 interface CachedHinataSoulEpisodeData {
   poster?: string;
-  candidates: HinataSoulR2Candidate[];
+  contentUrl: string;
+  qualities: HinataSoulQualityTab[];
+  resolvedCandidates?: HinataSoulR2Candidate[];
+  playerReferer?: string;
+}
+
+interface DiscoveredPlayerLink {
+  vidUrl: string;
+  playerReferer?: string;
 }
 
 let cachedAdScript: { value: string; expiresAt: number } | null = null;
 let inFlightAdScript: Promise<string | null> | null = null;
+let cachedDiscoveredR2Origin: { value: string; expiresAt: number } | null = null;
+let cachedDiscoveredPlayerReferer: { value: string; expiresAt: number } | null = null;
 
 const searchCacheByFetcher = new WeakMap<
   HttpFetcher,
@@ -81,6 +94,64 @@ function getFetcherMap<T>(
 export function clearHinataSoulCaches(): void {
   cachedAdScript = null;
   inFlightAdScript = null;
+  cachedDiscoveredR2Origin = null;
+  cachedDiscoveredPlayerReferer = null;
+}
+
+function getActiveHinataSoulR2Origin(): string {
+  if (cachedDiscoveredR2Origin && cachedDiscoveredR2Origin.expiresAt > Date.now()) {
+    return cachedDiscoveredR2Origin.value;
+  }
+  return HINATASOUL_R2_ORIGIN;
+}
+
+function getActiveHinataSoulPlayerReferer(): string {
+  if (cachedDiscoveredPlayerReferer && cachedDiscoveredPlayerReferer.expiresAt > Date.now()) {
+    return cachedDiscoveredPlayerReferer.value;
+  }
+  return HINATASOUL_PLAYER_REFERER;
+}
+
+function recordDiscoveredPlayerLink(link: DiscoveredPlayerLink | null): string | null {
+  if (!link) return null;
+  if (link.playerReferer && isSafeExternalHttpUrl(link.playerReferer)) {
+    cachedDiscoveredPlayerReferer = {
+      value: link.playerReferer,
+      expiresAt: Date.now() + R2_ORIGIN_CACHE_TTL_MS,
+    };
+  }
+  try {
+    const parsed = new URL(link.vidUrl);
+    if (parsed.hostname.toLowerCase().endsWith('.r2.cloudflarestorage.com')) {
+      const origin = parsed.origin;
+      cachedDiscoveredR2Origin = {
+        value: origin,
+        expiresAt: Date.now() + R2_ORIGIN_CACHE_TTL_MS,
+      };
+      return origin;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+function storeHinataSoulEpisodeCache(
+  fetchHttp: HttpFetcher,
+  rawUrl: string,
+  data: CachedHinataSoulEpisodeData
+): void {
+  const key = normalizeHinataSoulUrl(rawUrl) || rawUrl.trim();
+  if (!key) return;
+  const map = getFetcherMap(episodePageCacheByFetcher, fetchHttp);
+  if (map.size > 40) {
+    const oldest = map.keys().next().value;
+    if (oldest) map.delete(oldest);
+  }
+  map.set(key, {
+    value: data,
+    expiresAt: Date.now() + EPISODE_PAGE_CACHE_TTL_MS,
+  });
 }
 
 export function rememberHinataSoulEpisodePage(
@@ -88,21 +159,11 @@ export function rememberHinataSoulEpisodePage(
   rawUrl: string,
   parsed: ReturnType<typeof parseHinataSoulEpisodePageHtml>
 ): void {
-  const key = normalizeHinataSoulUrl(rawUrl) || rawUrl.trim();
-  if (!key) return;
-  const candidates = deriveHinataSoulR2Candidates(parsed.contentUrl, parsed.qualities);
-  if (!candidates.length) return;
-  const map = getFetcherMap(episodePageCacheByFetcher, fetchHttp);
-  if (map.size > 40) {
-    const oldest = map.keys().next().value;
-    if (oldest) map.delete(oldest);
-  }
-  map.set(key, {
-    value: {
-      poster: parsed.episode.poster || undefined,
-      candidates,
-    },
-    expiresAt: Date.now() + EPISODE_PAGE_CACHE_TTL_MS,
+  if (!parsed.contentUrl && !parsed.qualities.length) return;
+  storeHinataSoulEpisodeCache(fetchHttp, rawUrl, {
+    poster: parsed.episode.poster || undefined,
+    contentUrl: parsed.contentUrl,
+    qualities: parsed.qualities,
   });
 }
 
@@ -116,7 +177,7 @@ export function isHinataSoulEmbedUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase();
-    if (/(?:^|\.)anitube22\.vip$/i.test(host) && /playerricas/i.test(parsed.pathname)) {
+    if (/(?:^|\.)anitube\d*\.vip$/i.test(host) && /playerricas/i.test(parsed.pathname)) {
       return true;
     }
     if (
@@ -127,6 +188,7 @@ export function isHinataSoulEmbedUrl(rawUrl: string): boolean {
       return true;
     }
     if (
+      host === '25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com' ||
       host === '173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com' ||
       (host.endsWith('.r2.cloudflarestorage.com') &&
         /^\/(?:ziphone[a-z]?|z\d{3}|zful)\/\d+\.mp4$/i.test(parsed.pathname))
@@ -711,7 +773,8 @@ function parseAdblock2Publicidade(rawBody: string): string | null {
 async function signHinataSoulR2Url(
   fetchHttp: HttpFetcher,
   r2Url: string,
-  adPayload: string
+  adPayload: string,
+  playerReferer = HINATASOUL_PLAYER_REFERER
 ): Promise<string | null> {
   if (!isSafeExternalHttpUrl(r2Url)) return null;
 
@@ -726,7 +789,7 @@ async function signHinataSoulR2Url(
     const step1 = await fetchHttp(ADBLOCK2_SIGNER_URL, {
       method: 'POST',
       body: formBody,
-      referer: HINATASOUL_PLAYER_REFERER,
+      referer: playerReferer,
       accept: 'application/json,text/plain,*/*',
       timeoutMs: 10000,
     });
@@ -739,7 +802,7 @@ async function signHinataSoulR2Url(
       token
     )}&url=${encodeURIComponent(r2Url)}`;
     const step2 = await fetchHttp(step2Url, {
-      referer: HINATASOUL_PLAYER_REFERER,
+      referer: playerReferer,
       accept: 'application/json,text/plain,*/*',
       timeoutMs: 10000,
     });
@@ -755,12 +818,20 @@ async function signHinataSoulR2Url(
   }
 }
 
-function extractVidUrlFromPlayerPage(url: string, body = ''): string | null {
+function stripQueryFromVideoUrl(rawUrl: string): string {
+  const idx = rawUrl.indexOf('?');
+  return idx >= 0 ? rawUrl.slice(0, idx) : rawUrl;
+}
+
+function extractPlayerLinkFromPage(url: string, body = ''): DiscoveredPlayerLink | null {
   try {
     const parsed = new URL(url);
     const paramUrl = parsed.searchParams.get('url');
     if (paramUrl && isSafeExternalHttpUrl(paramUrl)) {
-      return paramUrl;
+      return {
+        vidUrl: stripQueryFromVideoUrl(paramUrl),
+        playerReferer: `${parsed.origin}/`,
+      };
     }
   } catch {
     // ignore
@@ -768,41 +839,51 @@ function extractVidUrlFromPlayerPage(url: string, body = ''): string | null {
   if (body) {
     const varVid = body.match(/var\s+vid\s*=\s*["'](https?:\/\/[^"']+\.mp4[^"']*)["']/i);
     if (varVid?.[1] && isSafeExternalHttpUrl(varVid[1])) {
-      return varVid[1];
+      let playerReferer: string | undefined;
+      try {
+        playerReferer = `${new URL(url).origin}/`;
+      } catch {
+        // ignore
+      }
+      return {
+        vidUrl: stripQueryFromVideoUrl(varVid[1]),
+        playerReferer,
+      };
     }
     const iframeMatch = body.match(
       /<iframe[^>]+src=["'](https?:\/\/[^"']*playerricas[^"']+)["']/i
     );
     if (iframeMatch?.[1]) {
-      return extractVidUrlFromPlayerPage(iframeMatch[1].replace(/&amp;/g, '&'));
+      return extractPlayerLinkFromPage(iframeMatch[1].replace(/&amp;/g, '&'));
     }
   }
   return null;
 }
 
 /**
- * Fallback redirect follower (strict TLS via `fetchHttp`) if `meta[itemprop="contentURL"]`
- * is ever absent on a Hinata Soul episode page.
+ * Follows Hinata Soul's wrapper chain (`fatshark.xyz` -> `rs12fbv.lol` -> `coempregos.com.br` -> `playerricas.php`)
+ * via strict-TLS `fetchHttp` to discover the live Cloudflare R2 video URL and player origin.
  */
 async function followHinataSoulRedirectForVid(
   fetchHttp: HttpFetcher,
   startUrl: string,
-  referer: string
-): Promise<string | null> {
+  referer: string,
+  timeoutMs = 8000
+): Promise<DiscoveredPlayerLink | null> {
   let currentUrl = startUrl;
   let currentRef = referer;
   for (let hop = 0; hop < 5; hop += 1) {
     if (!isSafeExternalHttpUrl(currentUrl)) return null;
-    const directVid = extractVidUrlFromPlayerPage(currentUrl);
-    if (directVid) return directVid;
+    const direct = extractPlayerLinkFromPage(currentUrl);
+    if (direct) return direct;
 
     try {
       const res = await fetchHttp(currentUrl, {
         referer: currentRef,
-        timeoutMs: 8000,
+        timeoutMs,
       });
-      const bodyVid = extractVidUrlFromPlayerPage(res.finalUrl || currentUrl, res.body);
-      if (bodyVid) return bodyVid;
+      const bodyLink = extractPlayerLinkFromPage(res.finalUrl || currentUrl, res.body);
+      if (bodyLink) return bodyLink;
 
       const metaRefresh =
         res.body.match(
@@ -816,12 +897,32 @@ async function followHinataSoulRedirectForVid(
         currentUrl = new URL(metaRefresh[1].replace(/&amp;/g, '&'), currentUrl).href;
         continue;
       }
+
+      const jsRedirect = res.body.match(
+        /(?:window\.)?location(?:\.href\s*=|\.replace\s*\()\s*["'](https?:\/\/[^"'\s]+)["']/i
+      );
+      if (
+        jsRedirect?.[1] &&
+        !/error\.php/i.test(jsRedirect[1]) &&
+        isSafeExternalHttpUrl(jsRedirect[1])
+      ) {
+        currentRef = currentUrl;
+        currentUrl = jsRedirect[1].replace(/&amp;/g, '&');
+        continue;
+      }
+
       break;
     } catch {
       break;
     }
   }
   return null;
+}
+
+function formatHinataSoulHeightLabel(height: number): string {
+  if (height >= 1080) return '1080p (Full HD)';
+  if (height >= 720) return '720p (HD)';
+  return '480p (SD)';
 }
 
 /**
@@ -852,69 +953,144 @@ export async function resolveHinataSoulEmbed(
 
     let candidates: HinataSoulR2Candidate[] = [];
     let poster: string | undefined;
+    let playerReferer = getActiveHinataSoulPlayerReferer();
 
     if (isHinataSoulUrl(cleanUrl)) {
       const cacheKey = normalizeHinataSoulUrl(cleanUrl) || cleanUrl;
       const cachedEp = getFetcherMap(episodePageCacheByFetcher, fetchHttp).get(cacheKey);
-      if (cachedEp && cachedEp.expiresAt > Date.now() && cachedEp.value.candidates.length > 0) {
+      const hasFreshCache = Boolean(cachedEp && cachedEp.expiresAt > Date.now());
+
+      if (hasFreshCache && cachedEp?.value.resolvedCandidates?.length) {
         poster = cachedEp.value.poster;
-        candidates = cachedEp.value.candidates;
+        candidates = cachedEp.value.resolvedCandidates;
+        if (cachedEp.value.playerReferer) {
+          playerReferer = cachedEp.value.playerReferer;
+        }
       } else {
-        const pageRes = await fetchHttp(cleanUrl, {
-          referer: baseReferer,
-          timeoutMs: 10000,
-        });
-        if (!pageRes.ok) {
-          const isCloudflareBlock = isCloudflareBlockResponse(pageRes.status, pageRes.body || '');
-          return {
-            embedUrl: cleanUrl,
-            provider: 'Hinata Soul',
-            status: 'error',
-            streams: [],
-            subtitles: [],
+        let contentUrl = '';
+        let qualities: HinataSoulQualityTab[] = [];
+
+        if (hasFreshCache && cachedEp) {
+          poster = cachedEp.value.poster;
+          contentUrl = cachedEp.value.contentUrl;
+          qualities = cachedEp.value.qualities;
+        } else {
+          const pageRes = await fetchHttp(cleanUrl, {
             referer: baseReferer,
-            errorMessage: isCloudflareBlock
-              ? `Bloqueado pelo Cloudflare (HTTP ${pageRes.status}).`
-              : `Hinata Soul respondeu com HTTP ${pageRes.status}.`,
-          };
+            timeoutMs: 10000,
+          });
+          if (!pageRes.ok) {
+            const isCloudflareBlock = isCloudflareBlockResponse(pageRes.status, pageRes.body || '');
+            return {
+              embedUrl: cleanUrl,
+              provider: 'Hinata Soul',
+              status: 'error',
+              streams: [],
+              subtitles: [],
+              referer: baseReferer,
+              errorMessage: isCloudflareBlock
+                ? `Bloqueado pelo Cloudflare (HTTP ${pageRes.status}).`
+                : `Hinata Soul respondeu com HTTP ${pageRes.status}.`,
+            };
+          }
+
+          const parsed = parseHinataSoulEpisodePageHtml(pageRes.body, cleanUrl);
+          poster = parsed.episode.poster || undefined;
+          contentUrl = parsed.contentUrl;
+          qualities = parsed.qualities;
         }
 
-        const parsed = parseHinataSoulEpisodePageHtml(pageRes.body, cleanUrl);
-        rememberHinataSoulEpisodePage(fetchHttp, cleanUrl, parsed);
-        poster = parsed.episode.poster || undefined;
-        candidates = deriveHinataSoulR2Candidates(parsed.contentUrl, parsed.qualities);
+        const sortedTabs = [...qualities].sort((a, b) => b.height - a.height);
+        const probeTab = sortedTabs.find((tab) => Boolean(tab.iframeSrc || tab.redirectHref));
+
+        // Probe one quality tab via the live wrapper chain (fatshark -> rs12fbv -> coempregos -> playerricas)
+        // to discover the exact R2 account origin for this episode (resilient to R2 account migrations).
+        let probedLink: DiscoveredPlayerLink | null = null;
+        if (probeTab) {
+          const probeTarget = probeTab.iframeSrc || probeTab.redirectHref || '';
+          if (probeTarget) {
+            probedLink = await followHinataSoulRedirectForVid(
+              fetchHttp,
+              probeTarget,
+              cleanUrl,
+              contentUrl ? 5000 : 8000
+            );
+          }
+        }
+
+        const liveR2Origin = recordDiscoveredPlayerLink(probedLink);
+        if (probedLink?.playerReferer && isSafeExternalHttpUrl(probedLink.playerReferer)) {
+          playerReferer = probedLink.playerReferer;
+        }
+        const effectiveR2Origin = liveR2Origin || getActiveHinataSoulR2Origin();
+
+        if (contentUrl) {
+          candidates = deriveHinataSoulR2Candidates(contentUrl, qualities, effectiveR2Origin);
+          if (probedLink?.vidUrl && probeTab && isSafeExternalHttpUrl(probedLink.vidUrl)) {
+            const probedIndex = candidates.findIndex((c) => c.height === probeTab.height);
+            if (probedIndex >= 0) {
+              candidates[probedIndex] = {
+                ...candidates[probedIndex],
+                r2Url: probedLink.vidUrl,
+              };
+            }
+          }
+        }
 
         // Fallback if contentURL was missing: inspect inline iframes or safe redirect links
-        if (!candidates.length && parsed.qualities.length > 0) {
-          const sortedTabs = [...parsed.qualities].sort((a, b) => b.height - a.height);
+        if (!candidates.length && sortedTabs.length > 0) {
           const fallbackCandidates = await Promise.all(
             sortedTabs.map(async (tab): Promise<HinataSoulR2Candidate | null> => {
+              if (tab === probeTab && probedLink?.vidUrl) {
+                return {
+                  label: formatHinataSoulHeightLabel(tab.height),
+                  height: tab.height,
+                  r2Url: probedLink.vidUrl,
+                };
+              }
               const target = tab.iframeSrc || tab.redirectHref;
               if (!target) return null;
-              const vid = await followHinataSoulRedirectForVid(fetchHttp, target, cleanUrl);
-              if (!vid) return null;
+              const link = await followHinataSoulRedirectForVid(fetchHttp, target, cleanUrl);
+              if (!link) return null;
+              recordDiscoveredPlayerLink(link);
+              if (link.playerReferer && isSafeExternalHttpUrl(link.playerReferer)) {
+                playerReferer = link.playerReferer;
+              }
               return {
-                label:
-                  tab.height >= 1080
-                    ? '1080p (Full HD)'
-                    : tab.height >= 720
-                      ? '720p (HD)'
-                      : '480p (SD)',
+                label: formatHinataSoulHeightLabel(tab.height),
                 height: tab.height,
-                r2Url: vid,
+                r2Url: link.vidUrl,
               };
             })
           );
           candidates = fallbackCandidates.filter((c): c is HinataSoulR2Candidate => Boolean(c));
         }
+
+        if (candidates.length > 0) {
+          storeHinataSoulEpisodeCache(fetchHttp, cleanUrl, {
+            poster,
+            contentUrl,
+            qualities,
+            resolvedCandidates: candidates,
+            playerReferer,
+          });
+        }
       }
     } else {
-      const directVid =
-        extractVidUrlFromPlayerPage(cleanUrl) ||
-        (cleanUrl.includes('.r2.cloudflarestorage.com/') ? cleanUrl.split('?')[0] : null) ||
-        (await followHinataSoulRedirectForVid(fetchHttp, cleanUrl, baseReferer));
+      let directLink = extractPlayerLinkFromPage(cleanUrl);
+      if (!directLink && cleanUrl.includes('.r2.cloudflarestorage.com/')) {
+        directLink = { vidUrl: stripQueryFromVideoUrl(cleanUrl) };
+      }
+      if (!directLink) {
+        directLink = await followHinataSoulRedirectForVid(fetchHttp, cleanUrl, baseReferer);
+      }
 
-      if (directVid) {
+      if (directLink) {
+        recordDiscoveredPlayerLink(directLink);
+        if (directLink.playerReferer && isSafeExternalHttpUrl(directLink.playerReferer)) {
+          playerReferer = directLink.playerReferer;
+        }
+        const directVid = directLink.vidUrl;
         const height = /\/zful\//i.test(directVid)
           ? 1080
           : /\/z(?:111|222|333|444)\//i.test(directVid)
@@ -922,7 +1098,7 @@ export async function resolveHinataSoulEmbed(
             : 480;
         candidates = [
           {
-            label: height >= 1080 ? '1080p (Full HD)' : height >= 720 ? '720p (HD)' : '480p (SD)',
+            label: formatHinataSoulHeightLabel(height),
             height,
             r2Url: directVid,
           },
@@ -952,7 +1128,7 @@ export async function resolveHinataSoulEmbed(
         streams: [],
         subtitles: [],
         poster,
-        referer: HINATASOUL_PLAYER_REFERER,
+        referer: playerReferer,
         errorMessage:
           'Não foi possível validar o player do Hinata Soul. Verifique se algum bloqueador de DNS bloqueia o carregamento.',
       };
@@ -960,7 +1136,12 @@ export async function resolveHinataSoulEmbed(
 
     const signedResults = await Promise.all(
       candidates.map(async (cand): Promise<StreamQuality | null> => {
-        const signedUrl = await signHinataSoulR2Url(fetchHttp, cand.r2Url, adPayload);
+        const signedUrl = await signHinataSoulR2Url(
+          fetchHttp,
+          cand.r2Url,
+          adPayload,
+          playerReferer
+        );
         if (!signedUrl) return null;
         return {
           label: cand.label,
@@ -983,7 +1164,7 @@ export async function resolveHinataSoulEmbed(
         streams: [],
         subtitles: [],
         poster,
-        referer: HINATASOUL_PLAYER_REFERER,
+        referer: playerReferer,
         errorMessage: 'Não foi possível assinar os streams do Hinata Soul agora.',
       };
     }
@@ -995,7 +1176,7 @@ export async function resolveHinataSoulEmbed(
       streams,
       subtitles: [],
       poster,
-      referer: HINATASOUL_PLAYER_REFERER,
+      referer: playerReferer,
       // R2 does not send Access-Control-Allow-Origin headers; use local stream proxy for seamless web CORS + Android Range playback
       preferDirect: false,
     };

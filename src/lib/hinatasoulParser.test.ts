@@ -178,9 +178,23 @@ describe('hinatasoulParser', () => {
     assert.deepEqual(
       r2New.map((c) => [c.height, c.r2Url]),
       [
-        [1080, 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/zful/538568.mp4'],
-        [720, 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/z333/538568.mp4'],
-        [480, 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
+        [1080, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/538568.mp4'],
+        [720, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/z333/538568.mp4'],
+        [480, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
+      ]
+    );
+
+    const r2Dynamic = deriveHinataSoulR2Candidates(
+      contentUrl,
+      qualities,
+      'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/'
+    );
+    assert.deepEqual(
+      r2Dynamic.map((c) => [c.height, c.r2Url]),
+      [
+        [1080, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/zful/538568.mp4'],
+        [720, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/z333/538568.mp4'],
+        [480, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
       ]
     );
 
@@ -194,8 +208,8 @@ describe('hinatasoulParser', () => {
     assert.deepEqual(
       r2Legacy.map((c) => [c.height, c.r2Url]),
       [
-        [720, 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/z222/49547.mp4'],
-        [480, 'https://173fe263eae04670ecfcebf237fd6480.r2.cloudflarestorage.com/ziphoneb/49547.mp4'],
+        [720, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/z222/49547.mp4'],
+        [480, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/ziphoneb/49547.mp4'],
       ]
     );
   });
