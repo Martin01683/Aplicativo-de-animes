@@ -406,7 +406,9 @@ describe('Pre-push build checks and Android Gradle gate', () => {
   it('selects the right gradle wrapper per platform', () => {
     assert.equal(getGradleWrapperCommand('linux'), './gradlew');
     assert.equal(getGradleWrapperCommand('darwin'), './gradlew');
-    assert.equal(getGradleWrapperCommand('win32'), 'gradlew.bat');
+    // With an explicit path: where Windows does not look in the current folder for commands
+    // (NoDefaultCurrentDirectoryInExePath, as in the Claude app's terminal) a bare gradlew.bat is not found.
+    assert.equal(getGradleWrapperCommand('win32'), '.\\gradlew.bat');
   });
 
   it('blocks push when android/ changed and local JDK/Android SDK are unavailable', () => {

@@ -90,8 +90,10 @@ export function detectAndroidSdkDir({
   return '';
 }
 
+// An explicit path on Windows too: with NoDefaultCurrentDirectoryInExePath set (as in the Claude app's
+// terminal) cmd does not look in the current folder, and a bare gradlew.bat is not found.
 export function getGradleWrapperCommand(platform = process.platform) {
-  return platform === 'win32' ? 'gradlew.bat' : './gradlew';
+  return platform === 'win32' ? '.\\gradlew.bat' : './gradlew';
 }
 
 /**
