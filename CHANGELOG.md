@@ -2,6 +2,14 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.66] — 2026-12-16
+
+### Correções
+- Reconhece o protetor do TopAnimes em qualquer domínio (`67cbe38`)
+- Evita notificações duplicadas ao cancelar download e padroniza cor do botão Salvar em Downloads (`c8ebe7a`)
+- Fecha o painel de notificações ao pressionar Voltar no Android (`fa46e2a`)
+- Limita cache do APK a 10 minutos, adiciona botão de apagar e reorganiza botões (`8f5b7d4`)
+
 ## [v1.0.64] — 2026-12-11
 
 ### Correções
