@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v1.0.67] — 2026-12-16
+
+### Correções
+- Atualiza origem R2 do Hinata Soul e descobre o servidor ativo dinamicamente (`3325637`)
+
 ## [v1.0.66] — 2026-12-16
 
 ### Correções
