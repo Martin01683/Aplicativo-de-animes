@@ -1,6 +1,8 @@
 package com.topanimes.player;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -137,5 +139,30 @@ public class TopAnimesEpisodeResolverTest {
             "https://topanimes.org/antivirus2/yes/?id=sbt/f-cdn/id/270603/1/23/cdn_stream.m3u8",
             TopAnimesEpisodeResolver.buildEpisodeEmbedFromTemplate(tpl, 23)
         );
+    }
+
+    /**
+     * The protector after metilinksemvoce.site keeps changing domain: subsbr.net, then
+     * formadeganhardinheiro.net. Any mirror is told apart by its own /topanimeshd.php?token=mp1. link,
+     * and the intermediary by its /topanimes.php?go= link, but never TopAnimes itself.
+     */
+    @Test
+    public void recognisesTheProtectorOnAnyDomainItMovesTo() {
+        assertTrue(TopAnimesEpisodeResolver.isProtectorStageUrl("https://subsbr.net/topanimeshd.php?token=abc"));
+        assertTrue(TopAnimesEpisodeResolver.isProtectorStageUrl(
+            "https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.abcdef&xbr_origin=https%3A%2F%2Ftopanimes.org"));
+        assertTrue(TopAnimesEpisodeResolver.isProtectorStageUrl("https://novo-espelho.example/topanimeshd.php?token=mp1.xyz"));
+        assertTrue(TopAnimesEpisodeResolver.isProtectorStageUrl(
+            "https://novo-espelho.example/topanimeshd.php?token=zzz&xbr_origin=https%3A%2F%2Ftopanimes.org"));
+        assertFalse(TopAnimesEpisodeResolver.isProtectorStageUrl("https://topanimes.org/topanimeshd.php?token=mp1.abc"));
+        assertFalse(TopAnimesEpisodeResolver.isProtectorStageUrl("https://novo-espelho.example/video.php?token=abc"));
+        assertFalse(TopAnimesEpisodeResolver.isProtectorStageUrl("https://www.metilinksemvoce.site/topanimes.php?go=a7KbWo102X1o7DwQ"));
+
+        assertTrue(TopAnimesEpisodeResolver.isMetilinkStageUrl("https://www.metilinksemvoce.site/topanimes.php?go=a7KbWo102X1o7DwQ"));
+        assertTrue(TopAnimesEpisodeResolver.isMetilinkStageUrl("https://outro-intermediario.example/topanimes.php?go=a7KbWo102X1o7DwQ"));
+        assertFalse(TopAnimesEpisodeResolver.isMetilinkStageUrl("https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.abc"));
+
+        assertTrue(TopAnimesEpisodeResolver.isTapProtectorUrl("https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.abcdef"));
+        assertTrue(TopAnimesEpisodeResolver.isTapProtectorUrl("https://outro-intermediario.example/topanimes.php?go=abc"));
     }
 }

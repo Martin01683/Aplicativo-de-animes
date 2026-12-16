@@ -419,3 +419,102 @@ describe('end-to-end TAP protector + antivirus2 CSRF + 0s template fast-path', (
     assert.equal(resolved.preferDirect, false);
   });
 });
+
+describe('the protector keeps working when it moves to another domain', () => {
+  beforeEach(() => {
+    clearTopAnimesCaches();
+    clearTapProtectorCaches();
+  });
+
+  it('recognises the protector by its /topanimeshd.php?token=mp1. link on any domain, never TopAnimes itself', () => {
+    assert.equal(isTapProtectorUrl('https://subsbr.net/topanimeshd.php?token=abc'), true);
+    assert.equal(
+      isTapProtectorUrl('https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.abcdef'),
+      true
+    );
+    // A mirror nobody has seen yet, told apart only by its link
+    assert.equal(isTapProtectorUrl('https://novo-espelho.example/topanimeshd.php?token=mp1.xyz'), true);
+    assert.equal(
+      isTapProtectorUrl('https://novo-espelho.example/topanimeshd.php?token=zzz&xbr_origin=https%3A%2F%2Ftopanimes.org'),
+      true
+    );
+    // The intermediary moved too: its /topanimes.php?go= link on any domain
+    assert.equal(isTapProtectorUrl('https://outro-intermediario.example/topanimes.php?go=a7KbWo102X1o7DwQ'), true);
+    assert.equal(isTapProtectorUrl('https://topanimes.org/topanimeshd.php?token=mp1.abc'), false);
+    assert.equal(isTapProtectorUrl('https://novo-espelho.example/video.php?token=abc'), false);
+  });
+
+  it('goes through formadeganhardinheiro.net and asks for the 10 s wait instead of 30 s', async () => {
+    const protectorUrl =
+      'https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.tokenAAA&xbr_origin=https%3A%2F%2Ftopanimes.org';
+    const protectorCookies: string[] = [];
+    const sleeps: number[] = [];
+
+    const mockFetch: HttpFetcher = async (url, opts) => {
+      const reqCookie = opts?.headers?.Cookie || opts?.headers?.cookie || '';
+      if (url === 'https://topanimes.org/wp-admin/admin-ajax.php' && opts?.method === 'POST') {
+        return makeOk(
+          JSON.stringify({
+            success: true,
+            data: { url: 'https://www.metilinksemvoce.site/topanimes.php?go=goNew' },
+          }),
+          { finalUrl: url }
+        );
+      }
+      if (url === 'https://www.metilinksemvoce.site/topanimes.php?go=goNew') {
+        return makeOk(`<script>var destination = "${protectorUrl}";</script>`, {
+          finalUrl: url,
+          setCookies: ['xbr_mp_sid_v1=s1; Path=/'],
+        });
+      }
+      if (url === protectorUrl) {
+        protectorCookies.push(reqCookie);
+        // The site only lowers the wait when the browser already carries the timer cookie
+        const wait = /mr_jmg_timer24h=1/.test(reqCookie) ? '10' : '30';
+        return makeOk(
+          `<script>const total = Math.max(0, parseInt('${wait}', 10)); const u = new URL('/topanimeshd.php', location.origin); u.searchParams.set('token', "mp1.tokenAAA");</script>`,
+          { finalUrl: url, setCookies: ['PHPSESSID=prot1; Path=/'] }
+        );
+      }
+      if (url === 'https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.tokenAAA&unlock=1') {
+        assert.match(reqCookie, /PHPSESSID=prot1/);
+        if (sleeps.length === 0) {
+          return { ok: false, status: 425, finalUrl: url, body: JSON.stringify({ ok: false, wait: 10 }) };
+        }
+        return makeOk(
+          JSON.stringify({ ok: true, proplayer: 'https://topanimes.org/player.php?id=ppNew' }),
+          { finalUrl: url }
+        );
+      }
+      if (url === 'https://topanimes.org/player.php?id=ppNew') {
+        return makeOk(
+          `<iframe id="ppFrame" src="https://ru-boyceta.booonceivu.shop/?id=video/fww1/ef/s8/2/k/t/Q/o/ktQoB.aaa.mp4"></iframe>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected mock URL: ${url}`);
+    };
+
+    const embedUrl = buildTapSecureEmbedUrl({
+      ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+      episode: '703670',
+      num: '1',
+      nonce: 'e05e7a1a4a',
+      epPath: '/episodio/shinja-zero-episodio-10/',
+      serverName: 'Zuplay',
+    });
+
+    const resolved = await resolveTapProtectorUrl(mockFetch, embedUrl, {
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assert.equal(
+      resolved.embedUrl,
+      'https://ru-boyceta.booonceivu.shop/?id=video/fww1/ef/s8/2/k/t/Q/o/ktQoB.aaa.mp4'
+    );
+    assert.equal(resolved.proplayerUrl, 'https://topanimes.org/player.php?id=ppNew');
+    assert.match(protectorCookies[0] || '', /mr_jmg_timer24h=1/);
+    assert.deepEqual(sleeps, [10_200]);
+  });
+});

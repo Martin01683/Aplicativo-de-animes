@@ -2187,9 +2187,8 @@ public final class TopAnimesEpisodeResolver {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         String lower = rawUrl.trim().toLowerCase(Locale.ROOT);
         if (lower.contains("admin-ajax.php") && lower.contains("action=tap_secure_issue")) return true;
+        if (isMetilinkStageUrl(rawUrl) || isProtectorStageUrl(rawUrl)) return true;
         String host = hostOfUrl(rawUrl);
-        if (host.equals("metilinksemvoce.site") || host.endsWith(".metilinksemvoce.site")) return true;
-        if (host.equals("subsbr.net") || host.endsWith(".subsbr.net")) return true;
         if (isTopAnimesHost(host)) {
             try {
                 String path = URI.create(rawUrl.trim()).getPath();
@@ -2198,6 +2197,43 @@ public final class TopAnimesEpisodeResolver {
             }
         }
         return false;
+    }
+
+    /** The intermediary before the protector: metilinksemvoce.site, or any mirror of its /topanimes.php?go= link. */
+    static boolean isMetilinkStageUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String host = hostOfUrl(rawUrl);
+        if (host.isEmpty() || isTopAnimesHost(host)) return false;
+        if (host.equals("metilinksemvoce.site") || host.endsWith(".metilinksemvoce.site")) return true;
+        try {
+            String path = URI.create(rawUrl.trim()).getPath();
+            return path != null && path.toLowerCase(Locale.ROOT).endsWith("/topanimes.php")
+                && !getQueryParam(rawUrl, "go").isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * The protector with the timer, on whatever domain it moved to (subsbr.net, then
+     * formadeganhardinheiro.net...): the known ones by name, any new mirror by its own link
+     * (/topanimeshd.php?token=mp1.…).
+     */
+    static boolean isProtectorStageUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String host = hostOfUrl(rawUrl);
+        if (host.isEmpty() || isTopAnimesHost(host)) return false;
+        if (host.equals("subsbr.net") || host.endsWith(".subsbr.net")) return true;
+        if (host.equals("formadeganhardinheiro.net") || host.endsWith(".formadeganhardinheiro.net")) return true;
+        String token = getQueryParam(rawUrl, "token");
+        if (token.toLowerCase(Locale.ROOT).startsWith("mp1.")) return true;
+        try {
+            String path = URI.create(rawUrl.trim()).getPath();
+            boolean protectorPath = path != null && path.toLowerCase(Locale.ROOT).matches(".*/topanimes(?:hd)?\\.php");
+            return protectorPath && (!token.isEmpty() || rawUrl.contains("xbr_origin="));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     static String extractProPlayerIframeSrc(String html, String baseUrl) {
@@ -2381,8 +2417,6 @@ public final class TopAnimesEpisodeResolver {
             SimpleCookieJar jar = new SimpleCookieJar();
             String savedMeti = PERSISTENT_PROTECTOR_COOKIES.get("xbr_mp_verified_v1");
             if (savedMeti != null && !savedMeti.isEmpty()) jar.set("metilinksemvoce.site", "xbr_mp_verified_v1", savedMeti);
-            String savedTimer = PERSISTENT_PROTECTOR_COOKIES.get("mr_jmg_timer24h");
-            if (savedTimer != null && !savedTimer.isEmpty()) jar.set("subsbr.net", "mr_jmg_timer24h", savedTimer);
 
             String currentUrl = rawUrl;
             String currentReferer = !epPath.isEmpty() ? (TOPANIMES_ORIGIN + epPath) : (TOPANIMES_ORIGIN + "/");
@@ -2405,9 +2439,9 @@ public final class TopAnimesEpisodeResolver {
                 currentUrl = issued;
             }
 
-            // Step 2: metilinksemvoce.site challenge
+            // Step 2: metilinksemvoce.site challenge (or a mirror of its /topanimes.php?go= link)
             String host = hostOfUrl(currentUrl);
-            if (host.equals("metilinksemvoce.site") || host.endsWith(".metilinksemvoce.site")) {
+            if (isMetilinkStageUrl(currentUrl)) {
                 FetchResult mRes = fetchHttpRaw("GET", currentUrl, currentReferer, null, jar.getHeaderFor(currentUrl), false, 12000);
                 jar.absorb(currentUrl, mRes.setCookies);
                 String nextDest = "";
@@ -2449,7 +2483,7 @@ public final class TopAnimesEpisodeResolver {
                             } else {
                                 nextDest = extractMetilinkDestination(cRes.body, chUrl);
                             }
-                            if (nextDest.isEmpty() || nextDest.contains("metilinksemvoce.site")) {
+                            if (nextDest.isEmpty() || isMetilinkStageUrl(nextDest)) {
                                 FetchResult fRes = fetchHttpRaw("GET", !nextDest.isEmpty() ? nextDest : currentUrl, chUrl, null, jar.getHeaderFor(currentUrl), false, 12000);
                                 jar.absorb(currentUrl, fRes.setCookies);
                                 nextDest = (fRes.statusCode >= 300 && fRes.statusCode < 400 && !fRes.location.isEmpty())
@@ -2467,8 +2501,10 @@ public final class TopAnimesEpisodeResolver {
                 host = hostOfUrl(currentUrl);
             }
 
-            // Step 3: subsbr.net timer & unlock
-            if (host.equals("subsbr.net") || host.endsWith(".subsbr.net")) {
+            // Step 3: the timer protector, on whatever domain it is now. The site makes a first visit
+            // wait 30 s, and only 10 s when the browser already carries mr_jmg_timer24h=1.
+            if (isProtectorStageUrl(currentUrl)) {
+                jar.set(host, "mr_jmg_timer24h", "1");
                 FetchResult sRes = fetchHttpRaw("GET", currentUrl, currentReferer, null, jar.getHeaderFor(currentUrl), true, 12000);
                 jar.absorb(sRes.finalUrl, sRes.setCookies);
                 String proplayer = "";
@@ -2493,7 +2529,7 @@ public final class TopAnimesEpisodeResolver {
                     }
                     if (!token.isEmpty()) {
                         if (waitSec > 0) Thread.sleep((waitSec + 1L) * 1000L);
-                        String unlockUrl = extractOriginWithSlash(sRes.finalUrl, "https://subsbr.net/").replaceAll("/+$", "")
+                        String unlockUrl = extractOriginWithSlash(sRes.finalUrl, extractOriginWithSlash(currentUrl, "https://" + host + "/")).replaceAll("/+$", "")
                             + (endpointPath.startsWith("/") ? endpointPath : ("/" + endpointPath))
                             + "?token=" + URLEncoder.encode(token, "UTF-8") + "&unlock=1";
                         for (int attempt = 0; attempt < 8; attempt++) {
@@ -2524,8 +2560,6 @@ public final class TopAnimesEpisodeResolver {
                         }
                     }
                 }
-                String timerCookie = jar.getValue("subsbr.net", "mr_jmg_timer24h");
-                if (!timerCookie.isEmpty()) PERSISTENT_PROTECTOR_COOKIES.put("mr_jmg_timer24h", timerCookie);
                 if (!isSafeHttpUrl(proplayer)) return null;
                 currentReferer = currentUrl;
                 currentUrl = proplayer;

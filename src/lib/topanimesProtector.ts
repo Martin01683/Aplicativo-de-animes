@@ -9,7 +9,12 @@ import {
 const TOPANIMES_DEFAULT_ORIGIN = 'https://topanimes.org';
 
 const METILINK_HOST_RE = /(?:^|\.)metilinksemvoce\.site$/i;
-const SUBSBR_HOST_RE = /(?:^|\.)subsbr\.net$/i;
+const METILINK_PATH_RE = /\/topanimes\.php$/i;
+// The protector keeps changing domain (subsbr.net, then formadeganhardinheiro.net...): the known ones
+// by name, and any new mirror by its own link (/topanimeshd.php?token=mp1.…).
+const PROTECTOR_HOST_RE = /(?:^|\.)(?:subsbr\.net|formadeganhardinheiro\.net)$/i;
+const PROTECTOR_PATH_RE = /\/topanimes(?:hd)?\.php$/i;
+const PROTECTOR_TOKEN_RE = /^mp1\./i;
 const PROPLAYER_PATH_RE = /^\/player\.php$/i;
 
 const TAP_INLINE_CACHE_TTL_MS = 90 * 60 * 1000;
@@ -122,12 +127,33 @@ function hostOf(rawUrl: string): string {
   }
 }
 
+/** The intermediary before the protector: metilinksemvoce.site, or any mirror of its /topanimes.php?go= link. */
 export function isMetilinkHostUrl(rawUrl: string): boolean {
-  return METILINK_HOST_RE.test(hostOf(rawUrl));
+  if (METILINK_HOST_RE.test(hostOf(rawUrl))) return true;
+  if (!rawUrl || isTopAnimesUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return METILINK_PATH_RE.test(parsed.pathname) && Boolean(parsed.searchParams.get('go'));
+  } catch {
+    return false;
+  }
 }
 
-export function isSubsbrHostUrl(rawUrl: string): boolean {
-  return SUBSBR_HOST_RE.test(hostOf(rawUrl));
+/** The protector with the timer ("CONTINUAR PARA O PLAYER"), on whatever domain it moved to. */
+export function isProtectorStageUrl(rawUrl: string): boolean {
+  if (!rawUrl || isTopAnimesUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (PROTECTOR_HOST_RE.test(parsed.hostname)) return true;
+    const token = parsed.searchParams.get('token') || '';
+    if (PROTECTOR_TOKEN_RE.test(token)) return true;
+    return (
+      PROTECTOR_PATH_RE.test(parsed.pathname) &&
+      (Boolean(token) || parsed.searchParams.has('xbr_origin'))
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function isTopAnimesProPlayerUrl(rawUrl: string): boolean {
@@ -268,7 +294,7 @@ export function isTapProtectorUrl(rawUrl: string): boolean {
   return (
     isTapSecureEmbedUrl(rawUrl) ||
     isMetilinkHostUrl(rawUrl) ||
-    isSubsbrHostUrl(rawUrl) ||
+    isProtectorStageUrl(rawUrl) ||
     isTopAnimesProPlayerUrl(rawUrl)
   );
 }
@@ -395,10 +421,13 @@ export class InMemoryCookieJar {
   }
 }
 
-// Persistent non-session cookies reused across runs so verified/timer cookies speed up later calls
+// Persistent non-session cookies reused across runs so the verified cookie speeds up later calls
 // without ever sharing mutable PHPSESSID across concurrent protector runs.
 const SHARED_PERSISTENT_COOKIES = new InMemoryCookieJar();
-const SHAREABLE_COOKIE_NAMES = new Set(['xbr_mp_verified_v1', 'mr_jmg_timer24h']);
+const SHAREABLE_COOKIE_NAMES = new Set(['xbr_mp_verified_v1']);
+
+// The protector makes a first visit wait 30 s, and only 10 s when the browser already carries this cookie.
+const PROTECTOR_TIMER_COOKIE = 'mr_jmg_timer24h';
 
 function seedRunJarFromShared(jar: InMemoryCookieJar): void {
   const metiVal = SHARED_PERSISTENT_COOKIES.getCookieValue(
@@ -406,12 +435,6 @@ function seedRunJarFromShared(jar: InMemoryCookieJar): void {
     'xbr_mp_verified_v1'
   );
   if (metiVal) jar.setCookie('metilinksemvoce.site', 'xbr_mp_verified_v1', metiVal);
-
-  const subsTimerVal = SHARED_PERSISTENT_COOKIES.getCookieValue(
-    'https://subsbr.net/',
-    'mr_jmg_timer24h'
-  );
-  if (subsTimerVal) jar.setCookie('subsbr.net', 'mr_jmg_timer24h', subsTimerVal);
 }
 
 function persistShareableCookies(requestUrl: string, setCookies: readonly string[] | undefined): void {
@@ -1047,8 +1070,9 @@ export async function resolveTapProtectorUrl(
         }
       }
 
-      // Step 3: subsbr.net protector (PHPSESSID Cookie Jar + HTTP 425 timer polling)
-      if (isSubsbrHostUrl(currentUrl)) {
+      // Step 3: the timer protector, on whatever domain it is now (PHPSESSID Cookie Jar + HTTP 425 polling)
+      if (isProtectorStageUrl(currentUrl)) {
+        jar.setCookie(hostOf(currentUrl), PROTECTOR_TIMER_COOKIE, '1');
         const subsRes = await fetchWithCookieJar(fetchHttp, jar, currentUrl, {
           referer: '',
           timeoutMs: 12000,

@@ -13,6 +13,7 @@ import { isDeeplHost, mergeForwardedHeaders } from './src/lib/forwardedHeaders.t
 import { readBoundedResponseText } from './src/lib/httpBodyGuard.ts';
 import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
 import { fetchDeeplHttps } from './src/lib/serverDeeplTransport.ts';
+import { isMetilinkHostUrl, isProtectorStageUrl } from './src/lib/topanimesProtector.ts';
 import {
   createDevReloadBootId,
   DEV_RELOAD_PATH,
@@ -633,15 +634,8 @@ async function createAppServer(): Promise<void> {
 
       const isTapProtectorWrapper =
         /[?&]action=tap_secure_issue\b/i.test(fallbackEmbedUrl) ||
-        /(?:^|\.)(?:metilinksemvoce\.site|subsbr\.net)$/i.test(
-          (() => {
-            try {
-              return new URL(fallbackEmbedUrl).hostname;
-            } catch {
-              return '';
-            }
-          })()
-        );
+        isMetilinkHostUrl(fallbackEmbedUrl) ||
+        isProtectorStageUrl(fallbackEmbedUrl);
 
       if (fallbackEmbedUrl && !isTapProtectorWrapper && isSafeExternalHttpUrl(fallbackEmbedUrl)) {
         try {
