@@ -27,6 +27,31 @@ describe('hinatasoulParser', () => {
     );
   });
 
+  it('repairs the names that the site has broken as well', () => {
+    const { results } = parseHinataSoulSearchHtml(
+      ['GintamaÂ°', 'Code Geass: Dakkan no RozÃ©', 'Ranma Â½ (2024) 2nd Season', 'Gintama°']
+        .map(
+          (title, i) => `<div class="ultimosAnimesHomeItem"><a href="https://www.hinatasoul.com/animes/a${i}">
+            <div class="ultimosAnimesHomeItemInfosNome">${title}</div></a></div>`
+        )
+        .join('')
+    );
+    assert.deepEqual(
+      results.map((r) => r.title),
+      ['Gintama°', 'Code Geass: Dakkan no Rozé', 'Ranma ½ (2024) 2nd Season', 'Gintama°']
+    );
+
+    const { details } = parseHinataSoulAnimePageHtml(
+      `<div class="tituloPage"><h1>Code Geass: Dakkan no RozÃ©</h1></div>
+       <div class="aniInfosSingleInfoItem"><b>Título Alternativo</b><span>Mushoku Tensei â…¡: Isekai Ittara Honki Dasu</span></div>
+       <div class="aniInfosSingleGeneros"><span>AÃ§Ã£o</span></div>`,
+      'https://www.hinatasoul.com/animes/dakkan-no-roze'
+    );
+    assert.equal(details.title, 'Code Geass: Dakkan no Rozé');
+    assert.deepEqual(details.genres, ['Ação']);
+    assert.deepEqual(details.alternativeTitles, ['Mushoku Tensei Ⅱ: Isekai Ittara Honki Dasu']);
+  });
+
   it('extracts season numbers and episode numbers accurately', () => {
     assert.equal(extractHinataSoulSeasonNumber('Sousou no Frieren 2nd Season'), 2);
     assert.equal(extractHinataSoulSeasonNumber('Sousou no Frieren 2nd Season - Dublado'), 2);
@@ -176,26 +201,22 @@ describe('hinatasoulParser', () => {
 
     const r2New = deriveHinataSoulR2Candidates(contentUrl, qualities);
     assert.deepEqual(
-      r2New.map((c) => [c.height, c.r2Url]),
+      r2New.map((c) => [c.height, c.label, c.r2Url]),
       [
-        [1080, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/538568.mp4'],
-        [720, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/z333/538568.mp4'],
-        [480, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
+        [1080, '1080p', 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/zful/538568.mp4'],
+        [720, '720p', 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/z333/538568.mp4'],
+        [480, '480p', 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
       ]
     );
 
-    const r2Dynamic = deriveHinataSoulR2Candidates(
+    const r2Custom = deriveHinataSoulR2Candidates(
       contentUrl,
       qualities,
-      'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/'
+      'https://9999aaaa0000bbbb1111cccc2222dddd.r2.cloudflarestorage.com/'
     );
-    assert.deepEqual(
-      r2Dynamic.map((c) => [c.height, c.r2Url]),
-      [
-        [1080, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/zful/538568.mp4'],
-        [720, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/z333/538568.mp4'],
-        [480, 'https://abcdef0123456789abcdef0123456789.r2.cloudflarestorage.com/ziphonec/538568.mp4'],
-      ]
+    assert.equal(
+      r2Custom[0].r2Url,
+      'https://9999aaaa0000bbbb1111cccc2222dddd.r2.cloudflarestorage.com/zful/538568.mp4'
     );
 
     const r2Legacy = deriveHinataSoulR2Candidates(
@@ -208,8 +229,8 @@ describe('hinatasoulParser', () => {
     assert.deepEqual(
       r2Legacy.map((c) => [c.height, c.r2Url]),
       [
-        [720, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/z222/49547.mp4'],
-        [480, 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/ziphoneb/49547.mp4'],
+        [720, 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/z222/49547.mp4'],
+        [480, 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/ziphoneb/49547.mp4'],
       ]
     );
   });
@@ -250,6 +271,9 @@ describe('hinatasoulParser', () => {
     assert.equal(home.releases[0].title, 'Sousou no Frieren 2nd Season');
     assert.equal(home.releases[0].episodeLabel, 'Episódio 08');
     assert.equal(home.releases[0].sourceServerName, 'Hinata Soul');
+    // The one of the list has 256x144, and this one 640x360
+    assert.equal(home.releases[0].poster, 'https://www.hinatasoul.com/media/videos/tmb/589748/default.jpg');
+    assert.equal(home.animes[0].poster, 'https://www.hinatasoul.com/media/categories/video/frieren2.jpg');
     assert.equal(home.animes.length, 1);
     assert.equal(home.animes[0].audioType, 'DUB');
     assert.equal(
@@ -301,6 +325,54 @@ describe('hinatasoulParser', () => {
     assert.equal(
       cleanHinataSoulSeriesTitle('Sousou no Frieren Episódio 1 - O fim da aventura'),
       'Sousou no Frieren'
+    );
+  });
+
+  it('parses comma-decimal recap episodes and does not treat trailing anime title numbers as episode numbers on specials', () => {
+    assert.equal(extractHinataSoulEpisodeNumber('Episódio 7,5'), 7.5);
+    assert.equal(extractHinataSoulEpisodeNumber('Episódio 7.5'), 7.5);
+    assert.equal(
+      extractHinataSoulEpisodeNumber('Mob Psycho 100', { allowTrailingInteger: false }),
+      null
+    );
+
+    const animeHtml = `
+      <html><body>
+        <div class="tituloPage"><h1>Mob Psycho 100</h1></div>
+        <div class="mainSingle"><div class="right"><div class="aniContainer">
+          <div class="ultimosEpisodiosHomeItem">
+            <a href="/videos/100007" title="Mob Psycho 100 ep 7">
+              <div class="ultimosEpisodiosHomeItemInfosNome">Mob Psycho 100 ep 7</div>
+              <div class="ultimosEpisodiosHomeItemInfosNum">Episódio 07</div>
+            </a>
+          </div>
+          <div class="ultimosEpisodiosHomeItem">
+            <a href="/videos/100075" title="Mob Psycho 100 ep 7,5">
+              <div class="ultimosEpisodiosHomeItemInfosNome">Mob Psycho 100 ep 7,5</div>
+              <div class="ultimosEpisodiosHomeItemInfosNum">Episódio 7,5</div>
+            </a>
+          </div>
+          <div class="ultimosEpisodiosHomeItem">
+            <a href="/videos/100099" title="Mob Psycho 100">
+              <div class="ultimosEpisodiosHomeItemInfosNome">Mob Psycho 100</div>
+              <div class="ultimosEpisodiosHomeItemInfosNum">Especial</div>
+            </a>
+          </div>
+        </div></div></div>
+      </body></html>
+    `;
+
+    const parsed = parseHinataSoulAnimePageHtml(
+      animeHtml,
+      'https://www.hinatasoul.com/animes/mob-psycho-100'
+    );
+    assert.deepEqual(
+      parsed.details.episodes.map((ep) => [ep.url.split('/').pop(), ep.episodeNumber]),
+      [
+        ['100007', 7],
+        ['100075', 7.5],
+        ['100099', null],
+      ]
     );
   });
 });

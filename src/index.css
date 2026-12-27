@@ -163,8 +163,21 @@
   will-change: transform;
 }
 
+/* backwards, not both: a transform kept after the animation would make this page wrapper the
+   containing block of its position:fixed dialogs, which then open at the bottom of the page. */
 .anisync-view-enter {
-  animation: anisync-view-enter 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: anisync-view-enter 140ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+/* Narrow number fields: the browser's arrows would cover the last digits. */
+.anisync-number-compact {
+  appearance: textfield;
+}
+
+.anisync-number-compact::-webkit-inner-spin-button,
+.anisync-number-compact::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

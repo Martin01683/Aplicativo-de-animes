@@ -725,8 +725,9 @@ describe('topanimesParser', () => {
     assert.match(ep.options[0].embedUrl, /num=1/);
   });
 
-  it('classifies updated provider domains (OdaCDN, fsst.online, incvideo, hydrax)', () => {
+  it('classifies updated provider domains (OdaCDN, Cloudplay, fsst.online, incvideo, hydrax)', () => {
     assert.equal(classifyProviderKind('OdaCDN', ''), 'kojima');
+    assert.equal(classifyProviderKind('Cloudplay', ''), 'zuplay');
     assert.equal(classifyProviderKind('Servidor 4', 'https://fsst.online/embed/12345'), 'playerjs');
     assert.equal(
       classifyProviderKind('Servidor 4', 'https://www.incvideo1.online/embed/12345'),
@@ -737,6 +738,53 @@ describe('topanimesParser', () => {
       classifyProviderKind('Servidor 5', 'https://playhydrax.com/watch?v=abc'),
       'abyss'
     );
+  });
+
+  it('extracts Blogger (BG) googlevideo MP4 streams from HTML-encoded <c-wiz data-p="..."> attributes', () => {
+    const bloggerHtml = `
+      <html><body>
+        <c-wiz data-p="%.@.&quot;token123&quot;,null,[[&quot;https://rr2---sn-demo.googlevideo.com/videoplayback?expire\\u003d1798400000\\u0026amp;itag\\u003d22\\u0026amp;mime\\u003dvideo%2Fmp4&quot;,[22]],[&quot;https://rr2---sn-demo.googlevideo.com/videoplayback?expire\\u003d1798400000\\u0026amp;itag\\u003d18\\u0026amp;mime\\u003dvideo%2Fmp4&quot;,[18]]]]"></c-wiz>
+      </body></html>
+    `;
+    const extracted = extractStreamsFromEmbed(
+      'https://www.blogger.com/video.g?token=AD6v5dzDemo',
+      bloggerHtml
+    );
+    assert.equal(extracted.provider, 'Blogger');
+    assert.equal(extracted.streams.length, 2);
+    assert.equal(extracted.streams[0].label, '720p');
+    assert.equal(extracted.streams[0].height, 720);
+    assert.equal(extracted.streams[0].format, 'mp4');
+    assert.equal(
+      extracted.streams[0].url,
+      'https://rr2---sn-demo.googlevideo.com/videoplayback?expire=1798400000&itag=22&mime=video%2Fmp4'
+    );
+    assert.equal(extracted.streams[1].label, '360p');
+    assert.equal(extracted.streams[1].height, 360);
+    assert.equal(
+      extracted.streams[1].url,
+      'https://rr2---sn-demo.googlevideo.com/videoplayback?expire=1798400000&itag=18&mime=video%2Fmp4'
+    );
+  });
+
+  it('extracts Cloudplay (player.booonceivu.shop/?poxy=...) variable-backed JW Player MP4 stream and poster', () => {
+    const cloudplayHtml = `
+      <!DOCTYPE html><html><body><div id="player"></div>
+      <script>(function(){var V="https://08tcxab4bdtihz6azza.alibabacdn.net/c69862c0cc1ad28f?token=tok123&ts=1798404135&ht=video/mp4&cdn=2",T="mp4",P="https://image.tmdb.org/t/p/original/cover.jpg";var p=jwplayer("player").setup({sources:[{file:V,type:T}],image:P,width:"100%"});})();</script>
+      </body></html>
+    `;
+    const extracted = extractStreamsFromEmbed(
+      'https://player.booonceivu.shop/?poxy=b-1/335788/1/12.mp4&img=https://image.tmdb.org/t/p/original/cover.jpg',
+      cloudplayHtml
+    );
+    assert.equal(extracted.provider, 'Zuplay');
+    assert.equal(extracted.streams.length, 1);
+    assert.equal(
+      extracted.streams[0].url,
+      'https://08tcxab4bdtihz6azza.alibabacdn.net/c69862c0cc1ad28f?token=tok123&ts=1798404135&ht=video/mp4&cdn=2'
+    );
+    assert.equal(extracted.streams[0].format, 'mp4');
+    assert.equal(extracted.poster, 'https://image.tmdb.org/t/p/original/cover.jpg');
   });
 });
 

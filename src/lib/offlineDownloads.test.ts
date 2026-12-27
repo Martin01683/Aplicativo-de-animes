@@ -76,6 +76,20 @@ describe('offline video download engine helpers', () => {
       true
     );
     assert.equal(isLocalOfflinePlaybackUrl('blob:https://anisync.app/1234-5678'), true);
+    assert.equal(isLocalOfflinePlaybackUrl('/api/torrent/offline/dl_abc_123/file'), true);
+    assert.equal(isLocalOfflinePlaybackUrl('/api/torrent/stream/s1/file'), false);
+    assert.equal(
+      isLocalOfflinePlaybackUrl('http://127.0.0.1:43210/stream/tok_abc/sess_123'),
+      false
+    );
+    assert.equal(
+      isLocalOfflinePlaybackUrl('http://localhost:3000/api/torrent/stream/s1/file'),
+      false
+    );
+    assert.equal(
+      isLocalOfflinePlaybackUrl('http://127.0.0.1:43210/proxy?url=https%3A%2F%2Fcdn.example%2Fv.mp4'),
+      false
+    );
     assert.equal(isLocalOfflinePlaybackUrl('file:///storage/emulated/0/video.mp4'), true);
 
     assert.equal(isLocalOfflinePlaybackUrl('https://cdn.example.com/video.mp4'), false);
@@ -200,7 +214,7 @@ describe('offline video download engine helpers', () => {
     assert.equal(opt.offlineMeta?.sizeBytes, 183_400_000);
     assert.equal(opt.offlineMeta?.originProviderName, 'TopAnimes');
     assert.equal(opt.offlineMeta?.originServerName, 'KojimaCDN');
-    assert.equal(opt.offlineMeta?.format, 'mp4');
+    assert.equal(opt.offlineMeta?.formatLabel, 'MP4');
 
     // Simulate an older APK returning a native record without the new metadata fields
     const hydrated = normalizeNativeOfflineRecord(
@@ -424,7 +438,7 @@ describe('offline video download engine helpers', () => {
 
     assert.equal(formatDownloadSpeed(0), '');
     assert.equal(formatDownloadSpeed(512 * 1024), '512 KB/s');
-    assert.equal(formatDownloadSpeed(12.5 * 1024 * 1024), '12.5 MB/s');
+    assert.equal(formatDownloadSpeed(12.5 * 1024 * 1024), '12,5 MB/s');
   });
 
   it('wires CI latest-stable aria2 + yt-dlp build pipeline, Android packaging, and native/server engines', () => {
@@ -833,16 +847,21 @@ describe('offline video download engine helpers', () => {
     assert.equal(mp4Args[mp4Args.length - 2], '--');
     assert.equal(mp4Args[mp4Args.length - 1], 'https://cdn.example.com/ep1.mp4');
 
-    // HLS uses yt-dlp native concurrent fragments (not aria2c) and rejects unsafe referer
+    // HLS uses yt-dlp native concurrent fragments (not aria2c), rejects unsafe referer,
+    // and wires --ffmpeg-location before '--' when a cached ffmpeg directory is provided
     const hlsArgs = buildServerYtDlpDownloadArgs({
       url: 'https://cdn.example.com/master.m3u8',
       outPath: '/tmp/video.mp4',
       referer: 'http://127.0.0.1:8080/internal',
       aria2Bin: '/usr/bin/aria2c',
+      ffmpegLocation: '/cache/download-engines',
     });
     assert.ok(!hlsArgs.includes('--downloader'));
     assert.ok(!hlsArgs.includes('--referer'));
     assert.ok(hlsArgs.includes('--concurrent-fragments'));
+    assert.ok(hlsArgs.includes('--ffmpeg-location'));
+    assert.equal(hlsArgs[hlsArgs.indexOf('--ffmpeg-location') + 1], '/cache/download-engines');
+    assert.ok(hlsArgs.indexOf('--ffmpeg-location') < hlsArgs.indexOf('--'));
     assert.equal(hlsArgs[hlsArgs.length - 2], '--');
   });
 

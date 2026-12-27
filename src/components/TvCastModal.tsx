@@ -7,6 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AudioLines,
   Cast,
@@ -363,6 +364,14 @@ export function TvCastModal({
       volumeHoldIntervalRef.current = null;
     }
   }, []);
+
+  // Ensure the cast modal never opens behind a browser fullscreen player Top Layer
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return;
+    if (document.fullscreenElement && document.exitFullscreen) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, [open]);
 
   const castEpisodeKey = `${castState.deviceId}|${castState.episodeUrl || castState.streamUrl || castState.episodeTitle}`;
 
@@ -1198,11 +1207,36 @@ export function TvCastModal({
                                         </span>
                                       ) : null}
                                     </span>
-                                    {display.metaParts.length > 0 && (
+                                    {display.isTorrent && display.seedHealth ? (
+                                      <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-normal text-slate-400 tabular-nums">
+                                        {display.metaPartsWithoutSeeds &&
+                                          display.metaPartsWithoutSeeds.length > 0 && (
+                                            <span>{display.metaPartsWithoutSeeds.join(' · ')}</span>
+                                          )}
+                                        <span
+                                          data-server-seed-health={display.seedHealth.status}
+                                          className={`inline-flex items-center gap-1 ${
+                                            display.seedHealth.status === 'healthy'
+                                              ? 'font-medium text-emerald-400'
+                                              : 'font-semibold text-amber-300'
+                                          }`}
+                                        >
+                                          <span
+                                            aria-hidden="true"
+                                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                              display.seedHealth.status === 'healthy'
+                                                ? 'bg-emerald-400'
+                                                : 'bg-amber-400'
+                                            }`}
+                                          />
+                                          <span>{display.seedHealth.label}</span>
+                                        </span>
+                                      </span>
+                                    ) : display.metaParts.length > 0 ? (
                                       <span className="mt-0.5 block text-[10px] font-normal text-slate-400 tabular-nums">
                                         {display.metaParts.join(' · ')}
                                       </span>
-                                    )}
+                                    ) : null}
                                   </span>
                                 </button>
                               );
@@ -1330,13 +1364,13 @@ export function TvCastModal({
     );
   };
 
-  return (
+  const modalNode = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Transmitir para TV"
       data-tv-cast-modal="true"
-      className="fixed inset-0 z-[75] flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[135] flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -2449,4 +2483,6 @@ export function TvCastModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }

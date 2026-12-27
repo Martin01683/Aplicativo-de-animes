@@ -5,6 +5,18 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  detectDesktopFfmpegBinaries,
+  downloadHlsWithFfmpeg,
+} from './serverFfmpeg.ts';
+import {
+  DownloadProgressMeter,
+  parseAria2Readout,
+  parseYtDlpProgress,
+  YTDLP_PROGRESS_ARGS,
+  type ServerDownloadEngine,
+  type ServerDownloadProgressListener,
+} from './serverDownloadProgress.ts';
 import type { StreamQuality, SubtitleTrack } from './types.ts';
 import {
   isBooonceivuUrl,
@@ -39,7 +51,7 @@ export interface ServerFastDownloadResult {
   filePath: string;
   sizeBytes: number;
   contentType: string;
-  engine: 'aria2c' | 'node-parallel' | 'node-stream' | 'yt-dlp' | 'yt-dlp+aria2c';
+  engine: ServerDownloadEngine;
   cleanup: () => void;
 }
 
@@ -153,7 +165,7 @@ export function buildServerAria2Args(options: {
     '--retry-wait=1',
     '--timeout=30',
     '--connect-timeout=15',
-    '--summary-interval=0',
+    '--summary-interval=1',
     '--console-log-level=warn',
     `--user-agent=${DEFAULT_BROWSER_UA}`,
     `--dir=${options.outDir}`,
@@ -182,9 +194,11 @@ async function runServerAria2Download(
   referer: string,
   tmpDir: string,
   outFileName: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: ServerDownloadProgressListener
 ): Promise<string> {
   const outPath = path.join(tmpDir, outFileName);
+  const meter = new DownloadProgressMeter('aria2c', onProgress);
   const args = buildServerAria2Args({
     url,
     outDir: tmpDir,
@@ -205,6 +219,7 @@ async function runServerAria2Download(
     });
     child.stdout.on('data', (chunk: Buffer) => {
       const txt = chunk.toString('utf8');
+      meter.update(parseAria2Readout(txt));
       if ((txt.includes('ERROR') || txt.includes('errorCode=')) && errBuf.length < 800) {
         errBuf += txt;
       }
@@ -276,7 +291,8 @@ async function runNodeParallelRangeDownload(
   url: string,
   referer: string,
   outPath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: ServerDownloadProgressListener
 ): Promise<{ sizeBytes: number; contentType: string; engine: 'node-parallel' | 'node-stream' }> {
   let probeRes = await fetch(url, {
     method: 'GET',
@@ -328,6 +344,8 @@ async function runNodeParallelRangeDownload(
       Math.max(4, Math.ceil(totalBytes / (2 * 1024 * 1024)))
     );
     const chunkSize = Math.ceil(totalBytes / workers);
+    const meter = new DownloadProgressMeter('node-parallel', onProgress);
+    meter.update({ totalBytes });
     const fh = await fsp.open(outPath, 'w+');
     try {
       await fh.truncate(totalBytes);
@@ -342,6 +360,7 @@ async function runNodeParallelRangeDownload(
             let lastErr: unknown;
             for (let attempt = 1; attempt <= 4; attempt += 1) {
               if (signal?.aborted) throw new Error('Download cancelado.');
+              meter.connections += 1;
               try {
                 const res = await fetch(finalUrl, {
                   method: 'GET',
@@ -360,11 +379,16 @@ async function runNodeParallelRangeDownload(
                     const maxWrite = Math.min(value.byteLength, end - cursor + 1);
                     await fh.write(value, 0, maxWrite, cursor);
                     cursor += maxWrite;
+                    meter.add(maxWrite);
                   }
                 }
-                if (cursor > end) return;
+                if (cursor > end) {
+                  meter.connections -= 1;
+                  return;
+                }
                 throw new Error('Trecho paralelo incompleto.');
               } catch (err) {
+                meter.connections -= 1;
                 lastErr = err;
                 if (attempt < 4 && !signal?.aborted) {
                   await new Promise((r) => setTimeout(r, attempt * 600));
@@ -395,6 +419,8 @@ async function runNodeParallelRangeDownload(
     throw new Error(`Servidor retornou HTTP ${fullRes.status} ao baixar vídeo.`);
   }
   const ws = fs.createWriteStream(outPath);
+  const meter = new DownloadProgressMeter('node-stream', onProgress);
+  meter.update({ totalBytes, connections: 1 });
   const reader = fullRes.body.getReader();
   let written = 0;
   try {
@@ -403,6 +429,7 @@ async function runNodeParallelRangeDownload(
       if (done) break;
       if (value && value.byteLength > 0) {
         written += value.byteLength;
+        meter.add(value.byteLength);
         if (!ws.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))) {
           await new Promise<void>((resolve) => ws.once('drain', resolve));
         }
@@ -425,11 +452,13 @@ export function buildServerYtDlpDownloadArgs(options: {
   outPath: string;
   referer?: string;
   aria2Bin?: string | null;
+  ffmpegLocation?: string | null;
 }): string[] {
   const isHls = /\.m3u8(?:$|\?)/i.test(options.url);
   const args = [
     '--no-playlist',
     '--no-warnings',
+    ...YTDLP_PROGRESS_ARGS,
     '--no-part',
     '--retries',
     '4',
@@ -461,12 +490,15 @@ export function buildServerYtDlpDownloadArgs(options: {
       `Sec-Fetch-Site:${effectiveReferer && isBooonceivuUrl(effectiveReferer) ? 'same-site' : 'cross-site'}`
     );
   }
+  if (options.ffmpegLocation && options.ffmpegLocation.trim()) {
+    args.push('--ffmpeg-location', options.ffmpegLocation.trim());
+  }
   if (!isHls && options.aria2Bin) {
     args.push(
       '--downloader',
       options.aria2Bin,
       '--downloader-args',
-      `aria2c:-x ${SERVER_ARIA2_MAX_CONNECTIONS_PER_SERVER} -s ${SERVER_ARIA2_MAX_SPLITS} -k ${SERVER_ARIA2_MIN_SPLIT_SIZE} --file-allocation=none`
+      `aria2c:-x ${SERVER_ARIA2_MAX_CONNECTIONS_PER_SERVER} -s ${SERVER_ARIA2_MAX_SPLITS} -k ${SERVER_ARIA2_MIN_SPLIT_SIZE} --file-allocation=none --summary-interval=1`
     );
   }
   args.push('--', options.url);
@@ -476,20 +508,24 @@ export function buildServerYtDlpDownloadArgs(options: {
 async function runServerYtDlpDownload(
   ytdlpBin: string,
   aria2Bin: string | null,
+  ffmpegLocation: string | null,
   url: string,
   referer: string,
   tmpDir: string,
   outFileName: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: ServerDownloadProgressListener
 ): Promise<{ filePath: string; sizeBytes: number; engine: 'yt-dlp' | 'yt-dlp+aria2c' }> {
   const outPath = path.join(tmpDir, outFileName);
   const isHls = /\.m3u8(?:$|\?)/i.test(url);
   const useAria2 = !isHls && Boolean(aria2Bin);
+  const meter = new DownloadProgressMeter(useAria2 ? 'yt-dlp+aria2c' : 'yt-dlp', onProgress);
   const args = buildServerYtDlpDownloadArgs({
     url,
     outPath,
     referer,
     aria2Bin: useAria2 ? aria2Bin : null,
+    ffmpegLocation,
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -502,6 +538,10 @@ async function runServerYtDlpDownload(
     let errBuf = '';
     child.stderr.on('data', (chunk: Buffer) => {
       if (errBuf.length < 1000) errBuf += chunk.toString('utf8');
+    });
+    child.stdout.on('data', (chunk: Buffer) => {
+      const txt = chunk.toString('utf8');
+      meter.update(parseYtDlpProgress(txt) ?? parseAria2Readout(txt));
     });
 
     const onAbort = () => {
@@ -566,7 +606,10 @@ async function runServerYtDlpDownload(
 export async function downloadWithServerAria2OrParallel(options: {
   url: string;
   referer?: string;
+  localProxyBaseUrl?: string;
   signal?: AbortSignal;
+  /** Told how it goes, about twice a second. When an engine fails, the next one starts from zero. */
+  onProgress?: ServerDownloadProgressListener;
 }): Promise<ServerFastDownloadResult> {
   const referer = options.referer || 'https://topanimes.net/';
   const tmpDir = path.join(os.tmpdir(), `anisync-dl-${crypto.randomBytes(8).toString('hex')}`);
@@ -576,33 +619,90 @@ export async function downloadWithServerAria2OrParallel(options: {
   };
 
   try {
-    const { aria2, ytdlp } = await detectHostBinaries();
+    const [{ aria2, ytdlp }, { ffmpeg }] = await Promise.all([
+      detectHostBinaries(),
+      detectDesktopFfmpegBinaries(),
+    ]);
+    const ffmpegLocation = ffmpeg?.binary ? path.dirname(ffmpeg.binary) : null;
     const outFileName = 'video.mp4';
     const outPath = path.join(tmpDir, outFileName);
     const looksLikeHls = /\.m3u8(?:$|\?)/i.test(options.url);
 
-    // For HLS (.m3u8) streams, aria2c/Range would only download the text playlist;
-    // route directly to yt-dlp when installed so Web/Desktop gets a real MP4 file.
-    if (looksLikeHls) {
-      if (!ytdlp?.binary) {
-        throw new Error('Stream HLS (.m3u8) requer yt-dlp instalado no servidor.');
+    const runFfmpegHlsFallback = async (): Promise<ServerFastDownloadResult> => {
+      await fsp.rm(outPath, { force: true }).catch(() => {});
+      // Prefer local /api/stream-proxy when available so disguised PNG/JPG MPEG-TS segments are unmasked automatically
+      const hlsTarget = options.localProxyBaseUrl
+        ? `${options.localProxyBaseUrl.replace(/\/+$/, '')}/api/stream-proxy?url=${encodeURIComponent(
+            options.url
+          )}&referer=${encodeURIComponent(referer)}`
+        : options.url;
+      try {
+        const ffRes = await downloadHlsWithFfmpeg({
+          url: hlsTarget,
+          outPath,
+          referer,
+          signal: options.signal,
+          onProgress: options.onProgress,
+        });
+        return {
+          filePath: ffRes.filePath,
+          sizeBytes: ffRes.sizeBytes,
+          contentType: 'video/mp4',
+          engine: 'ffmpeg',
+          cleanup,
+        };
+      } catch (proxyErr) {
+        if (options.signal?.aborted || hlsTarget === options.url) throw proxyErr;
+        await fsp.rm(outPath, { force: true }).catch(() => {});
+        const ffRes = await downloadHlsWithFfmpeg({
+          url: options.url,
+          outPath,
+          referer,
+          signal: options.signal,
+          onProgress: options.onProgress,
+        });
+        return {
+          filePath: ffRes.filePath,
+          sizeBytes: ffRes.sizeBytes,
+          contentType: 'video/mp4',
+          engine: 'ffmpeg',
+          cleanup,
+        };
       }
-      const ytRes = await runServerYtDlpDownload(
-        ytdlp.binary,
-        aria2?.binary || null,
-        options.url,
-        referer,
-        tmpDir,
-        outFileName,
-        options.signal
-      );
-      return {
-        filePath: ytRes.filePath,
-        sizeBytes: ytRes.sizeBytes,
-        contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
-        engine: ytRes.engine,
-        cleanup,
-      };
+    };
+
+    // For HLS (.m3u8) streams, aria2c/Range would only download the text playlist;
+    // route to yt-dlp (with --ffmpeg-location for reliable MP4 muxing) or directly to ffmpeg.
+    if (looksLikeHls) {
+      if (ytdlp?.binary) {
+        try {
+          const ytRes = await runServerYtDlpDownload(
+            ytdlp.binary,
+            aria2?.binary || null,
+            ffmpegLocation,
+            options.url,
+            referer,
+            tmpDir,
+            outFileName,
+            options.signal,
+            options.onProgress
+          );
+          return {
+            filePath: ytRes.filePath,
+            sizeBytes: ytRes.sizeBytes,
+            contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
+            engine: ytRes.engine,
+            cleanup,
+          };
+        } catch (ytErr) {
+          if (options.signal?.aborted || !ffmpeg?.binary) throw ytErr;
+          return await runFfmpegHlsFallback();
+        }
+      }
+      if (ffmpeg?.binary) {
+        return await runFfmpegHlsFallback();
+      }
+      throw new Error('Stream HLS (.m3u8) requer ffmpeg ou yt-dlp instalado no servidor.');
     }
 
     if (aria2?.binary) {
@@ -613,7 +713,8 @@ export async function downloadWithServerAria2OrParallel(options: {
           referer,
           tmpDir,
           outFileName,
-          options.signal
+          options.signal,
+          options.onProgress
         );
         const stat = await fsp.stat(outPath);
         return {
@@ -635,7 +736,8 @@ export async function downloadWithServerAria2OrParallel(options: {
         options.url,
         referer,
         outPath,
-        options.signal
+        options.signal,
+        options.onProgress
       );
       return {
         filePath: outPath,
@@ -647,23 +749,39 @@ export async function downloadWithServerAria2OrParallel(options: {
     } catch (directErr) {
       if (options.signal?.aborted) throw directErr;
       if (ytdlp?.binary) {
-        await fsp.rm(outPath, { force: true }).catch(() => {});
-        const ytRes = await runServerYtDlpDownload(
-          ytdlp.binary,
-          aria2?.binary || null,
-          options.url,
-          referer,
-          tmpDir,
-          outFileName,
-          options.signal
-        );
-        return {
-          filePath: ytRes.filePath,
-          sizeBytes: ytRes.sizeBytes,
-          contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
-          engine: ytRes.engine,
-          cleanup,
-        };
+        try {
+          await fsp.rm(outPath, { force: true }).catch(() => {});
+          const ytRes = await runServerYtDlpDownload(
+            ytdlp.binary,
+            aria2?.binary || null,
+            ffmpegLocation,
+            options.url,
+            referer,
+            tmpDir,
+            outFileName,
+            options.signal,
+            options.onProgress
+          );
+          return {
+            filePath: ytRes.filePath,
+            sizeBytes: ytRes.sizeBytes,
+            contentType: ytRes.filePath.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
+            engine: ytRes.engine,
+            cleanup,
+          };
+        } catch (ytErr) {
+          if (options.signal?.aborted || !ffmpeg?.binary) throw ytErr;
+          if (/HLS|\bm3u8\b/i.test(directErr instanceof Error ? directErr.message : '')) {
+            return await runFfmpegHlsFallback();
+          }
+          throw ytErr;
+        }
+      }
+      if (
+        ffmpeg?.binary &&
+        /HLS|\bm3u8\b/i.test(directErr instanceof Error ? directErr.message : '')
+      ) {
+        return await runFfmpegHlsFallback();
       }
       throw directErr;
     }

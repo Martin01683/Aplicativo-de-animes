@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, it } from 'vitest';
+import { describe, it, vi } from 'vitest';
 import {
   enrichDetailsWithMyAnimeListRating,
+  fetchMyAnimeListRelease,
   MAL_PREFIX_SEARCH_URL,
   normalizeMalScore,
   parseMalAnimePageScore,
@@ -182,5 +183,67 @@ describe('MyAnimeList rating provider with provider fallback', () => {
       'utf8'
     );
     assert.match(priorities, /MyAnimeList/);
+  });
+});
+
+describe('when an anime came out, on MyAnimeList', () => {
+  const item = (id: number, name: string, media_type: string, aired: string) => ({ id, name, payload: { media_type, aired } });
+  const search = (...items: ReturnType<typeof item>[]) => {
+    const asked: string[] = [];
+    const fetchHttp: HttpFetcher = async (url) => {
+      asked.push(new URL(url).searchParams.get('keyword') ?? '');
+      return { ok: true, status: 200, finalUrl: url, body: JSON.stringify({ categories: [{ type: 'anime', items }] }) };
+    };
+    return { asked, fetchHttp };
+  };
+  const day = (date: string) => Date.parse(`${date}T15:00:00Z`) / 1000;
+  const ajin = item(32015, 'Ajin OVA', 'OVA', 'May 6, 2016 to Oct 7, 2016');
+  const part2 = item(36625, 'Ajin Part 2 OVA', 'OVA', 'Apr 7, 2017');
+
+  it('is that of the anime whose address the page has', async () => {
+    const { fetchHttp } = search(ajin, part2);
+    const page = { title: 'Ajin OVA', myAnimeListUrl: 'https://myanimelist.net/anime/36625/' };
+    assert.deepEqual(await fetchMyAnimeListRelease(fetchHttp, page), {
+      kind: 'OVA',
+      airDates: { first: day('2017-04-07'), last: day('2017-04-07') },
+    });
+  });
+
+  it('is that of the anime with the name of the page, asked once for both audios', async () => {
+    const { asked, fetchHttp } = search(part2, ajin);
+    const both = await Promise.all(
+      ['Ajin OVA', 'Ajin OVA - Dublado'].map((title) => fetchMyAnimeListRelease(fetchHttp, { title }))
+    );
+    const release = { kind: 'OVA', airDates: { first: day('2016-05-06'), last: day('2016-10-07') } };
+    assert.deepEqual(both, [release, release]);
+    assert.deepEqual(asked, ['Ajin OVA']);
+  });
+
+  it('is unknown for another anime, and without the days', async () => {
+    assert.equal(await fetchMyAnimeListRelease(search(part2).fetchHttp, { title: 'Ajin OVA' }), null);
+    for (const aired of ['May 6, 2016 to ?', '2016', 'May 2016 to Oct 2016', 'Not available']) {
+      const { fetchHttp } = search(item(1, 'Ajin OVA', 'OVA', aired));
+      assert.deepEqual(await fetchMyAnimeListRelease(fetchHttp, { title: 'Ajin OVA' }), { kind: 'OVA', airDates: null });
+    }
+  });
+
+  it('is asked again some time after it did not answer', async () => {
+    vi.useFakeTimers();
+    try {
+      let refusals = 0;
+      const { asked, fetchHttp } = search(ajin);
+      const refuses: HttpFetcher = async (url, init) => {
+        if (refusals > 0) return fetchHttp(url, init);
+        refusals += 1;
+        return { ok: false, status: 405, finalUrl: url, body: '' };
+      };
+      assert.equal(await fetchMyAnimeListRelease(refuses, { title: 'Ajin OVA' }), null);
+      assert.equal(await fetchMyAnimeListRelease(refuses, { title: 'Ajin OVA' }), null);
+      assert.deepEqual(asked, []);
+      vi.advanceTimersByTime(11 * 60_000);
+      assert.equal((await fetchMyAnimeListRelease(refuses, { title: 'Ajin OVA' }))?.kind, 'OVA');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -23,6 +23,22 @@ export function resolveSeekBaseTimeSec(
     : 0;
 }
 
+export function resolveNextSeekOriginSec(
+  activeGuard: WebActiveSeekGuard | null,
+  baseTimeSec: number,
+  nextTargetSec: number,
+): number {
+  const safeBase = Number.isFinite(baseTimeSec) && baseTimeSec >= 0 ? baseTimeSec : 0;
+  if (!activeGuard) return safeBase;
+  const prevDelta = activeGuard.targetSec - activeGuard.originSec;
+  const stepDelta = nextTargetSec - safeBase;
+  if (prevDelta === 0 || stepDelta === 0) return safeBase;
+  if (Math.sign(prevDelta) !== Math.sign(stepDelta)) {
+    return safeBase;
+  }
+  return activeGuard.originSec;
+}
+
 export function shouldAcceptWebTimeUpdate(
   reportedTimeSec: number,
   videoSeeking: boolean,
@@ -50,8 +66,12 @@ export function shouldAcceptWebTimeUpdate(
   const targetFloorSec = Math.floor(activeGuard.targetSec);
 
   if (delta > 0) {
+    const maxForwardOvershootSec = Math.max(2.5, (Math.max(0, elapsedMs) / 1000) * 2.5 + 1.5);
+    const maxAcceptable = activeGuard.targetSec + maxForwardOvershootSec;
     if (dist < 1.5) {
-      const arrived = reportedTimeSec >= Math.max(0, activeGuard.targetSec - tightTolSec);
+      const arrived =
+        reportedTimeSec >= Math.max(0, activeGuard.targetSec - tightTolSec) &&
+        reportedTimeSec <= maxAcceptable;
       return { accept: arrived, clearGuard: arrived };
     }
     const lower =
@@ -59,7 +79,7 @@ export function shouldAcceptWebTimeUpdate(
         ? activeGuard.targetSec - relaxedTolSec
         : Math.max(activeGuard.targetSec - tightTolSec, targetFloorSec);
     const minAcceptable = Math.max(activeGuard.originSec + Math.min(dist / 2, 1), lower);
-    const arrived = reportedTimeSec >= minAcceptable;
+    const arrived = reportedTimeSec >= minAcceptable && reportedTimeSec <= maxAcceptable;
     return { accept: arrived, clearGuard: arrived };
   }
 

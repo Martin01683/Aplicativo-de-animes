@@ -305,7 +305,7 @@ describe('TvCastModal upgraded configuration UI', () => {
         qualityLabel: '1080p (Full HD)',
         offlineMeta: {
           sizeBytes: Math.round(183.4 * 1024 * 1024),
-          format: 'mp4',
+          formatLabel: 'MP4',
           originProviderName: 'TopAnimes',
           originServerName: 'KojimaCDN',
         },
@@ -339,6 +339,77 @@ describe('TvCastModal upgraded configuration UI', () => {
     const offlineBtn = document.querySelector('[data-cast-server-option="offline-local"]');
     expect(offlineBtn).not.toBeNull();
     expect(offlineBtn?.querySelector('[data-cast-offline-audio-badge="DUB"]')?.textContent).toContain('Dublado');
-    expect(offlineBtn?.textContent).toContain('183.4 MB · TopAnimes · KojimaCDN · MP4');
+    expect(offlineBtn?.textContent).toContain('183,4 MB · TopAnimes · KojimaCDN · MP4');
+  });
+
+  it('portals into document.body above player layers, exits fullscreen on open, and colors healthy torrent seeds green', () => {
+    const exitFullscreen = vi.fn(() => Promise.resolve());
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      value: document.createElement('div'),
+    });
+    Object.defineProperty(document, 'exitFullscreen', {
+      configurable: true,
+      value: exitFullscreen,
+    });
+
+    const torrentServer: PlayerOption = {
+      nume: 'torrent-1',
+      label: 'Erai-raws',
+      embedUrl: 'magnet:?xt=urn:btih:abc',
+      providerKind: 'torrent',
+      sourceId: 'torrent:nyaa',
+      sourceName: 'Nyaa (Torrent)',
+      sourceKind: 'torrent',
+      audioType: 'LEG',
+      qualityLabel: '1080p',
+      torrentMeta: {
+        indexerId: 'nyaa',
+        indexerName: 'Nyaa',
+        resolution: '1080p',
+        releaseGroup: 'Erai-raws',
+        videoCodec: 'HEVC',
+        sizeLabel: '733,5 MB',
+        seeders: 125,
+      },
+    };
+
+    try {
+      render(
+        <TvCastModal
+          open={true}
+          onClose={vi.fn()}
+          castState={IDLE_TV_CAST_STATE}
+          mediaPayload={SAMPLE_PAYLOAD}
+          serverOptions={[torrentServer]}
+          activeServerNume="torrent-1"
+          onSelectCastServer={vi.fn()}
+          qualityOptions={SAMPLE_QUALITIES}
+          activeQualityId="https://cdn/1080.m3u8"
+          onSelectCastQuality={vi.fn()}
+          audioOptions={SAMPLE_AUDIOS}
+          activeAudioId="server-fixed-audio"
+          onSelectCastAudio={vi.fn()}
+          subtitleOptions={SAMPLE_SUBTITLES}
+          activeSubtitleId="sub-pt-signs"
+          onSelectCastSubtitle={vi.fn()}
+          onChangeVideoScale={vi.fn()}
+          onToast={vi.fn()}
+        />
+      );
+
+      expect(exitFullscreen).toHaveBeenCalledTimes(1);
+      const dialog = screen.getByRole('dialog', { name: 'Transmitir para TV' });
+      expect(dialog.parentElement).toBe(document.body);
+      expect(dialog.className).toContain('z-[135]');
+
+      const torrentBtn = document.querySelector('[data-cast-server-option="torrent-1"]');
+      const seedBadge = torrentBtn?.querySelector('[data-server-seed-health="healthy"]');
+      expect(seedBadge).not.toBeNull();
+      expect(seedBadge?.className).toContain('text-emerald-400');
+      expect(seedBadge?.textContent).toContain('125 seeds');
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: null });
+    }
   });
 });

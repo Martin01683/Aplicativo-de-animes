@@ -243,9 +243,12 @@ export function computeAdaptiveMediaCacheTtlMs(
     lastAirDate?: string;
     firstAirDate?: string;
     episodes?: readonly AnimeEpisodeLink[];
+    officialEpisodesFailed?: boolean;
+    officialEpisodesSavedAt?: number;
   },
   nowMs = Date.now()
 ): number {
+  if (details.officialEpisodesFailed || details.officialEpisodesSavedAt) return 0;
   const nowSec = Math.floor(nowMs / 1000);
   const episodes = details.episodes || [];
 
@@ -305,6 +308,108 @@ export function isEpisodeMarkableAsWatched(
   if (isEpisodeAvailableOnServer(ep)) return true;
   const countdown = formatEpisodeCountdown(ep.airingAt, nowMs, ep.date);
   return countdown.state === 'pending' || countdown.state === 'now';
+}
+
+export interface TorrentEpisodeAvailabilityEntry {
+  hasLeg: boolean;
+  hasDub: boolean;
+}
+
+export interface AnimeTorrentAvailabilityResult {
+  bySeasonEpisode: Record<string, TorrentEpisodeAvailabilityEntry>;
+  byAbsoluteEpisode: Record<string, TorrentEpisodeAvailabilityEntry>;
+  seasonPacks: Record<string, TorrentEpisodeAvailabilityEntry>;
+  movieAvailable?: TorrentEpisodeAvailabilityEntry;
+  checkedIndexers: number;
+}
+
+export function isEpisodeVerifiedInTorrentAvailability(
+  ep: { seasonNumber?: number | null; episodeNumber?: number | null },
+  availability: AnimeTorrentAvailabilityResult | null | undefined,
+  audioFilter: 'ALL' | 'DUB' | 'LEG' = 'ALL',
+  options?: { isMovie?: boolean; absoluteEpisodeNumber?: number | null }
+): boolean {
+  if (!availability) return false;
+
+  const matchesAudio = (entry?: TorrentEpisodeAvailabilityEntry): boolean => {
+    if (!entry) return false;
+    if (audioFilter === 'DUB') return entry.hasDub;
+    if (audioFilter === 'LEG') return entry.hasLeg;
+    return entry.hasLeg || entry.hasDub;
+  };
+
+  if (options?.isMovie && matchesAudio(availability.movieAvailable)) {
+    return true;
+  }
+
+  const epNum = ep.episodeNumber;
+  if (typeof epNum !== 'number' || !Number.isFinite(epNum) || epNum <= 0) {
+    return false;
+  }
+  const seasonNum =
+    typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber) && ep.seasonNumber >= 0
+      ? Math.floor(ep.seasonNumber)
+      : 1;
+
+  if (matchesAudio(availability.bySeasonEpisode[`${seasonNum}:${epNum}`])) {
+    return true;
+  }
+
+  // Specials (season 0) ONLY match explicit season 0 / special torrent entries
+  if (seasonNum === 0) {
+    return false;
+  }
+
+  if (matchesAudio(availability.seasonPacks[String(seasonNum)])) {
+    return true;
+  }
+
+  if (seasonNum === 1 && matchesAudio(availability.byAbsoluteEpisode[String(epNum)])) {
+    return true;
+  }
+
+  const absNum = options?.absoluteEpisodeNumber;
+  if (
+    typeof absNum === 'number' &&
+    Number.isFinite(absNum) &&
+    absNum > 0 &&
+    matchesAudio(availability.byAbsoluteEpisode[String(Math.floor(absNum))])
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Returns true when an episode can be opened/played:
+ * - Always true when available on HTTP streaming servers.
+ * - When `verifiedTorrentAvailable` is provided, trusts real per-episode/per-language verification.
+ * - Legacy fallback: when `allowTorrentForAired` is true (without verified flag), allows aired episodes.
+ */
+export function isEpisodePlayable(
+  ep: Pick<AnimeEpisodeLink, 'availableOnServer' | 'airingAt' | 'date'> | null | undefined,
+  options?: { allowTorrentForAired?: boolean; verifiedTorrentAvailable?: boolean; nowMs?: number }
+): boolean {
+  if (!ep) return false;
+  if (isEpisodeAvailableOnServer(ep)) return true;
+  if (options?.verifiedTorrentAvailable !== undefined) {
+    return Boolean(options.verifiedTorrentAvailable);
+  }
+  if (!options?.allowTorrentForAired) return false;
+  return isEpisodeMarkableAsWatched(ep, options.nowMs);
+}
+
+/**
+ * Returns true when an episode is unlocked strictly via active torrent indexers
+ * (absent from HTTP streaming providers, yet verified available via torrent or legacy aired hint).
+ */
+export function isEpisodeTorrentOnlyAvailable(
+  ep: Pick<AnimeEpisodeLink, 'availableOnServer' | 'airingAt' | 'date'> | null | undefined,
+  options?: { allowTorrentForAired?: boolean; verifiedTorrentAvailable?: boolean; nowMs?: number }
+): boolean {
+  if (!ep) return false;
+  return !isEpisodeAvailableOnServer(ep) && isEpisodePlayable(ep, options);
 }
 
 /**
@@ -680,7 +785,8 @@ export function formatEpisodeCardTitle(
  * never wrap the main button into multiple lines.
  */
 export function formatEpisodePlayCtaLabel(
-  ep: Pick<AnimeEpisodeLink, 'title' | 'episodeNumber' | 'seasonNumber'>,
+  ep: Pick<AnimeEpisodeLink, 'title' | 'episodeNumber' | 'seasonNumber'> &
+    Partial<Pick<AnimeEpisodeLink, 'numberLabel'>>,
   isMovie = false
 ): string {
   if (isMovie) return 'Assistir Filme';
@@ -692,7 +798,7 @@ export function formatEpisodePlayCtaLabel(
   ) {
     const sNum = normalizeSeasonNum(ep.seasonNumber);
     if (sNum === 0) {
-      return /\bova\b/i.test(ep.title || '')
+      return /\bova\b/i.test(`${ep.numberLabel || ''} ${ep.title || ''}`)
         ? `Assistir OVA ${ep.episodeNumber}`
         : `Assistir Especial ${ep.episodeNumber}`;
     }
@@ -1306,8 +1412,10 @@ export function mergeServerAndCatalogEpisodes(params: {
 
     if (matchedServer) {
       consumedServerUrls.add(matchedServer.url);
+      // The name that the page of a special gives it, when the catalog does not have one
+      const isNamedByItsPage = sNum === 0 && matchedServer.title.startsWith(`${catEp.title} — `);
       const hasRichCatalogTitle =
-        Boolean(catEp.title) && !isGenericEpisodeTitle(catEp.title);
+        Boolean(catEp.title) && !isGenericEpisodeTitle(catEp.title) && !isNamedByItsPage;
       const preferCatalogTitle =
         hasRichCatalogTitle ||
         (Boolean(catEp.title) && isGenericEpisodeTitle(matchedServer.title));

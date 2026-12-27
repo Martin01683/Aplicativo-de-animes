@@ -1,3 +1,4 @@
+import { isUncensoredEpisodeTitle, stripUncensoredTag } from './episodeAvailability';
 import {
   canonicalEpisodeKey,
   extractEpisodeNumber,
@@ -6,6 +7,12 @@ import {
   normalizeTopAnimesUrl,
 } from './favoriteAlerts';
 import { isAnisyncUri } from './catalog/idCodec';
+import {
+  catalogAirDate,
+  episodesASiteMayNumber,
+  placePartPageOnCatalog,
+} from './catalog/seasonParts';
+import { extractSeasonAndPartInfo, seasonNamedByTitle } from './catalog/seasonUnifier';
 import {
   resolveOfflineDownloadMeta,
   summarizeOfflineGroupAudio,
@@ -22,6 +29,8 @@ import {
   type EpisodeProgressMap,
 } from './playbackProgress';
 import type {
+  AnimeDetails,
+  AnimeEpisodeLink,
   CatalogMediaItem,
   FavoriteAlertEntry,
   FavoriteBaselineMap,
@@ -36,6 +45,7 @@ export type PendingSortId = 'recent' | 'alpha';
 export type SettingsCategoryId =
   | 'general'
   | 'providers'
+  | 'releases'
   | 'metadata'
   | 'downloads'
   | 'notifications'
@@ -44,6 +54,9 @@ export type SettingsCategoryId =
 export type SettingsFocusTarget =
   | SettingsCategoryId
   | 'sources'
+  | 'torrents'
+  | 'profiles'
+  | 'indexers'
   | 'catalog'
   | 'updates';
 
@@ -113,6 +126,11 @@ export function resolveSettingsCategory(
     case 'sources':
     case 'providers':
       return 'providers';
+    case 'releases':
+    case 'torrents':
+    case 'profiles':
+    case 'indexers':
+      return 'releases';
     case 'catalog':
     case 'metadata':
       return 'metadata';
@@ -132,14 +150,21 @@ export function resolveSettingsCategory(
 export type SettingsMobileBackAction = 'close' | 'index';
 
 /**
- * Decides what the mobile back button inside a Settings category subpage does:
- * always returns to the Settings main menu ('index') so the user can browse
- * other categories before closing Settings with a second back tap.
+ * Decides what the mobile back button (Android Back or header Back) inside a Settings
+ * category subpage does:
+ * - When opened directly into a subpage via shortcut from another screen (e.g.
+ *   Listas > Downloads -> Downloads e Armazenamento), returns 'close' so the user goes
+ *   straight back to the originating screen.
+ * - When entered through the Settings index, returns 'index' so the user returns to
+ *   the Settings category list before closing on a second back press.
  */
-export function resolveSettingsMobileBackAction(_params: {
+export function resolveSettingsMobileBackAction(params: {
   openedDirectlyToCategory: boolean;
   navigatedViaIndex: boolean;
 }): SettingsMobileBackAction {
+  if (params.openedDirectlyToCategory && !params.navigatedViaIndex) {
+    return 'close';
+  }
   return 'index';
 }
 
@@ -464,6 +489,84 @@ function stripRedundantSeriesPrefixFromTitle(
 const EPISODE_LABEL_PREFIX_RE =
   /^(?:epis[oó]dio|episode|ep\.?)\s*0*(\d+(?:[.,]\d+)?)(?!\d)\s*(?:[-–—:|]\s*)?(.*)$/i;
 
+const LEADING_SEASON_AND_EPISODE_RE =
+  /^(?:(?:t\s*0*(\d{1,2})|(?:temporada|season)\s*0*(\d{1,2})|0*(\d{1,2})\s*(?:ª|a|st|nd|rd|th)?\s*(?:temporada|season))\s*(?:[·•\-–—:|]+\s*|\s+))((?:epis[oó]dio|episode|ep\.?|esp(?:ecial)?\.?|ova)\b.*)$/i;
+
+const LEADING_SXEX_RE =
+  /^s0*(\d{1,2})\s*e0*(\d+(?:[.,]\d+)?)(?!\d)\s*(?:[-–—:|·•]\s*)?(.*)$/i;
+
+const LEADING_NUM_X_NUM_RE =
+  /^0*(\d{1,2})\s*x\s*0*(\d+(?:[.,]\d+)?)(?!\d)\s*(?:[-–—:|·•]\s*)?(.*)$/i;
+
+/**
+ * Strips any leading season token (`T2 · `, `Temporada 2 — `, `2ª Temporada — `, `S02E01`, `2x01`)
+ * from an episode subtitle so the season belongs on the anime title instead of the episode label.
+ */
+export function stripLeadingSeasonPrefixFromEpisodeLabel(rawLabel: string): {
+  seasonNumber: number | null;
+  label: string;
+} {
+  const trimmed = String(rawLabel || '').trim();
+  if (!trimmed) return { seasonNumber: null, label: '' };
+
+  const seasonEpMatch = trimmed.match(LEADING_SEASON_AND_EPISODE_RE);
+  if (seasonEpMatch) {
+    const rawSeason = seasonEpMatch[1] || seasonEpMatch[2] || seasonEpMatch[3];
+    const parsedSeason = rawSeason ? Number.parseInt(rawSeason, 10) : NaN;
+    const rest = (seasonEpMatch[4] || '').trim();
+    return {
+      seasonNumber: Number.isFinite(parsedSeason) && parsedSeason >= 0 ? parsedSeason : null,
+      label: rest,
+    };
+  }
+
+  const sxexMatch = trimmed.match(LEADING_SXEX_RE);
+  if (sxexMatch?.[1] && sxexMatch[2]) {
+    const parsedSeason = Number.parseInt(sxexMatch[1], 10);
+    const epNum = sxexMatch[2];
+    const rest = (sxexMatch[3] || '').trim();
+    return {
+      seasonNumber: Number.isFinite(parsedSeason) && parsedSeason >= 0 ? parsedSeason : null,
+      label: rest ? `EP ${epNum} — ${rest}` : `EP ${epNum}`,
+    };
+  }
+
+  const numXMatch = trimmed.match(LEADING_NUM_X_NUM_RE);
+  if (numXMatch?.[1] && numXMatch[2]) {
+    const parsedSeason = Number.parseInt(numXMatch[1], 10);
+    const epNum = numXMatch[2];
+    const rest = (numXMatch[3] || '').trim();
+    return {
+      seasonNumber: Number.isFinite(parsedSeason) && parsedSeason >= 0 ? parsedSeason : null,
+      label: rest ? `EP ${epNum} — ${rest}` : `EP ${epNum}`,
+    };
+  }
+
+  return { seasonNumber: null, label: trimmed };
+}
+
+/** Whether the title already names a later season or part ("… 2nd Season", "… Part 2"). */
+function titleTellsSeason(title: string): boolean {
+  const { seasonNumber, partNumber, isFinalSeason } = extractSeasonAndPartInfo(title);
+  return (seasonNumber ?? 1) >= 2 || (partNumber ?? 1) >= 2 || isFinalSeason;
+}
+
+/**
+ * Appends `— Nª Temporada` to an anime title when season >= 2 and the title does not
+ * already carry an explicit season or part indicator (matching catalogListMetadataEnricher).
+ */
+export function appendSeasonToSeriesTitle(
+  seriesTitle: string,
+  seasonNumber?: number | null
+): string {
+  const clean = String(seriesTitle || '').trim();
+  if (!clean) return clean;
+  if (typeof seasonNumber !== 'number' || !Number.isFinite(seasonNumber) || seasonNumber < 2) {
+    return clean;
+  }
+  return titleTellsSeason(clean) ? clean : `${clean} — ${Math.floor(seasonNumber)}ª Temporada`;
+}
+
 /**
  * Deixa o número do episódio sempre como "EP N", o formato dos outros cards: o mesmo anime
  * guardava "Episódio 10 — Arrogância e Vergonha" (episódio aberto no player nativo) ao lado de
@@ -474,6 +577,27 @@ function normalizeEpisodeLabelPrefix(label: string): string {
   if (!match?.[1]) return label;
   const rest = (match[2] || '').trim();
   return rest ? `EP ${match[1]} — ${rest}` : `EP ${match[1]}`;
+}
+
+function resolveSeasonNumberForHistoryEntry(
+  entry: Pick<WatchHistoryEntry, 'title' | 'url' | 'seasonNumber'>,
+  extractedFromSubtitle: number | null
+): number | null {
+  if (extractedFromSubtitle !== null && extractedFromSubtitle >= 0) {
+    return extractedFromSubtitle;
+  }
+  if (
+    typeof entry.seasonNumber === 'number' &&
+    Number.isFinite(entry.seasonNumber) &&
+    entry.seasonNumber >= 0
+  ) {
+    return Math.floor(entry.seasonNumber);
+  }
+  return (
+    extractSeasonNumberFromTextOrUrl(entry.title) ??
+    extractSeasonNumberFromTextOrUrl(entry.url) ??
+    null
+  );
 }
 
 /**
@@ -496,7 +620,8 @@ export function formatContinueWatchingSubtitle(
   );
   const normalizedRemainder = normalizeSearchFold(normalizeQuotesForPrefixMatch(remainder));
   if (remainder && normalizedRemainder !== normalizedDisplaySeries) {
-    return normalizeEpisodeLabelPrefix(remainder);
+    const { label: withoutSeason } = stripLeadingSeasonPrefixFromEpisodeLabel(remainder);
+    return normalizeEpisodeLabelPrefix(withoutSeason || remainder);
   }
 
   if (entry.kind === 'movie' || /\/filmes\//i.test(entry.url || '')) {
@@ -507,20 +632,18 @@ export function formatContinueWatchingSubtitle(
     typeof entry.episodeNumber === 'number' && Number.isFinite(entry.episodeNumber) && entry.episodeNumber > 0
       ? entry.episodeNumber
       : (extractEpisodeNumber(entry.title || '') ?? extractEpisodeNumber(entry.url || ''));
-  const seasonNum =
-    typeof entry.seasonNumber === 'number' && Number.isFinite(entry.seasonNumber) && entry.seasonNumber >= 0
-      ? Math.floor(entry.seasonNumber)
-      : (extractSeasonNumberFromTextOrUrl(entry.title) ??
-        extractSeasonNumberFromTextOrUrl(entry.url) ??
-        null);
+  const seasonNum = resolveSeasonNumberForHistoryEntry(entry, null);
 
   if (epNum !== null) {
     if (seasonNum === 0) return `Especial ${epNum}`;
-    if (seasonNum !== null && seasonNum > 1) return `T${seasonNum} · EP ${epNum}`;
     return `EP ${epNum}`;
   }
 
-  return cleanTitle ? normalizeEpisodeLabelPrefix(cleanTitle) : 'Episódio';
+  if (cleanTitle) {
+    const { label: withoutSeason } = stripLeadingSeasonPrefixFromEpisodeLabel(cleanTitle);
+    return normalizeEpisodeLabelPrefix(withoutSeason || cleanTitle);
+  }
+  return 'Episódio';
 }
 
 /**
@@ -571,12 +694,27 @@ export function formatHistoryCardTitleAndSubtitle(
   }
 
   const seriesName = getHistoryEntrySeriesName(entry);
-  const cardTitle = cleanDisplayTitle(seriesName || entry.title) || 'Anime';
-  const episodeSubtitle = formatContinueWatchingSubtitle(entry, cardTitle);
+  const baseCardTitle = cleanDisplayTitle(seriesName || entry.title) || 'Anime';
+  const cleanTitle = cleanDisplayTitle(entry.title);
+  const rawRemainder = stripRedundantSeriesPrefixFromTitle(cleanTitle, [
+    baseCardTitle,
+    cleanDisplayTitle(entry.seriesTitle),
+    cleanDisplayTitle(seriesName),
+  ]);
+  const { seasonNumber: subtitleSeason } = stripLeadingSeasonPrefixFromEpisodeLabel(rawRemainder);
+  const resolvedSeason = resolveSeasonNumberForHistoryEntry(entry, subtitleSeason);
+  const cardTitle = appendSeasonToSeriesTitle(baseCardTitle, resolvedSeason);
+
+  const episodeSubtitle = formatContinueWatchingSubtitle(entry, baseCardTitle);
+  const normalizedBase = normalizeSearchFold(normalizeQuotesForPrefixMatch(baseCardTitle));
   const normalizedCard = normalizeSearchFold(normalizeQuotesForPrefixMatch(cardTitle));
   const normalizedEpisode = normalizeSearchFold(normalizeQuotesForPrefixMatch(episodeSubtitle));
   const episodeLabel =
-    episodeSubtitle && normalizedEpisode !== normalizedCard ? episodeSubtitle : undefined;
+    episodeSubtitle &&
+    normalizedEpisode !== normalizedCard &&
+    normalizedEpisode !== normalizedBase
+      ? episodeSubtitle
+      : undefined;
 
   return { cardTitle, episodeLabel };
 }
@@ -1123,10 +1261,18 @@ export function buildPendingListItems(params: {
       seriesTitle: fallbackSeriesTitle,
     });
     const matchedFav = entryKeys.map((k) => favoriteBySeriesKey.get(k)).find(Boolean);
-    const cleanSeriesTitle = matchedFav
+    const baseSeriesTitle = matchedFav
       ? cleanDisplayTitle(matchedFav.title)
       : fallbackSeriesTitle;
-    const cleanEntrySubtitle = formatContinueWatchingSubtitle(entry, cleanSeriesTitle);
+    const rawEntryRemainder = stripRedundantSeriesPrefixFromTitle(cleanDisplayTitle(entry.title), [
+      baseSeriesTitle,
+      fallbackSeriesTitle,
+      cleanDisplayTitle(entry.seriesTitle),
+    ]);
+    const { seasonNumber: subtitleSeason } = stripLeadingSeasonPrefixFromEpisodeLabel(rawEntryRemainder);
+    const resolvedSeason = resolveSeasonNumberForHistoryEntry(entry, subtitleSeason);
+    const cleanSeriesTitle = appendSeasonToSeriesTitle(baseSeriesTitle, resolvedSeason);
+    const cleanEntrySubtitle = formatContinueWatchingSubtitle(entry, baseSeriesTitle);
     const pct = dur > 0 ? Math.min(99, Math.max(4, (pos / dur) * 100)) : 15;
 
     for (const k of entryKeys) {
@@ -1763,4 +1909,178 @@ export const CLEAR_ALL_HISTORY_LOCK_SECONDS = 10;
 export function formatClearAllHistoryConfirmLabel(remainingSeconds: number): string {
   const safe = Number.isFinite(remainingSeconds) ? Math.max(0, Math.ceil(remainingSeconds)) : 0;
   return safe > 0 ? `Limpar histórico (${safe})` : 'Limpar histórico';
+}
+
+export function extractReleaseEpisodeNumber(
+  item: Pick<CatalogMediaItem, 'episodeLabel' | 'url'>
+): number | null {
+  const fromLabel = item.episodeLabel?.match(
+    /(?:epis[oó]dio|episode|ep\.?)\s*0*(\d+(?:[.,]\d+)?)/i
+  );
+  if (fromLabel?.[1]) {
+    const n = Number(fromLabel[1].replace(',', '.'));
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const fromUrl = item.url?.match(/(?:episodio|episode|ep)[-_]?0*(\d+(?:[.,]\d+)?)/i);
+  if (fromUrl?.[1]) {
+    const n = Number(fromUrl[1].replace(',', '.'));
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+export function releaseItemNeedsEpisodeTitle(
+  item: Pick<CatalogMediaItem, 'kind' | 'episodeLabel'>
+): boolean {
+  if (item.kind !== 'episode') return false;
+  const label = (item.episodeLabel || '').trim();
+  if (!label) return false;
+  const cleaned = stripUncensoredTag(label).trim();
+  return !/\s[—–-]\s+\S/.test(cleaned);
+}
+
+type ReleaseCard = Pick<CatalogMediaItem, 'title' | 'providerTitle' | 'episodeLabel' | 'url'> &
+  Partial<Pick<CatalogMediaItem, 'audioType'>>;
+
+type ReleaseEpisode = Pick<AnimeEpisodeLink, 'seasonNumber' | 'episodeNumber' | 'title'> &
+  Partial<AnimeEpisodeLink>;
+
+/** A card is shown for a while after its episode aired, and TheTVDB may date it a day or two later. */
+const RELEASE_AIRED_WITHIN_SEC = 21 * 86400;
+const RELEASE_AIRS_WITHIN_SEC = 2 * 86400;
+
+/** The episode with the card's number that aired last: a subtitled card is posted on that day. */
+function findJustAiredEpisode<T extends ReleaseEpisode>(
+  epNum: number,
+  episodes: readonly T[],
+  nowMs: number
+): T | undefined {
+  const now = nowMs / 1000;
+  let nearest: { episode: T; distance: number } | undefined;
+  for (const episode of episodesASiteMayNumber(epNum, episodes)) {
+    const airedAt = catalogAirDate(episode);
+    if (airedAt === undefined) continue;
+    if (airedAt < now - RELEASE_AIRED_WITHIN_SEC || airedAt > now + RELEASE_AIRS_WITHIN_SEC) continue;
+    const distance = Math.abs(now - airedAt);
+    if (!nearest || distance < nearest.distance) nearest = { episode, distance };
+  }
+  return nearest?.episode;
+}
+
+/** The episode that the site's own title points to: its season and part, or the first season. */
+function findEpisodeByReleaseTitle<T extends ReleaseEpisode>(
+  item: ReleaseCard,
+  epNum: number,
+  regularEps: readonly T[]
+): T | undefined {
+  const info = extractSeasonAndPartInfo(item.providerTitle || item.title);
+  const at = (season: number, number: number) =>
+    regularEps.find((e) => (e.seasonNumber ?? 1) === season && e.episodeNumber === number);
+
+  const isPart = info.partNumber !== null && info.partNumber > 1;
+  if (isPart) {
+    const placement = placePartPageOnCatalog({
+      partNumber: info.partNumber!,
+      // A release is most likely from the newest season
+      seasonHint: seasonNamedByTitle(info) ?? Math.max(1, ...regularEps.map((e) => e.seasonNumber ?? 1)),
+      pageEpisodes: [{ episodeNumber: epNum }],
+      catalogEpisodes: regularEps,
+      datesAreAirDates: false,
+    });
+    if (placement) return at(placement.seasonNumber, epNum + placement.episodeOffset);
+  }
+  const seasonInUrl = item.url?.match(/\bS0?(\d{1,2})E\d+/i)?.[1];
+  const season =
+    info.seasonNumber ??
+    (seasonInUrl ? Number(seasonInUrl) : isPart ? null : seasonNamedByTitle(info));
+  return season === null ? undefined : at(season, epNum);
+}
+
+/** Every episode of a series, with the addresses of its dubbed and subtitled versions. */
+export function releaseSeriesEpisodes(
+  details: Pick<AnimeDetails, 'episodes' | 'audioTracks'>
+): AnimeEpisodeLink[] {
+  const { LEG, DUB } = details.audioTracks ?? {};
+  return [...details.episodes, ...(LEG?.episodes ?? []), ...(DUB?.episodes ?? [])];
+}
+
+/**
+ * The series episode a "Novos lançamentos" card is about, with TheTVDB's number for it. Sites count
+ * their own way ("EP 11" of a "Part 2" page is episode 24 of season 4), so the card's number alone
+ * does not tell: its address does, then the date the episodes aired, then the site's title.
+ */
+export function findMatchingReleaseEpisode<T extends ReleaseEpisode>(
+  item: ReleaseCard,
+  episodes: readonly T[],
+  nowMs = Date.now()
+): { epNum: number; matched: T } | null {
+  const cardUrl = item.url ? canonicalEpisodeKey(item.url) : '';
+  const byAddress = cardUrl
+    ? episodes.find((e) => e.url && canonicalEpisodeKey(e.url) === cardUrl)
+    : undefined;
+  const cardNumber = extractReleaseEpisodeNumber(item);
+  if (byAddress) {
+    const epNum = byAddress.episodeNumber ?? cardNumber;
+    return epNum === null ? null : { epNum, matched: byAddress };
+  }
+  if (cardNumber === null) return null;
+
+  const regularEps = episodes.filter((e) => (e.seasonNumber ?? 1) > 0);
+  const latestWithNumber = regularEps
+    .filter((e) => e.episodeNumber === cardNumber)
+    .reduce<T | undefined>(
+      (best, cur) => (!best || (cur.seasonNumber ?? 1) >= (best.seasonNumber ?? 1) ? cur : best),
+      undefined
+    );
+  const matched =
+    // Dubbed episodes come out weeks after they aired
+    (item.audioType !== 'DUB' && findJustAiredEpisode(cardNumber, regularEps, nowMs)) ||
+    findEpisodeByReleaseTitle(item, cardNumber, regularEps) ||
+    latestWithNumber;
+  return matched ? { epNum: matched.episodeNumber ?? cardNumber, matched } : null;
+}
+
+export function resolveEnrichedReleaseEpisodeLabel(
+  item: ReleaseCard & Pick<CatalogMediaItem, 'uncensored'>,
+  episodes: readonly ReleaseEpisode[],
+  localizedTitleOverride?: string,
+  options: {
+    /** The series' name, for a card whose title still tells the season in the site's words. */
+    seriesTitle?: string;
+    now?: number;
+  } = {}
+): { episodeLabel: string; title?: string; uncensored: boolean } | null {
+  const found = findMatchingReleaseEpisode(item, episodes, options.now);
+  if (!found) return null;
+  const { epNum, matched } = found;
+  const rawTitle = (localizedTitleOverride || matched.title || '').trim();
+  if (!rawTitle) return null;
+
+  const uncensored = Boolean(
+    item.uncensored ||
+      isUncensoredEpisodeTitle(item.episodeLabel) ||
+      isUncensoredEpisodeTitle(matched.title)
+  );
+  const cleanedName = stripUncensoredTag(rawTitle)
+    .replace(
+      /^(?:t\d+\s*[·•-]\s*)?(?:epis[oó]dio|episode|ep\.?)\s*0*\d+(?:[.,]\d+)?\s*(?:[-–—:|]\s*)?/i,
+      ''
+    )
+    .trim();
+  if (!cleanedName) return null;
+
+  const seasonNum = matched.seasonNumber ?? 1;
+  const hasSiteTitle = !item.providerTitle || item.providerTitle === item.title;
+  const seriesTitle =
+    hasSiteTitle && titleTellsSeason(item.title) ? cleanDisplayTitle(options.seriesTitle || '') : '';
+  const baseCardTitle = seriesTitle || cleanDisplayTitle(item.title);
+  const nextTitle =
+    (seasonNum > 1 || seriesTitle) && baseCardTitle
+      ? appendSeasonToSeriesTitle(baseCardTitle, seasonNum)
+      : undefined;
+  return {
+    episodeLabel: `EP ${epNum} — ${cleanedName}`,
+    ...(nextTitle && nextTitle !== item.title ? { title: nextTitle } : {}),
+    uncensored,
+  };
 }

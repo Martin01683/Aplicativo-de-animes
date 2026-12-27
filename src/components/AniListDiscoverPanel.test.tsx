@@ -194,6 +194,58 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
     expect(verifyDiscoverItemAvailabilityMock).toHaveBeenCalledTimes(2);
   });
 
+  it('looks for the dub on the other site, and keeps what it has when that fails', async () => {
+    const subtitled = (id: number, title: string) => ({
+      id: `anilist-${id}`,
+      title,
+      alternativeTitles: [title],
+      url: `https://topanimes.org/animes/${id}/`,
+      kind: 'anime' as const,
+      poster: 'https://img/poster.jpg',
+      audioType: 'LEG' as const,
+      year: '2020',
+      externalIds: { aniListId: id },
+      providerAvailability: {
+        available: true,
+        hasLeg: true,
+        hasDub: false,
+        legUrl: `https://topanimes.org/animes/${id}/`,
+        providerNames: ['TopAnimes'],
+        mayHaveOtherAudio: true,
+      },
+    });
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({
+        hasNextPage: false,
+        nextAniListPage: null,
+        items: [subtitled(113415, 'Jujutsu Kaisen'), subtitled(4081, 'Natsume Yuujinchou')],
+      })
+    );
+    verifyDiscoverItemAvailabilityMock.mockImplementation(async ({ aniListId }: { aniListId: number }) =>
+      aniListId === 113415
+        ? {
+            available: true,
+            hasLeg: true,
+            hasDub: true,
+            legUrl: 'https://topanimes.org/animes/113415/',
+            dubUrl: 'https://www.hinatasoul.com/anime-dublado/jujutsu-kaisen-dublado',
+            providerNames: ['TopAnimes', 'Hinata Soul'],
+          }
+        : null
+    );
+    const onOpenItem = vi.fn();
+    render(<AniListDiscoverPanel active favorites={[]} onOpenItem={onOpenItem} onToggleFavorite={() => {}} />);
+
+    expect(await screen.findByText('DUB · LEG')).toBeInTheDocument();
+    expect(screen.getByText('LEG')).toBeInTheDocument();
+    expect(screen.queryByText('Verificando…')).not.toBeInTheDocument();
+    expect(screen.queryByText('Indisponível')).not.toBeInTheDocument();
+    await waitFor(() => expect(verifyDiscoverItemAvailabilityMock).toHaveBeenCalledTimes(2));
+
+    await userEvent.setup().click(screen.getByText('Jujutsu Kaisen'));
+    expect(onOpenItem).toHaveBeenCalledWith('https://topanimes.org/animes/113415/', 'anime', expect.anything());
+  });
+
   it('shows inline error on reload failure, supports load-more retry, and cycles tri-state tag filters cleanly', async () => {
     const user = userEvent.setup();
     fetchDiscoverCatalogCachedMock
@@ -686,5 +738,137 @@ describe('AniListDiscoverPanel & AniListTagPicker', () => {
       expect(screen.queryByTestId('per-tag-rank-editor')).not.toBeInTheDocument();
     });
     expect(consumeAndroidBackOverlay()).toBe(false);
+  });
+
+  it('batches multi-tag selections while AniListTagPicker is open and fires a single request on close (0 calls on no-op)', async () => {
+    const user = userEvent.setup();
+    fetchDiscoverCatalogCachedMock.mockResolvedValue(
+      makePageResponse({ hasNextPage: false, nextAniListPage: null })
+    );
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(1);
+
+    // Open picker and toggle multiple genres/tags slowly (> 500ms) — must NOT trigger background requests while open!
+    await user.click(
+      screen.getByRole('button', { name: 'Selecionar gêneros e tags do AniList' })
+    );
+    expect(screen.getByRole('button', { name: 'Fechar' })).toBeInTheDocument();
+
+    await user.click(await screen.findByRole('button', { name: /^Ação/i }));
+    // Footer button updates to "Aplicar" when pending changes exist while open
+    expect(screen.getByRole('button', { name: 'Aplicar' })).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText('Buscar gênero ou tag do AniList');
+    await user.type(searchInput, 'isekai');
+    await user.click(await screen.findByRole('button', { name: /^Isekai/i }));
+    await user.clear(searchInput);
+    await user.type(searchInput, 'bruxas');
+    const witchBtn = await screen.findByRole('button', { name: /^Bruxas/i });
+    await user.click(witchBtn);
+    await user.click(witchBtn); // exclude Witch
+
+    // Wait past the normal 450ms debounce while picker stays open -> still 0 extra requests!
+    await new Promise((r) => setTimeout(r, 520));
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(1);
+
+    // Clicking "Aplicar" closes the picker and fires ONE single batched request immediately
+    await user.click(screen.getByRole('button', { name: 'Aplicar' }));
+    await waitFor(() => expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(2));
+    expect(fetchDiscoverCatalogCachedMock.mock.calls[1][0]).toMatchObject({
+      genres: ['Action'],
+      tags: ['Isekai'],
+      excludeTags: ['Witch'],
+    });
+
+    // Opening the picker, toggling Fantasia 3x (include -> exclude -> none) back to identical state,
+    // and closing must fire 0 redundant requests!
+    await user.click(
+      screen.getByRole('button', { name: 'Selecionar gêneros e tags do AniList' })
+    );
+    const fantasyBtn = await screen.findByRole('button', { name: /^Fantasia/i });
+    await user.click(fantasyBtn);
+    await user.click(fantasyBtn);
+    await user.click(fantasyBtn);
+    await user.keyboard('{Escape}');
+    await new Promise((r) => setTimeout(r, 520));
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('displays live countdown on AniList 429 rate-limit error and auto-retries once when countdown reaches 0', async () => {
+    const rateErr = new Error(
+      'Limite temporário da API do AniList atingido. Aguarde 1s e tente novamente.'
+    ) as Error & { retryAfterSeconds?: number };
+    rateErr.retryAfterSeconds = 1;
+
+    fetchDiscoverCatalogCachedMock
+      .mockRejectedValueOnce(rateErr)
+      .mockResolvedValueOnce(makePageResponse({ hasNextPage: false, nextAniListPage: null }));
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(
+      await screen.findByText(/Tentando novamente em 1s/i)
+    ).toBeInTheDocument();
+
+    // After ~1s countdown expires, panel automatically retries without forceRefresh and renders items
+    expect(await screen.findByText('Sousou no Frieren', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(2);
+    expect(fetchDiscoverCatalogCachedMock.mock.calls[1][1]).toMatchObject({
+      forceRefresh: false,
+    });
+  });
+
+  it('does not double-fire when a prior 429 countdown expires while the tag picker is open and user applies new filters', async () => {
+    const user = userEvent.setup();
+    const rateErr = new Error(
+      'Limite temporário da API do AniList atingido. Aguarde 1s e tente novamente.'
+    ) as Error & { retryAfterSeconds?: number };
+    rateErr.retryAfterSeconds = 1;
+
+    fetchDiscoverCatalogCachedMock
+      .mockRejectedValueOnce(rateErr)
+      .mockResolvedValue(makePageResponse({ hasNextPage: false, nextAniListPage: null }));
+
+    render(
+      <AniListDiscoverPanel
+        active
+        favorites={[]}
+        onOpenItem={() => {}}
+        onToggleFavorite={() => {}}
+      />
+    );
+
+    expect(await screen.findByText(/Tentando novamente em 1s/i)).toBeInTheDocument();
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(1);
+
+    // Open picker while 1s countdown is running, wait for countdown to hit 0, pick Ação, then click Aplicar
+    await user.click(
+      screen.getByRole('button', { name: 'Selecionar gêneros e tags do AniList' })
+    );
+    await new Promise((r) => setTimeout(r, 1150));
+    await user.click(await screen.findByRole('button', { name: /^Ação/i }));
+    await user.click(screen.getByRole('button', { name: 'Aplicar' }));
+
+    expect(await screen.findByText('Sousou no Frieren')).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 200));
+    // Must be exactly 2 total calls (1 initial 429 + 1 single Aplicar call — NEVER a duplicate retry!)
+    expect(fetchDiscoverCatalogCachedMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -161,6 +161,132 @@ describe('DownloadOptionsModal', () => {
     );
   });
 
+  it('tells apart two releases of the same group and resolution', async () => {
+    const user = userEvent.setup();
+    const release = (nume: string, videoCodec: 'HEVC' | 'H.264', sizeLabel: string, seeders: number): PlayerOption => ({
+      nume,
+      label: 'Erai-raws',
+      embedUrl: `magnet:?xt=urn:btih:${nume}`,
+      providerKind: 'torrent',
+      sourceId: 'torrent:nyaa',
+      sourceName: 'Nyaa (Torrent)',
+      sourceKind: 'torrent',
+      audioType: 'LEG',
+      qualityLabel: 'WEBRip-1080p',
+      torrentMeta: { indexerId: 'nyaa', indexerName: 'Nyaa', resolution: '1080p', releaseGroup: 'Erai-raws', videoCodec, sizeLabel, seeders },
+    });
+    render(
+      <DownloadOptionsModal
+        open
+        title="Episódio 11"
+        options={[release('hevc', 'HEVC', '538,7 MB', 76), release('avc', 'H.264', '1,10 GB', 113)]}
+        onConfirm={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    const choices = [...document.querySelectorAll('[data-download-server-choice]')].map((b) => b.textContent);
+    expect(choices).toEqual([
+      'Automático',
+      expect.stringMatching(/^Nyaa \(Torrent\) · Erai-raws1080p · (HEVC · 538,7 MB · 76 seeds|H\.264 · 1,10 GB · 113 seeds)$/),
+      expect.stringMatching(/^Nyaa \(Torrent\) · Erai-raws1080p · (HEVC · 538,7 MB · 76 seeds|H\.264 · 1,10 GB · 113 seeds)$/),
+    ]);
+    expect(new Set(choices).size).toBe(3);
+    const hevcBtn = document.querySelector<HTMLElement>('[data-download-server-choice="hevc"]')!;
+    const seedEl = hevcBtn.querySelector('[data-server-seed-health="healthy"]');
+    expect(seedEl).not.toBeNull();
+    expect(seedEl?.className).toContain('text-emerald-400');
+    expect(seedEl?.textContent).toContain('76 seeds');
+
+    await user.click(hevcBtn);
+    expect(document.querySelector('[data-download-torrent-fixed-quality="true"]')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: /480p \(SD\)/i })).toBeNull();
+    const summary = document.querySelector('[data-download-options-summary]')!.textContent;
+    expect(summary).toBe('Legendado · 1080p · Nyaa (Torrent) · Erai-raws · HEVC · 538,7 MB');
+
+    // Returning to Automático restores the quality presets
+    await user.click(screen.getByRole('button', { name: /^Automático$/i }));
+    expect(screen.getByRole('button', { name: /480p \(SD\)/i })).toBeInTheDocument();
+  });
+
+  it('shows the torrent source and fixed quality even when it is the only option in Multi-áudio (and reassures on season packs)', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const varygMulti: PlayerOption = {
+      nume: 'torrent:nyaa:DUB:varyg',
+      label: 'VARYG',
+      embedUrl: 'magnet:?xt=urn:btih:varyg',
+      providerKind: 'torrent',
+      sourceId: 'torrent:nyaa',
+      sourceName: 'Nyaa (Torrent)',
+      sourceKind: 'torrent',
+      audioType: 'DUB',
+      isMultiAudio: true,
+      audioTracks: [
+        { id: 'pt-br', label: 'Português (BR)', language: 'pt-BR', isDefault: true },
+        { id: 'ja', label: 'Japonês', language: 'ja' },
+      ],
+      qualityLabel: 'WEBDL-1080p',
+      torrentMeta: {
+        indexerId: 'nyaa',
+        indexerName: 'Nyaa',
+        resolution: '1080p',
+        container: 'mkv',
+        releaseGroup: 'VARYG',
+        sizeLabel: '1,60 GB',
+        seeders: 26,
+        isSeasonPack: true,
+      },
+    };
+
+    render(
+      <DownloadOptionsModal
+        open
+        title="T2 · EP 1"
+        subtitle="Frieren e a Jornada para o Além"
+        options={[legOption1, dubOption1, varygMulti]}
+        selectedOption={legOption1}
+        resolvedEmbed={resolvedLegEmbed}
+        onConfirm={onConfirm}
+        onClose={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /Multi-áudio/i }));
+
+    // The single torrent release must be visible with green seeds, never hidden behind "Servidor automático"
+    const torrentBtn = document.querySelector<HTMLElement>(
+      `[data-download-server-choice="${varygMulti.nume}"]`
+    );
+    expect(torrentBtn).not.toBeNull();
+    expect(torrentBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(torrentBtn?.textContent).toContain('Nyaa (Torrent) · VARYG');
+    expect(torrentBtn?.querySelector('[data-server-seed-health="healthy"]')?.textContent).toContain(
+      '26 seeds'
+    );
+    expect(screen.queryByRole('button', { name: /^Automático$/i })).toBeNull();
+
+    // Fixed quality note instead of misleading 720p/480p buttons, plus season pack reassurance
+    const fixedQuality = document.querySelector('[data-download-torrent-fixed-quality="true"]');
+    expect(fixedQuality).not.toBeNull();
+    expect(fixedQuality?.textContent).toContain('1080p');
+    expect(fixedQuality?.textContent).toContain('Qualidade fixa do arquivo torrent');
+    expect(screen.queryByRole('button', { name: /720p \(HD\)/i })).toBeNull();
+    expect(screen.getByText(/apenas este episódio será baixado/i)).toBeInTheDocument();
+
+    const summary = document.querySelector('[data-download-options-summary]')!.textContent;
+    expect(summary).toBe('Multi-áudio · 1080p · Nyaa (Torrent) · VARYG · 1,60 GB');
+    expect(summary).not.toContain('Servidor automático');
+
+    await user.click(screen.getByRole('button', { name: /Iniciar download/i }));
+    expect(onConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedAudioBucket: 'MULTI',
+        selectedOption: varygMulti,
+      })
+    );
+  });
+
   it('supports season batch mode with availableAudioChoices, preset persistence, and Escape dismissal', async () => {
     const user = userEvent.setup();
     const onConfirm = vi.fn();

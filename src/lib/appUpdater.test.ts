@@ -5,6 +5,7 @@ import {
   buildFallbackRemoteRelease,
   buildReleaseIdentityKey,
   compareSemver,
+  compareVersions,
   evaluateUpdateStatus,
   extractCommitShaFromNotes,
   formatBytes,
@@ -19,6 +20,7 @@ import {
   parseGitHubLatestWebJson,
   parseGitHubReleasePayload,
   parseGitHubReleasesAtom,
+  parseVersionTuple,
   reduceApkDownloadProgress,
 } from './appUpdater';
 
@@ -78,6 +80,87 @@ test('compareSemver compares versions accurately', () => {
   assert.equal(compareSemver('v1.0.5', '1.0.4'), 1);
   assert.equal(compareSemver('1.0.5', 'v1.0.5'), 0);
   assert.equal(compareSemver('1.0.2', '1.1.0'), -1);
+});
+
+test('parseVersionTuple and compareVersions support CalVer vYYYY.M.MICRO, legacy SemVer, and emergency collision suffixes', () => {
+  assert.deepEqual(parseVersionTuple('v2026.12.1'), [2026, 12, 1]);
+  assert.deepEqual(parseVersionTuple('2027.1.10-teste'), [2027, 1, 10]);
+  assert.deepEqual(parseVersionTuple('v2026.12.2.20261226131600'), [2026, 12, 2, 20261226131600]);
+  assert.equal(parseVersionTuple('latest-apk'), null);
+
+  // Legacy SemVer -> CalVer upgrade
+  assert.equal(compareVersions('v2026.12.1', '1.0.64'), 1);
+  // Same-month hotfix seconds apart
+  assert.equal(compareVersions('v2026.12.2', '2026.12.1'), 1);
+  assert.equal(compareVersions('v2026.12.10', '2026.12.9'), 1);
+  // Monthly reset rollover (Dec -> Jan)
+  assert.equal(compareVersions('v2027.1.1', '2026.12.25'), 1);
+  // 4-segment collision suffix outranks base tag and stays below next MICRO
+  assert.equal(compareVersions('v2026.12.2.20261226131605', '2026.12.2'), 1);
+  assert.equal(compareVersions('v2026.12.3', 'v2026.12.2.20261226131605'), 1);
+
+  // Emergency hotfix released just 5 seconds later MUST flag update immediately (ignoring 2-min tolerance)
+  const emergencyHotfix = evaluateUpdateStatus({
+    currentBuild: {
+      version: '2026.12.1',
+      androidVersionName: '2026.12.1',
+      commitSha: '1111111111111111111111111111111111111111',
+      builtAt: '2026-12-26T13:16:00Z',
+      repository: 'Martin01683/Aplicativo-de-animes',
+    },
+    remoteRelease: {
+      ...parseGitHubReleasePayload(SAMPLE_RELEASE_PAYLOAD)!,
+      tagName: 'v2026.12.2',
+      releaseName: 'Anisync v2026.12.2',
+      publishedAt: '2026-12-26T13:16:05Z',
+      updatedAt: '2026-12-26T13:16:05Z',
+      commitSha: '2222222222222222222222222222222222222222',
+    },
+  });
+  assert.equal(emergencyHotfix.hasUpdate, true);
+  assert.equal(emergencyHotfix.reason, 'newer-version');
+
+  // Same CalVer release without SHA (Atom fallback) stays up-to-date
+  const sameCalVerNoSha = evaluateUpdateStatus({
+    currentBuild: {
+      version: '2026.12.2',
+      androidVersionName: '2026.12.2',
+      commitSha: '2222222222222222222222222222222222222222',
+      builtAt: '2026-12-26T13:16:05Z',
+      repository: 'Martin01683/Aplicativo-de-animes',
+    },
+    remoteRelease: {
+      ...parseGitHubReleasePayload(SAMPLE_RELEASE_PAYLOAD)!,
+      tagName: 'v2026.12.2',
+      releaseName: 'Anisync v2026.12.2',
+      publishedAt: '2026-12-26T13:35:00Z',
+      updatedAt: '2026-12-26T13:35:00Z',
+      commitSha: '',
+    },
+  });
+  assert.equal(sameCalVerNoSha.hasUpdate, false);
+  assert.equal(sameCalVerNoSha.reason, 'up-to-date');
+
+  // Emergency 4-segment collision suffix also flags update immediately
+  const collisionHotfix = evaluateUpdateStatus({
+    currentBuild: {
+      version: '2026.12.2',
+      androidVersionName: '2026.12.2',
+      commitSha: '2222222222222222222222222222222222222222',
+      builtAt: '2026-12-26T13:16:05Z',
+      repository: 'Martin01683/Aplicativo-de-animes',
+    },
+    remoteRelease: {
+      ...parseGitHubReleasePayload(SAMPLE_RELEASE_PAYLOAD)!,
+      tagName: 'v2026.12.2.20261226131610',
+      releaseName: 'Anisync v2026.12.2.20261226131610',
+      publishedAt: '2026-12-26T13:16:10Z',
+      updatedAt: '2026-12-26T13:16:10Z',
+      commitSha: '3333333333333333333333333333333333333333',
+    },
+  });
+  assert.equal(collisionHotfix.hasUpdate, true);
+  assert.equal(collisionHotfix.reason, 'newer-version');
 });
 
 test('evaluateUpdateStatus handles matching commit, newer release timestamp, and semver tags', () => {
@@ -147,8 +230,9 @@ test('evaluateUpdateStatus handles matching commit, newer release timestamp, and
 });
 
 test('formatBytes formats APK sizes cleanly', () => {
-  assert.equal(formatBytes(92044913), '87.8 MB');
+  assert.equal(formatBytes(92044913), '87,8 MB');
   assert.equal(formatBytes(512_000), '500 KB');
+  assert.equal(formatBytes(1_140_434_534), '1,06 GB');
   assert.equal(formatBytes(0), '—');
 });
 

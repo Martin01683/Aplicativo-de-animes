@@ -5,6 +5,7 @@ import type {
   StreamFormat,
   SubtitleTrack,
 } from '../types.ts';
+import type { SeasonAlias } from '../catalog/seasonUnifier.ts';
 
 export type EpisodeSourceCategory = 'site';
 
@@ -30,13 +31,19 @@ export interface EpisodeSourceLookupQuery {
   originalTitle?: string;
   alternativeTitles?: string[];
   seriesUrl?: string;
+  /** The video that is open. */
+  episodeUrl?: string;
   mediaType: SupportedMediaScope;
   seasonNumber?: number;
   episodeNumber?: number;
   year?: string;
   externalIds?: ExternalMediaIds;
+  /** The names each season has, for the pages that do not tell its number ("Dr. Stone: Stone Wars"). */
+  seasonNames?: readonly SeasonAlias[];
   audioPreference?: 'ALL' | 'DUB' | 'LEG';
   legacyEpisodeUrl?: string;
+  /** The videos of the special: the pages of OVAs count them in their own way, so it is not looked for by number. */
+  knownSpecials?: readonly { audioType: 'DUB' | 'LEG'; url: string }[];
 }
 
 export interface AggregatedServerOption extends PlayerOption {
@@ -136,11 +143,33 @@ export const EPISODE_SOURCE_KIND_META: Record<
   },
 };
 
-export function sanitizeEpisodeSources(_raw?: unknown): EpisodeSourceConfig[] {
-  return DEFAULT_EPISODE_SOURCES.map((source) => ({
-    ...source,
-    supportsMedia: [...source.supportsMedia],
-  }));
+export function sanitizeEpisodeSources(raw?: unknown): EpisodeSourceConfig[] {
+  const byId = new Map<string, Partial<EpisodeSourceConfig>>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<EpisodeSourceConfig>;
+      if (typeof rec.id === 'string' && rec.id.trim()) {
+        byId.set(rec.id.trim().toLowerCase(), rec);
+      }
+    }
+  }
+
+  return DEFAULT_EPISODE_SOURCES.map((source) => {
+    const incoming = byId.get(source.id);
+    const enabled =
+      incoming && typeof incoming.enabled === 'boolean' ? incoming.enabled : source.enabled;
+    const priority =
+      incoming && typeof incoming.priority === 'number' && Number.isFinite(incoming.priority)
+        ? Math.max(1, Math.min(100, Math.floor(incoming.priority)))
+        : source.priority;
+    return {
+      ...source,
+      enabled,
+      priority,
+      supportsMedia: [...source.supportsMedia],
+    };
+  }).sort((a, b) => a.priority - b.priority);
 }
 
 const CLOUDFLARE_BLOCK_BODY_RE =

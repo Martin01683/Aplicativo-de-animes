@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   ArrowUpRight,
   Bell,
   BellOff,
@@ -12,6 +14,7 @@ import {
   Film,
   Globe,
   HardDrive,
+  Layers,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -24,6 +27,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiFetch, type ApkDownloadProgressEvent } from '../lib/apiClient';
+import { StyledSelect } from './StyledSelect';
+import { ToggleSwitch } from './ToggleSwitch';
 import {
   CACHED_APK_RETENTION_MS,
   formatBytes,
@@ -37,10 +42,10 @@ import {
   type CachedUpdateApkInfo,
 } from '../lib/appUpdater';
 import {
-  parseAnisyncBackupJson,
+  type AnisyncBackupImportSelection,
   type AnisyncBackupPayload,
   type BackupImportMode,
-  type BackupImportSummary,
+  type BackupSectionSelection,
 } from '../lib/backup';
 import { parseReleaseChangelog } from '../lib/changelogParser';
 import {
@@ -81,6 +86,9 @@ import type { EpisodeSourceConfig, SourceTestResult } from '../lib/sources/types
 import type { NavSection } from './Header';
 import { KeepInPlace } from './KeepInPlace';
 import { MetadataPrioritiesPanel } from './MetadataPrioritiesPanel';
+import { BackupExportModal } from './releases/BackupExportModal';
+import { BackupImportModal } from './releases/BackupImportModal';
+import { ReleasesSettingsHub } from './releases/ReleasesSettingsHub';
 
 interface SettingsModalProps {
   open: boolean;
@@ -119,46 +127,24 @@ interface SettingsModalProps {
   onDismissApkProgress: () => void;
   onApplySwUpdate: () => void;
   // Local data actions
-  onExportBackup: (destination?: 'downloads' | 'share') => Promise<void> | void;
-  onImportBackup: (payload: AnisyncBackupPayload, mode: BackupImportMode) => void;
+  onExportBackup: (
+    destination?: 'downloads' | 'share',
+    options?: {
+      filename?: string;
+      content?: string;
+      selection?: BackupSectionSelection;
+    }
+  ) => Promise<void> | void;
+  onImportBackup: (
+    payload: AnisyncBackupPayload,
+    mode: BackupImportMode,
+    selection?: Partial<AnisyncBackupImportSelection>
+  ) => void;
   // Offline video downloads settings & quick jump
   offlineDownloads?: OfflineDownloadRecord[];
   onOpenDownloadsTab?: () => void;
   onClearOfflineQueue?: () => void;
   onDeleteAllOfflineDownloads?: () => void;
-}
-
-interface ToggleSwitchProps {
-  id: string;
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  disabled?: boolean;
-  label: string;
-}
-
-function ToggleSwitch({ id, checked, onChange, disabled = false, label }: ToggleSwitchProps) {
-  return (
-    <button
-      id={id}
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f97316] disabled:cursor-not-allowed disabled:opacity-50 ${
-        checked
-          ? 'border-[#f97316] bg-[#f97316]'
-          : 'border-white/15 bg-[#0d0f12]'
-      }`}
-    >
-      <span
-        className={`inline-block h-5 w-5 transform rounded-full transition-transform ${
-          checked ? 'translate-x-6 bg-[#0d0f12]' : 'translate-x-1 bg-slate-400'
-        }`}
-      />
-    </button>
-  );
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
@@ -311,7 +297,6 @@ export function SettingsModal({
   onClearOfflineQueue,
   onDeleteAllOfflineDownloads,
 }: SettingsModalProps) {
-  const backupFileInputRef = useRef<HTMLInputElement>(null);
   const rootScrollRef = useRef<HTMLDivElement>(null);
   const indexScrollRef = useRef<HTMLDivElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
@@ -319,7 +304,9 @@ export function SettingsModal({
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>(() =>
     resolveSettingsCategory(focusSection)
   );
-  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(openToCategory);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(
+    openToCategory || focusSection !== 'general'
+  );
   const [openedDirectlyToCategory, setOpenedDirectlyToCategory] = useState<boolean>(
     openToCategory || focusSection !== 'general'
   );
@@ -336,18 +323,17 @@ export function SettingsModal({
     close: () => {},
   });
   const [exportingBackup, setExportingBackup] = useState<'downloads' | 'share' | null>(null);
-  const [backupError, setBackupError] = useState('');
+  const [backupExportModalDest, setBackupExportModalDest] = useState<'downloads' | 'share' | null>(
+    null
+  );
+  const [backupImportModalOpen, setBackupImportModalOpen] = useState(false);
+  const [backupStatusMessage, setBackupStatusMessage] = useState('');
   const [confirmClearAllOffline, setConfirmClearAllOffline] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [engineInfo, setEngineInfo] = useState<DownloadEnginesInfo | null>(null);
   const [loadingEngineInfo, setLoadingEngineInfo] = useState(false);
   const [updatingYtDlp, setUpdatingYtDlp] = useState(false);
   const [ytDlpStatusMsg, setYtDlpStatusMsg] = useState('');
-  const [pendingBackupImport, setPendingBackupImport] = useState<{
-    filename: string;
-    payload: AnisyncBackupPayload;
-    summary: BackupImportSummary;
-  } | null>(null);
 
   const updatesPanelRef = useRef<HTMLDivElement | null>(null);
 
@@ -537,46 +523,24 @@ export function SettingsModal({
     [appUpdateResult?.latestRelease?.notes]
   );
 
-  const handleBackupFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setBackupError('');
-    try {
-      const text = await file.text();
-      const parsed = parseAnisyncBackupJson(text);
-      if (!parsed.ok) {
-        setPendingBackupImport(null);
-        setBackupError(parsed.error);
-        return;
-      }
-      setPendingBackupImport({
-        filename: file.name,
-        payload: parsed.payload,
-        summary: parsed.summary,
-      });
-    } catch {
-      setPendingBackupImport(null);
-      setBackupError('Não foi possível ler o arquivo selecionado.');
-    }
-  };
-
-  const handleExportBackupClick = async (destination: 'downloads' | 'share') => {
+  const handleConfirmExportBackup = async (request: {
+    destination: 'downloads' | 'share';
+    filename?: string;
+    content?: string;
+    selection?: BackupSectionSelection;
+  }) => {
     if (exportingBackup) return;
-    setBackupError('');
-    setExportingBackup(destination);
+    setBackupStatusMessage('');
+    setExportingBackup(request.destination);
     try {
-      await onExportBackup(destination);
+      await onExportBackup(request.destination, {
+        filename: request.filename,
+        content: request.content,
+        selection: request.selection,
+      });
     } finally {
       setExportingBackup(null);
     }
-  };
-
-  const handleConfirmBackupImport = (mode: BackupImportMode) => {
-    if (!pendingBackupImport) return;
-    onImportBackup(pendingBackupImport.payload, mode);
-    setPendingBackupImport(null);
-    setBackupError('');
   };
 
   useEffect(() => {
@@ -604,6 +568,7 @@ export function SettingsModal({
   const hasUpdate = Boolean(appUpdateResult?.hasUpdate && latestRelease);
   const currentVersionLabel = buildInfo.androidVersionName || `v${buildInfo.version}`;
   const enabledProvidersCount = settings.episodeSources.filter((s) => s.enabled).length;
+  const enabledIndexersCount = settings.torrentIndexers.indexers.filter((i) => i.enabled).length;
   const activeEpisodeCheckLabel =
     EPISODE_CHECK_INTERVAL_OPTIONS.find(
       (opt) => opt.value === settings.episodeCheckIntervalMinutes
@@ -675,9 +640,18 @@ export function SettingsModal({
     {
       id: 'providers',
       label: 'Provedores de Vídeo',
-      description: 'Fontes consultadas para localizar episódios e servidores de reprodução.',
-      summary: `${enabledProvidersCount} ${enabledProvidersCount === 1 ? 'provedor ativo' : 'provedores ativos'}`,
+      description: 'Fontes HTTP consultadas, ordem de prioridade e integração com torrents.',
+      summary: `${enabledProvidersCount} ${enabledProvidersCount === 1 ? 'provedor ativo' : 'provedores ativos'} · ${settings.torrentSourcePriority === 'torrent-first' ? 'Torrents 1º' : 'HTTP 1º'}`,
       icon: Server,
+    },
+    {
+      id: 'releases',
+      label: 'Torrents e Releases',
+      description:
+        'Perfis de qualidade, definições de tamanho, formatos personalizados, indexadores e os limites do torrent.',
+      mobileSubtitle: 'Perfis, indexadores e limites',
+      summary: `${enabledIndexersCount} ${enabledIndexersCount === 1 ? 'indexador' : 'indexadores'} · ${settings.mediaReleases.qualityProfiles.length} ${settings.mediaReleases.qualityProfiles.length === 1 ? 'perfil' : 'perfis'}`,
+      icon: Layers,
     },
     {
       id: 'metadata',
@@ -781,19 +755,21 @@ export function SettingsModal({
                   Escolha qual tela abrir primeiro ao iniciar o aplicativo.
                 </span>
               </label>
-              <select
+              <StyledSelect
                 id="default-section-select"
                 value={settings.defaultSection}
                 onChange={(e) =>
                   onUpdateSettings({ defaultSection: e.target.value as NavSection })
                 }
-                className="min-h-[42px] w-full shrink-0 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-2 text-xs font-medium text-slate-100 focus:border-[#f97316] focus:outline-none sm:w-auto md:bg-[#151921]"
-              >
-                <option value="releases">Início</option>
-                <option value="calendar">Calendário</option>
-                <option value="catalog">Catálogo</option>
-                <option value="library">Listas</option>
-              </select>
+                wrapperClassName="w-full shrink-0 sm:w-44"
+                surfaceClassName="min-h-[40px] font-medium text-slate-100 md:bg-[#151921]"
+                options={[
+                  { value: 'releases', label: 'Início' },
+                  { value: 'calendar', label: 'Calendário' },
+                  { value: 'catalog', label: 'Catálogo' },
+                  { value: 'library', label: 'Listas' },
+                ]}
+              />
             </div>
 
             <div className="flex flex-col items-start gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
@@ -839,20 +815,19 @@ export function SettingsModal({
                   Define o modo de ajuste do vídeo ao iniciar a reprodução.
                 </span>
               </label>
-              <select
+              <StyledSelect
                 id="video-scale-select"
                 value={settings.videoScale}
                 onChange={(e) =>
                   onUpdateSettings({ videoScale: e.target.value as VideoScaleMode })
                 }
-                className="min-h-[42px] w-full shrink-0 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-2 text-xs font-medium text-slate-100 focus:border-[#f97316] focus:outline-none sm:w-auto md:bg-[#151921]"
-              >
-                {VIDEO_SCALE_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                wrapperClassName="w-full shrink-0 sm:w-52"
+                surfaceClassName="min-h-[40px] font-medium text-slate-100 md:bg-[#151921]"
+                options={VIDEO_SCALE_OPTIONS.map((opt) => ({
+                  value: opt.id,
+                  label: opt.label,
+                }))}
+              />
             </div>
 
             <div className="flex items-center justify-between gap-4 px-4 py-4">
@@ -877,14 +852,95 @@ export function SettingsModal({
     }
 
     if (activeCategory === 'providers') {
+      const sortedHttpSources = [...settings.episodeSources].sort(
+        (a, b) => a.priority - b.priority
+      );
+
+      const moveHttpSource = (sourceId: string, dir: -1 | 1) => {
+        const idx = sortedHttpSources.findIndex((s) => s.id === sourceId);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= sortedHttpSources.length) return;
+        const reordered = [...sortedHttpSources];
+        const [moved] = reordered.splice(idx, 1);
+        reordered.splice(target, 0, moved);
+        onUpdateSettings({
+          episodeSources: reordered.map((s, i) => ({ ...s, priority: i + 1 })),
+        });
+      };
+
+      const toggleHttpSource = (sourceId: string, enabled: boolean) => {
+        onUpdateSettings({
+          episodeSources: settings.episodeSources.map((s) =>
+            s.id === sourceId ? { ...s, enabled } : s
+          ),
+        });
+      };
+
       return (
         <div className="space-y-4" data-settings-panel="providers">
           <p className="text-xs leading-relaxed text-slate-400">
-            O Início, o Catálogo, a Busca e os Episódios consultam os provedores abaixo para localizar os servidores de vídeo.
+            Configure os provedores HTTP de vídeo, ajuste a prioridade entre servidores HTTP e torrents e defina o comportamento em caso de falha.
           </p>
 
+          {/* HTTP vs Torrent Source Priority & Opt-in Failover */}
+          <div
+            data-source-priority-card="true"
+            className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#151921] md:bg-[#0d0f12]/70"
+          >
+            <div className="flex flex-col items-start gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="w-full min-w-0 sm:flex-1">
+                <span className="block text-sm font-medium text-slate-100">
+                  Prioridade de fontes de vídeo
+                </span>
+                <span className="mt-0.5 block text-xs text-slate-400">
+                  Define se servidores HTTP ou lançamentos torrent aparecem e tocam primeiro.
+                </span>
+              </div>
+              <div className="grid w-full shrink-0 grid-cols-2 gap-1 rounded-lg border border-white/10 bg-[#0d0f12] p-1 sm:flex sm:w-auto sm:items-center md:bg-[#151921]">
+                {(
+                  [
+                    { id: 'http-first', label: 'HTTP primeiro' },
+                    { id: 'torrent-first', label: 'Torrents primeiro' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-torrent-priority-option={opt.id}
+                    aria-pressed={settings.torrentSourcePriority === opt.id}
+                    onClick={() => onUpdateSettings({ torrentSourcePriority: opt.id })}
+                    className={`min-h-[38px] whitespace-nowrap rounded-md px-3 py-1 text-center text-xs font-medium transition-colors ${
+                      settings.torrentSourcePriority === opt.id
+                        ? 'bg-[#f97316] text-[#0d0f12]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 px-4 py-4">
+              <label htmlFor="toggle-http-torrent-failover" className="min-w-0 flex-1 cursor-pointer">
+                <span className="block text-sm font-medium text-slate-100">
+                  Usar torrents automaticamente se todos os servidores HTTP falharem
+                </span>
+                <span className="mt-0.5 block text-xs text-slate-400">
+                  Ativado por padrão. Quando nenhum servidor HTTP funcionar, o player tenta automaticamente um lançamento torrent disponível.
+                </span>
+              </label>
+              <ToggleSwitch
+                id="toggle-http-torrent-failover"
+                checked={settings.allowHttpToTorrentFailover}
+                onChange={(val) => onUpdateSettings({ allowHttpToTorrentFailover: val })}
+                label="Usar torrents automaticamente se todos os servidores HTTP falharem"
+              />
+            </div>
+          </div>
+
           <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#151921] md:bg-[#0d0f12]/70">
-            {settings.episodeSources.map((src) => {
+            {sortedHttpSources.map((src, idx) => {
               const testResult = testResults[src.id];
               const mediaLabels = src.supportsMedia
                 .map((m) => (m === 'anime' ? 'Animes' : m === 'series' ? 'Séries' : 'Filmes'))
@@ -911,19 +967,45 @@ export function SettingsModal({
                       <p className="mt-1 text-[11px] text-slate-500">{mediaLabels}</p>
                     </div>
 
-                    <button
-                      type="button"
-                      data-test-source={src.id}
-                      disabled={Boolean(testingSourceIds[src.id])}
-                      onClick={() => void handleTestSource(src)}
-                      className="inline-flex min-h-[38px] shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 md:bg-[#151921]"
-                    >
-                      {testingSourceIds[src.id] ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
-                      ) : (
-                        'Testar'
-                      )}
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        aria-label={`Subir prioridade de ${src.name}`}
+                        onClick={() => moveHttpSource(src.id, -1)}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 hover:border-white/25 disabled:opacity-30 md:bg-[#151921]"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === sortedHttpSources.length - 1}
+                        aria-label={`Descer prioridade de ${src.name}`}
+                        onClick={() => moveHttpSource(src.id, 1)}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] text-slate-300 hover:border-white/25 disabled:opacity-30 md:bg-[#151921]"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <ToggleSwitch
+                        id={`toggle-source-${src.id}`}
+                        checked={src.enabled}
+                        onChange={(val) => toggleHttpSource(src.id, val)}
+                        label={`Ativar provedor ${src.name}`}
+                      />
+                      <button
+                        type="button"
+                        data-test-source={src.id}
+                        disabled={Boolean(testingSourceIds[src.id])}
+                        onClick={() => void handleTestSource(src)}
+                        className="inline-flex min-h-[38px] shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 md:bg-[#151921]"
+                      >
+                        {testingSourceIds[src.id] ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#f97316]" />
+                        ) : (
+                          'Testar'
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {testResult && (
@@ -941,6 +1023,17 @@ export function SettingsModal({
             })}
           </div>
         </div>
+      );
+    }
+
+    if (activeCategory === 'releases') {
+      return (
+        <ReleasesSettingsHub
+          settings={settings}
+          isNativeAndroid={isNativeAndroid}
+          initialSubTab={focusSection === 'indexers' ? 'indexers' : focusSection === 'torrents' ? 'torrent' : 'profiles'}
+          onUpdateSettings={onUpdateSettings}
+        />
       );
     }
 
@@ -1209,6 +1302,74 @@ export function SettingsModal({
                 </p>
               )}
             </div>
+
+            {/* libtorrent-rasterbar info */}
+            <div className="space-y-1.5 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
+                  <Layers className="h-4 w-4 text-sky-400" />
+                  <span>libtorrent</span>
+                </span>
+                <span
+                  className={`font-mono text-xs font-medium tabular-nums ${
+                    engineInfo?.libtorrentAvailable
+                      ? 'text-emerald-300'
+                      : loadingEngineInfo && !engineInfo
+                        ? 'text-slate-400'
+                        : 'text-amber-300'
+                  }`}
+                >
+                  {loadingEngineInfo && !engineInfo
+                    ? 'Verificando...'
+                    : engineInfo?.libtorrentAvailable
+                      ? `Ativo${engineInfo.libtorrentVersion ? ` · v${engineInfo.libtorrentVersion}` : ''}`
+                      : 'Não instalado'}
+                </span>
+              </div>
+              <p className="text-xs leading-relaxed text-slate-400">
+                {engineInfo?.libtorrentAvailable
+                  ? 'Permite assistir e baixar episódios via torrent com carregamento sob demanda.'
+                  : isNativeAndroid
+                    ? 'Motor torrent integrado ao app Android para reprodução e download.'
+                    : 'Execute npm run engines:build-torrent no computador para ativar o motor torrent local.'}
+              </p>
+            </div>
+
+            {/* ffmpeg info (Desktop only — Android uses LibVLC natively) */}
+            {!isNativeAndroid && (
+              <div className="space-y-1.5 px-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
+                    <Film className="h-4 w-4 text-violet-400" />
+                    <span>ffmpeg</span>
+                  </span>
+                  <span
+                    className={`font-mono text-xs font-medium tabular-nums ${
+                      engineInfo?.ffmpegAvailable
+                        ? 'text-emerald-300'
+                        : loadingEngineInfo && !engineInfo
+                          ? 'text-slate-400'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {loadingEngineInfo && !engineInfo
+                      ? 'Verificando...'
+                      : engineInfo?.ffmpegAvailable
+                        ? `Ativo${engineInfo.ffmpegVersion ? ` · ${engineInfo.ffmpegVersion}` : ''}${
+                            engineInfo.ffmpegHwAccel && engineInfo.ffmpegHwAccel !== 'none'
+                              ? ` · GPU ${engineInfo.ffmpegHwAccel.toUpperCase()}`
+                              : ''
+                          }`
+                        : 'Não instalado'}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  {engineInfo?.ffmpegAvailable
+                    ? 'Prepara vídeos, faixas de áudio e legendas para reprodução direta no navegador.'
+                    : 'Execute npm run engines:setup-ffmpeg no computador para ativar reprodução completa de torrents no navegador.'}
+                </p>
+              </div>
+            )}
           </div>
         </div>
       );
@@ -1421,7 +1582,7 @@ export function SettingsModal({
             <div className="space-y-1">
               <h4 className="text-sm font-semibold text-white">Backup de dados locais</h4>
               <p className="text-xs leading-relaxed text-slate-400">
-                Exporte ou importe favoritos, histórico, episódios assistidos e configurações em JSON.
+                Exporte ou importe favoritos, histórico, episódios assistidos, preferências e configurações de Torrents e Releases (.json, .zip ou .db) escolhendo o que incluir.
               </p>
             </div>
             <div className="grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap sm:items-center">
@@ -1429,7 +1590,10 @@ export function SettingsModal({
                 type="button"
                 data-backup-export-downloads="true"
                 disabled={exportingBackup !== null}
-                onClick={() => void handleExportBackupClick('downloads')}
+                onClick={() => {
+                  setBackupStatusMessage('');
+                  setBackupExportModalDest('downloads');
+                }}
                 className={`inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-[#f97316] px-2.5 py-2 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c] disabled:opacity-50 sm:px-3.5 ${
                   isNativeAndroid ? 'col-span-2 sm:col-span-1' : ''
                 }`}
@@ -1448,7 +1612,10 @@ export function SettingsModal({
                   type="button"
                   data-backup-export-share="true"
                   disabled={exportingBackup !== null}
-                  onClick={() => void handleExportBackupClick('share')}
+                  onClick={() => {
+                    setBackupStatusMessage('');
+                    setBackupExportModalDest('share');
+                  }}
                   className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white disabled:opacity-50 sm:px-3.5 md:bg-[#151921]"
                 >
                   {exportingBackup === 'share' ? (
@@ -1462,67 +1629,65 @@ export function SettingsModal({
               <button
                 type="button"
                 data-backup-import="true"
-                onClick={() => backupFileInputRef.current?.click()}
+                onClick={() => {
+                  setBackupStatusMessage('');
+                  setBackupImportModalOpen(true);
+                }}
                 className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#f97316]/60 hover:text-white sm:px-3.5 md:bg-[#151921]"
               >
                 <Upload className="h-3.5 w-3.5 shrink-0 text-[#f97316]" />
                 <span className="truncate">Importar backup</span>
               </button>
-              <input
-                ref={backupFileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => void handleBackupFileSelected(e)}
-                className="hidden"
-                aria-label="Selecionar arquivo de backup JSON"
-              />
             </div>
 
-            {backupError && (
-              <div className="rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-                {backupError}
+            {backupStatusMessage && (
+              <div
+                role="status"
+                data-backup-import-success="true"
+                className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-200"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>{backupStatusMessage}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setBackupStatusMessage('')}
+                  className="text-emerald-300/80 hover:text-white"
+                >
+                  Fechar
+                </button>
               </div>
             )}
 
-            {pendingBackupImport && (
-              <div className="space-y-2.5 rounded-lg border border-[#f97316]/30 bg-[#0d0f12] p-3 md:bg-[#151921]">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-white">
-                      Restaurar {pendingBackupImport.filename}
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-slate-400">
-                      {pendingBackupImport.summary.favoritesCount} favoritos ·{' '}
-                      {pendingBackupImport.summary.historyCount} no histórico ·{' '}
-                      {pendingBackupImport.summary.progressCount} episódios com progresso
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPendingBackupImport(null)}
-                    aria-label="Cancelar importação"
-                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/10 bg-[#151921] text-slate-400 hover:text-white md:bg-[#0d0f12]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleConfirmBackupImport('merge')}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0d0f12] transition-colors hover:bg-[#fb923c]"
-                  >
-                    Mesclar com dados atuais
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleConfirmBackupImport('replace')}
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400 hover:text-white"
-                  >
-                    Substituir tudo
-                  </button>
-                </div>
-              </div>
+            {backupExportModalDest !== null && (
+              <BackupExportModal
+                settings={settings}
+                appVersion={currentVersionLabel}
+                isNativeAndroid={isNativeAndroid}
+                defaultDestination={backupExportModalDest}
+                exporting={exportingBackup !== null}
+                onExport={handleConfirmExportBackup}
+                onClose={() => setBackupExportModalDest(null)}
+              />
+            )}
+
+            {backupImportModalOpen && (
+              <BackupImportModal
+                currentReleaseConfig={settings.mediaReleases}
+                currentIndexersSettings={settings.torrentIndexers}
+                onApply={(next) => {
+                  onUpdateSettings(next);
+                  setBackupStatusMessage(
+                    `Configurações importadas (${next.mediaReleases.qualityProfiles.length} perfis, ${next.mediaReleases.customFormats.length} formatos personalizados, ${next.torrentIndexers.indexers.length} indexadores).`
+                  );
+                }}
+                onImportAnisyncBackup={(payload, mode, selection) => {
+                  onImportBackup(payload, mode, selection);
+                  setBackupStatusMessage('Backup do Anisync importado com sucesso.');
+                }}
+                onClose={() => setBackupImportModalOpen(false)}
+              />
             )}
           </div>
 
@@ -1613,7 +1778,7 @@ export function SettingsModal({
                   Periodicidade da checagem automática de novas versões.
                 </span>
               </label>
-              <select
+              <StyledSelect
                 id="app-update-interval-select"
                 disabled={!settings.autoCheckAppUpdates}
                 value={settings.appUpdateIntervalHours}
@@ -1622,14 +1787,13 @@ export function SettingsModal({
                     appUpdateIntervalHours: Number(e.target.value) as AppUpdateIntervalHours,
                   })
                 }
-                className="min-h-[40px] w-full shrink-0 rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-2 text-xs font-medium text-slate-100 focus:border-[#f97316] focus:outline-none disabled:opacity-50 sm:w-auto md:bg-[#151921]"
-              >
-                {APP_UPDATE_INTERVAL_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                wrapperClassName="w-full shrink-0 sm:w-48"
+                surfaceClassName="min-h-[40px] font-medium text-slate-100 md:bg-[#151921]"
+                options={APP_UPDATE_INTERVAL_OPTIONS.map((opt) => ({
+                  value: opt.value,
+                  label: opt.label,
+                }))}
+              />
             </div>
 
             <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -2035,7 +2199,7 @@ export function SettingsModal({
     <div
       ref={rootScrollRef}
       data-settings-root="true"
-      className="fixed inset-0 z-50 overflow-hidden bg-[#0d0f12] md:flex md:items-center md:justify-center md:bg-black/75 md:p-6 md:backdrop-blur-sm"
+      className="fixed inset-0 z-50 overflow-hidden bg-[#0d0f12] md:flex md:items-center md:justify-center md:bg-black/80 md:p-6"
       onClick={onClose}
     >
       <div
@@ -2043,7 +2207,7 @@ export function SettingsModal({
         aria-modal="true"
         aria-labelledby="settings-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full flex-col overflow-hidden bg-[#0d0f12] text-[#f1f5f9] md:h-[min(86dvh,780px)] md:min-h-0 md:max-w-5xl md:flex-row md:rounded-2xl md:border md:border-white/12 md:bg-[#151921] md:shadow-2xl"
+        className="flex h-full w-full flex-col overflow-hidden bg-[#0d0f12] text-[#f1f5f9] md:h-[min(88dvh,820px)] md:min-h-0 md:max-w-[min(94vw,1220px)] md:flex-row md:rounded-2xl md:border md:border-white/12 md:bg-[#151921] md:shadow-2xl"
         style={{
           paddingTop: 'env(safe-area-inset-top)',
           paddingBottom: 'env(safe-area-inset-bottom)',
@@ -2052,7 +2216,7 @@ export function SettingsModal({
         {/* DESKTOP LEFT SIDEBAR */}
         <aside
           aria-label="Categorias de configurações"
-          className="hidden md:flex md:w-72 md:shrink-0 md:flex-col md:border-r md:border-white/10 md:bg-[#0d0f12]/70"
+          className="hidden md:flex md:w-60 lg:w-[272px] md:shrink-0 md:flex-col md:border-r md:border-white/10 md:bg-[#0d0f12]/70"
         >
           <div className="border-b border-white/10 px-5 py-4">
             <h2 id="settings-modal-title" className="font-['Outfit'] text-lg font-bold text-white">
@@ -2086,7 +2250,7 @@ export function SettingsModal({
                     }`}
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium">{cat.label}</span>
+                    <span className="block text-sm font-medium leading-snug">{cat.label}</span>
                     <span
                       className={`mt-0.5 block truncate text-[11px] tabular-nums ${
                         cat.accentNote ? 'font-medium text-[#fb923c]' : 'text-slate-500'

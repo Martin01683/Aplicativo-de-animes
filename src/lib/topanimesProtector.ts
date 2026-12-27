@@ -804,6 +804,37 @@ export function clearTapProtectorCaches(): void {
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
+const VIDEO_NO_LONGER_WANTED = 'Preparação do vídeo cancelada.';
+
+/** The same fetcher, which asks nothing else once the video is no longer wanted. */
+export function fetchWhileWanted(fetchHttp: HttpFetcher, signal?: AbortSignal): HttpFetcher {
+  if (!signal) return fetchHttp;
+  return async (url, options) => {
+    if (signal.aborted) throw new Error(VIDEO_NO_LONGER_WANTED);
+    return fetchHttp(url, options);
+  };
+}
+
+/** Waits what the site asks for, but stops as soon as the video is no longer wanted. */
+function sleepWhileWanted(
+  sleepFn: (ms: number) => Promise<void>,
+  ms: number,
+  signal: AbortSignal | undefined
+): Promise<void> {
+  if (!signal) return sleepFn(ms);
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new Error(VIDEO_NO_LONGER_WANTED));
+    if (signal.aborted) {
+      stop();
+      return;
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    sleepFn(ms)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 async function fetchWithCookieJar(
   fetchHttp: HttpFetcher,
   jar: InMemoryCookieJar,
@@ -861,6 +892,117 @@ async function fetchWithCookieJar(
   throw new Error('Excesso de redirecionamentos ao liberar o servidor.');
 }
 
+export function looksLikeHtmlOrXmlErrorPayload(body: string | undefined): boolean {
+  const sample = String(body || '').slice(0, 512).trimStart();
+  if (!sample) return false;
+  if (/^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<\?xml\b|<error\b)/i.test(sample)) {
+    return true;
+  }
+  return /<title\b[^>]*>[\s\S]*?<\/title>/i.test(sample) || /<(?:Code|Error)>(?:NoSuchKey|AccessDenied)/i.test(sample);
+}
+
+/**
+ * Verifies that an antivirus2-signed media URL (HLS `.m3u8` or direct MP4) actually serves
+ * playable media rather than HTTP 404/XML errors or HLS playlists pointing to dead/parked HTML hosts.
+ */
+export async function verifyAntivirusSignedMedia(
+  fetchHttp: HttpFetcher,
+  signedUrl: string,
+  referer: string
+): Promise<{ ok: boolean; reason?: string }> {
+  if (!isSafeExternalHttpUrl(signedUrl)) {
+    return { ok: false, reason: 'URL de vídeo inválida retornada pelo servidor.' };
+  }
+
+  const isHls = /\.m3u8(?:$|\?)/i.test(signedUrl);
+  try {
+    if (isHls) {
+      let playlistUrl = signedUrl;
+      let firstEntryUrl = '';
+
+      for (let hop = 0; hop < 2; hop += 1) {
+        const playlistRes = await fetchHttp(playlistUrl, {
+          referer,
+          accept: '*/*',
+          timeoutMs: 8000,
+        });
+        if (!playlistRes.ok) {
+          return {
+            ok: false,
+            reason: `Playlist HLS indisponível no provedor (HTTP ${playlistRes.status}).`,
+          };
+        }
+        if (!playlistRes.body.includes('#EXTM3U')) {
+          return { ok: false, reason: 'Playlist HLS inválida retornada pelo provedor.' };
+        }
+        const firstLine = playlistRes.body
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0 && !line.startsWith('#'));
+        if (!firstLine) {
+          return { ok: false, reason: 'Playlist HLS sem segmentos de vídeo no provedor.' };
+        }
+        const resolvedEntry = new URL(firstLine, playlistRes.finalUrl || playlistUrl).href;
+        if (!isSafeExternalHttpUrl(resolvedEntry)) {
+          return { ok: false, reason: 'Segmento HLS bloqueado ou inválido no provedor.' };
+        }
+        if (/\.m3u8(?:$|\?)/i.test(resolvedEntry) && hop === 0) {
+          playlistUrl = resolvedEntry;
+          continue;
+        }
+        firstEntryUrl = resolvedEntry;
+        break;
+      }
+
+      if (!firstEntryUrl) {
+        return { ok: false, reason: 'Playlist HLS sem segmentos de vídeo no provedor.' };
+      }
+
+      const segRes = await fetchHttp(firstEntryUrl, {
+        referer,
+        accept: '*/*',
+        range: 'bytes=0-511',
+        timeoutMs: 8000,
+      });
+      if (!segRes.ok) {
+        return {
+          ok: false,
+          reason: `Segmentos de vídeo indisponíveis no provedor (HTTP ${segRes.status}).`,
+        };
+      }
+      if (looksLikeHtmlOrXmlErrorPayload(segRes.body)) {
+        return {
+          ok: false,
+          reason: 'Os segmentos de vídeo deste servidor estão fora do ar no provedor.',
+        };
+      }
+      return { ok: true };
+    }
+
+    const mediaRes = await fetchHttp(signedUrl, {
+      referer,
+      accept: '*/*',
+      range: 'bytes=0-511',
+      timeoutMs: 8000,
+    });
+    if (!mediaRes.ok) {
+      return {
+        ok: false,
+        reason: `Arquivo de vídeo indisponível no provedor (HTTP ${mediaRes.status}).`,
+      };
+    }
+    if (looksLikeHtmlOrXmlErrorPayload(mediaRes.body)) {
+      return {
+        ok: false,
+        reason: 'O vídeo deste servidor está fora do ar no provedor.',
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'Falha ao verificar a disponibilidade do vídeo no provedor.' };
+  }
+}
+
 async function verifyPredictedAntivirusEmbed(
   fetchHttp: HttpFetcher,
   embedUrl: string
@@ -894,30 +1036,107 @@ async function verifyPredictedAntivirusEmbed(
     const streamUrl = signRes.body.trim();
     if (!isSafeExternalHttpUrl(streamUrl)) return { ok: false };
 
-    const probeRes = await fetchHttp(streamUrl, {
-      referer: `${parsed.origin}/`,
-      accept: '*/*',
-      timeoutMs: 8000,
-    });
-    const valid =
-      probeRes.ok && (probeRes.body.includes('#EXTM3U') || probeRes.body.trim().length > 40);
-    return valid ? { ok: true, streamUrl } : { ok: false };
+    const verified = await verifyAntivirusSignedMedia(fetchHttp, streamUrl, `${parsed.origin}/`);
+    return verified.ok ? { ok: true, streamUrl } : { ok: false };
   } catch {
     return { ok: false };
   }
 }
 
+async function recoverUnprotectedTapEmbedUrl(
+  fetchHttp: HttpFetcher,
+  tapParams: TapSecureEmbedParams,
+  epOrigin: string,
+  epReferer: string
+): Promise<string> {
+  // 1. Fresh cache-busted episode page has all `#source-player-<num>` iframes (including abyss/aniplay)
+  if (tapParams.epPath) {
+    try {
+      const freshUrl = new URL(tapParams.epPath, epOrigin);
+      freshUrl.searchParams.set('_', String(Date.now()));
+      const pageRes = await fetchHttp(freshUrl.href, {
+        referer: `${epOrigin}/`,
+        timeoutMs: 9000,
+      });
+      if (pageRes.ok && pageRes.body) {
+        const escapedNum = tapParams.num.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(
+          `id\\s*=\\s*["']source-player-${escapedNum}["'][^>]*>[\\s\\S]*?<iframe[^>]+(?:src|data-src)\\s*=\\s*["']([^"']+)["']`,
+          'i'
+        );
+        const match = re.exec(pageRes.body);
+        if (match?.[1]) {
+          const decoded = decodeHtmlEntitiesDeep(match[1]).trim();
+          const resolved = new URL(decoded, freshUrl.href).href;
+          const unwrapped = unwrapAvisoUrl(resolved) || resolved;
+          if (isSafeExternalHttpUrl(unwrapped)) {
+            return unwrapped;
+          }
+        }
+      }
+    } catch {
+      // fall through to doo_player_ajax
+    }
+  }
+
+  // 2. Fallback to standard DooPlay AJAX endpoint (`action=doo_player_ajax`)
+  try {
+    const dooBody = new URLSearchParams({
+      action: 'doo_player_ajax',
+      post: tapParams.episode,
+      nume: tapParams.num,
+      type: 'tv',
+    }).toString();
+    const dooRes = await fetchHttp(tapParams.ajaxUrl, {
+      method: 'POST',
+      referer: epReferer,
+      accept: 'application/json,text/html,*/*;q=0.9',
+      contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+      headers: { Origin: epOrigin },
+      body: dooBody,
+      timeoutMs: 9000,
+    });
+    if (dooRes.ok && dooRes.body) {
+      let rawEmbed = '';
+      try {
+        const parsed = JSON.parse(dooRes.body) as { embed_url?: string };
+        rawEmbed = typeof parsed?.embed_url === 'string' ? parsed.embed_url : '';
+      } catch {
+        rawEmbed = dooRes.body;
+      }
+      const iframeMatch = rawEmbed.match(/<iframe[^>]+src\s*=\s*["']([^"']+)["']/i);
+      const candidate = decodeHtmlEntitiesDeep((iframeMatch?.[1] || rawEmbed).trim());
+      if (candidate) {
+        const resolved = new URL(candidate, epReferer).href;
+        const unwrapped = unwrapAvisoUrl(resolved) || resolved;
+        if (isSafeExternalHttpUrl(unwrapped)) {
+          return unwrapped;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return '';
+}
+
 // ── Main Protector Chain Resolver ────────────────────────────────────────────
 
 export async function resolveTapProtectorUrl(
-  fetchHttp: HttpFetcher,
+  siteFetch: HttpFetcher,
   rawUrl: string,
   options: {
     sleepFn?: (ms: number) => Promise<void>;
     skipCache?: boolean;
+    /** Aborted when the video is no longer wanted: nothing else is asked of the sites. */
+    signal?: AbortSignal;
   } = {}
 ): Promise<TapProtectorResolution> {
-  const sleepFn = options.sleepFn || defaultSleep;
+  const { signal } = options;
+  const fetchHttp = fetchWhileWanted(siteFetch, signal);
+  const sleepFn = (ms: number) =>
+    sleepWhileWanted(options.sleepFn || defaultSleep, ms, signal);
   const tapParams = parseTapSecureEmbedUrl(rawUrl);
   const cacheKey = tapParams ? `${tapParams.episode}:${tapParams.num}` : rawUrl;
 
@@ -956,7 +1175,11 @@ export async function resolveTapProtectorUrl(
 
   const existing = tapInFlight.get(cacheKey);
   if (existing && !options.skipCache) {
-    const shared = await existing;
+    const shared = await existing.catch((err: unknown) => {
+      // Who started it left; whoever still wants this video goes on alone.
+      if (err instanceof Error && err.message === VIDEO_NO_LONGER_WANTED && !signal?.aborted) return null;
+      throw err;
+    });
     if (shared) return shared;
   }
 
@@ -1012,6 +1235,21 @@ export async function resolveTapProtectorUrl(
           typeof issueJson?.data === 'string' && issueJson.data.trim()
             ? issueJson.data.trim()
             : `Falha ao emitir acesso (HTTP ${issueRes.status})`;
+        if (/epis[oó]dio\s+n[aã]o\s+protegido/i.test(rawReason)) {
+          const recovered = await recoverUnprotectedTapEmbedUrl(
+            fetchHttp,
+            tapParams,
+            epOrigin,
+            epReferer
+          );
+          if (recovered) {
+            saveTapInlineCache(cacheKey, recovered, '');
+            return {
+              embedUrl: recovered,
+              proplayerUrl: '',
+            };
+          }
+        }
         const reason = /tipo\s+ainda\s+n[aã]o\s+mapeado/i.test(rawReason)
           ? 'Servidor legado indisponível no provedor.'
           : rawReason;

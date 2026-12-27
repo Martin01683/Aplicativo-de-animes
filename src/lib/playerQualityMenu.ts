@@ -43,9 +43,49 @@ export function formatQualityTierBadge(height: number): string | undefined {
 function isGenericQualityText(label?: string | null): boolean {
   const clean = (label || '').trim();
   if (!clean) return true;
-  return /^(?:auto(?:m[aá]tico)?|hls(?:\s*auto)?|original|direto|default|padr[aã]o|n[ií]vel\s*\d+)$/i.test(
+  return /^(?:auto(?:m[aá]tico)?|hls(?:\s*auto)?|original|direto|default|padr[aã]o|unknown|desconhecido|torrent|n[ií]vel\s*\d+)$/i.test(
     clean
   );
+}
+
+/**
+ * Resolves the label shown on the player bar's Quality button so it never contradicts
+ * the detected real video resolution (e.g. showing "Unknown" while the menu shows "1080p").
+ */
+export function resolveActiveQualityLabel(params: {
+  activeHlsLevel: number;
+  hlsLevels: readonly PlayerHlsLevelInput[];
+  activeStreamLabel?: string | null;
+  effectiveDetectedHeight: number;
+}): string {
+  const { activeHlsLevel, hlsLevels, activeStreamLabel, effectiveDetectedHeight } = params;
+  const detected = snapPixelHeightToStandard(effectiveDetectedHeight);
+
+  if (activeHlsLevel >= 0) {
+    const matched = hlsLevels.find((l) => l.index === activeHlsLevel);
+    if (matched) {
+      const snapped = snapPixelHeightToStandard(matched.height);
+      if (snapped > 0) return `${snapped}p`;
+      if (detected > 0) return `${detected}p`;
+      if (!/^n[ií]vel\s*\d+$/i.test(matched.label)) return matched.label;
+    }
+    return detected > 0 ? `${detected}p` : 'HLS';
+  }
+
+  const rawLabel = (activeStreamLabel || '').trim();
+  if (!rawLabel) {
+    return detected > 0 ? `${detected}p` : 'Auto';
+  }
+  const offlineSuffixMatch = rawLabel.match(/^(.*?)\s*(·\s*Offline)$/i);
+  const baseLabel = (offlineSuffixMatch ? offlineSuffixMatch[1] : rawLabel)
+    .replace(/(\d{3,4}p)\s*\(\s*(?:full\s*hd|fhd|hd|sd|4k|uhd|2k|qhd)\s*\)/gi, '$1')
+    .trim();
+  const suffix = offlineSuffixMatch ? ` ${offlineSuffixMatch[2].trim()}` : '';
+  const parsedHeight = parseResolutionHeightFromText(baseLabel);
+  if (detected > 0 && (isGenericQualityText(baseLabel) || parsedHeight <= 0)) {
+    return `${detected}p${suffix}`;
+  }
+  return `${baseLabel}${suffix}`;
 }
 
 export function buildPlayerQualityMenuModel(params: {

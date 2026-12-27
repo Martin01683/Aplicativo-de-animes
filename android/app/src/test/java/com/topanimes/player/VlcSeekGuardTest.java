@@ -115,6 +115,56 @@ public class VlcSeekGuardTest {
     }
 
     @Test
+    public void directionReversalResetsOriginAndForwardSeekRejectsStaleAheadTicks() {
+        // Continuing forward: 60s -> 65s -> 70s preserves origin 60s
+        assertEquals(60_000L, VlcPlayerActivity.resolveNextSeekOriginMs(60_000L, 65_000L, 65_000L, 70_000L));
+        // Reversing direction: 60s -> 70s -> 65s MUST reset origin to 70s so stale 70s ticks are rejected
+        assertEquals(70_000L, VlcPlayerActivity.resolveNextSeekOriginMs(60_000L, 70_000L, 70_000L, 65_000L));
+        // Reversing back to original timestamp: 60s -> 65s -> 60s resets origin to 65s (avoids delta=0)
+        assertEquals(65_000L, VlcPlayerActivity.resolveNextSeekOriginMs(60_000L, 65_000L, 65_000L, 60_000L));
+
+        // Forward seek 60s -> 65s rejects stale far-ahead 70s tick while accepting 65.2s arrival
+        assertFalse(VlcPlayerActivity.hasActiveSeekArrived(70_000L, 60_000L, 65_000L, 200L));
+        assertTrue(VlcPlayerActivity.hasActiveSeekArrived(65_200L, 60_000L, 65_000L, 250L));
+
+        // Accumulated seek badge formatting for repeated button taps
+        assertEquals("+5s", VlcPlayerActivity.formatAccumulatedSeekBadge(1, 5_000L));
+        assertEquals("+15s", VlcPlayerActivity.formatAccumulatedSeekBadge(1, 15_000L));
+        assertEquals("-10s", VlcPlayerActivity.formatAccumulatedSeekBadge(-1, 10_000L));
+    }
+
+    @Test
+    public void nextEpisodeButtonModeAndAlternateAudioNoticeCopyCoverAllStates() {
+        assertEquals(
+            VlcPlayerActivity.NextButtonMode.AVAILABLE,
+            VlcPlayerActivity.resolveNextButtonMode(true, false, false)
+        );
+        assertEquals(
+            VlcPlayerActivity.NextButtonMode.AVAILABLE,
+            VlcPlayerActivity.resolveNextButtonMode(true, true, true)
+        );
+        assertEquals(
+            VlcPlayerActivity.NextButtonMode.ALTERNATE_AUDIO,
+            VlcPlayerActivity.resolveNextButtonMode(false, true, false)
+        );
+        assertEquals(
+            VlcPlayerActivity.NextButtonMode.UPCOMING,
+            VlcPlayerActivity.resolveNextButtonMode(false, false, true)
+        );
+        assertEquals(
+            VlcPlayerActivity.NextButtonMode.NONE,
+            VlcPlayerActivity.resolveNextButtonMode(false, false, false)
+        );
+
+        String title = VlcPlayerActivity.buildAlternateAudioNoticeTitle("EP 12", "LEG");
+        String body = VlcPlayerActivity.buildAlternateAudioNoticeBody("EP 12", "O Final", "LEG");
+        assertTrue(title.contains("EP 12"));
+        assertTrue(title.contains("apenas em Legendado"));
+        assertTrue(body.contains("dublado"));
+        assertTrue(body.contains("Legendado"));
+    }
+
+    @Test
     public void largeSkipIntroAndStartupResumeSeeksBehaveCleanly() {
         // +85s Skip Intro (60s -> 145s)
         assertFalse(VlcPlayerActivity.hasActiveSeekArrived(60_300L, 60_000L, 145_000L, 80L));
@@ -148,6 +198,20 @@ public class VlcSeekGuardTest {
     @Test
     public void downloadedLocalOfflineVideoReportsRealFullLoadedProgressInsteadOfFakeBuffer() {
         long durationMs = 1_440_000L; // 24 minutes
+
+        // Live loopback torrent stream URLs must NOT be misclassified as 100%-downloaded offline files
+        assertFalse(VlcPlayerActivity.isLocalOfflineUrl("http://127.0.0.1:43210/stream/tok123/sess1"));
+        assertFalse(VlcPlayerActivity.isLocalOfflineUrl("http://localhost:43210/stream/tok123/sess1"));
+        assertFalse(VlcPlayerActivity.isLocalOfflineUrl("http://127.0.0.1:43210/proxy?url=https://cdn.test/v.mp4"));
+        assertTrue(VlcPlayerActivity.isLocalOfflineUrl("http://127.0.0.1:43210/offline/dl_1/video.mp4"));
+        assertTrue(VlcPlayerActivity.isLocalOfflineUrl("http://localhost:43210/offline/dl_1/playlist.m3u8"));
+        assertTrue(VlcPlayerActivity.isLocalOfflineUrl("file:///storage/emulated/0/video.mp4"));
+
+        // Loopback direct URLs include both offline files and live torrent streams (never double-proxied)
+        assertTrue(VlcPlayerActivity.isLoopbackDirectUrl("http://127.0.0.1:43210/stream/tok123/sess1"));
+        assertTrue(VlcPlayerActivity.isLoopbackDirectUrl("http://127.0.0.1:43210/offline/dl_1/video.mp4"));
+        assertTrue(VlcPlayerActivity.isLoopbackDirectUrl("file:///storage/emulated/0/video.mp4"));
+        assertFalse(VlcPlayerActivity.isLoopbackDirectUrl("https://cdn.example.com/ep1.mp4"));
 
         // Downloaded local file must ALWAYS show 100% loaded (full duration), even at 0:00 or after seeking
         assertEquals(

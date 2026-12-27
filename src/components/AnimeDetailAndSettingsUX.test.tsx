@@ -34,6 +34,77 @@ function makeEpisode(overrides: Partial<AnimeEpisodeLink> & { episodeNumber: num
 }
 
 describe('AnimeDetailView seasons, badges, schedule notices, and episode synopses', () => {
+  it('says which episode a schedule notice is about, in the numbers of the page, and its new date', () => {
+    const at = (year: number, month: number, day: number) =>
+      Math.floor(new Date(year, month, day, 9, 25, 0).getTime() / 1000);
+    const page = (episodes: AnimeEpisodeLink[], episodeLabel: string): AnimeDetails => ({
+      title: 'Diamond no Ace',
+      url: `https://topanimes.net/animes/diamond-no-ace-${episodeLabel.replace(' ', '-')}/`,
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      audioType: 'LEG',
+      synopsis: '',
+      genres: [],
+      episodes,
+      scheduleNotices: [
+        {
+          message: 'Sem episódio',
+          originalMessage: 'No episode',
+          timestampSec: at(2026, 11, 29),
+          sentiment: 'negative',
+          translationSource: 'deepl',
+          serviceName: 'TV (JP)',
+          episodeLabel,
+          episodeAiringAt: at(2027, 0, 5),
+        },
+      ],
+    });
+    const show = (anime: AnimeDetails) => {
+      const { container, unmount } = render(
+        <AnimeDetailView
+          anime={anime}
+          isFavorite={false}
+          watchedUrls={new Set()}
+          onToggleFavorite={vi.fn()}
+          onToggleEpisodesWatched={vi.fn()}
+          onOpenEpisode={vi.fn()}
+          onBack={vi.fn()}
+        />
+      );
+      const text = container.querySelector('[data-schedule-notice-item="true"]')?.textContent || '';
+      unmount();
+      return text;
+    };
+
+    const firstSeason = show(
+      page(
+        [
+          makeEpisode({ episodeNumber: 12, airingAt: at(2026, 11, 22) }),
+          makeEpisode({ episodeNumber: 13, airingAt: at(2027, 0, 5), availableOnServer: false }),
+        ],
+        'EP 13'
+      )
+    );
+    expect(firstSeason).toMatch(/^EP 13/);
+    expect(firstSeason).toContain('09:25: Sem episódio');
+    expect(firstSeason).toContain('Nova data: 05 jan, 09:25');
+    expect(firstSeason).toContain('TV (JP) · LiveChart · Traduzido via DeepL');
+
+    // LiveChart counts "Part 2" from one; the page follows TheTVDB's season 4.
+    const secondPart = show(
+      page(
+        [
+          makeEpisode({ seasonNumber: 4, episodeNumber: 23, airingAt: at(2026, 11, 22) }),
+          makeEpisode({ seasonNumber: 4, episodeNumber: 24, airingAt: at(2027, 0, 5), availableOnServer: false }),
+        ],
+        'EP 11'
+      )
+    );
+    expect(secondPart).toMatch(/^T4 · EP 24/);
+    expect(secondPart).not.toContain('EP 11');
+  });
+
   it('counts all seasons including Specials, shows watched/total badge without parentheses, and renders schedule notices & episode synopses', async () => {
     const user = userEvent.setup();
     const regularEpisodes = Array.from({ length: 12 }, (_, idx) =>
@@ -751,6 +822,90 @@ describe('SettingsModal system section and LibraryListsView history pagination /
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('closes Settings directly on Android back when opened directly to a subpage via shortcut, while returning to Settings index when opened via general Settings', async () => {
+    const user = userEvent.setup();
+    const onCloseShortcut = vi.fn();
+    let androidBackCallback: (() => void) | null = null;
+    let detailOpen = false;
+
+    const baseProps = {
+      open: true,
+      settings: DEFAULT_APP_SETTINGS,
+      settingsMeta: { lastEpisodeCheckAt: null, lastAppUpdateCheckAt: null },
+      onUpdateSettings: vi.fn(),
+      onResetSettings: vi.fn(),
+      favoritesCount: 0,
+      mutedFavoritesCount: 0,
+      notificationPermission: 'default' as const,
+      onRequestPushNotifications: vi.fn(),
+      onSendTestNotification: vi.fn(),
+      onUnmuteAllFavorites: vi.fn(),
+      buildInfo: {
+        version: '2026.12.1',
+        commitSha: 'eeba88a',
+        builtAt: '2026-12-01T00:00:00Z',
+        repository: 'Martin01683/Aplicativo-de-animes',
+      },
+      isNativeAndroid: true,
+      appUpdateResult: null,
+      checkingAppUpdate: false,
+      appUpdateError: '',
+      downloadingAppUpdate: false,
+      apkDownloadProgress: null,
+      swUpdateAvailable: false,
+      onCheckAppUpdateNow: vi.fn(),
+      onDownloadAppUpdate: vi.fn(),
+      onCancelAppUpdate: vi.fn(),
+      onDismissApkProgress: vi.fn(),
+      onApplySwUpdate: vi.fn(),
+      onExportBackup: vi.fn(),
+      onImportBackup: vi.fn(),
+      onMobileDetailStateChange: (isDetail: boolean, back: () => void) => {
+        detailOpen = isDetail;
+        androidBackCallback = isDetail ? back : null;
+      },
+    };
+
+    // Case 1: Opened directly via shortcut from Listas > Downloads -> Downloads e Armazenamento
+    const { unmount } = render(
+      <SettingsModal
+        {...baseProps}
+        focusSection="downloads"
+        openToCategory={true}
+        onClose={onCloseShortcut}
+      />
+    );
+    expect(detailOpen).toBe(true);
+    expect(androidBackCallback).not.toBeNull();
+    // Pressing Android Back once must return straight to the originating screen (onClose)
+    androidBackCallback!();
+    expect(onCloseShortcut).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Case 2: Opened normally to Settings index -> tapped Downloads -> Android Back returns to index first
+    const onCloseNormal = vi.fn();
+    render(
+      <SettingsModal
+        {...baseProps}
+        focusSection="general"
+        openToCategory={false}
+        onClose={onCloseNormal}
+      />
+    );
+    expect(detailOpen).toBe(false);
+    const downloadsCatBtn = document.querySelector(
+      '[data-settings-mobile-cat="downloads"]'
+    ) as HTMLButtonElement;
+    expect(downloadsCatBtn).toBeTruthy();
+    await user.click(downloadsCatBtn);
+    expect(detailOpen).toBe(true);
+    expect(androidBackCallback).not.toBeNull();
+
+    // First Android Back returns to Settings index without closing the modal
+    androidBackCallback!();
+    expect(onCloseNormal).not.toHaveBeenCalled();
+  });
+
   it('paginates large watch history lists with "Mostrar mais" and avoids single-line truncation on Pendentes subtitles', async () => {
     const user = userEvent.setup();
     const manyHistory: WatchHistoryEntry[] = Array.from({ length: 60 }, (_, idx) => ({
@@ -790,6 +945,7 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         alerts={[]}
         offlineDownloads={[]}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onOpenItem={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
@@ -825,6 +981,7 @@ describe('SettingsModal system section and LibraryListsView history pagination /
         alerts={[]}
         offlineDownloads={[]}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onOpenItem={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}

@@ -30,6 +30,7 @@ interface WorkflowJob {
 interface Workflow {
   on: Record<string, unknown>;
   permissions?: Record<string, string>;
+  concurrency?: { group: string; 'cancel-in-progress'?: boolean };
   jobs: Record<string, WorkflowJob>;
 }
 
@@ -72,6 +73,11 @@ describe('.github/workflows/build.yml - build & publish orchestration', () => {
     const raw = loadWorkflowRaw('build.yml');
     assert.doesNotMatch(raw, /download-artifact/);
     assert.doesNotMatch(raw, /gradlew/);
+  });
+
+  it('serializes publish runs via concurrency without cancelling in-progress releases', () => {
+    assert.ok(workflow.concurrency?.group, 'build.yml must define a concurrency group');
+    assert.equal(workflow.concurrency?.['cancel-in-progress'], false);
   });
 });
 
@@ -171,10 +177,33 @@ describe('.github/workflows/test.yml - CI, secret scan, and Android APK build', 
       assert.match(publish?.run ?? '', /gh release delete-asset .*TopAnimes-debug\.apk/);
     });
 
-    it('creates a new versioned release per build so previous versions stay available', () => {
+    it('creates a new CalVer release per build computed once and propagated across jobs without minute-based versionCode collisions', () => {
+      const validateSteps = validateJob.steps ?? [];
+      const resolveStep = validateSteps.find((s) => s.name === 'Resolve release version (CalVer)');
+      assert.ok(resolveStep?.run, 'validate-and-test must run Resolve release version (CalVer)');
+      assert.match(resolveStep.run, /node scripts\/resolve-calver\.mjs --github-output/);
+
+      const prepare = buildSteps.find((s) => s.name === 'Prepare release signing key');
+      assert.ok(prepare?.run);
+      assert.doesNotMatch(
+        prepare.run,
+        /\$\(\s*date \+%s\s*\)\s*\/\s*60/,
+        'APP_VERSION_CODE must not use Unix minutes (collides on emergency releases seconds apart)'
+      );
+      assert.match(prepare.run, /APP_VERSION_CODE=\$\{\{\s*needs\.validate-and-test\.outputs\.version_code\s*\}\}/);
+      assert.match(prepare.run, /APP_VERSION_NAME=\$\{\{\s*needs\.validate-and-test\.outputs\.release_version\s*\}\}/);
+
+      const syncStep = buildSteps.find((s) => s.name === 'Build web bundle and sync Capacitor Android');
+      assert.equal(
+        syncStep?.env?.APP_VERSION_NAME,
+        '${{ needs.validate-and-test.outputs.release_version }}'
+      );
+
       const publish = (publishJob.steps ?? []).find((s) => s.name === 'Publish APK Release');
       const script = publish?.run ?? '';
-      assert.match(script, /v1\.0\.\$\{\{\s*github\.run_number\s*\}\}/);
+      assert.match(script, /needs\.build-apk\.outputs\.release_tag/);
+      assert.doesNotMatch(script, /v1\.0\.\$\{\{\s*github\.run_number\s*\}\}/);
+      assert.match(script, /TAG="\$\{BASE_TAG\}\.\$\(date -u \+%Y%m%d%H%M%S\)"/);
       assert.match(script, /gh release create "\$TAG" Anisync\.apk/);
       assert.doesNotMatch(script, /gh release upload\b[^\n]*--clobber/);
     });
@@ -245,5 +274,36 @@ describe('.github/workflows/test.yml - CI, secret scan, and Android APK build', 
       assert.doesNotMatch(serverHealthRaw, /\bpush:/);
       assert.doesNotMatch(serverHealthRaw, /\bpull_request:/);
     });
+  });
+});
+
+describe('.github/workflows/torrent-engine.yml - desktop sidecar build', () => {
+  const raw = loadWorkflowRaw('torrent-engine.yml');
+  const workflow = loadWorkflow('torrent-engine.yml');
+  const buildJob = workflow.jobs['build-engine'];
+
+  it('builds Windows sidecar with prebuilt MSYS2 UCRT64 packages and bundles runtime DLLs', () => {
+    const steps = buildJob.steps ?? [];
+    const msysStep = steps.find((s) => s.uses === 'msys2/setup-msys2@v2');
+    assert.ok(msysStep, 'Windows build must use msys2/setup-msys2@v2 instead of from-source vcpkg');
+    assert.doesNotMatch(raw, /vcpkg install libtorrent/);
+    assert.match(raw, /mingw-w64-ucrt-x86_64-libtorrent-rasterbar/);
+    assert.match(raw, /mingw-w64-ucrt-x86_64-boost/);
+    assert.match(raw, /MSYS2_ROOT=\$\(cygpath -w \/\)/);
+    assert.match(raw, /\.cache\/download-engines\/\*\.dll/);
+  });
+
+  it('keeps native/torrent-engine/src/main.cpp compatible with libtorrent 2.0 (Ubuntu) and 2.1+ (Windows/macOS)', () => {
+    const cpp = readFileSync(resolve(__dirname, '../../native/torrent-engine/src/main.cpp'), 'utf8');
+    assert.match(cpp, /#if LIBTORRENT_VERSION_NUM >= 20100/);
+    assert.match(cpp, /ti\.orig_files\(\)/);
+    assert.match(cpp, /ti\.files\(\)\.file_path\(/);
+    assert.match(cpp, /ti\.files\(\)\.file_absolute_path\(/);
+
+    const layoutLines = cpp
+      .split(/\r?\n/)
+      .filter((line) => /(?:\.|->)(?:layout|get_renamed_files)\s*\(/.test(line));
+    // Only the three version-guarded compatibility helpers should touch libtorrent 2.1-only methods.
+    assert.equal(layoutLines.length, 3);
   });
 });

@@ -1,18 +1,15 @@
+import {
+  rankFailoverCandidates,
+  type FailoverAudio,
+  type FailoverCandidate,
+} from './failoverRule';
 import { isSameEpisodeUrl } from './nativeVlcPlayer';
+import {
+  enrichPlayerOptionWithResolvedMeta,
+  getCachedServerQuality,
+  parseResolutionHeightFromText,
+} from './serverQuality';
 import type { PlayerOption, ResolvedEmbed, StreamQuality } from './types';
-
-const PROVIDER_TIEBREAKER: Record<PlayerOption['providerKind'], number> = {
-  direct: 8,
-  torrent: 7,
-  hinatasoul: 6,
-  kojima: 5,
-  zuplay: 4,
-  vidstreaming: 3,
-  playerjs: 2,
-  blogger: 1,
-  other: 1,
-  abyss: 4,
-};
 
 /**
  * Computes a numeric quality score for a stream so failover always picks
@@ -48,59 +45,116 @@ export function getResolvedBestQuality(
 
 export interface ServerResolutionCandidate {
   option: PlayerOption;
-  resolved: ResolvedEmbed;
+  /** The server checked now; null for a torrent, which is never checked before it is picked. */
+  resolved: ResolvedEmbed | null;
   orderIndex: number;
 }
 
-export function pickBestFailoverServer(
-  candidates: readonly ServerResolutionCandidate[],
-  failedServerNumes: ReadonlySet<string>
-): { option: PlayerOption; resolved: ResolvedEmbed; qualityLabel: string; qualityScore: number } | null {
-  const viable = candidates
-    .filter(
-      (c) =>
-        !failedServerNumes.has(c.option.nume) &&
-        c.resolved.status === 'resolved' &&
-        c.resolved.streams.length > 0
-    )
-    .map((c) => {
-      const best = getResolvedBestQuality(c.resolved);
-      return {
-        ...c,
-        qualityScore: best.score,
-        qualityLabel: best.label,
-        providerScore: PROVIDER_TIEBREAKER[c.option.providerKind] ?? 0,
-      };
-    });
+/** What the caller knows about the servers, for the single failover rule (failoverRule.ts). */
+export interface FailoverFacts {
+  /** The audio to keep: the failed server's (DUB, LEG, MULTI or OTHER). */
+  preferredAudio?: FailoverAudio | null;
+  inferAudio?: (opt: PlayerOption) => FailoverAudio;
+  /** The "Permitir troca de HTTP para Torrent" option. */
+  allowTorrentFailover?: boolean;
+  /** Resolution and recent failure measured by the player earlier (`measuredServerFacts`). */
+  measured?: (opt: PlayerOption) => { height: number; unavailable: boolean };
+}
 
-  if (!viable.length) return null;
+export function isTorrentPlayerOption(opt: Pick<PlayerOption, 'providerKind' | 'sourceKind'>): boolean {
+  return opt.providerKind === 'torrent' || opt.sourceKind === 'torrent';
+}
 
-  viable.sort((a, b) => {
-    if (b.qualityScore !== a.qualityScore) return b.qualityScore - a.qualityScore;
-    if (b.providerScore !== a.providerScore) return b.providerScore - a.providerScore;
-    return a.orderIndex - b.orderIndex;
-  });
-
-  const winner = viable[0];
+/**
+ * What the player measured about a server before: the resolution it played at (or the one its
+ * name or release says) and whether it failed to load a short while ago.
+ */
+export function measuredServerFacts(option: PlayerOption): { height: number; unavailable: boolean } {
+  const known = enrichPlayerOptionWithResolvedMeta(
+    option,
+    null,
+    getCachedServerQuality(option.embedUrl || option.directStreamUrl)
+  );
   return {
-    option: winner.option,
-    resolved: winner.resolved,
-    qualityLabel: winner.qualityLabel,
-    qualityScore: winner.qualityScore,
+    height: Math.max(
+      parseResolutionHeightFromText(known.qualityLabel),
+      parseResolutionHeightFromText(known.torrentMeta?.resolution)
+    ),
+    unavailable: Boolean(known.unavailable),
+  };
+}
+
+/** A server as the failover rule sees it. */
+export function playerOptionFailoverCandidate(
+  option: PlayerOption,
+  facts: Pick<FailoverFacts, 'inferAudio' | 'measured'>,
+  resolved?: ResolvedEmbed | null
+): FailoverCandidate {
+  const measured = facts.measured ? facts.measured(option) : { height: 0, unavailable: false };
+  const checked = getResolvedBestQuality(resolved);
+  return {
+    nume: option.nume,
+    providerKind: option.providerKind,
+    directLink: Boolean(option.directStreamUrl && option.directStreamUrl.trim()),
+    torrent: isTorrentPlayerOption(option),
+    audio: facts.inferAudio ? facts.inferAudio(option) : 'OTHER',
+    height: Math.max(checked.score, measured.height),
+    // A server that just answered with its links is not unavailable any more.
+    unavailable: checked.score > 0 ? false : measured.unavailable,
   };
 }
 
 /**
- * Picks the best newly arrived untried server when cross-provider options finish
- * loading after the initial server failed resolution or playback.
+ * After a server failed: the server to play next by the single failover rule (failoverRule.ts),
+ * among the ones just checked (a torrent is never checked: it comes back with `resolved: null`
+ * and is started only when the option allows it). Null when none is left.
+ */
+export function pickBestFailoverServer(
+  candidates: readonly ServerResolutionCandidate[],
+  failedServerNumes: ReadonlySet<string>,
+  options?: FailoverFacts
+): { option: PlayerOption; resolved: ResolvedEmbed | null; qualityLabel: string; qualityScore: number } | null {
+  const facts = options ?? {};
+  const usable = [...candidates]
+    .sort((a, b) => a.orderIndex - b.orderIndex)
+    .filter((c) =>
+      isTorrentPlayerOption(c.option)
+        ? true
+        : Boolean(c.resolved && c.resolved.status === 'resolved' && c.resolved.streams.length > 0)
+    )
+    .map((c) => ({
+      ...playerOptionFailoverCandidate(c.option, facts, c.resolved),
+      source: c,
+    }));
+  const [winner] = rankFailoverCandidates(usable, {
+    failed: failedServerNumes,
+    preferredAudio: facts.preferredAudio,
+    allowTorrent: facts.allowTorrentFailover,
+  });
+  if (!winner) return null;
+  const checked = getResolvedBestQuality(winner.source.resolved);
+  return {
+    option: winner.source.option,
+    resolved: winner.source.resolved,
+    qualityLabel: checked.label || winner.source.option.qualityLabel || winner.source.option.torrentMeta?.resolution || '',
+    qualityScore: winner.height,
+  };
+}
+
+/**
+ * Picks the best newly arrived untried server when cross-provider options finish loading after
+ * the initial server failed resolution or playback, by the single failover rule with what is
+ * already known about each server (it is checked when it is selected).
  */
 export function pickNextLateArrivingServer(params: {
   options: readonly PlayerOption[];
   failedServerNumes?: ReadonlySet<string> | null;
   currentSelectedNume?: string | null;
   currentResolvedOk: boolean;
-  preferredAudio?: 'DUB' | 'LEG' | 'MULTI' | 'OTHER';
-  inferAudio?: (opt: PlayerOption) => 'DUB' | 'LEG' | 'MULTI' | 'OTHER';
+  preferredAudio?: FailoverAudio;
+  inferAudio?: (opt: PlayerOption) => FailoverAudio;
+  measured?: FailoverFacts['measured'];
+  allowTorrentFailover?: boolean;
 }): PlayerOption | null {
   const {
     options,
@@ -109,6 +163,8 @@ export function pickNextLateArrivingServer(params: {
     currentResolvedOk,
     preferredAudio,
     inferAudio,
+    measured,
+    allowTorrentFailover = false,
   } = params;
 
   const currentFailed = Boolean(currentSelectedNume && failedServerNumes?.has(currentSelectedNume));
@@ -119,33 +175,18 @@ export function pickNextLateArrivingServer(params: {
     return null;
   }
 
-  const untried = options.filter(
-    (opt) => opt.nume !== currentSelectedNume && !failedServerNumes?.has(opt.nume)
-  );
-  if (!untried.length) return null;
-
-  const ranked = untried
-    .map((option, orderIndex) => {
-      const optAudio = inferAudio ? inferAudio(option) : 'OTHER';
-      const sameAudio =
-        (preferredAudio === 'DUB' || preferredAudio === 'LEG' || preferredAudio === 'MULTI') &&
-        (optAudio === preferredAudio || optAudio === 'MULTI')
-          ? 1
-          : 0;
-      return {
-        option,
-        orderIndex,
-        sameAudio,
-        providerScore: PROVIDER_TIEBREAKER[option.providerKind] ?? 0,
-      };
-    })
-    .sort((a, b) => {
-      if (b.sameAudio !== a.sameAudio) return b.sameAudio - a.sameAudio;
-      if (b.providerScore !== a.providerScore) return b.providerScore - a.providerScore;
-      return a.orderIndex - b.orderIndex;
-    });
-
-  return ranked[0]?.option ?? null;
+  const failed = new Set(failedServerNumes ?? []);
+  if (currentSelectedNume) failed.add(currentSelectedNume);
+  const candidates = options.map((option) => ({
+    ...playerOptionFailoverCandidate(option, { inferAudio, measured }),
+    option,
+  }));
+  const [winner] = rankFailoverCandidates(candidates, {
+    failed,
+    preferredAudio,
+    allowTorrent: allowTorrentFailover,
+  });
+  return winner?.option ?? null;
 }
 
 /**

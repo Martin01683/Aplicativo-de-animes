@@ -1,4 +1,7 @@
-import type { AudioType, PlayerOption, StreamFormat } from './types.ts';
+import type { AudioType, PlayerOption, StreamFormat, StreamQuality } from './types.ts';
+
+/** Server id of the local copy of a downloaded episode. */
+export const OFFLINE_LOCAL_SERVER_NUME = 'offline-local';
 
 export type OfflineAudioBucket = 'DUB' | 'LEG' | 'MULTI' | null;
 export type DownloadQualityPreset = 'best' | 1080 | 720 | 480;
@@ -35,6 +38,8 @@ export interface OfflineDownloadMetaInput {
   title?: string;
   seriesTitle?: string;
   engine?: string;
+  /** Name of the video's file on the device. */
+  mediaFile?: string;
 }
 
 export interface ResolvedOfflineDownloadMeta {
@@ -48,7 +53,7 @@ export interface ResolvedOfflineDownloadMeta {
   serverName: string | null;
   originLabel: string | null;
   qualityLabel: string | null;
-  formatLabel: 'MP4' | 'HLS' | null;
+  formatLabel: string | null;
   subtitleLanguages: string[];
   subtitleSummary: string | null;
   sizeLabel: string | null;
@@ -67,15 +72,40 @@ export interface ExtractedOptionOfflineMetadata {
   serverLabel?: string;
 }
 
+/** "MKV" for "Episode 1.mkv"; null when the name does not say. */
+export function videoContainerLabel(fileName?: string | null): string | null {
+  const extension = fileName?.trim().match(/\.(mkv|mp4|m4v|webm|avi|mov|m2ts|ts|mpe?g|wmv|flv|ogm)$/i)?.[1];
+  return extension ? extension.toUpperCase() : null;
+}
+
+/** What the person sees as the format of a stream: the file behind it, when it is known. */
+export function streamFormatLabel(stream: Pick<StreamQuality, 'format' | 'container'>): string | null {
+  if (stream.container) return stream.container;
+  return stream.format === 'mp4' ? 'MP4' : stream.format === 'hls' ? 'HLS' : null;
+}
+
+function savedVideoFormatLabel(record: OfflineDownloadMetaInput): string | null {
+  if (record.format === 'hls') return 'HLS';
+  const container = videoContainerLabel(record.mediaFile);
+  // A torrent's file is only known once its list of files arrives.
+  if (container || record.engine === 'libtorrent') return container;
+  return record.format === 'mp4' ? 'MP4' : null;
+}
+
+/** A number of the app's screens, in Portuguese: "1,06". */
+export function formatDecimal(value: number, digits: number): string {
+  return value.toFixed(digits).replace('.', ',');
+}
+
 export function formatOfflineBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  if (kb < 1024) return `${formatDecimal(kb, kb >= 100 ? 0 : 1)} KB`;
   const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(mb >= 100 ? 1 : 1)} MB`;
+  if (mb < 1024) return `${formatDecimal(mb, 1)} MB`;
   const gb = mb / 1024;
-  return `${gb.toFixed(2)} GB`;
+  return `${formatDecimal(gb, 2)} GB`;
 }
 
 export function normalizeOfflineLanguageCode(raw?: string | null): string | null {
@@ -163,7 +193,10 @@ function cleanOfflineServerName(serverLabel?: string | null, providerName?: stri
 function normalizeOfflineQualityLabel(raw?: string | null): string | null {
   const clean = (raw || '').replace(/\s+/g, ' ').trim();
   if (!clean) return null;
-  const stripped = clean.replace(/\s*[·•\-–—]\s*offline$/i, '').trim();
+  const stripped = clean
+    .replace(/\s*[·•\-–—]\s*offline$/i, '')
+    .replace(/(\d{3,4}p)\s*\(\s*(?:full\s*hd|fhd|hd|sd|4k|uhd|2k|qhd)\s*\)/gi, '$1')
+    .trim();
   if (!stripped || /^(?:offline|auto|desconhecido|unknown|padr[aã]o)$/i.test(stripped)) {
     return null;
   }
@@ -258,8 +291,7 @@ export function resolveOfflineDownloadMeta(
       : providerName || serverName || null;
 
   const qualityLabel = normalizeOfflineQualityLabel(record.qualityLabel);
-  const formatLabel: 'MP4' | 'HLS' | null =
-    record.format === 'mp4' ? 'MP4' : record.format === 'hls' ? 'HLS' : null;
+  const formatLabel = savedVideoFormatLabel(record);
 
   const subtitleList = Array.isArray(record.subtitles) ? record.subtitles : [];
   const subtitleLanguages = collectNormalizedLanguageCodes(
@@ -286,7 +318,12 @@ export function resolveOfflineDownloadMeta(
   const detailParts: string[] = [];
   if (sizeLabel) detailParts.push(sizeLabel);
   if (isMultiAudio && audioLanguages.length > 0) {
-    detailParts.push(`Áudio ${audioLanguages.slice(0, 3).join(', ')}`);
+    const visible = audioLanguages.slice(0, 3).join(', ');
+    detailParts.push(
+      audioLanguages.length > 3
+        ? `Áudio ${visible} +${audioLanguages.length - 3}`
+        : `Áudio ${visible}`
+    );
   }
   if (originLabel) detailParts.push(originLabel);
   if (formatLabel) detailParts.push(formatLabel);

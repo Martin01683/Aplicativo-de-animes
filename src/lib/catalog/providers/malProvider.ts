@@ -1,4 +1,6 @@
+import { parseEpisodeDateToTimestampSec } from '../../episodeAvailability.ts';
 import type { HttpFetcher } from '../../httpTypes.ts';
+import { lastAnswer, saveAnswer } from '../../lastAnswers.ts';
 import type { AnimeDetails } from '../../types.ts';
 import {
   buildExternalDatabaseLinks,
@@ -12,6 +14,7 @@ import {
   shouldSourceOverrideDomain,
   type MetadataPriorityRule,
 } from '../metadataPriorities.ts';
+import type { AirDates } from '../specialPages.ts';
 import {
   synopsisSourceForEngine,
   translateSynopsisToPtBr,
@@ -133,9 +136,22 @@ interface MalPrefixItem {
   id: number;
   name: string;
   url: string;
+  imageUrl?: string;
   score: string | null;
   mediaType: string;
   startYear: number | null;
+  /** "May 6, 2016 to Oct 7, 2016". */
+  aired: string;
+}
+
+function upgradeMalThumbnailUrl(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return undefined;
+  // Convert MAL resized thumbnail `/r/116x160/images/anime/...?...` into crisp full cover URL
+  return trimmed
+    .replace(/\/r\/\d+x\d+\/images\//i, '/images/')
+    .replace(/\?s=[0-9a-f]+$/i, '');
 }
 
 /**
@@ -151,10 +167,13 @@ export function parseMalPrefixSearchJson(rawJson: string): MalPrefixItem[] {
           id?: unknown;
           name?: unknown;
           url?: unknown;
+          image_url?: unknown;
+          thumbnail_url?: unknown;
           payload?: {
             score?: unknown;
             media_type?: unknown;
             start_year?: unknown;
+            aired?: unknown;
           };
         }>;
       }>;
@@ -185,9 +204,11 @@ export function parseMalPrefixSearchJson(rawJson: string): MalPrefixItem[] {
           id,
           name,
           url,
+          imageUrl: upgradeMalThumbnailUrl(item.image_url || item.thumbnail_url),
           score: normalizeMalScore(item.payload?.score),
           mediaType: typeof item.payload?.media_type === 'string' ? item.payload.media_type.trim() : '',
           startYear,
+          aired: typeof item.payload?.aired === 'string' ? item.payload.aired : '',
         });
       }
     }
@@ -277,6 +298,163 @@ function pickBestMalSearchItem(
   }
 
   return bestScore >= 72 ? bestItem : null;
+}
+
+export interface MyAnimeListRelease {
+  /** "OVA", "TV Special"… */
+  kind: string;
+  /** Missing when it does not have both days. */
+  airDates: AirDates | null;
+}
+
+function parseMalAirDates(aired: string): AirDates | null {
+  const days = aired.split(' to ').map((day) => (/^\w{3} \d{1,2}, \d{4}$/.test(day) ? parseEpisodeDateToTimestampSec(day) : undefined));
+  const [first, last = first] = days;
+  return first && last && !days.includes(undefined) ? { first, last } : null;
+}
+
+/** Until when it is left alone, after it did not want to answer. */
+const malRefusalsByFetcher = new WeakMap<HttpFetcher, number>();
+const malSearchesByFetcher = new WeakMap<
+  HttpFetcher,
+  Map<string, { items: Promise<MalPrefixItem[] | null>; expiresAt: number }>
+>();
+
+/**
+ * The anime that MyAnimeList suggests for a title, which the pages of both audios share. Null when it does
+ * not answer now, nor did before, and when `mayAsk` does not let it be asked.
+ */
+function searchMyAnimeList(
+  fetchHttp: HttpFetcher,
+  title: string,
+  { timeoutMs = MAL_SEARCH_TIMEOUT_MS, mayAsk }: { timeoutMs?: number; mayAsk?: () => boolean } = {}
+): Promise<MalPrefixItem[] | null> {
+  const searches = malSearchesByFetcher.get(fetchHttp) ?? new Map();
+  malSearchesByFetcher.set(fetchHttp, searches);
+  const key = title.toLowerCase();
+  const known = searches.get(key);
+  if (known && known.expiresAt > Date.now()) return known.items;
+  const lastItems = async () => (await lastAnswer<MalPrefixItem[]>(fetchHttp, 'mal-search', key))?.value ?? null;
+  if ((malRefusalsByFetcher.get(fetchHttp) ?? 0) > Date.now() || mayAsk?.() === false) return lastItems();
+
+  const ask = async (): Promise<MalPrefixItem[]> => {
+    const url = `${MAL_PREFIX_SEARCH_URL}?type=anime&keyword=${encodeURIComponent(title.slice(0, 80))}&v=1`;
+    const res = await fetchHttp(url, {
+      accept: 'application/json,text/plain,*/*',
+      referer: `${MAL_SITE_BASE_URL}/`,
+      timeoutMs,
+    });
+    if (!res.ok) {
+      malRefusalsByFetcher.set(fetchHttp, Date.now() + MAL_MISS_TTL_MS);
+      throw new Error(`MyAnimeList answered ${res.status}`);
+    }
+    const found = parseMalPrefixSearchJson(res.body);
+    saveAnswer(fetchHttp, 'mal-search', key, found);
+    return found;
+  };
+  const items = ask().catch(() => {
+    searches.delete(key);
+    return lastItems();
+  });
+  if (searches.size >= MAL_MAX_CACHE_ENTRIES) searches.delete(searches.keys().next().value);
+  searches.set(key, { items, expiresAt: Date.now() + MAL_HIT_TTL_MS });
+  return items;
+}
+
+/** What MyAnimeList says that the anime of a page is, and when it came out. */
+export async function fetchMyAnimeListRelease(
+  fetchHttp: HttpFetcher,
+  page: Pick<AnimeDetails, 'title' | 'myAnimeListUrl'>
+): Promise<MyAnimeListRelease | null> {
+  const title = cleanMalSearchTitle(page.title);
+  const id = parseMalIdFromUrl(page.myAnimeListUrl);
+  const name = normalizeTitleForMatch(title);
+  const items = (await searchMyAnimeList(fetchHttp, title)) ?? [];
+  const found = items.find((item) => (id ? item.id === id : normalizeTitleForMatch(item.name) === name));
+  return found ? { kind: found.mediaType, airDates: parseMalAirDates(found.aired) } : null;
+}
+
+export interface MyAnimeListCardSummary {
+  malId: number;
+  title: string;
+  poster?: string;
+  rating?: string;
+  year?: string;
+  /** "OVA", "TV Special"… */
+  mediaType: string;
+  url: string;
+}
+
+const MAL_CARD_CACHE_MAX = 300;
+const malCardCacheByFetcher = new WeakMap<
+  HttpFetcher,
+  Map<string, { value: MyAnimeListCardSummary | null; expiresAt: number }>
+>();
+
+/**
+ * Lightweight MyAnimeList card summary via `prefix.json` (zero HTML scraping), cached per fetcher.
+ */
+export async function fetchMyAnimeListCardSummary(
+  fetchHttp: HttpFetcher,
+  lookup: {
+    title: string;
+    alternativeTitles?: readonly string[];
+    year?: string;
+    isMovie?: boolean;
+  },
+  options: { timeoutMs?: number; mayAsk?: () => boolean } = {}
+): Promise<MyAnimeListCardSummary | null> {
+  const cleaned = cleanMalSearchTitle(lookup.title);
+  if (!cleaned || cleaned.length < 2) return null;
+
+  const yearMatch = lookup.year?.match(/\b((?:19|20)\d{2})\b/);
+  const targetYear = yearMatch?.[1] ? Number.parseInt(yearMatch[1], 10) : null;
+  const norm = normalizeTitleForMatch(cleaned);
+  if (!norm) return null;
+
+  const cacheKey = `${norm}|${targetYear || ''}|${lookup.isMovie ? 'm' : 'a'}`;
+  let cache = malCardCacheByFetcher.get(fetchHttp);
+  if (!cache) {
+    cache = new Map();
+    malCardCacheByFetcher.set(fetchHttp, cache);
+  }
+  const hit = cache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.value;
+  }
+
+  const queryTitles = [cleaned];
+  for (const alt of lookup.alternativeTitles || []) {
+    const cAlt = cleanMalSearchTitle(alt);
+    if (cAlt && cAlt.length >= 2 && !queryTitles.includes(cAlt)) {
+      queryTitles.push(cAlt);
+    }
+    if (queryTitles.length >= 3) break;
+  }
+
+  const { timeoutMs = 2500, mayAsk } = options;
+  const items = await searchMyAnimeList(fetchHttp, cleaned, { timeoutMs, mayAsk });
+  if (!items) return null;
+  const best = pickBestMalSearchItem(items, queryTitles, { targetYear, isMovie: lookup.isMovie });
+  const result: MyAnimeListCardSummary | null = best && {
+    malId: best.id,
+    title: best.name,
+    poster: best.imageUrl,
+    rating: best.score || undefined,
+    year: best.startYear ? String(best.startYear) : undefined,
+    mediaType: best.mediaType,
+    url: best.url,
+  };
+
+  if (cache.size >= MAL_CARD_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(cacheKey, {
+    value: result,
+    expiresAt: Date.now() + (result ? MAL_HIT_TTL_MS : MAL_MISS_TTL_MS),
+  });
+  return result;
 }
 
 export async function fetchMyAnimeListRatingById(
@@ -1035,6 +1213,8 @@ export async function fetchMyAnimeListEpisodeMetadata(
   if (!episodeNumber || !Number.isFinite(episodeNumber) || episodeNumber <= 0) return null;
   if (input.mediaType === 'movie') return null;
   if (input.mediaType === 'series' && !input.malId) return null;
+  // The specials are works of their own there
+  if (input.seasonNumber === 0) return null;
 
   const seasonNumber =
     input.seasonNumber && Number.isFinite(input.seasonNumber) && input.seasonNumber > 0

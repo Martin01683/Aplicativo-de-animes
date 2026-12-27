@@ -1,3 +1,4 @@
+import { CoalescedTtlCache } from '../coalescedTtlCache.ts';
 import type { HttpFetcher } from '../httpTypes.ts';
 import {
   extractHinataSoulSeasonNumber,
@@ -156,7 +157,7 @@ async function getFallbackFilters(snapshotReader?: SnapshotAssetReader): Promise
 }
 
 const HINATASOUL_HOME_DEDUPE_TTL_MS = 30 * 1000;
-const HINATASOUL_SEARCH_DEDUPE_TTL_MS = 60 * 1000;
+const SITE_SEARCH_TTL_MS = 10 * 60 * 1000;
 
 interface DedupeCacheSlot<T> {
   value?: T;
@@ -165,10 +166,7 @@ interface DedupeCacheSlot<T> {
 }
 
 const hsHomeDedupeByFetcher = new WeakMap<HttpFetcher, DedupeCacheSlot<HomeCatalog | null>>();
-const hsSearchDedupeByFetcher = new WeakMap<
-  HttpFetcher,
-  Map<string, DedupeCacheSlot<{ results: SearchResultItem[]; totalPages: number }>>
->();
+const siteSearchesByFetcher = new WeakMap<HttpFetcher, CoalescedTtlCache<SitePages>>();
 
 async function fetchHinataSoulHomeSafe(fetchHttp: HttpFetcher): Promise<HomeCatalog | null> {
   const now = Date.now();
@@ -571,11 +569,13 @@ export async function getServerCatalogPage(
 
 /**
  * Loads alphabetical A-Z glossary from the integrated servers (TopAnimes + Hinata Soul).
+ * TopAnimes tells only the latest of each letter, and Hinata Soul has pages with all of its own.
  */
 export async function getServerGlossary(
   fetchHttp: HttpFetcher,
   rawTerm: string,
   rawType = 'all',
+  page = 1,
   snapshotReader?: SnapshotAssetReader
 ): Promise<GlossaryResponse> {
   const lower = rawTerm.trim().toLowerCase();
@@ -587,7 +587,7 @@ export async function getServerGlossary(
     : 'all';
 
   if (!apiTerm) {
-    return { term: rawTerm, type, items: [], sourceMode: 'fallback' };
+    return { term: rawTerm, type, items: [], currentPage: 1, totalPages: 1, sourceMode: 'fallback' };
   }
 
   const topSource = TOPANIMES_BUILTIN_SOURCE;
@@ -595,8 +595,9 @@ export async function getServerGlossary(
   const hsSource = HINATASOUL_BUILTIN_SOURCE;
   const hsOrigin = hsSource.baseUrl.replace(/\/+$/, '');
 
-  const [topItems, hsItems] = await Promise.all([
+  const [topItems, hsPage] = await Promise.all([
     (async (): Promise<CatalogMediaItem[] | null> => {
+      if (page > 1) return null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           const nonce = await getDooPlayNonceForOrigin(fetchHttp, topOrigin, attempt > 0);
@@ -631,28 +632,36 @@ export async function getServerGlossary(
       return null;
     })(),
     type !== 'movies'
-      ? (async (): Promise<CatalogMediaItem[] | null> => {
+      ? (async () => {
           try {
             const letterSegment = isNumericBucket ? 'numeros' : apiTerm;
-            const res = await fetchHttp(`${hsOrigin}/animes/letra/${letterSegment}`, {
+            const pageSegment = page > 1 ? `/page/${page}` : '';
+            const res = await fetchHttp(`${hsOrigin}/animes${pageSegment}/letra/${letterSegment}`, {
               referer: `${hsOrigin}/`,
               timeoutMs: 8000,
             });
             if (!res.ok) return null;
-            const parsed = parseHinataSoulCatalogHtml(res.body, 'anime', 'LEG', 1, hsOrigin);
-            return tagServerItems(parsed.items, hsSource.name);
+            return parseHinataSoulCatalogHtml(res.body, 'anime', 'LEG', page, hsOrigin);
           } catch {
             return null;
           }
         })()
-      : Promise.resolve(null),
+      : null,
   ]);
 
-  if (topItems !== null || hsItems !== null) {
-    const merged = mergeCatalogItemsByUrl(topItems || [], hsItems || [], false);
+  if (topItems !== null || hsPage !== null) {
+    const merged = mergeCatalogItemsByUrl(topItems || [], tagServerItems(hsPage?.items || [], hsSource.name), false);
     registerProviderIndexItems(merged);
-    return { term: displayTerm, type, items: merged, sourceMode: 'live' };
+    return {
+      term: displayTerm,
+      type,
+      items: merged,
+      currentPage: page,
+      totalPages: hsPage?.totalPages ?? page,
+      sourceMode: 'live',
+    };
   }
+  if (page > 1) throw new Error('Não foi possível carregar mais títulos desta letra agora.');
 
   // Fallback filter over home catalog
   try {
@@ -672,13 +681,13 @@ export async function getServerGlossary(
       seen.add(item.url);
       return true;
     });
-    return { term: displayTerm, type, items, sourceMode: 'fallback' };
+    return { term: displayTerm, type, items, currentPage: 1, totalPages: 1, sourceMode: 'fallback' };
   } catch {
-    return { term: displayTerm, type, items: [], sourceMode: 'fallback' };
+    return { term: displayTerm, type, items: [], currentPage: 1, totalPages: 1, sourceMode: 'fallback' };
   }
 }
 
-function dedupeSearchResults(list: SearchResultItem[]): SearchResultItem[] {
+export function dedupeSearchResults(list: readonly SearchResultItem[]): SearchResultItem[] {
   const seen = new Set<string>();
   const out: SearchResultItem[] = [];
   for (const item of list) {
@@ -690,29 +699,18 @@ function dedupeSearchResults(list: SearchResultItem[]): SearchResultItem[] {
   return out;
 }
 
+export interface SitePages {
+  results: SearchResultItem[];
+  totalPages: number;
+  /** The site did not answer, so nothing is known about what it has. */
+  hasFailed?: boolean;
+}
+
 async function fetchHinataSoulSearchSafe(
   fetchHttp: HttpFetcher,
   query: string,
   page = 1
-): Promise<{ results: SearchResultItem[]; totalPages: number }> {
-  const cacheKey = `${query.trim().toLowerCase()}::p${page}`;
-  let map = hsSearchDedupeByFetcher.get(fetchHttp);
-  if (!map) {
-    map = new Map();
-    hsSearchDedupeByFetcher.set(fetchHttp, map);
-  }
-
-  const now = Date.now();
-  const existing = map.get(cacheKey);
-  if (existing) {
-    if (existing.expiresAt > now && existing.value !== undefined) {
-      return existing.value;
-    }
-    if (existing.inFlight) {
-      return existing.inFlight;
-    }
-  }
-
+): Promise<SitePages> {
   const hsSource = HINATASOUL_BUILTIN_SOURCE;
   const hsOrigin = hsSource.baseUrl.replace(/\/+$/, '');
   const targetUrl =
@@ -720,40 +718,19 @@ async function fetchHinataSoulSearchSafe(
       ? `${hsOrigin}/busca?busca=${encodeURIComponent(query)}&page=${page}`
       : `${hsOrigin}/busca?busca=${encodeURIComponent(query)}`;
 
-  const req = (async (): Promise<{ results: SearchResultItem[]; totalPages: number }> => {
-    try {
-      const res = await fetchHttp(targetUrl, {
-        referer: `${hsOrigin}/`,
-        timeoutMs: 8000,
-      });
-      if (!res.ok) return { results: [], totalPages: 1 };
-      const parsed = parseHinataSoulSearchHtml(res.body, page, hsOrigin);
-      return {
-        results: tagServerSearchItems(parsed.results, hsSource.name),
-        totalPages: parsed.totalPages,
-      };
-    } catch {
-      return { results: [], totalPages: 1 };
-    }
-  })();
-
-  if (map.size > 60) {
-    const oldest = map.keys().next().value;
-    if (oldest) map.delete(oldest);
-  }
-  const slot: DedupeCacheSlot<{ results: SearchResultItem[]; totalPages: number }> = {
-    expiresAt: 0,
-    inFlight: req,
-  };
-  map.set(cacheKey, slot);
-
   try {
-    const value = await req;
-    slot.value = value;
-    slot.expiresAt = Date.now() + HINATASOUL_SEARCH_DEDUPE_TTL_MS;
-    return value;
-  } finally {
-    slot.inFlight = undefined;
+    const res = await fetchHttp(targetUrl, {
+      referer: `${hsOrigin}/`,
+      timeoutMs: 8000,
+    });
+    if (!res.ok) return { results: [], totalPages: 1, hasFailed: true };
+    const parsed = parseHinataSoulSearchHtml(res.body, page, hsOrigin);
+    return {
+      results: tagServerSearchItems(parsed.results, hsSource.name),
+      totalPages: parsed.totalPages,
+    };
+  } catch {
+    return { results: [], totalPages: 1, hasFailed: true };
   }
 }
 
@@ -807,7 +784,7 @@ export async function getServerSearchSuggest(
       }
       return [];
     })(),
-    fetchHinataSoulSearchSafe(fetchHttp, query, 1),
+    searchSite(fetchHttp, HINATASOUL_BUILTIN_SOURCE.name, query),
   ]);
 
   const combined = dedupeSearchResults([...topResults, ...hsSearch.results]).slice(0, 12);
@@ -818,6 +795,64 @@ export async function getServerSearchSuggest(
     results: combined,
     sourceMode: 'live',
   };
+}
+
+async function fetchTopAnimesSearchSafe(fetchHttp: HttpFetcher, query: string, page: number): Promise<SitePages> {
+  const { name, baseUrl } = TOPANIMES_BUILTIN_SOURCE;
+  const origin = baseUrl.replace(/\/+$/, '');
+  const searched = `?s=${encodeURIComponent(query)}`;
+  try {
+    const res = await fetchHttp(page > 1 ? `${origin}/page/${page}/${searched}` : `${origin}/${searched}`, {
+      referer: `${origin}/`,
+      timeoutMs: 9000,
+    });
+    if (!res.ok) return { results: [], totalPages: 1, hasFailed: true };
+    rememberNonce(origin, res.body);
+    const { results, totalPages } = parseSearchPageHtml(res.body);
+    return { results: tagServerSearchItems(results, name), totalPages };
+  } catch {
+    return { results: [], totalPages: 1, hasFailed: true };
+  }
+}
+
+export const SITE_NAMES: readonly string[] = [TOPANIMES_BUILTIN_SOURCE.name, HINATASOUL_BUILTIN_SOURCE.name];
+
+/** What one site finds with a text. A search and the page of a work ask for the same names, one after the other. */
+export async function searchSite(
+  fetchHttp: HttpFetcher,
+  site: string,
+  query: string,
+  page = 1
+): Promise<SitePages> {
+  const answers = siteSearchesByFetcher.get(fetchHttp) ?? new CoalescedTtlCache<SitePages>(SITE_SEARCH_TTL_MS, 200);
+  siteSearchesByFetcher.set(fetchHttp, answers);
+  const search = site === HINATASOUL_BUILTIN_SOURCE.name ? fetchHinataSoulSearchSafe : fetchTopAnimesSearchSafe;
+  const found = await answers.getOrLoad(
+    [site, query.trim().toLowerCase(), page].join('|'),
+    () => search(fetchHttp, query, page),
+    { useCache: true, shouldCache: ({ hasFailed }) => !hasFailed }
+  );
+  registerProviderIndexItems(found.results);
+  return found;
+}
+
+/** A long series has more pages than the ones a site lists at once. */
+const MAX_PAGES_OF_RESULTS = 3;
+
+/** All that a site finds with a text. */
+export async function searchEveryPage(
+  fetchHttp: HttpFetcher,
+  site: string,
+  text: string
+): Promise<Pick<SitePages, 'results' | 'hasFailed'>> {
+  const first = await searchSite(fetchHttp, site, text, 1);
+  const others = await Promise.all(
+    Array.from({ length: Math.min(first.totalPages, MAX_PAGES_OF_RESULTS) - 1 }, (_, i) =>
+      searchSite(fetchHttp, site, text, i + 2)
+    )
+  );
+  const pages = [first, ...others];
+  return { results: pages.flatMap(({ results }) => results), hasFailed: pages.some(({ hasFailed }) => hasFailed) };
 }
 
 /**
@@ -834,43 +869,12 @@ export async function getServerSearch(
     return { query: '', results: [], currentPage: 1, totalPages: 1, sourceMode: 'live' };
   }
 
-  const topSource = TOPANIMES_BUILTIN_SOURCE;
-  const topOrigin = topSource.baseUrl.replace(/\/+$/, '');
-  const topSearchUrl =
-    safePage > 1
-      ? `${topOrigin}/page/${safePage}/?s=${encodeURIComponent(query)}`
-      : `${topOrigin}/?s=${encodeURIComponent(query)}`;
-
-  const [topSearch, hsSearch] = await Promise.all([
-    (async (): Promise<{ results: SearchResultItem[]; totalPages: number }> => {
-      try {
-        const res = await fetchHttp(topSearchUrl, {
-          referer: `${topOrigin}/`,
-          timeoutMs: 9000,
-        });
-        if (!res.ok) return { results: [], totalPages: 1 };
-        rememberNonce(topOrigin, res.body);
-        const parsed = parseSearchPageHtml(res.body);
-        return {
-          results: tagServerSearchItems(parsed.results, topSource.name),
-          totalPages: parsed.totalPages,
-        };
-      } catch {
-        return { results: [], totalPages: 1 };
-      }
-    })(),
-    fetchHinataSoulSearchSafe(fetchHttp, query, safePage),
-  ]);
-
-  const combined = dedupeSearchResults([...topSearch.results, ...hsSearch.results]);
-  registerProviderIndexItems(combined);
-  const totalPages = Math.max(1, topSearch.totalPages, hsSearch.totalPages);
-
+  const found = await Promise.all(SITE_NAMES.map((site) => searchSite(fetchHttp, site, query, safePage)));
   return {
     query,
-    results: combined,
+    results: dedupeSearchResults(found.flatMap(({ results }) => results)),
     currentPage: safePage,
-    totalPages,
+    totalPages: Math.max(1, ...found.map(({ totalPages }) => totalPages)),
     sourceMode: 'live',
   };
 }
@@ -1241,10 +1245,7 @@ export async function findServerAnimePageForTitles(
     try {
       let fetched: { details: AnimeDetails; serverName: string } | null = null;
       if (cand.isHinataSoul) {
-        const details = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, cand.url, {
-          maxPages: 6,
-          timeoutMs: 9000,
-        });
+        const details = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, cand.url, { timeoutMs: 9000 });
         if (details) {
           fetched = {
             details: {

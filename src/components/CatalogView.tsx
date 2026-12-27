@@ -18,17 +18,24 @@ import {
   Server,
 } from 'lucide-react';
 import {
+  isUncensoredEpisodeTitle,
+  stripUncensoredTag,
+} from '../lib/episodeAvailability';
+import {
   createFavoriteLookup,
   type FavoriteMatchHints,
 } from '../lib/favoriteAlerts';
 import {
+  appendSeasonToSeriesTitle,
   cleanDisplayTitle,
   formatHistoryCardTitleAndSubtitle,
   inferAudioTypeFromText,
   resolveFavoriteDisplayAudioType,
+  stripLeadingSeasonPrefixFromEpisodeLabel,
   type LibraryTabId,
 } from '../lib/libraryLists';
 import { isFavoriteMuted } from '../lib/notifications';
+import { StyledSelect } from './StyledSelect';
 import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
 import {
   countAnimeTrackedEpisodes,
@@ -156,6 +163,7 @@ interface CatalogViewProps {
   onToggleFavorite: (item: CatalogMediaItem) => void;
   onToggleMuteFavorite: (animeUrl: string) => void;
   onOpenDownloadSettings: () => void;
+  onOpenSeedingSettings: () => void;
   onClearHistory: () => void;
   onRemoveHistoryEntry: (entry: WatchHistoryEntry) => void;
   onRemoveHistoryAnime: (entry: WatchHistoryEntry) => void;
@@ -258,6 +266,7 @@ export function CatalogView({
   onToggleFavorite,
   onToggleMuteFavorite,
   onOpenDownloadSettings,
+  onOpenSeedingSettings,
   onClearHistory,
   onRemoveHistoryEntry,
   onRemoveHistoryAnime,
@@ -474,13 +483,28 @@ export function CatalogView({
       externalIds: item.externalIds,
     });
     const favMuted = showMuteButton && favActive && isFavoriteMuted(item.url, mutedFavoriteUrls);
-    const displayTitle = cleanDisplayTitle(item.title);
+    const rawDisplayTitle = cleanDisplayTitle(item.title);
     const displayAudioType = item.audioType ?? inferAudioTypeFromText(item.title);
+    const { hasDub = displayAudioType === 'DUB', hasLeg = displayAudioType === 'LEG' } =
+      item.providerAvailability ?? {};
+    const audioBadge = [hasDub && 'DUB', hasLeg && 'LEG'].filter(Boolean).join(' · ');
     const navSeed: MediaNavigationSeed = {
       ...buildSeedFromCatalogItem(item),
       ...seedOverride,
     };
-    const episodeSubtitle = (progressMeta?.episodeLabel || item.episodeLabel || '').trim() || undefined;
+    const rawEpisodeSubtitle = (progressMeta?.episodeLabel || item.episodeLabel || '').trim();
+    const isCardUncensored = Boolean(
+      item.uncensored ||
+        isUncensoredEpisodeTitle(rawEpisodeSubtitle) ||
+        isUncensoredEpisodeTitle(item.title)
+    );
+    const cleanedEpisodeSubtitle = (
+      isCardUncensored ? stripUncensoredTag(rawEpisodeSubtitle) : rawEpisodeSubtitle
+    ).trim();
+    const { seasonNumber: subtitleSeasonNumber, label: seasonStrippedEpisode } =
+      stripLeadingSeasonPrefixFromEpisodeLabel(cleanedEpisodeSubtitle);
+    const displayTitle = appendSeasonToSeriesTitle(rawDisplayTitle, subtitleSeasonNumber);
+    const episodeSubtitle = (seasonStrippedEpisode || cleanedEpisodeSubtitle).trim() || undefined;
     const metaParts: string[] = [];
     if (favMuted) {
       metaParts.push('Silenciado');
@@ -509,7 +533,8 @@ export function CatalogView({
     if (item.quality) metaParts.push(item.quality);
     if (item.rating && Number.parseFloat(item.rating) > 0) metaParts.push(`★ ${item.rating}`);
     if (item.isHiatus && item.statusBadge) metaParts.push(item.statusBadge);
-    if (item.sourceServerName) metaParts.push(item.sourceServerName);
+    // The releases are what each site has just added; a work is the same on all of them
+    if (item.kind === 'episode' && item.sourceServerName) metaParts.push(item.sourceServerName);
 
     const isHistoryMenuOpen = Boolean(
       historyMenu && openHistoryMenuKey === historyMenu.menuKey
@@ -539,6 +564,7 @@ export function CatalogView({
           <div className="relative w-full overflow-hidden rounded-t-xl border-b border-white/8">
             <MediaPoster
               src={item.poster}
+              fallbackSrc={item.fallbackPoster}
               alt={displayTitle}
               aspect={aspect}
               priority={priority}
@@ -556,15 +582,15 @@ export function CatalogView({
                   ? 'Em breve'
                   : 'Indisponível'}
               </span>
-            ) : displayAudioType ? (
+            ) : audioBadge ? (
               <span
                 className={`pointer-events-none absolute left-2 top-2 rounded-md border px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
-                  displayAudioType === 'DUB'
+                  hasDub
                     ? 'border-emerald-400/45 bg-emerald-500/90 text-[#052e16]'
                     : 'border-white/15 bg-[#0d0f12]/85 text-slate-200'
                 }`}
               >
-                {displayAudioType}
+                {audioBadge}
               </span>
             ) : null}
             {typeof progressMeta?.pct === 'number' && progressMeta.pct > 0 && (
@@ -584,24 +610,43 @@ export function CatalogView({
               >
                 {displayTitle}
               </h3>
+              {item.indexedAs && (
+                <p title={item.indexedAs} className="mt-1 line-clamp-2 break-words text-xs leading-snug text-slate-400">
+                  {item.indexedAs}
+                </p>
+              )}
               {episodeSubtitle && (
                 <p
                   data-card-episode-label
                   title={episodeSubtitle}
-                  className="mt-1 truncate text-xs font-medium text-[#fb923c]"
+                  className="mt-1 min-w-0 break-words line-clamp-2 text-xs font-medium leading-snug text-[#fb923c]"
                 >
                   {episodeSubtitle}
                 </p>
               )}
             </div>
-            {metaParts.length > 0 && (
-              <p
-                data-card-meta-line
-                title={progressMeta?.dateTitle}
-                className="mt-1.5 truncate text-xs tabular-nums text-slate-400"
-              >
-                {metaParts.join(' · ')}
-              </p>
+            {(metaParts.length > 0 || isCardUncensored) && (
+              <div className="mt-2 flex items-center justify-between gap-2">
+                {metaParts.length > 0 ? (
+                  <p
+                    data-card-meta-line
+                    title={progressMeta?.dateTitle}
+                    className="min-w-0 truncate text-xs tabular-nums text-slate-400"
+                  >
+                    {metaParts.join(' · ')}
+                  </p>
+                ) : (
+                  <span />
+                )}
+                {isCardUncensored && (
+                  <span
+                    data-episode-uncensored="true"
+                    className="inline-flex shrink-0 items-center rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-[1px] text-[10px] font-semibold leading-tight text-rose-300"
+                  >
+                    Sem censura
+                  </span>
+                )}
+              </div>
             )}
           </div>
         </button>
@@ -778,6 +823,7 @@ export function CatalogView({
           offlineDownloads={offlineDownloads}
           onRefreshOfflineDownloads={onRefreshOfflineDownloads}
           onOpenDownloadSettings={onOpenDownloadSettings}
+          onOpenSeedingSettings={onOpenSeedingSettings}
           onOpenItem={onOpenItem}
           onPrefetchItem={onPrefetchItem}
           onClearHistory={onClearHistory}
@@ -1218,35 +1264,33 @@ export function CatalogView({
                 {/* Compact Filter Row + Collapsible A-Z Index */}
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/8 pt-3.5">
                   {catalogFilters.genres.length > 0 && (
-                    <select
+                    <StyledSelect
                       aria-label="Filtrar por gênero"
                       value={selectedGenre}
                       onChange={(e) => onSelectGenre(e.target.value)}
-                      className="rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none"
-                    >
-                      <option value="">Gênero</option>
-                      {catalogFilters.genres.map((g) => (
-                        <option key={g.slug} value={g.slug}>
-                          {g.label}
-                        </option>
-                      ))}
-                    </select>
+                      size="sm"
+                      wrapperClassName="min-w-[130px]"
+                      surfaceClassName="font-medium text-slate-200"
+                      options={[
+                        { value: '', label: 'Gênero' },
+                        ...catalogFilters.genres.map((g) => ({ value: g.slug, label: g.label })),
+                      ]}
+                    />
                   )}
 
                   {catalogFilters.years.length > 0 && (
-                    <select
+                    <StyledSelect
                       aria-label="Filtrar por ano"
                       value={selectedYear}
                       onChange={(e) => onSelectYear(e.target.value)}
-                      className="rounded-lg border border-white/12 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none"
-                    >
-                      <option value="">Ano</option>
-                      {catalogFilters.years.map((y) => (
-                        <option key={y.slug} value={y.slug}>
-                          {y.label}
-                        </option>
-                      ))}
-                    </select>
+                      size="sm"
+                      wrapperClassName="min-w-[100px]"
+                      surfaceClassName="font-medium text-slate-200"
+                      options={[
+                        { value: '', label: 'Ano' },
+                        ...catalogFilters.years.map((y) => ({ value: y.slug, label: y.label })),
+                      ]}
+                    />
                   )}
 
                   <button
@@ -1373,6 +1417,7 @@ export function CatalogView({
                             >
                               <MediaPoster
                                 src={movie.backdrop}
+                                fallbackSrc={movie.fallbackBackdrop}
                                 alt={cleanDisplayTitle(movie.title)}
                                 aspect="landscape"
                                 priority={idx < 3}

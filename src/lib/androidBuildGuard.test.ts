@@ -703,6 +703,69 @@ describe('Android double-tap seek-only HUD guard', () => {
   });
 });
 
+describe('Android player episode navigation while loading', () => {
+  const activityJava = readRepoFile(
+    'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java',
+  );
+  const block = (start: string, end: string) => {
+    const from = activityJava.indexOf(start);
+    assert.ok(from >= 0, `${start} must exist`);
+    const to = activityJava.indexOf(end, from);
+    assert.ok(to > from, `${end} must come after ${start}`);
+    return activityJava.slice(from, to);
+  };
+
+  it('never waits for the current episode: buttons, media keys and headset controls', () => {
+    const blocks = [
+      block('private void updateEpisodeNavButtons()', 'btnEpisodes.setVisibility('),
+      block('case KeyEvent.KEYCODE_MEDIA_NEXT:\n                    if (', 'default:'),
+      block('public void onSkipToNext()', 'public void onSkipToPrevious()'),
+      block('public void onSkipToPrevious()', '});\n                }'),
+    ];
+    for (const code of blocks) {
+      assert.match(code, /nextUrl|prevUrl/);
+      assert.doesNotMatch(code, /loadingEpisode/);
+    }
+  });
+
+  it('leaves no trace of an episode that was skipped before it played', () => {
+    const load = block(
+      'private void loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress)',
+      'final String preferredNume = selectedServerNume;',
+    );
+    // Its saved position and duration stay as they were: only leaveCurrentEpisode() may save here
+    assert.doesNotMatch(load, /saveCurrentEpisodeProgress\(/);
+    assert.equal(load.match(/leaveCurrentEpisode\(saveOutgoingProgress\);/g)?.length, 4);
+
+    const leave = block('private void leaveCurrentEpisode(', '\n    }\n');
+    assert.match(leave, /if \(episodeHasPlayed\) \{[\s\S]*saveCurrentEpisodeProgress\(playbackEnded\);/);
+    assert.match(leave, /visitedEpisodes\.remove\(canonicalProgressKey\(episodeUrl\)\);/);
+    assert.match(
+      block('private void markPlaybackStartedForStream()', '\n    }\n'),
+      /episodeHasPlayed = true;/,
+    );
+  });
+
+  it('asks the sites only about an episode that stays on screen', () => {
+    const load = block(
+      'private void loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress)',
+      'private void resolveEpisodeInBackground(',
+    );
+    // Both the saved video (its other servers) and the one from the site wait for it
+    assert.equal(load.match(/whenEpisodeStays\(/g)?.length, 2);
+    assert.match(load, /whenEpisodeStays\([^;]*hydrateMissingServerOptionsInBackground\(\);[^}]*notifyEpisodeChanged\(/);
+    assert.match(load, /whenEpisodeStays\(gen, waitMs, \(\) -> resolveEpisodeInBackground\(/);
+    assert.doesNotMatch(load, /bgExecutor\./);
+
+    // An older load is cancelled, which only works if nothing in the resolver swallows it
+    const activity = readRepoFile('android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java');
+    assert.equal(activity.match(/TopAnimesEpisodeResolver\.resolveEpisode\(/g)?.length, 1);
+    assert.match(activity, /episodeLoads\.start\(\s*normalizedTarget,\s*\(\) -> TopAnimesEpisodeResolver\.resolveEpisode\(/);
+    const resolver = readRepoFile('android/app/src/main/java/com/topanimes/player/TopAnimesEpisodeResolver.java');
+    assert.equal(resolver.match(/Thread\.sleep\(/g)?.length, 1);
+  });
+});
+
 describe('Android LibVLC audio stability & TheTVDB UI layout guards', () => {
   it('avoids frame-drop suppression and guards Event.Playing, audio focus, fast seeks, and aout selection in VlcPlayerActivity', () => {
     const activityJava = readRepoFile(

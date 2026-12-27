@@ -52,11 +52,19 @@ export class HostFailureTracker {
 
 /** Hosts that manage their own dedicated 429 endpoint failover/circuit-breakers/rate-limiters. */
 const DEDICATED_RATE_LIMIT_HOST_RE =
-  /(?:^|\.)(?:deepl\.com|translate\.googleapis\.com|clients5\.google\.com|livechart\.me)$/i;
+  /(?:^|\.)(?:deepl\.com|translate\.googleapis\.com|clients5\.google\.com|livechart\.me|anilist\.co)$/i;
 
 /** Statuses that describe a momentary server-side condition rather than a settled answer. */
 export function isTransientHttpStatus(status: number): boolean {
   return status === 408 || (status >= 500 && status <= 599);
+}
+
+/**
+ * A page that asks for a browser to prove itself, sent with a status of success in place of the one asked
+ * for. The site does not want the request for now: read as an answer, it is a page with nothing on it.
+ */
+function isBrowserCheck({ status, body }: HttpFetchResult): boolean {
+  return status === 202 && /awsWaf|challenge-container/i.test(body);
 }
 
 /**
@@ -190,6 +198,8 @@ export function createResilientHttpFetcher(
       attempt += 1;
       try {
         const res = await baseFetcher(url, fetchOptions);
+        // Asking again would only insist
+        if (isBrowserCheck(res)) return { ...res, ok: false };
 
         // Any settled response (2xx, 3xx, or deterministic 4xx like 403/404) proves the host is reachable
         if (res.ok || (res.status >= 300 && res.status < 500 && res.status !== 408 && res.status !== 429)) {

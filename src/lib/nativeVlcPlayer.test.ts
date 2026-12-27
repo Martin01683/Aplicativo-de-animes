@@ -10,6 +10,7 @@ import {
   computeSwipeVolume,
   findUpcomingNextEpisode,
   isSameEpisodeUrl,
+  placeOfNativeEpisode,
   resolveSeriesEpisodesForEpisode,
   resolveSeriesPrevNext,
   shouldEnableDesktopShortcuts,
@@ -299,6 +300,19 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/VlcPlayerActivity.java'),
     'utf-8'
   );
+  const rendererJava = readFileSync(
+    resolve(ROOT, 'android/app/src/main/java/com/topanimes/player/PlayerMenuRenderer.java'),
+    'utf-8'
+  );
+  const layoutXml = readFileSync(
+    resolve(ROOT, 'android/app/src/main/res/layout/activity_vlc_player.xml'),
+    'utf-8'
+  );
+  const gradle = readFileSync(resolve(ROOT, 'android/app/build.gradle'), 'utf-8');
+  const scrollbarXml = readFileSync(
+    resolve(ROOT, 'android/app/src/main/res/drawable/bg_player_menu_scrollbar.xml'),
+    'utf-8'
+  );
 
   it('detaches LibVLC views and stops playback asynchronously without blocking UI in onStop()', () => {
     const onStopMatch = activityJava.match(/protected void onStop\(\)[\s\S]*?\r?\n {4}\}/);
@@ -394,18 +408,195 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
     assert.match(loadEpMatch[0], /streamPreparedWallMs = 0L;/);
   });
 
-  it('keeps Legendas and Qualidade on dedicated bottom-bar buttons without duplicating them inside the gear menu', () => {
-    assert.doesNotMatch(activityJava, /Legendas & Áudio/);
-    assert.match(activityJava, /btnQuality\.setOnClickListener\(v -> openSettingsMenu\("quality"\)\)/);
-    assert.match(activityJava, /btnTracks\.setOnClickListener\(v -> openSettingsMenu\("subs"\)\)/);
-    assert.doesNotMatch(activityJava, /addSettingsRow\("Qualidade"/);
-    assert.doesNotMatch(activityJava, /addSettingsRow\("Legendas"/);
+  it('draws the gear, quality, speed and scale screens with PlayerMenuRenderer', () => {
+    assert.match(activityJava, /btnQuality\.setOnClickListener\(v -> toggleSettingsMenu\("quality"\)\)/);
+    assert.doesNotMatch(activityJava, /"(main|speed|scale|quality)"\.equals\(tab\)/);
+    assert.doesNotMatch(activityJava, /addSettingsRow\("(Servidor|Velocidade|Áudio|Escala de Tela)"/);
+    assert.match(activityJava, /menuRenderer\.showMain\(/);
+    assert.match(activityJava, /menuRenderer\.showQuality\(/);
+    assert.match(activityJava, /PlayerMenuPlacement\.compute\(/);
+    assert.match(activityJava, /menuRenderer\.applyPlacement\(/);
     assert.match(
       activityJava,
-      /addSettingsRow\("Áudio",\s*getActiveAudioSummary\(\),\s*false,\s*v\s*->\s*renderSettingsTab\("audio"\)\)/
+      /public void onConfigurationChanged\(Configuration newConfig\) \{(?:(?!\n {4}\})[\s\S])*refreshOpenSettingsMenu\(\);/
     );
-    assert.match(activityJava, /if\s*\("subs"\.equals\(tab\)\)[\s\S]*?settingsHeaderTitle\.setText\("Legendas"\)/);
-    assert.match(activityJava, /if\s*\("audio"\.equals\(tab\)\)[\s\S]*?settingsHeaderTitle\.setText\("Áudio"\)/);
+  });
+
+  it('draws the Áudio and the Legendas panels, without tabs, with only the first row fixed', () => {
+    assert.match(rendererJava, /void showTracks\(/);
+    // Like the web: each bar button opens its own section, titled with its name.
+    assert.doesNotMatch(rendererJava, /headerTabs\.setVisibility\(View\.VISIBLE\)/);
+    assert.match(
+      rendererJava,
+      /begin\(audioTab \? "tracks:audio" : "tracks:subs", audioTab \? "Áudio" : "Legendas"/
+    );
+    assert.match(rendererJava, /"Escolha o áudio \(1 clique\)/);
+    assert.match(rendererJava, /"SAÍDA DE ÁUDIO"/);
+    assert.match(rendererJava, /"Carregar legenda local \(\.srt \/ \.vtt \/ \.ass\)"/);
+    assert.match(rendererJava, /"Combinar filtros"/);
+    assert.match(activityJava, /menuUiState\.reset\(\)/);
+    assert.match(activityJava, /btnAudio\.setOnClickListener\(v -> toggleSettingsMenu\("tracks:audio"\)\)/);
+    assert.match(activityJava, /btnSubtitles\.setOnClickListener\(v -> toggleSettingsMenu\("tracks:subs"\)\)/);
+    assert.doesNotMatch(activityJava, /"(servers|subs|audio)"\.equals\(tab\)/);
+  });
+
+  it('keeps the bar buttons visible and working under an open menu, like the web in full screen', () => {
+    // The menu layer stops above the button row and does not dim the video.
+    const overlay = layoutXml.match(/<FrameLayout\s+android:id="@\+id\/vlc_settings_overlay"[^>]*>/)?.[0] ?? '';
+    assert.ok(overlay, 'missing vlc_settings_overlay');
+    assert.doesNotMatch(overlay, /android:background=/);
+    assert.match(rendererJava, /Math\.max\(dp\(PlayerMenuPlacement\.BAR_ROW_DP\)/);
+    assert.match(rendererJava, /layerParams\.bottomMargin\s*=/);
+    // Each bar button opens its menu, or closes it when it is the one open.
+    assert.match(activityJava, /btnSettings\.setOnClickListener\(v -> toggleSettingsMenu\("main"\)\)/);
+    assert.match(activityJava, /PlayerBarButtons\.tapClosesMenu\(/);
+  });
+
+  it('redraws an open menu through refreshOpenSettingsMenu after a server switch', () => {
+    // renderSettingsTab only draws the TV screens now; the gear and the panel would come up empty.
+    assert.doesNotMatch(activityJava, /VISIBLE\) \{\s*renderSettingsTab\(settingsTab\);/);
+  });
+
+  it('has separate Qualidade, Legendas and Áudio buttons, like the web bar', () => {
+    assert.match(layoutXml, /android:id="@\+id\/vlc_btn_subtitles"[\s\S]*?android:contentDescription="Legendas"/);
+    assert.match(layoutXml, /android:id="@\+id\/vlc_btn_audio"[\s\S]*?android:contentDescription="Áudio"/);
+    assert.match(layoutXml, /@drawable\/ic_player_subtitle_lines/);
+    assert.match(layoutXml, /@drawable\/ic_player_languages/);
+    assert.doesNotMatch(layoutXml, /vlc_btn_tracks/);
+    // Which buttons fit, and so which cards the gear lists, is decided by measuring each level.
+    assert.match(activityJava, /PlayerBarButtons\.widestThatFits\(/);
+    // The short audio label comes from the menu model, like the web's activeAudioBarLabel.
+    assert.match(activityJava, /private void updateBarButtons\(PlayerMenuSnapshot snapshot\)/);
+    assert.match(activityJava, /PlayerMenuComposer\.barLabel\(menuModelToDraw\(\), /);
+    assert.match(activityJava, /btnAudio\.setTooltipText\(PlayerMenuComposer\.barTooltip\(audioLabel\)\)/);
+  });
+
+  it('looks for another server by itself when the server picked in the menu fails', () => {
+    // The picked server's page can fail (an HTTP 403 that the next request does not get): it is
+    // tried once more after half a second, then marked as failed and replaced like a failure
+    // during playback, preferring the picked server's audio. The error shows only with none left.
+    const failed =
+      activityJava.match(/private void failManualSwitch\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.ok(failed, 'missing failManualSwitch');
+    assert.match(activityJava, /MANUAL_SWITCH_RETRY_MS = 500L/);
+    assert.match(activityJava, /resolveManualSwitch\(opt, gen, resumePos, false\)/);
+    assert.match(failed, /failedServerNumes\.add\(opt\.nume\)/);
+    assert.match(failed, /" indisponível agora\. Procurando outro servidor\."/);
+    assert.match(
+      failed,
+      /triggerBestServerFailover\(remaining, resumePos, inferServerOptionAudioTag\(opt\)\)/
+    );
+    assert.match(failed, /if \(!remaining\.isEmpty\(\)\) \{[\s\S]*?return;\s*\}\s*clearMenuPendingSelection\(\);/);
+    assert.match(
+      activityJava,
+      /private void triggerBestServerFailover\(\s*List<TopAnimesEpisodeResolver\.ServerOption> candidates,\s*long resumePositionMs,\s*String preferredAudioTag\s*\)/
+    );
+  });
+
+  it('publishes the menu state again when JavaScript sends servers, even with none new', () => {
+    // JavaScript may have learned more about servers it had already sent (audio, torrents):
+    // a fresh state, not deduped, makes it build the menus again with that.
+    const body = activityJava.match(/private void mergeExternalServerOptionsOnUi\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(body, /onServerOptionsUpdated\(\);\s*\}\s*[\s\S]*lastPublishedMenuState = "";\s*requestMenuStatePublish\(\);\s*\}$/);
+  });
+
+  it('reads LibVLC tracks for the menus only while the player is not stopping', () => {
+    // The async stop holds LibVLC's input lock: a track read on the UI thread would wait for it.
+    const snapshot = activityJava.match(/private PlayerMenuSnapshot buildMenuSnapshot\(\)[\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(snapshot, /hasPlaybackStartedForStream && mediaPlayer != null && !isStoppingOrDetaching/);
+    const pending = activityJava.match(/private void applyMenuPendingSelection\([\s\S]*?\n {4}\}/)?.[0] ?? '';
+    assert.match(pending, /if \(isStoppingOrDetaching\) return;/);
+  });
+
+  it('shows that the menu scrolls, as the web hint "Role para ver mais" does', () => {
+    const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
+    assert.ok(scroll, 'missing vlc_settings_scroll');
+    assert.doesNotMatch(scroll, /android:scrollbars="none"/);
+    assert.doesNotMatch(scroll, /android:requiresFadingEdge=/);
+    // The scroll bar stays on screen in every menu, a little brighter than before.
+    assert.match(scroll, /android:fadeScrollbars="false"/);
+    assert.match(scrollbarXml, /android:color="#66FFFFFF"/);
+    // No bottom scroll-hint banner covering cards; pinned header keeps Ativo + filters fixed above the scroll list.
+    assert.doesNotMatch(layoutXml, /vlc_settings_scroll_hint/);
+    assert.match(layoutXml, /android:id="@\+id\/vlc_settings_pinned_top"/);
+    assert.match(layoutXml, /com\.topanimes\.player\.PlayerMenuCardLayout/);
+    assert.match(rendererJava, /addPinnedSection\(active\)/);
+    assert.match(rendererJava, /addPinnedSection\(toolbar\)/);
+    // Each bar button turns orange only while its own menu is open, like the web's.
+    assert.match(activityJava, /private void paintBarHighlights\(\)/);
+    assert.match(activityJava, /"quality"\.equals\(settingsTab\)/);
+  });
+
+  it('keeps the Filtrar buttons and, with nothing to filter, shows why in their list, like the web', () => {
+    const draw = (name: string) =>
+      rendererJava.match(new RegExp(`private void ${name}\\([\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    assert.match(draw('drawAudioTab'), /nothingToFilterMenu\(audio\.nothingToFilter\)/);
+    assert.match(draw('drawSubtitleTab'), /nothingToFilterMenu\(subs\.nothingToFilter\)/);
+  });
+
+  it('keeps the menu open after a choice: the X, a tap outside or an action closes it', () => {
+    const body = (name: string) =>
+      activityJava.match(new RegExp(`public void ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    for (const choice of [
+      'selectStream',
+      'selectSpeed',
+      'selectScale',
+      'selectServer',
+      'selectServerWithAudio',
+      'selectAudioTrack',
+      'selectSubtitleTrack',
+      'selectAudioOutput',
+      'pickLocalSubtitle',
+    ]) {
+      assert.ok(body(choice), `missing ${choice}`);
+      assert.doesNotMatch(body(choice), /closeSettingsMenu\(\)/, choice);
+    }
+    // The open list shows the new choice checked.
+    assert.match(body('selectStream'), /refreshOpenSettingsMenu\(\);/);
+    assert.match(body('selectSpeed'), /refreshOpenSettingsMenu\(\);/);
+    // A tap on the video around the menu closes it, and so does its X.
+    assert.match(activityJava, /settingsOverlay\.setOnClickListener\(v -> closeSettingsMenu\(\)\);/);
+    assert.match(body('closeMenu'), /closeSettingsMenu\(\);/);
+    // Going back to the start is an action, not a setting: it still closes the menu.
+    assert.match(body('restartFromBeginning'), /closeSettingsMenu\(\);/);
+  });
+
+  it('keeps the bar on screen while a menu or the episode list is open, like the web', () => {
+    const body = (name: string) =>
+      activityJava.match(new RegExp(`private void ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n {4}\\}`))?.[0] ?? '';
+    // The auto-hide skips an open menu, so the menu is open before the controls are shown:
+    // otherwise, with the video playing, the bar vanished 3 s later under the open menu.
+    assert.match(
+      body('scheduleControlsAutoHide'),
+      /settingsOverlay\.getVisibility\(\) == View\.VISIBLE \|\| episodesOverlay\.getVisibility\(\) == View\.VISIBLE/,
+    );
+    for (const [opener, overlay] of [
+      ['openSettingsMenu', 'settingsOverlay'],
+      ['openEpisodesDrawer', 'episodesOverlay'],
+    ]) {
+      const code = body(opener);
+      const opened = code.indexOf(`${overlay}.setVisibility(View.VISIBLE)`);
+      const shown = code.indexOf('setControlsVisible(true)');
+      assert.ok(opened >= 0 && shown >= 0, `missing ${opener}`);
+      assert.ok(opened < shown, `${opener} shows the controls before opening ${overlay}`);
+    }
+  });
+
+  it('keeps the scroll bar beside the list, never over its cards, like the web', () => {
+    const scroll = layoutXml.match(/<ScrollView\s+android:id="@\+id\/vlc_settings_scroll"[^>]*>/)?.[0] ?? '';
+    // The bar is drawn at the list's edge, over its end padding, not over the content.
+    assert.match(scroll, /android:scrollbarStyle="outsideOverlay"/);
+    // That padding is there only while the list scrolls (a list that fits keeps its width).
+    assert.match(rendererJava, /PlayerMenuPlacement\.scrollBarGutterDp\(overflows\)/);
+    assert.match(rendererJava, /scroll\.setPaddingRelative\(/);
+  });
+
+  it('offers the simple-menu switch only in debuggable builds', () => {
+    assert.match(activityJava, /FLAG_DEBUGGABLE[\s\S]{0,400}ignoreMenuModelForDebug/);
+    assert.match(gradle, /applicationIdSuffix "\.debug"/);
+    // With the switch on, every menu draws the simple version: nothing reads the model directly.
+    assert.doesNotMatch(activityJava, /PlayerMenuComposer\.\w+\(menuModel\b/);
+    assert.match(activityJava, /return ignoreMenuModelForDebug \? null : menuModel;/);
   });
 
   it('labels subtitle/audio tracks with language instead of raw LibVLC "Track N"', () => {
@@ -421,9 +612,9 @@ describe('VlcPlayerActivity - Android focus & LibVLC surface lifecycle', () => {
       activityJava,
       /case MediaPlayer\.Event\.ESAdded:[\s\S]*?IMedia\.Track\.Type\.Text[\s\S]*?slaveSubtitleLabelsById\.put\(esId, label\)/
     );
-    // Menus and summaries use the language-aware label builder.
-    assert.match(activityJava, /buildTrackLabels\(spuTracks, false\)/);
-    assert.match(activityJava, /buildTrackLabels\(audioTracks, true\)/);
+    // The menus' snapshot uses the language-aware label builder.
+    assert.match(activityJava, /buildTrackLabels\(spuTracks, false, mediaTracks\)/);
+    assert.match(activityJava, /buildTrackLabels\(audioTracks, true, mediaTracks\)/);
     assert.match(activityJava, /idioma não informado/);
     assert.doesNotMatch(activityJava, /formatSubtitleTrackName|formatAudioTrackName/);
   });
@@ -654,6 +845,30 @@ describe('Android TopAnimesEpisodeResolver & LocalProxyPlugin improvements', () 
     assert.match(playerTsx, /updateNativeVlcServerOptions\(episodeUrl,\s*playerOptions\)/);
     assert.match(appTsx, /updateNativeVlcServerOptions\(ep\.url,\s*extraOpts\)/);
     assert.match(appTsx, /addNativeVlcEpisodeChangedListener\(/);
+  });
+
+  it('knows which episode the native player went to, also when it is a special', () => {
+    const coleus = {
+      episodeUrl: 'https://topanimes.org/episodio/tensei-shitara-slime-datta-ken-coleus-no-yume-ova-2/',
+      title: 'Coleus no Yume — OVA 2',
+    };
+    // As the page of the anime has it
+    assert.deepEqual(placeOfNativeEpisode(coleus, { seasonNumber: 0, episodeNumber: 11 }), { seasonNumber: 0, episodeNumber: 11 });
+    assert.deepEqual(placeOfNativeEpisode(coleus, null), { seasonNumber: 0, episodeNumber: 2 });
+    assert.deepEqual(placeOfNativeEpisode({ episodeUrl: 'https://www.hinatasoul.com/videos/1', title: 'Especial 3 — Um dia' }, null), {
+      seasonNumber: 0,
+      episodeNumber: 3,
+    });
+    assert.deepEqual(placeOfNativeEpisode({ episodeUrl: 'https://www.hinatasoul.com/videos/1', title: 'Naruto ep 7' }, null), {
+      seasonNumber: 1,
+      episodeNumber: 7,
+    });
+    assert.deepEqual(placeOfNativeEpisode({ episodeUrl: 'https://topanimes.org/episodio/dr-stone-2x05/' }, undefined), {
+      seasonNumber: 2,
+      episodeNumber: 5,
+    });
+    const appTsx = readFileSync(resolve(ROOT, 'src/App.tsx'), 'utf8');
+    assert.match(appTsx, /episodeUrl: targetUrl,\s*\.\.\.placeOfNativeEpisode\(event,/);
   });
 
   it('prevents Android UI freezes and ANRs on OdaCDN/HLS by offloading LibVLC stop/release and aborting proxy sessions immediately', () => {

@@ -1,3 +1,5 @@
+import { formatOfflineBytes } from './offlineDownloadMeta.ts';
+
 export const GITHUB_REPO_OWNER = 'Martin01683';
 export const GITHUB_REPO_NAME = 'Aplicativo-de-animes';
 export const GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/latest`;
@@ -76,26 +78,41 @@ export function extractCommitShaFromNotes(notes: string): string {
   return match?.[1]?.toLowerCase() || '';
 }
 
-export function parseSemverTuple(raw: string): [number, number, number] | null {
+/**
+ * Parses dot-separated numeric versions such as CalVer (`v2026.12.1`, `2027.1.10-teste`,
+ * `v2026.12.2.20261226131600`) and legacy SemVer (`v1.0.64`, `1.0`).
+ */
+export function parseVersionTuple(raw: string): number[] | null {
   const cleaned = raw.trim().replace(/^v/i, '');
-  const match = cleaned.match(/^(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/);
+  const match = cleaned.match(/^(\d+(?:\.\d+)+)(?:[-+].*)?$/);
   if (!match) return null;
-  return [
-    Number.parseInt(match[1], 10),
-    Number.parseInt(match[2], 10),
-    Number.parseInt(match[3] || '0', 10),
-  ];
+  const parts = match[1].split('.').map((segment) => Number.parseInt(segment, 10));
+  if (parts.some((n) => !Number.isFinite(n))) return null;
+  return parts;
+}
+
+export function compareVersions(a: string, b: string): number {
+  const pa = parseVersionTuple(a);
+  const pb = parseVersionTuple(b);
+  if (!pa || !pb) return 0;
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+export function parseSemverTuple(raw: string): [number, number, number] | null {
+  const parts = parseVersionTuple(raw);
+  if (!parts || parts.length > 3) return null;
+  return [parts[0], parts[1], parts[2] ?? 0];
 }
 
 export function compareSemver(a: string, b: string): number {
-  const pa = parseSemverTuple(a);
-  const pb = parseSemverTuple(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] > pb[i]) return 1;
-    if (pa[i] < pb[i]) return -1;
-  }
-  return 0;
+  return compareVersions(a, b);
 }
 
 export function isAllowedGitHubDownloadUrl(rawUrl: string): boolean {
@@ -507,9 +524,9 @@ export function evaluateUpdateStatus(params: {
   const shasMatch =
     shasBothPresent && (localSha.startsWith(remoteSha) || remoteSha.startsWith(localSha));
 
-  // 1. Check semver tag if release uses semantic versioning (e.g. v1.0.38)
-  if (parseSemverTuple(remoteRelease.tagName) && parseSemverTuple(currentVer)) {
-    const cmp = compareSemver(remoteRelease.tagName, currentVer);
+  // 1. Check numeric version tag (CalVer vYYYY.M.MICRO, legacy SemVer v1.0.x, or collision suffix)
+  if (parseVersionTuple(remoteRelease.tagName) && parseVersionTuple(currentVer)) {
+    const cmp = compareVersions(remoteRelease.tagName, currentVer);
     if (cmp > 0) {
       return {
         checkedAt,
@@ -528,7 +545,7 @@ export function evaluateUpdateStatus(params: {
         latestRelease: remoteRelease,
       };
     }
-    // Exact same semantic version (e.g. installed 1.0.38 vs remote v1.0.38):
+    // Exact same numeric version (e.g. installed 2026.12.1 vs remote v2026.12.1):
     // treat as up-to-date unless BOTH commit SHAs are known and explicitly differ
     // (prevents false positives when Atom fallback lacks a SHA or CI build took >2 min).
     if (!shasBothPresent || shasMatch) {
@@ -602,11 +619,7 @@ export function buildReleaseIdentityKey(release: RemoteAppRelease): string {
 }
 
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1) return `${mb.toFixed(1)} MB`;
-  const kb = bytes / 1024;
-  return `${Math.round(kb)} KB`;
+  return Number.isFinite(bytes) && bytes > 0 ? formatOfflineBytes(bytes) : '—';
 }
 
 export function formatShortSha(sha: string): string {

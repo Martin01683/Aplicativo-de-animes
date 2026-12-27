@@ -4,7 +4,7 @@ import {
   buildAnimeInfoMetaItems,
   formatSeasonDisplayHeading,
 } from './animeInfoMeta.ts';
-import { getAggregatedSearch } from './catalog/catalogAggregator.ts';
+import { getAggregatedSearch } from './catalog/titleSearch.ts';
 import {
   extractQueryYear,
   levenshteinDistance,

@@ -22,7 +22,24 @@ import {
   splitAlternativeTitleString,
   stripSeasonFromTitle,
 } from './idCodec.ts';
+import {
+  parseServerEpisodeDateToTs,
+  firstPartLength,
+  laterPartOfYear,
+  placePartPageOnCatalog,
+  splitPartFromTitle,
+  type PartPlacement,
+} from './seasonParts.ts';
+import { kindOfPage, numbersOfPage } from './pageOfSpecials.ts';
 import { getServerSearch, getServerSearchSuggest } from './serverCatalog.ts';
+import {
+  numberAsSpecials,
+  withNameOfPage,
+  seriesNameOfSpecials,
+  specialsNamedAsPage,
+  specialsOfPage,
+  type SeriesWithSpecials,
+} from './specialPages.ts';
 
 export interface ParsedSeasonTitleInfo {
   baseTitle: string;
@@ -39,6 +56,14 @@ export interface ParsedSeasonTitleInfo {
   subtitle: string;
   normalizedSubtitle: string;
   extractedYear: string | null;
+  /** The season that has the name before "2nd Season": T2 of JoJo for "Stardust Crusaders 2nd Season". */
+  seasonOfName?: number;
+}
+
+/** A name TheXEM gives to one TheTVDB season ("Diamond no Ace Second Season" is season 2). */
+export interface SeasonAlias {
+  title: string;
+  seasonNumber: number;
 }
 
 export interface MatchedSiblingSeason {
@@ -55,6 +80,10 @@ export interface MatchedSiblingSeason {
   explicitSeasonNumber?: number | null;
   isFinalSeason?: boolean;
   year?: string;
+  /** For the page of some specials of the series: their numbers on TheTVDB. */
+  specials?: readonly number[];
+  /** Nothing tells that it is of a season: it is only here in case its page is of specials. */
+  onlyIfSpecials?: boolean;
   fallbackCandidates?: MatchedSiblingSeason[];
 }
 
@@ -84,12 +113,12 @@ interface TvdbSeasonMeta {
   startTs: number | null;
   maxEpisodeNumber: number;
   minEpisodeNumber: number;
+  firstPartEpisodes: number;
 }
 
 interface AlignableServerPage {
   id: string;
   isPrimary: boolean;
-  details: AnimeDetails;
   info: ParsedSeasonTitleInfo;
   episodes: AnimeEpisodeLink[];
   year: number | null;
@@ -115,7 +144,7 @@ const ROMAN_SEASON_MAP: Record<string, number> = {
 };
 
 const MOVIE_OR_SPECIAL_TITLE_RE =
-  /\b(?:filme|movie|gekijouban|the movie|ova|oad|ona|special|especial|especiais|recap|summary|resumo|live[\s-]?action|mini[\s-]?anime|picture drama|chibi|omake)\b/i;
+  /\b(?:filme|movie|gekijouban|the movie|ova|oad|ona|specials?|especial|especiais|recap|summary|resumo|live[\s-]?action|mini[\s-]?anime|picture drama|chibi|omake)\b/i;
 
 const OVA_OR_SPECIAL_TITLE_RE =
   /\b(?:ova|oad|special|specials|especial|especiais)\b/i;
@@ -200,8 +229,12 @@ function inferAudioTypeFromTitleOrUrl(title: string, url?: string, explicit?: Au
   return null;
 }
 
-function hasLatinLetters(text: string): boolean {
-  return /[A-Za-z]/.test(text);
+/**
+ * Whether the sites may have a page by that name: they use romaji, English and Portuguese. They never
+ * found any of the names in other scripts, nor in the likes of Vietnamese and Polish.
+ */
+function isNameOfTheSites(text: string): boolean {
+  return /[a-z]/i.test(text) && /^[\x20-\x7eáâàãéêíóôõúûîçāīūēō’–—·×½°]+$/iu.test(text.normalize('NFC'));
 }
 
 function parseYearInt(raw?: string | null): number | null {
@@ -241,6 +274,15 @@ export function extractSafeParentPrefixForTvdb(rawTitle: string): string | null 
   return prefix;
 }
 
+/** The season a title names; the plain name of a series is its first. Null when an arc's name hides it. */
+export function seasonNamedByTitle(
+  info: ParsedSeasonTitleInfo,
+  seriesTitles: readonly string[] = []
+): number | null {
+  const isSeriesName = isExactBaseMatchToRefs(info, buildExternalReferenceNormalizedBases(seriesTitles));
+  return info.seasonNumber ?? (isSeriesName ? 1 : null);
+}
+
 /**
  * Extracts normalized base title, explicit season/part/final-season markers, arc subtitle,
  * audio type, and movie/OVA/special classification from a provider anime title.
@@ -275,18 +317,8 @@ export function extractSeasonAndPartInfo(
     .trim();
 
   // Extract explicit Part / Cour number (e.g. "Part 2", "Parte 2", "Cour 2")
-  let partNumber: number | null = null;
-  const partMatch = working.match(/(?:[-–—:]\s*|\s+)\b(?:part|parte|cour)\s*0*(\d{1,2})\b/i);
-  if (partMatch?.[1]) {
-    const p = Number.parseInt(partMatch[1], 10);
-    if (Number.isFinite(p) && p >= 1 && p <= 10) {
-      partNumber = p;
-    }
-    working = working
-      .replace(/(?:[-–—:]\s*|\s+)\b(?:part|parte|cour)\s*0*\d{1,2}\b/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
+  const { part: partNumber, title: titleWithoutPart } = splitPartFromTitle(working);
+  working = titleWithoutPart;
 
   let explicitSubtitle = '';
 
@@ -488,6 +520,100 @@ function scoreStrictBaseMatch(refNormalized: string, candNormalized: string): nu
   return ratio >= 0.8 ? ratio : 0;
 }
 
+function seasonNameKey(info: ParsedSeasonTitleInfo): string {
+  return `${info.normalizedBase}|${info.seasonNumber ?? ''}|${info.isFinalSeason ? 'final' : ''}`;
+}
+
+/** The name with its year, as only that tells "Fruits Basket (2020)" from "Fruits Basket (2019)". */
+function seasonNameKeyWithYear(info: ParsedSeasonTitleInfo): string {
+  return `${seasonNameKey(info)}|${info.extractedYear ?? ''}`;
+}
+
+/**
+ * TheTVDB season of each later-season name. A name of season 1 or of every season (-1) is the name of
+ * the series, and one given to several seasons tells nothing.
+ */
+function buildSeasonByName(aliases: readonly SeasonAlias[]): ReadonlyMap<string, number> {
+  const seasonsByName = new Map<string, Set<number>>();
+  for (const { title, seasonNumber } of aliases) {
+    const info = extractSeasonAndPartInfo(title);
+    const key = info.extractedYear ? seasonNameKeyWithYear(info) : seasonNameKey(info);
+    seasonsByName.set(key, (seasonsByName.get(key) ?? new Set()).add(Math.max(1, seasonNumber)));
+  }
+  const seasonByName = new Map<string, number>();
+  for (const [key, seasons] of seasonsByName) {
+    const [seasonNumber] = seasons;
+    if (seasons.size === 1 && seasonNumber > 1) seasonByName.set(key, seasonNumber);
+  }
+  return seasonByName;
+}
+
+/** The title's info with TheTVDB's season number when TheXEM knows that name. */
+function withNamedSeason(
+  info: ParsedSeasonTitleInfo,
+  seasonByName: ReadonlyMap<string, number>
+): ParsedSeasonTitleInfo {
+  const seasonNumber =
+    seasonByName.get(seasonNameKeyWithYear(info)) ?? seasonByName.get(seasonNameKey(info));
+  if (seasonNumber !== undefined) return { ...info, seasonNumber, isFinalSeason: false };
+  if (info.seasonNumber === null || info.seasonNumber < 2 || info.partNumber !== null) return info;
+  const seasonOfName = seasonByName.get(seasonNameKey({ ...info, seasonNumber: null }));
+  return seasonOfName === undefined ? info : { ...info, seasonOfName };
+}
+
+/**
+ * The season of an arc that is named after it: T17 for "Bleach: Sennen Kessen-hen - Ketsubetsu-tan",
+ * as "Bleach: Sennen Kessen-hen" is T17.
+ */
+function seasonOfLaterArc(
+  info: ParsedSeasonTitleInfo,
+  seasonByName: ReadonlyMap<string, number>
+): number | null {
+  if (info.seasonNumber !== null || info.partNumber !== null || info.isFinalSeason) return null;
+  if (seasonByName.has(seasonNameKey(info))) return null;
+  let season: number | null = null;
+  let longest = 0;
+  for (const [key, seasonNumber] of seasonByName) {
+    const [name, ownNumber, final, year] = key.split('|');
+    if (ownNumber || final || year || name.length <= longest || !info.normalizedBase.startsWith(`${name} `)) continue;
+    season = seasonNumber;
+    longest = name.length;
+  }
+  return season;
+}
+
+/** Whether it is a page of such an arc, which restarts at EP 1 while TheTVDB goes on counting. */
+export const isPageOfLaterArc = (title: string, seasons: readonly SeasonAlias[]): boolean =>
+  seasonOfLaterArc(extractSeasonAndPartInfo(title), buildSeasonByName(seasons)) !== null;
+
+/** The info of such an arc, as the part of the season that came out in the year of its page. */
+function withPartOfSeason(
+  info: ParsedSeasonTitleInfo,
+  year: number | null,
+  seasonByName: ReadonlyMap<string, number>,
+  catalogEpisodes: readonly AnimeEpisodeLink[]
+): ParsedSeasonTitleInfo {
+  const seasonNumber = info.seasonOfName ?? seasonOfLaterArc(info, seasonByName);
+  const partNumber =
+    seasonNumber === null || year === null ? null : laterPartOfYear(catalogEpisodes, seasonNumber, year);
+  return partNumber === null ? info : { ...info, seasonNumber, partNumber };
+}
+
+/** The page of a single season may have it again, posted another time, as if it were the next one. */
+function withoutRepeatedSeason(
+  episodes: AnimeEpisodeLink[],
+  info: ParsedSeasonTitleInfo,
+  seasonByName: ReadonlyMap<string, number>
+): AnimeEpisodeLink[] {
+  const isOfOneSeason = seasonByName.has(seasonNameKey(info)) || seasonOfLaterArc(info, seasonByName) !== null;
+  if (!isOfOneSeason) return episodes;
+  const lists = new Map<number, AnimeEpisodeLink[]>();
+  for (const ep of episodes) lists.set(ep.seasonNumber || 1, [...(lists.get(ep.seasonNumber || 1) ?? []), ep]);
+  const [first = [], ...others] = lists.values();
+  const numbersOf = (list: AnimeEpisodeLink[]) => list.map((ep) => ep.episodeNumber).join();
+  return others.every((list) => numbersOf(list) === numbersOf(first)) ? first : episodes;
+}
+
 function buildReferenceNormalizedBases(
   primaryTitle: string,
   referenceTitles: readonly string[]
@@ -600,6 +726,7 @@ function buildTvdbSeasonMetas(catalogEpisodes: readonly AnimeEpisodeLink[]): Tvd
         startYear,
         endYear,
         allYears: data.allYears,
+        firstPartEpisodes: firstPartLength(catalogEpisodes, seasonNumber),
         startTs: data.earliestTs,
         maxEpisodeNumber: data.maxEp,
         minEpisodeNumber: Number.isFinite(data.minEp) ? data.minEp : 1,
@@ -613,7 +740,7 @@ function computeCandidateGroupKey(
   fallbackSeason: number,
   subtitleIsSeriesBase = false
 ): string {
-  const partSuffix = `p${info.partNumber || 1}`;
+  const partSuffix = `p${info.partNumber || 1}${info.seasonOfName ? ':next' : ''}`;
   if (isExactSeriesBase && info.seasonNumber === null && !info.isFinalSeason) {
     if (info.partNumber && info.partNumber > 1) {
       return `s${fallbackSeason}:${partSuffix}`;
@@ -660,6 +787,24 @@ function isExactBaseMatchToRefs(
 }
 
 /**
+ * The names of a series that a site uses for more than one page of the same audio. Each is then of
+ * another season (".hack//Sign", ".hack//Tasogare no Udewa Densetsu"), not another name of the first.
+ */
+function findNamesOfSeasons(
+  pages: ReadonlyArray<{ url: string; info: ParsedSeasonTitleInfo }>,
+  seriesNames: readonly string[]
+): ReadonlySet<string> {
+  const namesBySite = new Map<string, Set<string>>();
+  for (const { url, info } of pages) {
+    const isPlainName = info.seasonNumber === null && !info.isFinalSeason && (info.partNumber ?? 1) === 1;
+    if (!isPlainName || info.isMovieOrSpecial || !seriesNames.includes(info.normalizedBase)) continue;
+    const site = `${isHinataSoulUrl(url)}:${info.audioType === 'DUB'}`;
+    namesBySite.set(site, (namesBySite.get(site) ?? new Set()).add(info.normalizedBase));
+  }
+  return new Set([...namesBySite.values()].flatMap((names) => (names.size > 1 ? [...names] : [])));
+}
+
+/**
  * Deterministically selects sibling season/arc pages from provider search results that belong to
  * the exact same anime, grouping cross-provider duplicates of the same season/arc with fallback
  * priority while strictly rejecting movies, OVAs, specials, and spin-offs.
@@ -671,12 +816,15 @@ export function matchSiblingSeasonCandidates(params: {
   requiredAudioType?: 'DUB' | 'LEG';
   primarySeasonNumber: number;
   referenceTitles: string[];
+  seasonAliases?: readonly SeasonAlias[];
   tvdbSeasons: number[];
   catalogEpisodes?: readonly AnimeEpisodeLink[];
   alreadyCoveredSeasons: ReadonlySet<number>;
   needMoreEpisodesInPrimarySeason?: boolean;
   searchCandidates: readonly SearchResultItem[];
   primaryHasPlayableEpisodes?: boolean;
+  /** The opened page is of these specials, or of others when there is none. */
+  openedSpecials?: readonly number[];
 }): MatchedSiblingSeason[] {
   const {
     primaryUrl,
@@ -685,36 +833,58 @@ export function matchSiblingSeasonCandidates(params: {
     requiredAudioType,
     primarySeasonNumber,
     referenceTitles,
+    seasonAliases = [],
     tvdbSeasons,
     catalogEpisodes = [],
     alreadyCoveredSeasons,
     needMoreEpisodesInPrimarySeason = false,
     searchCandidates,
     primaryHasPlayableEpisodes = true,
+    openedSpecials,
   } = params;
 
   const primaryCanon = canonicalServerUrl(primaryUrl);
   const primaryIsHs = isHinataSoulUrl(primaryUrl);
-  const primaryInfo = extractSeasonAndPartInfo(primaryTitle, primaryUrl, primaryAudioType);
+  const seasonByName = buildSeasonByName(seasonAliases);
+  const primaryInfo = withNamedSeason(
+    extractSeasonAndPartInfo(primaryTitle, primaryUrl, primaryAudioType),
+    seasonByName
+  );
   const effectivePrimaryAudio: 'DUB' | 'LEG' =
     requiredAudioType || (primaryInfo.audioType === 'DUB' ? 'DUB' : 'LEG');
 
-  const refNormalizedBases = buildReferenceNormalizedBases(primaryTitle, referenceTitles);
+  const refNormalizedBases = buildReferenceNormalizedBases(primaryTitle, [
+    ...referenceTitles,
+    ...seasonAliases.map((alias) => alias.title),
+  ]);
   if (!refNormalizedBases.length) return [];
   const externalRefNormalizedBases = buildExternalReferenceNormalizedBases(referenceTitles);
 
   const refTokenUnion = new Set(refNormalizedBases.flatMap((b) => b.split(' ').filter(Boolean)));
   const primaryIsExactBase = isExactBaseMatchToRefs(primaryInfo, externalRefNormalizedBases);
-  const primaryGroupKey = computeCandidateGroupKey(
-    primaryInfo,
-    primaryIsExactBase,
-    primarySeasonNumber
-  );
 
   const maxTvdbSeason = tvdbSeasons.length > 0 ? tvdbSeasons[tvdbSeasons.length - 1] : 0;
   const tvdbMetas = buildTvdbSeasonMetas(catalogEpisodes);
   const metaBySeason = new Map(tvdbMetas.map((m) => [m.seasonNumber, m]));
   const uncoveredTvdbSeasons = tvdbSeasons.filter((s) => !alreadyCoveredSeasons.has(s));
+
+  const namesOfSeasons =
+    uncoveredTvdbSeasons.length > 0
+      ? findNamesOfSeasons(
+          [
+            ...(primaryHasPlayableEpisodes ? [{ url: primaryUrl, info: primaryInfo }] : []),
+            ...searchCandidates
+              .filter(({ kind }) => kind !== 'episode' && kind !== 'movie')
+              .map(({ url, title, audioType }) => ({ url, info: extractSeasonAndPartInfo(title, url, audioType) })),
+          ],
+          externalRefNormalizedBases
+        )
+      : new Set<string>();
+  const isNamedSeason = (info: ParsedSeasonTitleInfo) =>
+    info.seasonNumber === null && !info.isFinalSeason && namesOfSeasons.has(info.normalizedBase);
+  const primaryGroupKey = isNamedSeason(primaryInfo)
+    ? `name:${primaryInfo.normalizedBase}`
+    : computeCandidateGroupKey(primaryInfo, primaryIsExactBase, primarySeasonNumber);
 
   const allowUnnumberedArcs =
     uncoveredTvdbSeasons.length > 0 ||
@@ -724,8 +894,7 @@ export function matchSiblingSeasonCandidates(params: {
     primaryInfo.isFinalSeason ||
     catalogEpisodes.length === 0;
 
-  const hasCatalogSpecials = catalogEpisodes.some((ep) => ep.seasonNumber === 0);
-  const allowSpecialSiblings = hasCatalogSpecials || Boolean(primaryInfo.isOvaOrSpecial);
+  const allowSpecialSiblings = hasSpecials(catalogEpisodes) || Boolean(primaryInfo.isOvaOrSpecial);
 
   const groupedCandidates = new Map<string, MatchedSiblingSeason[]>();
 
@@ -735,34 +904,59 @@ export function matchSiblingSeasonCandidates(params: {
     const candCanon = canonicalServerUrl(cand.url);
     if (!candCanon || candCanon === primaryCanon) continue;
 
-    const info = extractSeasonAndPartInfo(cand.title, cand.url, cand.audioType);
+    const info = withNamedSeason(
+      extractSeasonAndPartInfo(cand.title, cand.url, cand.audioType),
+      seasonByName
+    );
+    const isSamePage = openedSpecials !== undefined && info.normalizedBase === primaryInfo.normalizedBase;
+    if (openedSpecials && !isSamePage && !primaryInfo.isOvaOrSpecial) continue;
+    const specials = isSamePage
+      ? openedSpecials
+      : specialsNamedAsPage(info.normalizedBase, refNormalizedBases, catalogEpisodes);
+    if (isSamePage || specials.length > 0) {
+      const audio = info.audioType === 'DUB' ? 'DUB' : 'LEG';
+      if (requiredAudioType && audio !== requiredAudioType) continue;
+      const isHinataSoul = isHinataSoulUrl(cand.url);
+      const groupKey = `special:${info.normalizedBase}`;
+      const entry: MatchedSiblingSeason = {
+        url: cand.url,
+        title: cand.title,
+        seasonNumber: 0,
+        partNumber: info.partNumber,
+        audioType: info.audioType,
+        isHinataSoul,
+        score: 1 + (audio === effectivePrimaryAudio ? 0.35 : -0.1) + (isHinataSoul === primaryIsHs ? 0.15 : 0),
+        groupKey,
+        subtitle: info.subtitle || undefined,
+        normalizedSubtitle: info.normalizedSubtitle || undefined,
+        explicitSeasonNumber: 0,
+        isFinalSeason: false,
+        year: cand.year || info.extractedYear || undefined,
+        specials: specials.length > 0 ? specials : undefined,
+      };
+      groupedCandidates.set(groupKey, [...(groupedCandidates.get(groupKey) ?? []), entry]);
+      continue;
+    }
     if (info.isMovieOrSpecial) {
       if (!(allowSpecialSiblings && info.isOvaOrSpecial)) {
         continue;
       }
       const candAudio: 'DUB' | 'LEG' = info.audioType === 'DUB' ? 'DUB' : 'LEG';
       if (requiredAudioType && candAudio !== requiredAudioType) continue;
-      const strippedSpecialBase = normalizeTitleForMatch(
-        info.baseTitle
-          .replace(/\b(?:ova|oad|special|specials|especial|especiais)\b/gi, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-      );
-      const strippedPrefix = normalizeTitleForMatch(
-        info.prefixBeforeSubtitle
-          .replace(/\b(?:ova|oad|special|specials|especial|especiais)\b/gi, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-      );
+      const series = extractSeasonAndPartInfo(seriesNameOfSpecials(cand.title) ?? cand.title);
+      const seriesPrefix = series.normalizedPrefixBeforeSubtitle;
       let spScore = 0;
       for (const ref of refNormalizedBases) {
-        if (strippedSpecialBase) spScore = Math.max(spScore, scoreStrictBaseMatch(ref, strippedSpecialBase));
-        if (strippedPrefix && (ref.length >= 8 || ref.split(' ').length >= 2) && strippedPrefix === ref) {
+        spScore = Math.max(spScore, scoreStrictBaseMatch(ref, series.normalizedBase));
+        // The opened page is itself of OVAs, and this is the one with the other audio
+        spScore = Math.max(spScore, scoreStrictBaseMatch(ref, info.normalizedBase));
+        if (seriesPrefix && (ref.length >= 8 || ref.split(' ').length >= 2) && seriesPrefix === ref) {
           spScore = Math.max(spScore, 0.88);
         }
       }
       if (spScore < 0.8) continue;
-      const spGroupKey = `special:${strippedSpecialBase || info.normalizedBase}`;
+      // "High School DxD OVA" and "High School DxD Specials" are not the same page
+      const spGroupKey = `special:${info.normalizedBase}`;
       const candIsHs = isHinataSoulUrl(cand.url);
       const spTotalScore = spScore + (candAudio === effectivePrimaryAudio ? 0.35 : -0.1) + (candIsHs === primaryIsHs ? 0.15 : 0);
       const spEntry: MatchedSiblingSeason = {
@@ -800,8 +994,13 @@ export function matchSiblingSeasonCandidates(params: {
     const resolvedPart: number | null = info.partNumber;
     let inferredArcSubtitle = info.normalizedSubtitle;
     let inferredExplicitSeason = info.seasonNumber;
+    const seasonOfArc = seasonOfLaterArc(info, seasonByName);
 
-    if (baseScore >= 0.8) {
+    if (seasonOfArc !== null && !hasSpinOffMarker(info.normalizedSubtitle, refTokenUnion)) {
+      isArcMatch = true;
+      baseScore = 0.86;
+      resolvedSeason = seasonOfArc;
+    } else if (baseScore >= 0.8) {
       // Reject spin-off marker introduced in an explicit subtitle (e.g. "Boku no Hero Academia 2: Vigilantes")
       if (info.normalizedSubtitle && hasSpinOffMarker(info.normalizedSubtitle, refTokenUnion)) {
         continue;
@@ -815,7 +1014,8 @@ export function matchSiblingSeasonCandidates(params: {
       } else if (info.partNumber !== null && info.partNumber > 1) {
         resolvedSeason = primarySeasonNumber;
       } else {
-        resolvedSeason = 1;
+        // Which season a name is of, the page tells
+        resolvedSeason = isNamedSeason(info) ? 0 : 1;
       }
     } else if (info.hasColonSubtitle && !info.isFinalSeason && allowUnnumberedArcs) {
       // Subtitled arc season (e.g. "Kimetsu no Yaiba: Mugen Ressha-hen", "Kimetsu no Yaiba: Yuukaku-hen",
@@ -891,6 +1091,14 @@ export function matchSiblingSeasonCandidates(params: {
       }
     }
 
+    // "One Punch Man: Road to Hero" is one of the specials, which only its page tells
+    const onlyIfSpecials =
+      resolvedSeason === null &&
+      hasSpecials(catalogEpisodes) &&
+      isNamedAfterSeries(info) &&
+      refNormalizedBases.includes(info.normalizedPrefixBeforeSubtitle) &&
+      !hasSpinOffMarker(info.normalizedSubtitle, refTokenUnion);
+    if (onlyIfSpecials) resolvedSeason = 0;
     if (resolvedSeason === null) continue;
     if (resolvedSeason > 0 && maxTvdbSeason > 0 && resolvedSeason > maxTvdbSeason + 1) {
       continue;
@@ -916,13 +1124,17 @@ export function matchSiblingSeasonCandidates(params: {
             ref.endsWith(` ${effectiveInfo.normalizedSubtitle}`)
           ))
     );
-    const groupKey = computeCandidateGroupKey(
-      effectiveInfo,
-      candIsExactBase,
-      primarySeasonNumber,
-      candSubtitleIsSeriesBase
-    );
-    const isContinuationPart = Boolean(resolvedPart && resolvedPart > 1);
+    const groupKey =
+      !isArcMatch && isNamedSeason(info)
+        ? `name:${info.normalizedBase}`
+        : computeCandidateGroupKey(
+            effectiveInfo,
+            candIsExactBase,
+            primarySeasonNumber,
+            candSubtitleIsSeriesBase
+          );
+    const isOtherPartOfSeason =
+      (resolvedPart || 1) !== (primaryInfo.partNumber || 1) || info.seasonOfName !== primaryInfo.seasonOfName;
 
     // Skip candidates that represent the exact same arc/season as the opened page
     // (unless primary is missing episodes or empty and this is a continuation / cross-provider same-audio backup)
@@ -936,8 +1148,8 @@ export function matchSiblingSeasonCandidates(params: {
       }
     }
 
-    // For plain numbered seasons (no arc subtitle), skip already-covered seasons unless continuation Part 2+
-    // or cross-provider same-audio backup for an incomplete primary season. Account for provider-vs-TheTVDB season shifts.
+    // For plain numbered seasons (no arc subtitle), skip already-covered seasons unless it is another part
+    // of the same season ("2nd Season" / "2nd Season Part 2") or a cross-provider same-audio backup for an incomplete primary season. Account for provider-vs-TheTVDB season shifts.
     const primaryHasSeasonShift =
       primaryInfo.seasonNumber !== null && primaryInfo.seasonNumber !== primarySeasonNumber;
     const isAlreadyCoveredPlainSeason =
@@ -953,7 +1165,7 @@ export function matchSiblingSeasonCandidates(params: {
         needMoreEpisodesInPrimarySeason &&
         resolvedSeason === (primaryHasSeasonShift ? primaryInfo.seasonNumber : primarySeasonNumber) &&
         candAudio === effectivePrimaryAudio &&
-        (isContinuationPart || isHinataSoulUrl(cand.url) !== primaryIsHs);
+        (isOtherPartOfSeason || isHinataSoulUrl(cand.url) !== primaryIsHs);
       if (!allowSameSeasonFill) {
         continue;
       }
@@ -968,7 +1180,7 @@ export function matchSiblingSeasonCandidates(params: {
       primaryInfo.normalizedSubtitle &&
       effectiveInfo.normalizedSubtitle === primaryInfo.normalizedSubtitle &&
       effectiveInfo.seasonNumber === primaryInfo.seasonNumber &&
-      (resolvedPart || 1) === (primaryInfo.partNumber || 1)
+      !isOtherPartOfSeason
     ) {
       if (
         !needMoreEpisodesInPrimarySeason ||
@@ -1010,6 +1222,7 @@ export function matchSiblingSeasonCandidates(params: {
       explicitSeasonNumber: effectiveInfo.seasonNumber,
       isFinalSeason: effectiveInfo.isFinalSeason,
       year: cand.year || effectiveInfo.extractedYear || undefined,
+      ...(onlyIfSpecials ? { onlyIfSpecials } : {}),
     };
 
     const list = groupedCandidates.get(groupKey) || [];
@@ -1135,17 +1348,45 @@ function normalizeEpisodesForSeason(
   });
 }
 
+type PageReader = (page: Pick<MatchedSiblingSeason, 'url' | 'isHinataSoul'>) => Promise<AnimeDetails | null>;
+
+/** Reads each page of the sites only once. */
+function createPageReader(fetchHttp: HttpFetcher): PageReader {
+  const read = new Map<string, Promise<AnimeDetails | null>>();
+  return (page) => {
+    const reading = read.get(page.url) ?? fetchSiblingServerDetails(fetchHttp, page);
+    read.set(page.url, reading);
+    return reading;
+  };
+}
+
+/** How many of the first seasons a page has complete when it is numbered on from one to the next. */
+function seasonsCompleteAt(lastNumber: number, tvdbMetas: readonly TvdbSeasonMeta[]): number {
+  let episodes = 0;
+  const complete = tvdbMetas.findIndex((season) => {
+    episodes += season.totalEpisodes;
+    return episodes > lastNumber;
+  });
+  return complete < 0 ? tvdbMetas.length : complete;
+}
+
+/** Whether the site has the series in one page, even if not up to its last episodes. */
+function hasTheWholeSeries(
+  episodes: readonly AnimeEpisodeLink[],
+  tvdbMetas: readonly TvdbSeasonMeta[]
+): boolean {
+  if (new Set(episodes.map((ep) => ep.seasonNumber || 1)).size !== 1) return false;
+  const complete = seasonsCompleteAt(Math.max(...episodes.map((ep) => ep.episodeNumber ?? 0)), tvdbMetas);
+  return complete > 1 && complete > tvdbMetas.filter((season) => season.airedEpisodes > 0).length / 2;
+}
+
 async function fetchSiblingServerDetails(
   fetchHttp: HttpFetcher,
-  candidate: MatchedSiblingSeason
+  candidate: Pick<MatchedSiblingSeason, 'url' | 'isHinataSoul'>
 ): Promise<AnimeDetails | null> {
   try {
     if (candidate.isHinataSoul) {
-      const details = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, candidate.url, {
-        maxPages: 6,
-        timeoutMs: 8000,
-      });
-      return details || null;
+      return await fetchHinataSoulAnimeWithEpisodes(fetchHttp, candidate.url, { timeoutMs: 8000 });
     }
     const origin = new URL(candidate.url).origin;
     const res = await fetchHttp(candidate.url, {
@@ -1159,18 +1400,30 @@ async function fetchSiblingServerDetails(
   }
 }
 
+/** The season every episode of a page belongs to, or null when the page lists several. */
+function singleSeasonOf(episodes: readonly AnimeEpisodeLink[]): number | null {
+  const seasons = new Set(episodes.map((ep) => ep.seasonNumber || 1));
+  return seasons.size === 1 ? [...seasons][0] : null;
+}
+
+interface SiblingPage {
+  cand: MatchedSiblingSeason;
+  details: AnimeDetails;
+}
+
 async function fetchSiblingGroupDetails(
-  fetchHttp: HttpFetcher,
+  readPage: PageReader,
   candidate: MatchedSiblingSeason,
   tvdbMetas: readonly TvdbSeasonMeta[],
-  requiredAudioType?: 'DUB' | 'LEG'
-): Promise<{ cand: MatchedSiblingSeason; details: AnimeDetails } | null> {
+  requiredAudioType: 'DUB' | 'LEG',
+  placeByItsKind: (page: SiblingPage) => Promise<SiblingPage | null>
+): Promise<SiblingPage | null> {
   const currentYear = new Date().getUTCFullYear();
   const allTvdbSeasonsHaveMultipleAiredEps =
     tvdbMetas.length > 0 && tvdbMetas.every((m) => m.airedEpisodes >= 4);
 
   const attempts = [candidate, ...(candidate.fallbackCandidates || [])];
-  let best: { cand: MatchedSiblingSeason; details: AnimeDetails } | null = null;
+  let best: SiblingPage | null = null;
 
   for (let idx = 0; idx < attempts.length; idx += 1) {
     const attempt = attempts[idx];
@@ -1178,7 +1431,7 @@ async function fetchSiblingGroupDetails(
       continue;
     }
 
-    const details = await fetchSiblingServerDetails(fetchHttp, attempt);
+    const details = await readPage(attempt);
     if (!details) continue;
     if (details.kind === 'movie' || /\/filmes?\//i.test(details.url)) continue;
     const playable = details.episodes.filter(isEpisodeAvailableOnServer);
@@ -1192,7 +1445,12 @@ async function fetchSiblingGroupDetails(
       details.audioType ?? attempt.audioType
     );
     const fetchedAudio: 'DUB' | 'LEG' = attemptInfo.audioType === 'DUB' ? 'DUB' : 'LEG';
-    if (requiredAudioType && fetchedAudio !== requiredAudioType) continue;
+    if (fetchedAudio !== requiredAudioType) continue;
+
+    const isOfSpecials = isPageOfSpecials(attempt);
+    const special = isOfSpecials ? null : await placeByItsKind({ cand: attempt, details: { ...details, episodes: playable } });
+    if (special) return special;
+    if (attempt.onlyIfSpecials) continue;
 
     const attemptTiming = extractPageYearAndEarliestTs(
       details,
@@ -1200,6 +1458,7 @@ async function fetchSiblingGroupDetails(
       attempt.year || attemptInfo.extractedYear
     );
     const looksLikeUnmarkedMovie =
+      !isOfSpecials &&
       playable.length === 1 &&
       attemptInfo.hasColonSubtitle &&
       attemptInfo.seasonNumber === null &&
@@ -1226,7 +1485,13 @@ async function fetchSiblingGroupDetails(
       continue;
     }
 
-    // Merge missing same-audio episodes from the alternate provider backup into `best`
+    // Merge missing same-audio episodes from the alternate provider backup into `best`. The two pages
+    // are the same season, whatever number each site gives it (TopAnimes lists season 2 as "1 - 1").
+    const bestSeason = singleSeasonOf(best.details.episodes);
+    const alternateEpisodes =
+      bestSeason !== null && singleSeasonOf(playable) !== null
+        ? playable.map((ep) => ({ ...ep, seasonNumber: bestSeason }))
+        : playable;
     const existingKeys = new Set<string>();
     const existingUrls = new Set<string>();
     for (const ep of best.details.episodes) {
@@ -1236,7 +1501,7 @@ async function fetchSiblingGroupDetails(
     }
 
     const extraEpisodes: AnimeEpisodeLink[] = [];
-    for (const ep of playable) {
+    for (const ep of alternateEpisodes) {
       const uKey = canonicalServerUrl(ep.url);
       if (uKey && existingUrls.has(uKey)) continue;
       const epNum = ep.episodeNumber ?? parseEpisodeNumberFromLabel(ep.numberLabel || ep.title);
@@ -1262,26 +1527,6 @@ async function fetchSiblingGroupDetails(
 }
 
 /**
- * Parses a provider episode date, including TopAnimes' short "DD/MM/YY" listing format
- * (e.g. "08/10/26"), which the shared catalog date parser does not accept.
- */
-function parseServerEpisodeDateToTs(raw?: string): number | undefined {
-  const parsed = parseEpisodeDateToTimestampSec(raw);
-  if (parsed !== undefined) return parsed;
-  const shortDate = raw?.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2})$/);
-  if (!shortDate) return undefined;
-  const day = Number.parseInt(shortDate[1], 10);
-  const month = Number.parseInt(shortDate[2], 10);
-  const twoDigitYear = Number.parseInt(shortDate[3], 10);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
-  const nextYearTwoDigits = (new Date().getUTCFullYear() + 1) % 100;
-  const year = twoDigitYear <= nextYearTwoDigits ? 2000 + twoDigitYear : 1900 + twoDigitYear;
-  // "01/01/70" is the Unix-epoch placeholder TopAnimes prints for unknown dates
-  if (year === 1970 && month === 1 && day === 1) return undefined;
-  return Math.floor(Date.UTC(year, month - 1, day, 15, 0, 0) / 1000);
-}
-
-/**
  * Earliest air date of a page's main run of episodes. A minority of leading dates set months
  * apart from the rest are listing slips, not the premiere (e.g. "Ranma ½ (2024) 3" whose EP 1
  * carries Season 1's 2024 date while EP 2-10 aired in 2026).
@@ -1297,7 +1542,7 @@ function findMainRunEarliestTs(timestamps: readonly number[]): number | null {
 }
 
 function extractPageYearAndEarliestTs(
-  details: AnimeDetails,
+  details: Pick<AnimeDetails, 'year' | 'firstAirDate'>,
   episodes: readonly AnimeEpisodeLink[],
   fallbackYear?: string | null
 ): { year: number | null; earliestEpTs: number | null; premiereTs: number | null } {
@@ -1419,7 +1664,8 @@ function scorePageToTvdbSeason(
       } else {
         const ratio = epCount / Math.max(1, expected);
         if (ratio >= 0.75) score += 8;
-        else if (ratio >= 0.4) score -= 4;
+        // The site may have each part of the season on a page of its own
+        else if (ratio >= 0.4 || epCount === tvdbSeason.firstPartEpisodes) score -= 4;
         else score -= 28;
       }
     }
@@ -1583,11 +1829,131 @@ function alignPagesToTvdbSeasons(
   return assigned;
 }
 
+/** The TheTVDB season of a page that holds only one: by its year, its episodes and its title. */
+function estimatePageSeason(
+  page: Pick<
+    AlignableServerPage,
+    'info' | 'episodes' | 'isExactSeriesBase' | 'year' | 'earliestEpTs' | 'premiereTs'
+  >,
+  tvdbMetas: readonly TvdbSeasonMeta[]
+): number | null {
+  const { info, isExactSeriesBase } = page;
+  if (page.episodes.length > 0) {
+    const alone: AlignableServerPage = {
+      ...page,
+      id: '__primary__',
+      isPrimary: true,
+      groupKey: computeCandidateGroupKey(info, isExactSeriesBase, 1),
+      audioBonus: 1,
+      isMultiSeasonPage: false,
+    };
+    const aligned = alignPagesToTvdbSeasons([alone], tvdbMetas, tvdbMetas).get(alone.id);
+    if (aligned !== undefined) return aligned;
+  }
+  if (info.isFinalSeason) return Math.max(2, tvdbMetas[tvdbMetas.length - 1]?.seasonNumber ?? 0);
+  return info.seasonNumber !== null && info.seasonNumber > 0 ? info.seasonNumber : null;
+}
+
+/** A page with fewer of the episodes of a season is of something else that came out in that year. */
+const LEAST_OF_A_SEASON = 0.4;
+
+/**
+ * Whether the episodes of a page are in a series of TheTVDB that was found by a part of its name. The
+ * three of "Yozakura Quartet: Hoshi no Umi", of 2010, are not in the "Yozakura Quartet" of 2008.
+ */
+export function hasEpisodesOfPage(
+  catalogEpisodes: readonly AnimeEpisodeLink[],
+  page: AnimeDetails,
+  names: { series: readonly string[]; seasons?: readonly SeasonAlias[] }
+): boolean {
+  const seasonByName = buildSeasonByName(names.seasons ?? []);
+  const info = withNamedSeason(
+    extractSeasonAndPartInfo(page.title, page.url, page.audioType),
+    seasonByName
+  );
+  const episodes = page.episodes.filter(isEpisodeAvailableOnServer);
+  const seriesNames = buildExternalReferenceNormalizedBases(names.series);
+  const isOnlyPartOfName =
+    !seriesNames.includes(info.normalizedBase) &&
+    (info.hasColonSubtitle || seriesNames.some((name) => info.normalizedBase.startsWith(`${name} `)));
+  const saysItsSeason =
+    info.seasonNumber !== null ||
+    info.isFinalSeason ||
+    info.partNumber !== null ||
+    seasonOfLaterArc(info, seasonByName) !== null;
+  if (!isOnlyPartOfName || saysItsSeason || info.isOvaOrSpecial || episodes.length === 0) return true;
+  if (specialsNamedAsPage(info.normalizedBase, seriesNames, catalogEpisodes).length > 0) return true;
+
+  const timing = extractPageYearAndEarliestTs(page, episodes, info.extractedYear);
+  const seasons = buildTvdbSeasonMetas(catalogEpisodes);
+  if (timing.year === null || seasons.length === 0) return true;
+  const isExactSeriesBase = isExactBaseMatchToRefs(info, seriesNames);
+  const seasonNumber = estimatePageSeason({ info, episodes, isExactSeriesBase, ...timing }, seasons);
+  const season = seasons.find((each) => each.seasonNumber === seasonNumber);
+  return season !== undefined && episodes.length >= season.airedEpisodes * LEAST_OF_A_SEASON;
+}
+
+type PartPage = Pick<AnimeDetails, 'title' | 'url' | 'episodes'> &
+  Partial<Pick<AnimeDetails, 'audioType' | 'year' | 'firstAirDate'>>;
+
+/**
+ * Where the episodes of a "… Part N" page go on TheTVDB, told by that page alone, or null when it
+ * does not tell. The screens of the series and of an episode both use it, so they give an episode
+ * the same number.
+ */
+export function placePartPage(
+  page: PartPage,
+  catalogEpisodes: readonly AnimeEpisodeLink[],
+  names: { series?: readonly string[]; seasons?: readonly SeasonAlias[] } = {}
+): PartPlacement | null {
+  const seasonByName = buildSeasonByName(names.seasons ?? []);
+  const titleInfo = withNamedSeason(
+    extractSeasonAndPartInfo(page.title, page.url, page.audioType),
+    seasonByName
+  );
+  const timing = extractPageYearAndEarliestTs(page, page.episodes, titleInfo.extractedYear);
+  const info = withPartOfSeason(titleInfo, timing.year, seasonByName, catalogEpisodes);
+  if (info.partNumber === null || info.partNumber <= 1 || info.isOvaOrSpecial) return null;
+  const seriesTitles = names.series ?? [];
+  const seasonHint =
+    info !== titleInfo
+      ? info.seasonNumber
+      : timing.year === null
+        ? seasonNamedByTitle(info, seriesTitles)
+        : estimatePageSeason(
+          {
+            info,
+            episodes: page.episodes,
+            isExactSeriesBase: isExactBaseMatchToRefs(
+              info,
+              buildExternalReferenceNormalizedBases(seriesTitles)
+            ),
+            ...timing,
+          },
+          buildTvdbSeasonMetas(catalogEpisodes)
+        );
+  return placePartPageOnCatalog({
+    partNumber: info.partNumber,
+    seasonHint,
+    pagePremiere: page.firstAirDate,
+    pageEpisodes: page.episodes,
+    catalogEpisodes,
+    datesAreAirDates: info.audioType !== 'DUB',
+  });
+}
+
 function buildSearchQueries(
   primaryInfo: ParsedSeasonTitleInfo,
   extraReferenceTitles: readonly string[]
 ): string[] {
   const rawCandidates: string[] = [];
+
+  // "Bleach" finds "Bleach: Sennen Kessen-hen" and all the others
+  const seriesName = extraReferenceTitles.find((title) => {
+    const { normalizedBase } = extractSeasonAndPartInfo(title);
+    return normalizedBase.length >= 4 && primaryInfo.normalizedBase.startsWith(`${normalizedBase} `);
+  });
+  if (seriesName) rawCandidates.push(extractSeasonAndPartInfo(seriesName).baseTitle);
 
   // Prefer the cleanest series prefix first (e.g. "Kimetsu no Yaiba" even when opened on "Kimetsu no Yaiba 3: Katanakaji no Sato-hen" or "Kimetsu no Yaiba: Mugen Ressha-hen")
   if (
@@ -1624,21 +1990,88 @@ function buildSearchQueries(
     }
   }
 
-  // Deduplicate and prioritize Latin-script queries (TopAnimes & Hinata Soul index Latin/romanized titles)
-  const latin: string[] = [];
-  const other: string[] = [];
+  const ofTheSites: string[] = [];
+  const others: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawCandidates) {
-    const cleaned = cleanWhitespace(raw);
+    // The site has "JoJo no Kimyou na Bouken (2012)", and its other seasons without the year
+    const cleaned = cleanWhitespace(raw.replace(/\s*\((?:19|20)\d{2}\)/g, ' '));
     if (cleaned.length < 3) continue;
-    const key = cleaned.toLowerCase();
+    // To the search of the sites an accent makes no difference
+    const key = cleaned.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     if (seen.has(key)) continue;
     seen.add(key);
-    if (hasLatinLetters(cleaned)) latin.push(cleaned);
-    else other.push(cleaned);
+    (isNameOfTheSites(cleaned) ? ofTheSites : others).push(cleaned);
   }
 
-  return [...latin, ...other].slice(0, 4);
+  return (ofTheSites.length > 0 ? ofTheSites : others).slice(0, 4);
+}
+
+/** Season 0 alone is also that of the pages whose season is not known yet. */
+const isPageOfSpecials = ({ seasonNumber, explicitSeasonNumber }: MatchedSiblingSeason): boolean =>
+  seasonNumber === 0 && explicitSeasonNumber === 0;
+
+const hasSpecials = (catalogEpisodes: readonly AnimeEpisodeLink[]): boolean =>
+  catalogEpisodes.some(({ seasonNumber }) => seasonNumber === 0);
+
+/** The most pages that are read just in case they are of specials. */
+const MAX_UNKNOWN_PAGES = 4;
+
+function withFewUnknownPages(matched: readonly MatchedSiblingSeason[]): MatchedSiblingSeason[] {
+  const unknown = matched.filter(({ onlyIfSpecials }) => onlyIfSpecials);
+  return matched.filter((m) => !m.onlyIfSpecials || unknown.indexOf(m) < MAX_UNKNOWN_PAGES);
+}
+
+function firstEpisodeNumber(episodes: readonly AnimeEpisodeLink[]): number {
+  const numbers = episodes
+    .map((ep) => ep.episodeNumber ?? parseEpisodeNumberFromLabel(ep.numberLabel || ep.title))
+    .filter((n): n is number => n !== null && n > 0);
+  return numbers.length > 0 ? Math.min(...numbers) : 1;
+}
+
+/** "One Punch Man: Road to Hero", which may as well be a season as an OVA. */
+export const isNamedAfterSeries = (info: ParsedSeasonTitleInfo): boolean =>
+  info.hasColonSubtitle && info.seasonNumber === null && !info.isFinalSeason;
+
+/** The specials that a page is of when its name does not tell that it is of any, or null when it is not. */
+async function findSpecialsByKind(
+  fetchHttp: HttpFetcher,
+  { cand, details }: SiblingPage,
+  series: SeriesWithSpecials
+): Promise<SiblingPage | null> {
+  const saysItsKind = details.siteKind !== undefined;
+  if (!hasSpecials(series.episodes) || !(saysItsKind || isNamedAfterSeries(extractSeasonAndPartInfo(cand.title)))) return null;
+  const page = { ...details, title: details.title || cand.title, year: details.year || cand.year };
+  const kind = await kindOfPage(fetchHttp, page);
+  const specials = kind ? await numbersOfPage(fetchHttp, page, kind, series) : [];
+  return specials.length > 0 ? { cand: { ...cand, seasonNumber: 0, explicitSeasonNumber: 0, specials }, details } : null;
+}
+
+/**
+ * Gives the videos of a page of specials their numbers. One that goes by the name of some of them and
+ * has more is a season. One of OVAs is left out when it cannot be told which ones they are.
+ */
+async function placeSpecials(
+  fetchHttp: HttpFetcher,
+  page: SiblingPage,
+  series: SeriesWithSpecials
+): Promise<SiblingPage | null> {
+  const { cand, details } = page;
+  const named = { ...details, title: details.title || cand.title, year: details.year || cand.year };
+  const placedAs = (specials: readonly number[]): SiblingPage => {
+    const episodes = numberAsSpecials(details.episodes, specials);
+    const special = series.episodes.find((e) => e.seasonNumber === 0 && e.episodeNumber === specials[0]);
+    if (episodes.length === 1 && special) episodes[0].title = withNameOfPage(special, named.title, series.names).title;
+    return { cand, details: { ...details, episodes } };
+  };
+  if (isPageOfSpecials(cand) && !cand.specials && hasSpecials(series.episodes)) {
+    const specials = await numbersOfPage(fetchHttp, named, null, series);
+    return specials.length > 0 ? placedAs(specials) : null;
+  }
+  if (!cand.specials) return page;
+  return details.episodes.length <= cand.specials.length
+    ? placedAs(cand.specials)
+    : { cand: { ...cand, specials: undefined, explicitSeasonNumber: null }, details };
 }
 
 interface PrimaryTrackContext {
@@ -1652,6 +2085,8 @@ interface PrimaryTrackContext {
   rawSeasons: ReadonlySet<number>;
   coveredSeasons: ReadonlySet<number>;
   initialSeasonNumber: number;
+  /** Where the opened page goes when it is a "Part N" of a season (null when it is not, or unknown). */
+  partPlacement: PartPlacement | null;
   needMoreEpisodesInPrimarySeason: boolean;
 }
 
@@ -1664,27 +2099,35 @@ interface AssembledTrackResult {
 
 async function assembleTrackEpisodesFromSiblings(params: {
   fetchHttp: HttpFetcher;
+  seriesNames: readonly string[];
+  readPage: PageReader;
   trackAudio: 'DUB' | 'LEG';
   matchedSiblings: readonly MatchedSiblingSeason[];
   primaryCtx: PrimaryTrackContext | null;
   referencePrimaryInfo: ParsedSeasonTitleInfo;
   referencePrimarySeasonNumber: number;
+  catalogEpisodes: readonly AnimeEpisodeLink[];
   tvdbMetas: readonly TvdbSeasonMeta[];
   tvdbMetaBySeason: ReadonlyMap<number, TvdbSeasonMeta>;
   maxTvdbSeason: number;
   externalRefNormalizedBases: readonly string[];
+  seasonByName: ReadonlyMap<string, number>;
 }): Promise<AssembledTrackResult | null> {
   const {
     fetchHttp,
+    seriesNames,
+    readPage,
     trackAudio,
     matchedSiblings,
     primaryCtx,
     referencePrimaryInfo,
     referencePrimarySeasonNumber,
+    catalogEpisodes,
     tvdbMetas,
     tvdbMetaBySeason,
     maxTvdbSeason,
     externalRefNormalizedBases,
+    seasonByName,
   } = params;
 
   // Fetch full AnimeDetails for each sibling group (with automatic fallback inside the group if #1 fails/is empty)
@@ -1699,20 +2142,26 @@ async function assembleTrackEpisodesFromSiblings(params: {
     isMultiSeasonPage: boolean;
   }> = [];
 
-  for (let i = 0; i < matchedSiblings.length; i += 4) {
-    const batch = matchedSiblings.slice(i, i + 4);
-    const settled = await Promise.all(
-      batch.map((cand) => fetchSiblingGroupDetails(fetchHttp, cand, tvdbMetas, trackAudio))
+  const series: SeriesWithSpecials = { names: seriesNames, episodes: catalogEpisodes };
+  const readSibling = async (candidate: MatchedSiblingSeason): Promise<SiblingPage | null> => {
+    const page = await fetchSiblingGroupDetails(readPage, candidate, tvdbMetas, trackAudio, (found) =>
+      findSpecialsByKind(fetchHttp, found, series)
     );
-    for (const entry of settled) {
-      if (!entry) continue;
-      const { cand, details } = entry;
-      const rawInfo = extractSeasonAndPartInfo(
-        details.title || cand.title,
-        details.url,
-        details.audioType ?? cand.audioType
+    return page && placeSpecials(fetchHttp, page, series);
+  };
+  for (let i = 0; i < matchedSiblings.length; i += 4) {
+    const settled = await Promise.all(matchedSiblings.slice(i, i + 4).map(readSibling));
+    for (const placed of settled) {
+      if (!placed) continue;
+      const { cand, details: listed } = placed;
+      const titleInfo = extractSeasonAndPartInfo(
+        listed.title || cand.title,
+        listed.url,
+        listed.audioType ?? cand.audioType
       );
-      const info: ParsedSeasonTitleInfo =
+      const details = { ...listed, episodes: withoutRepeatedSeason(listed.episodes, titleInfo, seasonByName) };
+      const rawInfo = withNamedSeason(titleInfo, seasonByName);
+      const seasonInfo: ParsedSeasonTitleInfo =
         !rawInfo.normalizedSubtitle && cand.normalizedSubtitle
           ? {
               ...rawInfo,
@@ -1725,8 +2174,9 @@ async function assembleTrackEpisodesFromSiblings(params: {
       const timing = extractPageYearAndEarliestTs(
         details,
         details.episodes,
-        cand.year || info.extractedYear
+        cand.year || seasonInfo.extractedYear
       );
+      const info = withPartOfSeason(seasonInfo, timing.year, seasonByName, catalogEpisodes);
       const distinctRawSeasons = new Set(details.episodes.map((e) => e.seasonNumber || 1));
 
       fetchedSiblings.push({
@@ -1747,12 +2197,12 @@ async function assembleTrackEpisodesFromSiblings(params: {
   }
 
   // Separate main season pages vs continuation Part 2+ split-cour pages
-  const mainSiblings = fetchedSiblings.filter(
-    (s) => !(s.info.partNumber && s.info.partNumber > 1) && !(s.cand.partNumber && s.cand.partNumber > 1)
-  );
-  const continuationSiblings = fetchedSiblings.filter(
-    (s) => Boolean((s.info.partNumber && s.info.partNumber > 1) || (s.cand.partNumber && s.cand.partNumber > 1))
-  );
+  const isContinuation = ({ info, cand }: (typeof fetchedSiblings)[number]) =>
+    // Those of specials already have the numbers of TheTVDB
+    !(isPageOfSpecials(cand) && hasSpecials(catalogEpisodes)) &&
+    ((info.partNumber ?? 1) > 1 || (cand.partNumber ?? 1) > 1);
+  const mainSiblings = fetchedSiblings.filter((s) => !isContinuation(s));
+  const continuationSiblings = fetchedSiblings.filter(isContinuation);
 
   let resolvedPrimarySeasonNumber = primaryCtx
     ? primaryCtx.initialSeasonNumber
@@ -1760,6 +2210,9 @@ async function assembleTrackEpisodesFromSiblings(params: {
 
   // Resolve authoritative season numbers for primary + main sibling pages
   const assignedSeasonById = new Map<string, number>();
+  mainSiblings.forEach(({ info, cand }, idx) => {
+    if (info.isOvaOrSpecial || isPageOfSpecials(cand)) assignedSeasonById.set(`sib:${idx}`, 0);
+  });
 
   if (tvdbMetas.length > 0) {
     // Exclude seasons already covered by a multi-season primary page or continuous absolute numbering
@@ -1768,9 +2221,18 @@ async function assembleTrackEpisodesFromSiblings(params: {
       for (const s of primaryCtx.coveredSeasons) lockedSeasons.add(s);
     }
 
+    const partPlacement = primaryCtx?.partPlacement ?? null;
+    if (primaryCtx && partPlacement) {
+      // The opened "Part N" page already has its season. It leaves the season free for the page with
+      // the earlier part, unless TheTVDB counts this part from 1, as a season of its own.
+      const firstNumber = firstEpisodeNumber(primaryCtx.playableEps) + partPlacement.episodeOffset;
+      if (firstNumber <= 1) lockedSeasons.add(partPlacement.seasonNumber);
+    }
+
     const alignablePages: AlignableServerPage[] = [];
     if (
       primaryCtx &&
+      !partPlacement &&
       primaryCtx.isSingleFlatSeason &&
       !primaryCtx.usesContinuousAbsolute &&
       primaryCtx.playableEps.length > 0 &&
@@ -1779,7 +2241,6 @@ async function assembleTrackEpisodesFromSiblings(params: {
       alignablePages.push({
         id: '__primary__',
         isPrimary: true,
-        details: primaryCtx.details,
         info: primaryCtx.info,
         episodes: primaryCtx.playableEps,
         year: primaryCtx.metaTiming.year,
@@ -1801,11 +2262,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
     const catalogS1Max = tvdbMetaBySeason.get(1)?.maxEpisodeNumber ?? 0;
 
     mainSiblings.forEach((sib, idx) => {
-      if (sib.isMultiSeasonPage) return;
-      if (sib.info.isOvaOrSpecial || sib.cand.seasonNumber === 0 && sib.cand.explicitSeasonNumber === 0) {
-        assignedSeasonById.set(`sib:${idx}`, 0);
-        return;
-      }
+      if (sib.isMultiSeasonPage || assignedSeasonById.has(`sib:${idx}`)) return;
       // Handle single continuous-absolute page on an alternate audio track (e.g. One Piece 1..1120)
       if (
         !primaryCtx &&
@@ -1828,7 +2285,6 @@ async function assembleTrackEpisodesFromSiblings(params: {
       alignablePages.push({
         id: `sib:${idx}`,
         isPrimary: false,
-        details: sib.details,
         info: sib.info,
         episodes: sib.details.episodes,
         year: sib.year,
@@ -1885,7 +2341,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
     const unnumberedArcSiblings: Array<{ idx: number; year: number }> = [];
     mainSiblings.forEach((sib, idx) => {
       const id = `sib:${idx}`;
-      if (sib.isMultiSeasonPage) return;
+      if (sib.isMultiSeasonPage || assignedSeasonById.has(id)) return;
       if (sib.isExactSeriesBase && sib.info.seasonNumber === null && !sib.info.isFinalSeason) {
         if (!usedNoTvdbSeasons.has(1)) {
           assignedSeasonById.set(id, 1);
@@ -1935,6 +2391,7 @@ async function assembleTrackEpisodesFromSiblings(params: {
   const normalizedPrimaryEps = primaryCtx
     ? primaryCtx.isSingleFlatSeason
       ? normalizeEpisodesForSeason(primaryCtx.playableEps, resolvedPrimarySeasonNumber, {
+          partOffset: primaryCtx.partPlacement?.episodeOffset,
           audioType: trackAudio,
         })
       : normalizeEpisodesForSeason(primaryCtx.playableEps, 1, {
@@ -2071,11 +2528,36 @@ async function assembleTrackEpisodesFromSiblings(params: {
       targetSeason = sib.cand.seasonNumber;
     }
 
+    // Each site numbers the part its own way (1-11 or 13-23), so its episodes are placed apart
+    const episodesBySite = [true, false]
+      .map((hinata) => sib.details.episodes.filter((ep) => isHinataSoulUrl(ep.url) === hinata))
+      .filter((episodes) => episodes.length > 0);
+    const placedEpisodes = episodesBySite.map((episodes) => {
+      const placement = placePartPageOnCatalog({
+        partNumber: sib.info.partNumber || sib.cand.partNumber || 2,
+        seasonHint: targetSeason,
+        pagePremiere: sib.details.firstAirDate,
+        pageEpisodes: episodes,
+        catalogEpisodes,
+        datesAreAirDates: trackAudio !== 'DUB',
+      });
+      return (
+        placement &&
+        normalizeEpisodesForSeason(episodes, placement.seasonNumber, {
+          partOffset: placement.episodeOffset,
+          audioType: trackAudio,
+        })
+      );
+    });
+    if (placedEpisodes.some((episodes) => episodes !== null)) {
+      if (appendNormalizedEpisodes(placedEpisodes.flatMap((episodes) => episodes ?? [])) > 0) {
+        addedSeasonPages += 1;
+      }
+      continue;
+    }
+
     let partOffset = 0;
-    const epNums = sib.details.episodes
-      .map((e) => e.episodeNumber ?? parseEpisodeNumberFromLabel(e.numberLabel || e.title))
-      .filter((n): n is number => n !== null && n > 0);
-    const minEp = epNums.length > 0 ? Math.min(...epNums) : 1;
+    const minEp = firstEpisodeNumber(sib.details.episodes);
     const existingMax = maxEpBySeason.get(targetSeason) || 0;
 
     if (minEp <= existingMax && existingMax > 0) {
@@ -2126,7 +2608,13 @@ export async function unifyServerSeasonsWithCatalog(
   serverDetails: AnimeDetails,
   catalogEpisodes: readonly AnimeEpisodeLink[],
   extraReferenceTitles: string[] = [],
-  options: { discoverAlternateAudio?: boolean } = {}
+  options: {
+    discoverAlternateAudio?: boolean;
+    /** TheXEM's names of single seasons, which are not names of the series. */
+    seasonAliases?: readonly SeasonAlias[];
+    /** The opened page is of specials, and `catalogEpisodes` are the ones that it has, if it is known. */
+    isOfSpecials?: boolean;
+  } = {}
 ): Promise<UnifiedServerSeasonsResult> {
   const isMovie = serverDetails.kind === 'movie' || /\/filmes?\//i.test(serverDetails.url);
   if (isMovie) {
@@ -2139,11 +2627,39 @@ export async function unifyServerSeasonsWithCatalog(
     };
   }
 
-  const primaryInfo = extractSeasonAndPartInfo(
-    serverDetails.title,
-    serverDetails.url,
-    serverDetails.audioType
+  const seasonAliases = options.seasonAliases ?? [];
+  const seasonByName = buildSeasonByName(seasonAliases);
+  const ownInfo = extractSeasonAndPartInfo(serverDetails.title, serverDetails.url, serverDetails.audioType);
+  const availableEpisodes = withoutRepeatedSeason(
+    serverDetails.episodes.filter(isEpisodeAvailableOnServer),
+    ownInfo,
+    seasonByName
   );
+  const titleInfo = withPartOfSeason(
+    withNamedSeason(ownInfo, seasonByName),
+    extractPageYearAndEarliestTs(serverDetails, availableEpisodes, ownInfo.extractedYear).year,
+    seasonByName,
+    catalogEpisodes
+  );
+  const specialsWithItsName = specialsNamedAsPage(
+    titleInfo.normalizedBase,
+    buildReferenceNormalizedBases(serverDetails.title, [
+      ...extraReferenceTitles,
+      ...seasonAliases.map((alias) => alias.title),
+    ]),
+    catalogEpisodes
+  );
+  const specialsOfTitle =
+    specialsWithItsName.length === 0 && titleInfo.isOvaOrSpecial
+      ? specialsOfPage({ title: serverDetails.title, year: serverDetails.year, count: availableEpisodes.length }, catalogEpisodes)
+      : specialsWithItsName;
+  const specials = options.isOfSpecials
+    ? catalogEpisodes.flatMap(({ episodeNumber }) => episodeNumber ?? [])
+    : specialsOfTitle;
+  const isOpenedOnSpecials = specials.length > 0 && availableEpisodes.length <= specials.length;
+  const primaryInfo = isOpenedOnSpecials || options.isOfSpecials
+    ? { ...titleInfo, isMovieOrSpecial: true, isOvaOrSpecial: true }
+    : titleInfo;
   const primaryAudio: 'DUB' | 'LEG' = primaryInfo.audioType === 'DUB' ? 'DUB' : 'LEG';
   const alternateAudio: 'DUB' | 'LEG' = primaryAudio === 'DUB' ? 'LEG' : 'DUB';
 
@@ -2155,7 +2671,7 @@ export async function unifyServerSeasonsWithCatalog(
   const maxTvdbSeason = tvdbSeasons.length > 0 ? tvdbSeasons[tvdbSeasons.length - 1] : 0;
   const tvdbMetaBySeason = new Map(tvdbMetas.map((m) => [m.seasonNumber, m]));
 
-  const playablePrimaryEps = serverDetails.episodes.filter(isEpisodeAvailableOnServer);
+  const playablePrimaryEps = isOpenedOnSpecials ? numberAsSpecials(availableEpisodes, specials) : availableEpisodes;
   const rawPrimarySeasons = new Set(playablePrimaryEps.map((e) => e.seasonNumber || 1));
   const primaryIsSingleFlatSeason = rawPrimarySeasons.size <= 1;
 
@@ -2182,45 +2698,33 @@ export async function unifyServerSeasonsWithCatalog(
 
   let primarySeasonNumber = primaryInfo.isOvaOrSpecial ? 0 : 1;
   if (!primaryInfo.isOvaOrSpecial && primaryIsSingleFlatSeason && !usesContinuousAbsolute) {
-    if (tvdbMetas.length > 0 && playablePrimaryEps.length > 0) {
-      const soloPrimaryPage: AlignableServerPage = {
-        id: '__primary__',
-        isPrimary: true,
-        details: serverDetails,
+    const estimated = estimatePageSeason(
+      {
         info: primaryInfo,
         episodes: playablePrimaryEps,
-        year: primaryMetaTiming.year,
-        earliestEpTs: primaryMetaTiming.earliestEpTs,
-        premiereTs: primaryMetaTiming.premiereTs,
-        groupKey: computeCandidateGroupKey(primaryInfo, primaryIsExactBase, 1),
-        audioBonus: 1,
         isExactSeriesBase: primaryIsExactBase,
-        isMultiSeasonPage: false,
-      };
-      const initialAlign = alignPagesToTvdbSeasons([soloPrimaryPage], tvdbMetas, tvdbMetas);
-      const alignedPrimary = initialAlign.get('__primary__');
-      if (alignedPrimary !== undefined) {
-        primarySeasonNumber = alignedPrimary;
-      } else if (primaryInfo.isFinalSeason) {
-        primarySeasonNumber = maxTvdbSeason > 1 ? maxTvdbSeason : 2;
-      } else if (primaryInfo.seasonNumber !== null && primaryInfo.seasonNumber > 0) {
-        primarySeasonNumber = primaryInfo.seasonNumber;
-      } else if (rawPrimarySeasons.size === 1) {
-        primarySeasonNumber = Array.from(rawPrimarySeasons)[0];
-      }
-    } else if (primaryInfo.isFinalSeason) {
-      primarySeasonNumber = maxTvdbSeason > 1 ? maxTvdbSeason : 2;
-    } else if (primaryInfo.seasonNumber !== null && primaryInfo.seasonNumber > 0) {
-      primarySeasonNumber = primaryInfo.seasonNumber;
-    } else if (rawPrimarySeasons.size === 1) {
-      primarySeasonNumber = Array.from(rawPrimarySeasons)[0];
-    }
+        ...primaryMetaTiming,
+      },
+      tvdbMetas
+    );
+    const [siteSeason = 1] = rawPrimarySeasons;
+    primarySeasonNumber = estimated ?? siteSeason;
   }
+
+  // An opened "Part N" page is a later stretch of a season, not its first episodes
+  const primaryPartPlacement =
+    primaryIsSingleFlatSeason && !usesContinuousAbsolute
+      ? placePartPage({ ...serverDetails, episodes: playablePrimaryEps }, catalogEpisodes, {
+          series: extraReferenceTitles,
+          seasons: seasonAliases,
+        })
+      : null;
+  if (primaryPartPlacement) primarySeasonNumber = primaryPartPlacement.seasonNumber;
 
   // Determine which seasons are already covered by the opened page
   const coveredSeasons = new Set<number>();
   if (usesContinuousAbsolute) {
-    const sortedCatalog = [...catalogEpisodes].sort(
+    const sortedCatalog = catalogEpisodes.filter((ep) => ep.seasonNumber !== 0).sort(
       (a, b) =>
         (a.seasonNumber || 1) - (b.seasonNumber || 1) ||
         (a.episodeNumber || 0) - (b.episodeNumber || 0)
@@ -2246,7 +2750,9 @@ export async function unifyServerSeasonsWithCatalog(
     ? playablePrimaryEps.length
     : playablePrimaryEps.filter((e) => (e.seasonNumber || 1) === primarySeasonNumber).length;
   const needMoreEpisodesInPrimarySeason =
-    primarySeasonEpCount > 0 && airedInPrimarySeason >= primarySeasonEpCount + 3;
+    primarySeasonEpCount > 0 &&
+    (airedInPrimarySeason >= primarySeasonEpCount + 3 ||
+      (primaryPartPlacement?.episodeOffset ?? 0) > 0);
 
   const hasMissingTvdbSeasons = tvdbSeasons.some((s) => !coveredSeasons.has(s));
   const shouldSearchPrimarySiblings =
@@ -2264,6 +2770,7 @@ export async function unifyServerSeasonsWithCatalog(
   const buildFallbackNormalizedPrimary = (): AnimeEpisodeLink[] =>
     primaryIsSingleFlatSeason
       ? normalizeEpisodesForSeason(playablePrimaryEps, primarySeasonNumber, {
+          partOffset: primaryPartPlacement?.episodeOffset,
           audioType: primaryAudio,
         })
       : normalizeEpisodesForSeason(playablePrimaryEps, 1, {
@@ -2282,7 +2789,13 @@ export async function unifyServerSeasonsWithCatalog(
     };
   }
 
-  const searchQueries = buildSearchQueries(primaryInfo, extraReferenceTitles);
+  // The other audio of a page with a name of its own goes by the same name
+  const searchQueries = options.isOfSpecials && !titleInfo.isOvaOrSpecial
+    ? [primaryInfo.baseTitle]
+    : buildSearchQueries(primaryInfo, [
+        ...extraReferenceTitles,
+        ...seasonAliases.map((alias) => alias.title),
+      ]);
   if (!searchQueries.length) {
     return {
       serverEpisodes: buildFallbackNormalizedPrimary(),
@@ -2322,40 +2835,48 @@ export async function unifyServerSeasonsWithCatalog(
     );
   }
 
+  const openedSpecials = options.isOfSpecials ? specials : undefined;
   const runPrimaryCandidateMatch = () =>
-    shouldSearchPrimarySiblings
-      ? matchSiblingSeasonCandidates({
+    shouldSearchPrimarySiblings || hasSpecials(catalogEpisodes)
+      ? withFewUnknownPages(matchSiblingSeasonCandidates({
           primaryUrl: serverDetails.url,
           primaryTitle: serverDetails.title,
           primaryAudioType: primaryAudio,
           requiredAudioType: primaryAudio,
           primarySeasonNumber,
           referenceTitles: extraReferenceTitles,
+          seasonAliases,
           tvdbSeasons,
           catalogEpisodes,
           alreadyCoveredSeasons: coveredSeasons,
           needMoreEpisodesInPrimarySeason,
           searchCandidates: searchPool,
           primaryHasPlayableEpisodes: playablePrimaryEps.length > 0,
-        })
+          openedSpecials,
+        }).flatMap((matched) => {
+          if (shouldSearchPrimarySiblings || isPageOfSpecials(matched)) return matched;
+          return isNamedAfterSeries(extractSeasonAndPartInfo(matched.title)) ? { ...matched, onlyIfSpecials: true } : [];
+        }))
       : [];
 
   const runAlternateCandidateMatch = () =>
     shouldDiscoverAlternateAudio
-      ? matchSiblingSeasonCandidates({
+      ? withFewUnknownPages(matchSiblingSeasonCandidates({
           primaryUrl: serverDetails.url,
           primaryTitle: serverDetails.title,
           primaryAudioType: alternateAudio,
           requiredAudioType: alternateAudio,
           primarySeasonNumber,
           referenceTitles: extraReferenceTitles,
+          seasonAliases,
           tvdbSeasons,
           catalogEpisodes,
           alreadyCoveredSeasons: new Set<number>(),
           needMoreEpisodesInPrimarySeason: true,
           searchCandidates: searchPool,
           primaryHasPlayableEpisodes: false,
-        })
+          openedSpecials,
+        }))
       : [];
 
   const primaryQuery = searchQueries[0];
@@ -2369,35 +2890,42 @@ export async function unifyServerSeasonsWithCatalog(
   let matchedPrimarySiblings = runPrimaryCandidateMatch();
   let matchedAlternateSiblings = runAlternateCandidateMatch();
 
-  const needsMoreCandidates = (
-    matchedPrimary: readonly MatchedSiblingSeason[],
-    matchedAlternate: readonly MatchedSiblingSeason[]
-  ): boolean => {
-    if (shouldSearchPrimarySiblings) {
-      if (tvdbSeasons.length > 0) {
-        const uncoveredCount = tvdbSeasons.filter((s) => !coveredSeasons.has(s)).length;
-        const nonPartMatched = matchedPrimary.filter((m) => !m.partNumber || m.partNumber === 1).length;
-        if (nonPartMatched < uncoveredCount) return true;
-      }
-      if (
-        (primarySeasonNumber > 1 || (primaryInfo.hasColonSubtitle && !primaryIsExactBase)) &&
-        !matchedPrimary.some((m) => m.seasonNumber === 1)
-      ) {
-        return true;
-      }
-    }
-    if (shouldDiscoverAlternateAudio && matchedAlternate.length > 0 && tvdbSeasons.length > 1) {
-      const altNonPartMatched = matchedAlternate.filter(
-        (m) => !m.partNumber || m.partNumber === 1
-      ).length;
-      if (altNonPartMatched < tvdbSeasons.length) return true;
-    }
-    return false;
+  const readPage = createPageReader(fetchHttp);
+  const airedSeasons = tvdbMetas.filter((m) => m.airedEpisodes > 0).map((m) => m.seasonNumber);
+  const countOfSeasons = (matched: readonly MatchedSiblingSeason[]) =>
+    matched.filter((m) => !m.onlyIfSpecials && (!m.partNumber || m.partNumber === 1)).length;
+  const hasOtherAudio = () => matchedAlternateSiblings.some((m) => !m.onlyIfSpecials);
+  const isOpenedAudioIncomplete = (): boolean => {
+    if (!shouldSearchPrimarySiblings || hasTheWholeSeries(playablePrimaryEps, tvdbMetas)) return false;
+    const uncovered = airedSeasons.filter((s) => !coveredSeasons.has(s));
+    if (countOfSeasons(matchedPrimarySiblings) < uncovered.length) return true;
+    return (
+      (primarySeasonNumber > 1 || (primaryInfo.hasColonSubtitle && !primaryIsExactBase)) &&
+      !matchedPrimarySiblings.some((m) => m.seasonNumber === 1)
+    );
+  };
+  const isOtherAudioIncomplete = (): boolean =>
+    hasOtherAudio() &&
+    airedSeasons.length > 1 &&
+    countOfSeasons(matchedAlternateSiblings) < airedSeasons.length;
+  /**
+   * The sites name the pages of both audios alike, so once one of them is complete the other names of
+   * the series would find nothing: the seasons missing in the other audio are not in the sites.
+   */
+  const mayHaveOtherNames = (): boolean =>
+    isOpenedAudioIncomplete() && (!hasOtherAudio() || isOtherAudioIncomplete());
+  /** The matched page that goes by the name of the series alone, which may have every season. */
+  const isInOnePage = async (matched: readonly MatchedSiblingSeason[]): Promise<boolean> => {
+    const seriesPage = matched.find(
+      (m) => m.seasonNumber === 1 && !m.explicitSeasonNumber && !m.partNumber && !m.normalizedSubtitle
+    );
+    const details = seriesPage && (await readPage(seriesPage));
+    return Boolean(details?.episodes.length && hasTheWholeSeries(details.episodes, tvdbMetas));
   };
 
   // Fetch Page 2 (for large franchises with 10+ LEG/DUB/movie entries like Kimetsu no Yaiba)
   // and/or alternate title query (e.g. "Demon Slayer" vs "Kimetsu no Yaiba") in parallel if still missing seasons
-  if (needsMoreCandidates(matchedPrimarySiblings, matchedAlternateSiblings)) {
+  if (isOpenedAudioIncomplete() || isOtherAudioIncomplete()) {
     const extraTasks: Array<Promise<SearchResultItem[]>> = [];
 
     if (fullPrimary && fullPrimary.totalPages > 1) {
@@ -2415,20 +2943,6 @@ export async function unifyServerSeasonsWithCatalog(
       }
     }
 
-    if (searchQueries.length > 1) {
-      const altQuery = searchQueries[1];
-      extraTasks.push(
-        getServerSearch(fetchHttp, altQuery, 1)
-          .then((r) => r?.results || [])
-          .catch(() => [])
-      );
-      extraTasks.push(
-        getServerSearchSuggest(fetchHttp, altQuery)
-          .then((r) => r?.results || [])
-          .catch(() => [])
-      );
-    }
-
     if (extraTasks.length > 0) {
       const extraSettled = await Promise.all(extraTasks);
       for (const batch of extraSettled) {
@@ -2439,10 +2953,13 @@ export async function unifyServerSeasonsWithCatalog(
     }
   }
 
-  // Additional fallback queries (e.g. romaji / bilingual aliases) if still missing seasons
-  for (let qi = 2; qi < searchQueries.length; qi += 1) {
-    if (!needsMoreCandidates(matchedPrimarySiblings, matchedAlternateSiblings)) break;
-    const fallbackQuery = searchQueries[qi];
+  // The other names of the series (e.g. "Demon Slayer" for "Kimetsu no Yaiba"), if still missing seasons
+  const isSeriesInOnePage =
+    searchQueries.length > 1 &&
+    mayHaveOtherNames() &&
+    (await Promise.all([matchedPrimarySiblings, matchedAlternateSiblings].map(isInOnePage))).includes(true);
+  for (const fallbackQuery of isSeriesInOnePage ? [] : searchQueries.slice(1)) {
+    if (!mayHaveOtherNames()) break;
     const [fullExtra, suggestExtra] = await Promise.all([
       getServerSearch(fetchHttp, fallbackQuery, 1).catch(() => null),
       getServerSearchSuggest(fetchHttp, fallbackQuery).catch(() => null),
@@ -2464,6 +2981,7 @@ export async function unifyServerSeasonsWithCatalog(
     rawSeasons: rawPrimarySeasons,
     coveredSeasons,
     initialSeasonNumber: primarySeasonNumber,
+    partPlacement: primaryPartPlacement,
     needMoreEpisodesInPrimarySeason,
   };
 
@@ -2472,29 +2990,37 @@ export async function unifyServerSeasonsWithCatalog(
     matchedPrimarySiblings.length > 0
       ? assembleTrackEpisodesFromSiblings({
           fetchHttp,
+          seriesNames: extraReferenceTitles,
+          readPage,
           trackAudio: primaryAudio,
           matchedSiblings: matchedPrimarySiblings,
           primaryCtx: primaryTrackContext,
           referencePrimaryInfo: primaryInfo,
           referencePrimarySeasonNumber: primarySeasonNumber,
+          catalogEpisodes,
           tvdbMetas,
           tvdbMetaBySeason,
           maxTvdbSeason,
           externalRefNormalizedBases,
+          seasonByName,
         })
       : Promise.resolve(null),
     matchedAlternateSiblings.length > 0
       ? assembleTrackEpisodesFromSiblings({
           fetchHttp,
+          seriesNames: extraReferenceTitles,
+          readPage,
           trackAudio: alternateAudio,
           matchedSiblings: matchedAlternateSiblings,
           primaryCtx: null,
           referencePrimaryInfo: primaryInfo,
           referencePrimarySeasonNumber: primarySeasonNumber,
+          catalogEpisodes,
           tvdbMetas,
           tvdbMetaBySeason,
           maxTvdbSeason,
           externalRefNormalizedBases,
+          seasonByName,
         })
       : Promise.resolve(null),
   ]);

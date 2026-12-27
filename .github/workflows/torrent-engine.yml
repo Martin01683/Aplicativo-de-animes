@@ -1,0 +1,84 @@
+name: Build Desktop Torrent Engine
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main', 'dev']
+    paths:
+      - 'native/torrent-engine/**'
+      - 'scripts/build-torrent-engine.mjs'
+      - '.github/workflows/torrent-engine.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-engine:
+    name: Build libtorrent-rasterbar sidecar (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: anisync-torrent-engine-linux-x64
+            bin: anisync-torrent-engine
+          - os: windows-latest
+            artifact: anisync-torrent-engine-win32-x64
+            bin: anisync-torrent-engine.exe
+          - os: macos-latest
+            artifact: anisync-torrent-engine-darwin-arm64
+            bin: anisync-torrent-engine
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install libtorrent-rasterbar (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libtorrent-rasterbar-dev libssl-dev libboost-system-dev
+
+      - name: Install libtorrent-rasterbar (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake libtorrent-rasterbar openssl
+
+      - name: Install libtorrent-rasterbar via MSYS2 UCRT64 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libtorrent-rasterbar
+
+      - name: Export MSYS2 root path (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: echo "MSYS2_ROOT=$(cygpath -w /)" >> "$(cygpath -u "$GITHUB_ENV")"
+
+      - name: Compile anisync-torrent-engine
+        run: node scripts/build-torrent-engine.mjs
+
+      - name: Verify binary version output
+        shell: bash
+        run: |
+          BIN=".cache/download-engines/${{ matrix.bin }}"
+          "$BIN" --version
+          sha256sum "$BIN" > ".cache/download-engines/${{ matrix.artifact }}.sha256"
+
+      - name: Upload sidecar artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            .cache/download-engines/${{ matrix.bin }}
+            .cache/download-engines/*.dll
+            .cache/download-engines/${{ matrix.artifact }}.sha256
+          retention-days: 30

@@ -1,8 +1,13 @@
+import { inferPlayerOptionAudioType } from './episodeServers.ts';
 import {
-  enrichPlayerOptionWithResolvedMeta,
-  getCachedServerQuality,
-  parseResolutionHeightFromText,
-} from './serverQuality.ts';
+  compareFailoverHeights,
+  failoverAudioMatches,
+  rankFailoverCandidates,
+  type FailoverAudio,
+  type FailoverCandidate,
+} from './failoverRule.ts';
+import { measuredServerFacts } from './serverFailover.ts';
+import { parseResolutionHeightFromText } from './serverQuality.ts';
 import type { AudioType, PlayerOption, ResolvedEmbed, StreamQuality, SubtitleTrack } from './types.ts';
 
 export const DOWNLOAD_OFFLINE_LOCAL_NUME = 'offline-local';
@@ -36,21 +41,13 @@ export function isHlsStreamQuality(stream: Pick<StreamQuality, 'format' | 'url'>
   return stream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(stream.url || '');
 }
 
-const MULTI_AUDIO_HINT_PATTERN =
-  /\[\s*multi(?:[- ]?audio|[- ]?áudio)?\s*\]|\bdual[- ]?audio\b|\bmulti[- ]?[aá]udio\b|\bdub\s*[+/&]\s*leg\b/i;
+/** The server's audio as the player and the failover rule see it (episodeServers.ts). */
+function downloadOptionAudio(opt: PlayerOption): FailoverAudio {
+  return inferPlayerOptionAudioType(opt);
+}
 
-function inferOptionAudioHint(opt: PlayerOption): 'MULTI' | 'DUB' | 'LEG' | 'OTHER' {
-  if (opt.isMultiAudio || (Array.isArray(opt.audioTracks) && opt.audioTracks.length > 1)) {
-    return 'MULTI';
-  }
-  const text = `${opt.label || ''} ${opt.sourceName || ''} ${opt.matchedPageUrl || ''}`.toLowerCase();
-  if (MULTI_AUDIO_HINT_PATTERN.test(text)) return 'MULTI';
-  if (opt.audioType === 'DUB' || opt.audioType === 'LEG') {
-    return opt.audioType;
-  }
-  if (/\bdub(?:lado)?\b|\bpt-?br\b|\bportugu[eê]s\b/i.test(text)) return 'DUB';
-  if (/\bleg(?:endado)?\b|\bsub(?:bed)?\b|\bjapon[eê]s\b/i.test(text)) return 'LEG';
-  return 'OTHER';
+function preferredDownloadAudio(audioPreference?: AudioType | 'ALL'): FailoverAudio | null {
+  return audioPreference === 'DUB' || audioPreference === 'LEG' ? audioPreference : null;
 }
 
 function filterUsableDownloadOptions(
@@ -62,70 +59,52 @@ function filterUsableDownloadOptions(
     if (
       !o ||
       o.nume === DOWNLOAD_OFFLINE_LOCAL_NUME ||
+      o.providerKind === 'torrent' ||
+      o.sourceKind === 'torrent' ||
       !((o.directStreamUrl && o.directStreamUrl.trim()) || (o.embedUrl && o.embedUrl.trim()))
     ) {
       return false;
     }
     if (strictAudioPreference && (audioPreference === 'DUB' || audioPreference === 'LEG')) {
-      const hint = inferOptionAudioHint(o);
-      return hint === audioPreference || hint === 'MULTI';
+      return failoverAudioMatches(downloadOptionAudio(o), audioPreference);
     }
     return true;
   });
 }
 
-function normalizeQualityCap(maxQualityHeight?: number | null): number | null {
-  return typeof maxQualityHeight === 'number' &&
-    Number.isFinite(maxQualityHeight) &&
-    maxQualityHeight > 0
-    ? maxQualityHeight
-    : null;
-}
-
-/** What the player already knows about a server: its resolution and whether it just failed. */
-function measuredServerQuality(option: PlayerOption): { height: number; unavailable: boolean } {
-  const known = enrichPlayerOptionWithResolvedMeta(
-    option,
-    null,
-    getCachedServerQuality(option.embedUrl || option.directStreamUrl)
-  );
-  return {
-    height: Math.max(
-      parseResolutionHeightFromText(known.qualityLabel),
-      parseResolutionHeightFromText(known.torrentMeta?.resolution)
-    ),
-    unavailable: Boolean(known.unavailable),
-  };
+/** The player's server held back in automatic mode, with the best resolution its links offer. */
+interface ResolvedOptionOverride {
+  optionKey: string;
+  height: number;
 }
 
 /**
- * Sort key for a server resolution (lower is tried first). Without a cap the highest one wins;
- * with a cap, the exact match, then the closest lower one, then the closest higher one.
- * Unknown resolutions go after every known one, like the player's server list.
+ * A server as the failover rule sees it for a download (keyed by server + link). The player's
+ * server (`resolvedOverride`) already has its video links in hand: for the rule that is a direct
+ * link, so on the same audio and resolution it goes before servers that still need resolving.
  */
-function qualitySortKey(height: number, cap: number | null): number {
-  if (height <= 0) return Number.MAX_SAFE_INTEGER;
-  if (cap === null) return -height;
-  if (height <= cap) return cap - height;
-  return 100_000 + (height - cap);
-}
-
-function matchesPreferredAudio(opt: PlayerOption, audioPreference?: AudioType | 'ALL'): boolean {
-  if (audioPreference !== 'DUB' && audioPreference !== 'LEG') return false;
-  const hint = inferOptionAudioHint(opt);
-  return hint === audioPreference || hint === 'MULTI';
-}
-
-function serverTypeScore(o: PlayerOption): number {
-  if (o.directStreamUrl) return 4;
-  if (['hinatasoul', 'abyss', 'direct', 'playerjs'].includes(o.providerKind)) return 3;
-  if (['kojima', 'zuplay', 'vidstreaming'].includes(o.providerKind)) return 2;
-  return 1;
-}
-
-interface ResolvedOptionOverride {
-  optionKey: string;
-  qualityKey: number;
+function downloadFailoverCandidate(
+  option: PlayerOption,
+  maxQualityHeight?: number | null,
+  resolvedOverride?: ResolvedOptionOverride | null
+): FailoverCandidate & { option: PlayerOption } {
+  const optionKey = buildOptionKey(option);
+  const measured = measuredServerFacts(option);
+  const useOverride = Boolean(resolvedOverride && resolvedOverride.optionKey === optionKey);
+  const height =
+    useOverride && compareFailoverHeights(resolvedOverride!.height, measured.height, maxQualityHeight) < 0
+      ? resolvedOverride!.height
+      : measured.height;
+  return {
+    nume: optionKey,
+    providerKind: option.providerKind,
+    directLink: useOverride || Boolean(option.directStreamUrl && option.directStreamUrl.trim()),
+    torrent: false,
+    audio: downloadOptionAudio(option),
+    height,
+    unavailable: useOverride ? false : measured.unavailable,
+    option,
+  };
 }
 
 function rankDownloadServerOptionsWithOverride(
@@ -138,41 +117,24 @@ function rankDownloadServerOptionsWithOverride(
 ): PlayerOption[] {
   const usable = filterUsableDownloadOptions(options, audioPreference, strictAudioPreference);
   const preferredKey = preferredOption ? buildOptionKey(preferredOption) : '';
-  const cap = normalizeQualityCap(maxQualityHeight);
-
-  return usable
-    .map((option, idx) => {
-      const optionKey = buildOptionKey(option);
-      const measured = measuredServerQuality(option);
-      const useOverride = Boolean(resolvedOverride && resolvedOverride.optionKey === optionKey);
-      return {
-        option,
-        idx,
-        preferred: preferredKey !== '' && optionKey === preferredKey,
-        unavailable: useOverride ? false : measured.unavailable,
-        audioMatch: matchesPreferredAudio(option, audioPreference),
-        qualityKey: useOverride
-          ? Math.min(qualitySortKey(measured.height, cap), resolvedOverride!.qualityKey)
-          : qualitySortKey(measured.height, cap),
-        score: serverTypeScore(option),
-      };
-    })
-    .sort(
-      (a, b) =>
-        Number(b.preferred) - Number(a.preferred) ||
-        Number(a.unavailable) - Number(b.unavailable) ||
-        Number(b.audioMatch) - Number(a.audioMatch) ||
-        a.qualityKey - b.qualityKey ||
-        b.score - a.score ||
-        a.idx - b.idx
-    )
-    .map((item) => item.option);
+  const candidates = usable.map((option) => {
+    const candidate = downloadFailoverCandidate(option, maxQualityHeight, resolvedOverride);
+    return { ...candidate, preferred: preferredKey !== '' && candidate.nume === preferredKey };
+  });
+  const ranked = rankFailoverCandidates(candidates, {
+    preferredAudio: preferredDownloadAudio(audioPreference),
+    maxQualityHeight,
+  });
+  // The server the person picked is tried first; the others follow the app's failover rule.
+  return [...ranked.filter((c) => c.preferred), ...ranked.filter((c) => !c.preferred)].map(
+    (c) => c.option
+  );
 }
 
 /**
- * Download order: the server the user picked, then servers that did not just fail, then audio
- * preference match, then the resolution measured by the player (see `qualitySortKey`), then
- * server type.
+ * Download order: the server the person picked, then the app's single failover rule
+ * (failoverRule.ts, the same as the player's): servers that did not just fail, the audio chosen,
+ * the resolution measured by the player against the quality chosen, the provider, the list order.
  */
 export function rankDownloadServerOptions(
   options: readonly PlayerOption[],
@@ -239,18 +201,10 @@ export function partitionStreamsForDownload(
       const bPreferred = preferredUrl && b.url.trim() === preferredUrl ? 0 : 1;
       if (aPreferred !== bPreferred) return aPreferred - bPreferred;
 
-      const ah = resolveStreamHeight(a);
-      const bh = resolveStreamHeight(b);
-
-      if (maxQualityHeight !== null) {
-        const aTier = ah > 0 && ah <= maxQualityHeight ? 0 : ah > maxQualityHeight ? 1 : 2;
-        const bTier = bh > 0 && bh <= maxQualityHeight ? 0 : bh > maxQualityHeight ? 1 : 2;
-        if (aTier !== bTier) return aTier - bTier;
-        if (aTier === 0 && bh !== ah) return bh - ah;
-        if (aTier === 1 && ah !== bh) return ah - bh;
-      } else if (bh !== ah) {
-        return bh - ah;
-      }
+      // The resolution the way the failover rule ranks it: with the chosen quality, the same,
+      // then the closest lower, then the closest higher; unknown last.
+      const byHeight = compareFailoverHeights(resolveStreamHeight(a), resolveStreamHeight(b), maxQualityHeight);
+      if (byHeight !== 0) return byHeight;
 
       const aMp4 = !isHlsStreamQuality(a) ? 0 : 1;
       const bMp4 = !isHlsStreamQuality(b) ? 0 : 1;
@@ -415,7 +369,6 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
     return null;
   };
 
-  const qualityCap = normalizeQualityCap(params.maxQualityHeight);
   const initialKey = params.initialOption ? buildOptionKey(params.initialOption) : '';
   const initialLabel = (embed: ResolvedEmbed) =>
     params.initialServerLabel || params.initialOption?.label || embed.provider || 'Servidor atual';
@@ -426,33 +379,32 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
       params.initialEmbed.streams.length > 0
   );
 
-  // In automatic mode, hold the player's server back when another server measured a better
-  // audio/quality match for the chosen cap. Its links stay ready for when its turn comes in the ranking.
+  // In automatic mode, hold the player's server back when the app's failover rule puts another
+  // server ahead of it: a better audio or resolution match (its links in hand count as a direct link,
+  // and it counts as first in the list). Its links stay ready for when its turn comes in the ranking.
   let heldBackInitialEmbed: ResolvedEmbed | null = null;
   let heldBackOverride: ResolvedOptionOverride | null = null;
   if (params.autoServer && hasUsableInitialEmbed && params.initialEmbed && params.initialOption) {
-    const initialAudioMatch = matchesPreferredAudio(params.initialOption, params.audioPreference);
-    const initialQualityKey = Math.min(
-      qualitySortKey(measuredServerQuality(params.initialOption).height, qualityCap),
-      ...params.initialEmbed.streams.map((s) => qualitySortKey(resolveStreamHeight(s), qualityCap))
-    );
-    const betterMeasured = filterUsableDownloadOptions(
+    const initialHeight = [
+      measuredServerFacts(params.initialOption).height,
+      ...params.initialEmbed.streams.map((s) => resolveStreamHeight(s)),
+    ].reduce((best, height) => (compareFailoverHeights(height, best, params.maxQualityHeight) < 0 ? height : best), 0);
+    const override: ResolvedOptionOverride = { optionKey: initialKey, height: initialHeight };
+    const others = filterUsableDownloadOptions(
       params.initialOptions || [],
       params.audioPreference,
       Boolean(params.strictAudioPreference)
-    ).some((o) => {
-      if (buildOptionKey(o) === initialKey) return false;
-      const measured = measuredServerQuality(o);
-      if (measured.unavailable) return false;
-      const candidateAudioMatch = matchesPreferredAudio(o, params.audioPreference);
-      if (candidateAudioMatch !== initialAudioMatch) {
-        return candidateAudioMatch;
+    ).filter((o) => buildOptionKey(o) !== initialKey);
+    const [first] = rankFailoverCandidates(
+      [params.initialOption, ...others].map((o) => downloadFailoverCandidate(o, params.maxQualityHeight, override)),
+      {
+        preferredAudio: preferredDownloadAudio(params.audioPreference),
+        maxQualityHeight: params.maxQualityHeight,
       }
-      return qualitySortKey(measured.height, qualityCap) < initialQualityKey;
-    });
-    if (betterMeasured) {
+    );
+    if (first && first.nume !== initialKey) {
       heldBackInitialEmbed = params.initialEmbed;
-      heldBackOverride = { optionKey: initialKey, qualityKey: initialQualityKey };
+      heldBackOverride = override;
     }
   }
 
@@ -571,7 +523,7 @@ export async function runMultiServerDownload<TMeta, TResult>(params: {
   if (deferredHlsCandidates.length > 0) {
     if (!params.allowHlsFallback) {
       throw new Error(
-        'Este episódio só tem servidor HLS (.m3u8) disponível. Use o aplicativo Android ou instale o yt-dlp no servidor.'
+        'Este episódio só tem servidor HLS (.m3u8) disponível. Use o aplicativo Android ou instale o ffmpeg ou yt-dlp no servidor.'
       );
     }
     for (const hlsCandidate of deferredHlsCandidates) {

@@ -1,11 +1,24 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { getStreamProxyUrlAsync, isNativeAndroidApp } from './apiClient.ts';
 import {
+  getAnisyncDb,
+  migrateLegacyOfflineBlobsToDb,
+  readKvFromDb,
+  trackDbWrite,
+  writeKvToDb,
+} from './db/anisyncDb.ts';
+import {
   isDownloadCancellationError,
   isHlsStreamQuality,
   runMultiServerDownload,
 } from './downloadFailover.ts';
-import { normalizeTopAnimesUrl } from './favoriteAlerts.ts';
+import {
+  OFFLINE_ORPHAN_URL_PREFIX,
+  buildOfflineDownloadId,
+  buildOfflineOrphanEpisodeUrl,
+  canonicalOfflineEpisodeUrl,
+  isOfflineOrphanUrl,
+} from './offlineDownloadIds.ts';
 import {
   deleteCachedEmbed,
   fetchEpisodeDetailsFast,
@@ -14,10 +27,30 @@ import {
   resolveEmbedCachedGlobal,
 } from './prefetchCache.ts';
 import {
+  OFFLINE_LOCAL_SERVER_NUME,
   extractOfflineMetadataFromOption,
+  formatDecimal,
   resolveOfflineDownloadMeta,
 } from './offlineDownloadMeta.ts';
+import type { OfflineReleaseComparisonMeta } from './releases/types.ts';
+import type { ServerDownloadProgress } from './serverDownloadProgress.ts';
 import type { EpisodeSourceConfig } from './sources/types.ts';
+import {
+  addTorrentTransferListener,
+  cancelPermanentTorrentDownload,
+  controlTorrentTransfer,
+  getTorrentEngineStatus,
+  getTorrentLibrary,
+  startPermanentTorrentDownload,
+  type TorrentTransferAction,
+} from './torrents/torrentEngineClient.ts';
+import type { TorrentIndexerSeedingConfig } from './torrents/indexerTypes.ts';
+import type { TorrentDownloadInfo, TorrentLibrary, TorrentTransfer } from './torrents/torrentLibrary.ts';
+import {
+  isTorrentDownloadRecord,
+  needsTorrentPolling,
+  reconcileTorrentRecords,
+} from './torrents/torrentRecords.ts';
 import type {
   AnimeEpisodeLink,
   AudioType,
@@ -29,11 +62,16 @@ import type {
   SubtitleTrack,
 } from './types.ts';
 
-export const OFFLINE_LOCAL_SERVER_NUME = 'offline-local';
+export {
+  OFFLINE_LOCAL_SERVER_NUME,
+  OFFLINE_ORPHAN_URL_PREFIX,
+  buildOfflineDownloadId,
+  buildOfflineOrphanEpisodeUrl,
+  canonicalOfflineEpisodeUrl,
+  isOfflineOrphanUrl,
+};
 const OFFLINE_INDEX_STORAGE_KEY = 'anisync:offline-downloads:v1';
-const WEB_IDB_NAME = 'anisync_offline_videos_v1';
-const WEB_IDB_STORE = 'blobs';
-const WEB_IDB_VERSION = 1;
+const KV_LEGACY_BLOBS_MIGRATED_KEY = 'legacyOfflineBlobsMigratedV1';
 
 export type OfflineDownloadStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'error';
 
@@ -74,6 +112,10 @@ export interface OfflineDownloadRecord {
   totalSegments?: number;
   speedBytesPerSec?: number;
   engine?: string;
+  /** Open now, when the engine says. */
+  connections?: number;
+  /** All of it was downloaded; it is being put where the app keeps it. */
+  saving?: boolean;
   format: StreamFormat;
   qualityLabel?: string;
   serverLabel?: string;
@@ -82,7 +124,7 @@ export interface OfflineDownloadRecord {
   audioLanguages?: string[];
   sourceName?: string;
   sourceId?: string;
-  storageKind: 'native' | 'web-idb';
+  storageKind: 'native' | 'web-idb' | 'server-disk';
   playbackUrl?: string;
   mediaFile?: string;
   subtitles: OfflineSubtitleFile[];
@@ -91,6 +133,9 @@ export interface OfflineDownloadRecord {
   isOrphan?: boolean;
   orphanReason?: OfflineOrphanReason;
   playable?: boolean;
+  releaseMeta?: OfflineReleaseComparisonMeta;
+  /** The torrent's transfer as the engine last gave it; not kept between sessions. */
+  transfer?: TorrentTransfer;
 }
 
 export interface OfflineDownloadInput {
@@ -135,6 +180,7 @@ interface NativeOfflineProgressEvent {
   totalSegments?: number;
   speedBytesPerSec?: number;
   engine?: string;
+  connections?: number;
   playbackUrl?: string;
   format?: StreamFormat;
   mediaFile?: string;
@@ -147,6 +193,11 @@ export interface DownloadEnginesInfo {
   aria2Version: string;
   ytdlpAvailable: boolean;
   ytdlpVersion: string;
+  libtorrentAvailable?: boolean;
+  libtorrentVersion?: string;
+  ffmpegAvailable?: boolean;
+  ffmpegVersion?: string;
+  ffmpegHwAccel?: string;
   maxConnectionsPerServer: number;
   maxSplits: number;
   maxConcurrentSegments: number;
@@ -233,55 +284,30 @@ interface WebStoredVideoBlob {
 const OfflineDownloadsNative =
   registerPlugin<OfflineDownloadsNativePlugin>('OfflineDownloads');
 
-export const OFFLINE_ORPHAN_URL_PREFIX = 'anisync://offline-orphan/';
-
-export function isOfflineOrphanUrl(url?: string | null): boolean {
-  return Boolean(url && url.trim().toLowerCase().startsWith(OFFLINE_ORPHAN_URL_PREFIX));
-}
-
-export function buildOfflineOrphanEpisodeUrl(id: string): string {
-  return `${OFFLINE_ORPHAN_URL_PREFIX}${String(id || '').trim()}`;
-}
-
-export function canonicalOfflineEpisodeUrl(rawUrl: string): string {
-  const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return '';
-  if (trimmed.toLowerCase().startsWith('anisync://')) {
-    return trimmed.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
-  }
-  const normalized = normalizeTopAnimesUrl(trimmed);
-  const candidate = (normalized || trimmed).replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
-  return candidate.replace(
-    /^(https?:\/\/)(?:www\.)?topanimes\.(?:org|net)(?=\/|$)/i,
-    '$1topanimes.net'
-  );
-}
-
-function fnv1a32(input: string, seed: number): string {
-  let hash = seed >>> 0;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
-}
-
-export function buildOfflineDownloadId(episodeUrl: string): string {
-  const canonical = canonicalOfflineEpisodeUrl(episodeUrl);
-  const h1 = fnv1a32(canonical, 0x811c9dc5);
-  const h2 = fnv1a32(`anisync:${canonical}`, 0x9e3779b1);
-  return `dl_${h1}_${h2}`;
-}
-
 export function isLocalOfflinePlaybackUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   const lower = url.trim().toLowerCase();
-  return (
-    lower.startsWith('http://127.0.0.1:') ||
-    lower.startsWith('http://localhost:') ||
+  if (
     lower.startsWith('blob:') ||
-    lower.startsWith('file://')
-  );
+    lower.startsWith('file://') ||
+    lower.startsWith('/api/torrent/offline/') ||
+    lower.startsWith('/api/offline-downloads/')
+  ) {
+    return true;
+  }
+  if (lower.startsWith('http://127.0.0.1:') || lower.startsWith('http://localhost:')) {
+    try {
+      const pathname = new URL(lower).pathname;
+      return (
+        pathname.startsWith('/offline/') ||
+        pathname.startsWith('/api/torrent/offline/') ||
+        pathname.startsWith('/api/offline-downloads/')
+      );
+    } catch {
+      return lower.includes('/offline/');
+    }
+  }
+  return false;
 }
 
 function parseQualityHeight(label?: string): number {
@@ -360,7 +386,7 @@ export function buildOfflinePlayerOption(record: OfflineDownloadRecord): PlayerO
       : undefined;
   return {
     nume: OFFLINE_LOCAL_SERVER_NUME,
-    label: `Salvo no celular${qualityTag}`,
+    label: `Salvo no dispositivo${qualityTag}`,
     embedUrl: `offline://${record.id}`,
     providerKind: 'direct',
     sourceId: 'offline',
@@ -370,7 +396,7 @@ export function buildOfflinePlayerOption(record: OfflineDownloadRecord): PlayerO
     ...(audioTracks ? { audioTracks } : {}),
     offlineMeta: {
       sizeBytes: record.sizeBytes,
-      format: record.format,
+      ...(meta.formatLabel ? { formatLabel: meta.formatLabel } : {}),
       ...(meta.providerName ? { originProviderName: meta.providerName } : {}),
       ...(meta.serverName ? { originServerName: meta.serverName } : {}),
       ...(meta.subtitleSummary ? { subtitleSummary: meta.subtitleSummary } : {}),
@@ -566,7 +592,7 @@ export function formatDownloadSpeed(bytesPerSec?: number): string {
   if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
   const mb = bytesPerSec / (1024 * 1024);
   if (mb >= 1) {
-    return `${mb.toFixed(mb >= 10 ? 1 : 2)} MB/s`;
+    return `${formatDecimal(mb, mb >= 10 ? 1 : 2)} MB/s`;
   }
   const kb = Math.max(1, Math.round(bytesPerSec / 1024));
   return `${kb} KB/s`;
@@ -575,7 +601,15 @@ export function formatDownloadSpeed(bytesPerSec?: number): string {
 export async function getDownloadEnginesInfo(): Promise<DownloadEnginesInfo | null> {
   if (isNativeAndroidApp()) {
     try {
-      return await OfflineDownloadsNative.getEngineInfo();
+      const [base, lt] = await Promise.all([
+        OfflineDownloadsNative.getEngineInfo(),
+        getTorrentEngineStatus().catch(() => null),
+      ]);
+      return {
+        ...base,
+        libtorrentAvailable: lt?.available ?? false,
+        libtorrentVersion: lt?.libtorrentVersion ?? '',
+      };
     } catch {
       return null;
     }
@@ -812,7 +846,7 @@ async function isServerYtDlpAvailableForWebHls(): Promise<boolean> {
     return cachedServerYtDlpSupport.available;
   }
   const info = await getDownloadEnginesInfo();
-  const available = Boolean(info?.ytdlpAvailable);
+  const available = Boolean(info?.ytdlpAvailable || info?.ffmpegAvailable);
   cachedServerYtDlpSupport = { available, checkedAt: Date.now() };
   return available;
 }
@@ -856,23 +890,62 @@ function rebuildSnapshotAndNotify(): void {
   }
 }
 
+let lastPersistedOfflineIndexJson: string | null = null;
+let lastPersistedOfflineIndexFactory: IDBFactory | null = null;
+
 function persistIndexToLocalStorage(): void {
+  const persistable = Array.from(recordsById.values())
+    .filter((r) => r.status === 'completed')
+    .map((r) => ({
+      ...r,
+      transfer: undefined,
+      // Never persist ephemeral blob: URLs across reloads
+      playbackUrl: r.storageKind === 'web-idb' ? undefined : r.playbackUrl,
+      subtitles:
+        r.storageKind === 'web-idb'
+          ? r.subtitles.map((s) => ({ ...s, url: '' }))
+          : r.subtitles,
+    }));
+
+  const currentFactory = typeof indexedDB !== 'undefined' ? indexedDB : null;
+  const serialized = JSON.stringify(persistable);
+  if (
+    serialized === lastPersistedOfflineIndexJson &&
+    currentFactory === lastPersistedOfflineIndexFactory
+  ) {
+    return;
+  }
+  lastPersistedOfflineIndexJson = serialized;
+  lastPersistedOfflineIndexFactory = currentFactory;
+
+  const db = getAnisyncDb();
+  if (db) {
+    void trackDbWrite(
+      db.transaction('rw', db.offlineIndex, async () => {
+        await db.offlineIndex.clear();
+        if (persistable.length > 0) {
+          await db.offlineIndex.bulkPut(
+            persistable.map((record) => ({
+              id: record.id,
+              savedAt: record.savedAt,
+              record: record as unknown as Record<string, unknown>,
+            }))
+          );
+        }
+      })
+    ).catch(() => {
+      // Allow retry on next snapshot change
+      if (lastPersistedOfflineIndexJson === serialized) {
+        lastPersistedOfflineIndexJson = null;
+      }
+    });
+  }
+
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const persistable = Array.from(recordsById.values())
-      .filter((r) => r.status === 'completed')
-      .map((r) => ({
-        ...r,
-        // Never persist ephemeral blob: URLs across reloads
-        playbackUrl: r.storageKind === 'web-idb' ? undefined : r.playbackUrl,
-        subtitles:
-          r.storageKind === 'web-idb'
-            ? r.subtitles.map((s) => ({ ...s, url: '' }))
-            : r.subtitles,
-      }));
-    window.localStorage.setItem(OFFLINE_INDEX_STORAGE_KEY, JSON.stringify(persistable));
+    window.localStorage.setItem(OFFLINE_INDEX_STORAGE_KEY, serialized);
   } catch {
-    // ignore quota errors
+    // ignore quota errors — Dexie holds the full offline index
   }
 }
 
@@ -915,14 +988,17 @@ function loadIndexFromLocalStorage(): void {
         sourceName: rec.sourceName || undefined,
         sourceId: rec.sourceId || undefined,
         engine: rec.engine || undefined,
-        storageKind: rec.storageKind === 'native' ? 'native' : 'web-idb',
-        playbackUrl: rec.storageKind === 'native' ? rec.playbackUrl : undefined,
+        storageKind:
+          rec.storageKind === 'native' || rec.storageKind === 'server-disk' ? rec.storageKind : 'web-idb',
+        playbackUrl:
+          rec.storageKind === 'native' || rec.storageKind === 'server-disk' ? rec.playbackUrl : undefined,
         mediaFile: rec.mediaFile,
         subtitles: Array.isArray(rec.subtitles) ? rec.subtitles : [],
         savedAt: typeof rec.savedAt === 'number' ? rec.savedAt : Date.now(),
         ...(rec.isOrphan ? { isOrphan: true } : {}),
         ...(rec.orphanReason ? { orphanReason: rec.orphanReason } : {}),
         ...(typeof rec.playable === 'boolean' ? { playable: rec.playable } : {}),
+        ...(rec.releaseMeta && typeof rec.releaseMeta === 'object' ? { releaseMeta: rec.releaseMeta } : {}),
       });
     }
     cachedSnapshot = Array.from(recordsById.values()).sort((a, b) => b.savedAt - a.savedAt);
@@ -961,56 +1037,62 @@ export function getCompletedOfflineDownload(episodeUrl: string): OfflineDownload
   return hit && hit.status === 'completed' && hit.playable !== false ? hit : undefined;
 }
 
-// ── Web IndexedDB helpers ────────────────────────────────────────────────────
+// ── Web Dexie (IndexedDB) blob helpers ───────────────────────────────────────
 
-function openWebBlobDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('Armazenamento offline (IndexedDB) indisponível neste navegador.'));
-      return;
-    }
-    const req = indexedDB.open(WEB_IDB_NAME, WEB_IDB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(WEB_IDB_STORE)) {
-        db.createObjectStore(WEB_IDB_STORE, { keyPath: 'id' });
+let legacyBlobsMigrationFactory: IDBFactory | null = null;
+let legacyBlobsMigrationPromise: Promise<void> | null = null;
+
+async function ensureLegacyWebBlobsMigrated(): Promise<void> {
+  const db = getAnisyncDb();
+  if (!db || typeof indexedDB === 'undefined') return;
+  if (legacyBlobsMigrationFactory !== indexedDB) {
+    legacyBlobsMigrationFactory = indexedDB;
+    legacyBlobsMigrationPromise = null;
+  }
+  if (!legacyBlobsMigrationPromise) {
+    const activeFactory = indexedDB;
+    legacyBlobsMigrationPromise = (async () => {
+      try {
+        const done = await readKvFromDb<boolean>(KV_LEGACY_BLOBS_MIGRATED_KEY);
+        if (done) return;
+        const status = await migrateLegacyOfflineBlobsToDb(db);
+        if (status === 'ok' || status === 'missing') {
+          await writeKvToDb(KV_LEGACY_BLOBS_MIGRATED_KEY, true);
+        } else if (legacyBlobsMigrationFactory === activeFactory) {
+          // Transient error: allow next operation to retry migration cleanly
+          legacyBlobsMigrationPromise = null;
+        }
+      } catch {
+        if (legacyBlobsMigrationFactory === activeFactory) {
+          legacyBlobsMigrationPromise = null;
+        }
       }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Erro ao abrir banco offline.'));
-  });
+    })();
+  }
+  await legacyBlobsMigrationPromise;
 }
 
 async function putWebVideoBlob(entry: WebStoredVideoBlob): Promise<void> {
-  const db = await openWebBlobDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(WEB_IDB_STORE, 'readwrite');
-    tx.objectStore(WEB_IDB_STORE).put(entry);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error || new Error('Erro ao gravar vídeo offline no navegador.'));
-    };
-  });
+  const db = getAnisyncDb();
+  if (!db) {
+    throw new Error('Armazenamento offline (IndexedDB) indisponível neste navegador.');
+  }
+  await ensureLegacyWebBlobsMigrated();
+  await trackDbWrite(db.offlineBlobs.put(entry));
 }
 
 async function getWebVideoBlob(id: string): Promise<WebStoredVideoBlob | null> {
-  const db = await openWebBlobDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(WEB_IDB_STORE, 'readonly');
-    const req = tx.objectStore(WEB_IDB_STORE).get(id);
-    req.onsuccess = () => {
-      db.close();
-      resolve((req.result as WebStoredVideoBlob | undefined) || null);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error || new Error('Erro ao ler vídeo offline.'));
-    };
-  });
+  const db = getAnisyncDb();
+  if (!db) return null;
+  await ensureLegacyWebBlobsMigrated();
+  const row = await db.offlineBlobs.get(id);
+  if (!row || !row.videoBlob) return null;
+  return {
+    id: row.id,
+    videoBlob: row.videoBlob,
+    mimeType: row.mimeType || row.videoBlob.type || 'video/mp4',
+    subtitles: row.subtitles || [],
+  };
 }
 
 export interface WebStoredBlobSummary {
@@ -1029,77 +1111,45 @@ export interface OfflineStorageReconcileResult {
 }
 
 async function listAllWebVideoBlobs(): Promise<WebStoredBlobSummary[]> {
-  const db = await openWebBlobDb();
-  return new Promise((resolve, reject) => {
-    const entries: WebStoredBlobSummary[] = [];
-    const tx = db.transaction(WEB_IDB_STORE, 'readonly');
-    const req = tx.objectStore(WEB_IDB_STORE).openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (cursor) {
-        const val = cursor.value as Partial<WebStoredVideoBlob> | undefined;
-        const id = String(val?.id || cursor.key || '').trim();
-        if (id) {
-          const blob = val?.videoBlob;
-          const sizeBytes =
-            blob && typeof blob.size === 'number' && Number.isFinite(blob.size) && blob.size > 0
-              ? blob.size
-              : 0;
-          entries.push({
-            id,
-            sizeBytes,
-            mimeType: val?.mimeType || blob?.type || undefined,
-            subtitlesCount: Array.isArray(val?.subtitles) ? val.subtitles.length : 0,
-          });
-        }
-        cursor.continue();
-        return;
-      }
-      db.close();
-      resolve(entries);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error || new Error('Erro ao listar vídeos offline.'));
-    };
+  const db = getAnisyncDb();
+  if (!db) return [];
+  await ensureLegacyWebBlobsMigrated();
+  const entries: WebStoredBlobSummary[] = [];
+  await db.offlineBlobs.each((val) => {
+    const id = String(val?.id || '').trim();
+    if (!id) return;
+    const blob = val?.videoBlob;
+    const sizeBytes =
+      blob && typeof blob.size === 'number' && Number.isFinite(blob.size) && blob.size > 0
+        ? blob.size
+        : 0;
+    entries.push({
+      id,
+      sizeBytes,
+      mimeType: val?.mimeType || blob?.type || undefined,
+      subtitlesCount: Array.isArray(val?.subtitles) ? val.subtitles.length : 0,
+    });
   });
+  return entries;
 }
 
 async function deleteWebVideoBlob(id: string): Promise<void> {
+  const db = getAnisyncDb();
+  if (!db) return;
   try {
-    const db = await openWebBlobDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(WEB_IDB_STORE, 'readwrite');
-      tx.objectStore(WEB_IDB_STORE).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
+    await ensureLegacyWebBlobsMigrated();
+    await trackDbWrite(db.offlineBlobs.delete(id));
   } catch {
     // ignore
   }
 }
 
 async function clearAllWebVideoBlobs(): Promise<void> {
+  const db = getAnisyncDb();
+  if (!db) return;
   try {
-    const db = await openWebBlobDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(WEB_IDB_STORE, 'readwrite');
-      tx.objectStore(WEB_IDB_STORE).clear();
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    });
+    await ensureLegacyWebBlobsMigrated();
+    await trackDbWrite(db.offlineBlobs.clear());
   } catch {
     // ignore
   }
@@ -1271,9 +1321,12 @@ export function reconcileNativeRecordsWithStorage(
 ): OfflineStorageReconcileResult {
   const nextRecords = new Map<string, OfflineDownloadRecord>();
 
-  // Preserve active/in-flight/error entries and non-native completed records
+  // Preserve active/in-flight/error entries and non-native completed records. The torrents have
+  // their own list (reconcileTorrentRecords): this plugin does not know them.
+  const isListedHere = (rec: OfflineDownloadRecord) =>
+    rec.status === 'completed' && rec.storageKind === 'native' && !isTorrentDownloadRecord(rec);
   for (const [id, rec] of currentRecords.entries()) {
-    if (rec.status !== 'completed' || rec.storageKind !== 'native') {
+    if (!isListedHere(rec)) {
       nextRecords.set(id, rec);
     }
   }
@@ -1312,7 +1365,7 @@ export function reconcileNativeRecordsWithStorage(
 
   let removedGhostCount = 0;
   for (const [id, rec] of currentRecords.entries()) {
-    if (rec.storageKind === 'native' && rec.status === 'completed' && !seenNativeIds.has(id)) {
+    if (isListedHere(rec) && !seenNativeIds.has(id)) {
       removedGhostCount += 1;
     }
   }
@@ -1487,6 +1540,7 @@ async function attachNativeProgressListenerOnce(): Promise<void> {
               ? event.speedBytesPerSec
               : existing.speedBytesPerSec,
           engine: event.engine || existing.engine,
+          connections: event.connections,
           errorMessage: undefined,
         });
         rebuildSnapshotAndNotify();
@@ -1523,12 +1577,24 @@ export async function hydrateOfflineDownloads(options?: {
       } catch {
         // Keep localStorage cache on transient startup issue
       }
+      await syncTorrentDownloads();
       return cachedSnapshot;
     }
 
-    // Web/Desktop: always reconcile against real IndexedDB store on startup or forced refresh
+    // Web/Desktop: load any persisted index rows from Dexie and reconcile against real blob store
     if ((options?.force || !hydratedOnce) && typeof indexedDB !== 'undefined') {
       try {
+        const db = getAnisyncDb();
+        if (db) {
+          const rows = await db.offlineIndex.orderBy('savedAt').reverse().toArray();
+          for (const row of rows) {
+            const rec = row.record as Partial<OfflineDownloadRecord> | undefined;
+            if (!rec?.id || !rec.episodeUrl || rec.status !== 'completed') continue;
+            if (!recordsById.has(rec.id)) {
+              recordsById.set(rec.id, rec as OfflineDownloadRecord);
+            }
+          }
+        }
         const storedBlobs = await listAllWebVideoBlobs();
         const reconciled = reconcileWebRecordsWithStorage(recordsById, storedBlobs);
         hydratedOnce = true;
@@ -1548,6 +1614,7 @@ export async function hydrateOfflineDownloads(options?: {
         // Fallback: keep current cache if IndexedDB is temporarily unavailable
       }
     }
+    await syncTorrentDownloads();
     return cachedSnapshot;
   };
 
@@ -1565,6 +1632,12 @@ export async function ensureOfflinePlaybackSource(
       ? getCompletedOfflineDownload(recordOrUrl)
       : recordOrUrl;
   if (!record || record.status !== 'completed') return null;
+
+  if (isTorrentDownloadRecord(record)) {
+    if (!record.playbackUrl) await syncTorrentDownloads();
+    const current = recordsById.get(record.id);
+    return current?.status === 'completed' && current.playbackUrl ? current : null;
+  }
 
   if (record.storageKind === 'native' && isNativeAndroidApp()) {
     try {
@@ -1642,6 +1715,29 @@ async function resolveOptionForDownloadWithYtDlp(opt: PlayerOption): Promise<Res
   return embed;
 }
 
+const SERVER_PROGRESS_POLL_MS = 1000;
+
+/** While the server downloads a video for the browser: how it goes, until the returned function is called. */
+function watchServerDownload(progressId: string, onProgress: (progress: ServerDownloadProgress) => void): () => void {
+  let watching = true;
+  let timer: ReturnType<typeof setTimeout>;
+  const ask = async () => {
+    try {
+      const res = await fetch(`/api/download-engines/progress/${progressId}`, { signal: AbortSignal.timeout(4000) });
+      const { progress } = (await res.json()) as { progress?: ServerDownloadProgress | null };
+      if (watching && progress) onProgress(progress);
+    } catch {
+      // The download itself says when it fails
+    }
+    if (watching) timer = setTimeout(ask, SERVER_PROGRESS_POLL_MS);
+  };
+  timer = setTimeout(ask, SERVER_PROGRESS_POLL_MS);
+  return () => {
+    watching = false;
+    clearTimeout(timer);
+  };
+}
+
 async function runWebOfflineDownload(
   record: OfflineDownloadRecord,
   stream: StreamQuality,
@@ -1650,12 +1746,29 @@ async function runWebOfflineDownload(
 ): Promise<OfflineDownloadRecord> {
   const controller = new AbortController();
   webAbortControllers.set(record.id, controller);
+  const progressId = `${record.id}-${Date.now().toString(36)}`;
+  const stopWatchingServer = watchServerDownload(progressId, (server) => {
+    if (controller.signal.aborted) return;
+    recordsById.set(record.id, {
+      ...record,
+      status: 'downloading',
+      progress: Math.min(99, server.percent),
+      downloadedBytes: server.downloadedBytes,
+      totalBytes: server.totalBytes,
+      speedBytesPerSec: server.speedBytesPerSec,
+      engine: server.engine,
+      connections: server.connections || undefined,
+      completedSegments: server.segments?.done,
+      totalSegments: server.segments?.total,
+    });
+    rebuildSnapshotAndNotify();
+  });
 
   try {
     const isHls = isHlsStreamQuality(stream);
     const fastUrl = `/api/download-engines/fast-download?url=${encodeURIComponent(
       stream.url
-    )}&referer=${encodeURIComponent(referer || 'https://topanimes.net/')}`;
+    )}&referer=${encodeURIComponent(referer || 'https://topanimes.net/')}&progressId=${progressId}`;
     let res: Response | null = null;
     let fastErrorText = '';
     try {
@@ -1668,6 +1781,9 @@ async function runWebOfflineDownload(
     } catch (err) {
       if (controller.signal.aborted) throw err;
     }
+    stopWatchingServer();
+    // The server already has it all, or else it only passes it on as it comes
+    const saving = Boolean(res);
 
     if (!res) {
       if (isHls) {
@@ -1687,7 +1803,7 @@ async function runWebOfflineDownload(
     if (/text\/html|mpegurl|m3u8/i.test(contentType)) {
       throw new Error('Servidor retornou resposta inválida em vez de vídeo.');
     }
-    const engineHeader = res.headers.get('x-anisync-download-engine') || undefined;
+    const engine = res.headers.get('x-anisync-download-engine') || 'http';
 
     const chunks: Uint8Array<ArrayBuffer>[] = [];
     let downloadedBytes = 0;
@@ -1719,11 +1835,16 @@ async function runWebOfflineDownload(
             recordsById.set(record.id, {
               ...record,
               status: 'downloading',
-              progress: pct,
-              downloadedBytes,
-              totalBytes,
-              speedBytesPerSec: Math.round(smoothedSpeed),
-              engine: engineHeader,
+              engine,
+              ...(saving
+                ? { saving, progress: 99, downloadedBytes: totalBytes, totalBytes }
+                : {
+                    progress: pct,
+                    downloadedBytes,
+                    totalBytes,
+                    speedBytesPerSec: Math.round(smoothedSpeed),
+                    connections: 1,
+                  }),
             });
             rebuildSnapshotAndNotify();
           }
@@ -1780,6 +1901,7 @@ async function runWebOfflineDownload(
       downloadedBytes: videoBlob.size,
       totalBytes: videoBlob.size,
       sizeBytes: videoBlob.size,
+      engine,
       format: 'mp4',
       playbackUrl: attached.playbackUrl,
       subtitles: attached.subtitles,
@@ -1790,6 +1912,7 @@ async function runWebOfflineDownload(
     rebuildSnapshotAndNotify();
     return completed;
   } finally {
+    stopWatchingServer();
     webAbortControllers.delete(record.id);
   }
 }
@@ -1897,6 +2020,9 @@ async function executeQueuedOfflineDownload(
             completedSegments: undefined,
             totalSegments: undefined,
             speedBytesPerSec: undefined,
+            engine: undefined,
+            connections: undefined,
+            saving: undefined,
             errorMessage: undefined,
           });
           rebuildSnapshotAndNotify();
@@ -2125,6 +2251,8 @@ export async function startEpisodeOfflineDownload(
   ) {
     return existing;
   }
+  // One download per episode: what a torrent left of it goes first.
+  if (isTorrentDownloadRecord(existing)) await deleteEpisodeOfflineDownload(id);
 
   const native = isNativeAndroidApp();
   if (native) {
@@ -2247,6 +2375,36 @@ export function clearOfflineDownloadQueue(): number {
   return removedIds.length;
 }
 
+/** Ends what the app is doing with a download, wherever it is: in the queue or on its way. */
+function stopDownloadWork(id: string): void {
+  cancelledDownloadIds.add(id);
+  offlineDownloadQueue.removePending(id);
+  webAbortControllers.get(id)?.abort();
+  webAbortControllers.delete(id);
+  revokeWebObjectUrls(id);
+}
+
+/** Deletes the video of a download from where it is. A torrent's that could not go throws. */
+async function deleteDownloadFiles(id: string, rec: OfflineDownloadRecord | undefined): Promise<void> {
+  if (isTorrentDownloadRecord(rec)) {
+    busyTorrentIds.add(id);
+    try {
+      await cancelPermanentTorrentDownload(id);
+      torrentChanges += 1;
+    } finally {
+      busyTorrentIds.delete(id);
+    }
+  } else if (isNativeAndroidApp()) {
+    try {
+      await OfflineDownloadsNative.deleteDownload({ id });
+    } catch {
+      // ignore
+    }
+  } else {
+    await deleteWebVideoBlob(id);
+  }
+}
+
 export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
   const rec = recordsById.get(idOrEpisodeUrl) || getOfflineDownloadByUrl(idOrEpisodeUrl);
   const id = rec?.id || buildOfflineDownloadId(idOrEpisodeUrl);
@@ -2262,12 +2420,10 @@ export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
     return;
   }
 
-  const webCtrl = webAbortControllers.get(id);
-  if (webCtrl) {
-    webCtrl.abort();
-    webAbortControllers.delete(id);
-  }
-  if (isNativeAndroidApp()) {
+  stopDownloadWork(id);
+  if (isTorrentDownloadRecord(rec)) {
+    await deleteDownloadFiles(id, rec);
+  } else if (isNativeAndroidApp()) {
     try {
       await OfflineDownloadsNative.cancelDownload({ id });
     } catch {
@@ -2279,93 +2435,57 @@ export async function cancelEpisodeOfflineDownload(idOrEpisodeUrl: string): Prom
   resolveNativeCompletionWaiter(id, { status: 'cancelled' });
 }
 
-export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
+function resolveDownloadId(idOrEpisodeUrl: string): string {
   const trimmed = String(idOrEpisodeUrl || '').trim();
   const rec = recordsById.get(trimmed) || getOfflineDownloadByUrl(trimmed);
   const looksLikeUrl = /^(?:https?:\/\/|anisync:\/\/)/i.test(trimmed);
-  const id = rec?.id || (looksLikeUrl ? buildOfflineDownloadId(trimmed) : trimmed);
+  return rec?.id || (looksLikeUrl ? buildOfflineDownloadId(trimmed) : trimmed);
+}
+
+/** Fails, with the reason and the download still in the list, when its video could not be deleted. */
+export async function deleteEpisodeOfflineDownload(idOrEpisodeUrl: string): Promise<void> {
+  const id = resolveDownloadId(idOrEpisodeUrl);
   if (!id) return;
-  cancelledDownloadIds.add(id);
-
-  offlineDownloadQueue.removePending(id);
-
-  const webCtrl = webAbortControllers.get(id);
-  if (webCtrl) {
-    webCtrl.abort();
-    webAbortControllers.delete(id);
-  }
-  revokeWebObjectUrls(id);
-
-  if (isNativeAndroidApp()) {
-    try {
-      await OfflineDownloadsNative.deleteDownload({ id });
-    } catch {
-      // ignore
-    }
-  } else {
-    await deleteWebVideoBlob(id);
-  }
-
+  stopDownloadWork(id);
+  await deleteDownloadFiles(id, recordsById.get(id));
   recordsById.delete(id);
   rebuildSnapshotAndNotify();
   resolveNativeCompletionWaiter(id, { status: 'cancelled' });
 }
 
-export async function deleteOfflineDownloadsBatch(idsOrEpisodeUrls: string[]): Promise<number> {
-  const uniqueIds = new Set<string>();
-  for (const raw of idsOrEpisodeUrls) {
-    const trimmed = String(raw || '').trim();
-    if (!trimmed) continue;
-    const rec = recordsById.get(trimmed) || getOfflineDownloadByUrl(trimmed);
-    const looksLikeUrl = /^(?:https?:\/\/|anisync:\/\/)/i.test(trimmed);
-    const id = rec?.id || (looksLikeUrl ? buildOfflineDownloadId(trimmed) : trimmed);
-    if (recordsById.has(id)) {
-      uniqueIds.add(id);
-    }
-  }
-
-  if (uniqueIds.size === 0) return 0;
-
-  for (const id of uniqueIds) {
-    cancelledDownloadIds.add(id);
-    offlineDownloadQueue.removePending(id);
-    const webCtrl = webAbortControllers.get(id);
-    if (webCtrl) {
-      webCtrl.abort();
-      webAbortControllers.delete(id);
-    }
-    revokeWebObjectUrls(id);
-
-    if (isNativeAndroidApp()) {
-      try {
-        await OfflineDownloadsNative.deleteDownload({ id });
-      } catch {
-        // ignore
-      }
-    } else {
-      await deleteWebVideoBlob(id);
-    }
-
-    recordsById.delete(id);
-    resolveNativeCompletionWaiter(id, { status: 'cancelled' });
-  }
-
-  rebuildSnapshotAndNotify();
-  return uniqueIds.size;
+export interface OfflineDeletionResult {
+  removed: number;
+  /** Why the ones still in the list could not be deleted. */
+  errors: string[];
 }
 
-export async function deleteAllOfflineDownloads(): Promise<void> {
+export async function deleteOfflineDownloadsBatch(
+  idsOrEpisodeUrls: string[]
+): Promise<OfflineDeletionResult> {
+  const ids = new Set(idsOrEpisodeUrls.map(resolveDownloadId).filter((id) => id && recordsById.has(id)));
+  const errors = new Set<string>();
+  let removed = 0;
+  for (const id of ids) {
+    stopDownloadWork(id);
+    try {
+      await deleteDownloadFiles(id, recordsById.get(id));
+      recordsById.delete(id);
+      removed += 1;
+    } catch (err) {
+      errors.add(err instanceof Error ? err.message : 'Não foi possível apagar o vídeo.');
+    }
+    resolveNativeCompletionWaiter(id, { status: 'cancelled' });
+  }
+  if (ids.size > 0) rebuildSnapshotAndNotify();
+  return { removed, errors: [...errors] };
+}
+
+export async function deleteAllOfflineDownloads(): Promise<OfflineDeletionResult> {
   offlineDownloadQueue.clearPending();
-  for (const id of Array.from(recordsById.keys())) {
-    cancelledDownloadIds.add(id);
-  }
-  for (const ctrl of webAbortControllers.values()) {
-    ctrl.abort();
-  }
-  webAbortControllers.clear();
-  for (const id of Array.from(webObjectUrls.keys())) {
-    revokeWebObjectUrls(id);
-  }
+  // The torrents one by one: each is deleted by the engine that has it.
+  const torrentIds = [...recordsById.values()].filter(isTorrentDownloadRecord).map((r) => r.id);
+  const others = recordsById.size - torrentIds.length;
+  for (const id of Array.from(recordsById.keys())) stopDownloadWork(id);
   for (const id of Array.from(nativeCompletionResolvers.keys())) {
     resolveNativeCompletionWaiter(id, { status: 'cancelled' });
   }
@@ -2378,6 +2498,227 @@ export async function deleteAllOfflineDownloads(): Promise<void> {
   } else {
     await clearAllWebVideoBlobs();
   }
-  recordsById.clear();
+  for (const [id, rec] of Array.from(recordsById.entries())) {
+    if (!isTorrentDownloadRecord(rec)) recordsById.delete(id);
+  }
+  const torrents = await deleteOfflineDownloadsBatch(torrentIds);
   rebuildSnapshotAndNotify();
+  return { removed: others + torrents.removed, errors: torrents.errors };
+}
+
+// ── Torrents ─────────────────────────────────────────────────────────────────
+// What is on disk and in the engine is the truth: the records follow it, whoever changed it.
+
+const TORRENT_POLL_MS = 1500;
+const TORRENT_RETRY_MS = 4000;
+
+/** Being started or deleted right now: what the library says of them is about to change. */
+const busyTorrentIds = new Set<string>();
+/** Goes up with each start and deletion, so that a list read before it is not used after it. */
+let torrentChanges = 0;
+let torrentSync: Promise<void> | null = null;
+let torrentPollTimer: ReturnType<typeof setTimeout> | null = null;
+let torrentWatchers = 0;
+let nativeTorrentListener = false;
+let torrentLibraryState: TorrentLibraryState = { library: null, error: '' };
+
+export interface TorrentLibraryState {
+  library: TorrentLibrary | null;
+  /** Why the library could not be read the last time. */
+  error: string;
+}
+
+/** The engine's totals, as last read. It changes together with the downloads list. */
+export function getTorrentLibraryState(): TorrentLibraryState {
+  return torrentLibraryState;
+}
+
+function scheduleTorrentSync(): void {
+  if (torrentPollTimer !== null) clearTimeout(torrentPollTimer);
+  torrentPollTimer = null;
+  if (torrentWatchers === 0 && !needsTorrentPolling(recordsById.values())) return;
+  torrentPollTimer = setTimeout(
+    () => {
+      torrentPollTimer = null;
+      void syncTorrentDownloads();
+    },
+    torrentLibraryState.error ? TORRENT_RETRY_MS : TORRENT_POLL_MS
+  );
+}
+
+async function readTorrentLibrary(): Promise<void> {
+  const changesBefore = torrentChanges;
+  let library: TorrentLibrary;
+  try {
+    library = await getTorrentLibrary();
+    if (!Array.isArray(library?.items)) throw new Error('Não foi possível listar os torrents.');
+  } catch (err) {
+    const error = err instanceof Error ? err.message : 'Não foi possível listar os torrents.';
+    if (torrentLibraryState.error !== error) {
+      torrentLibraryState = { ...torrentLibraryState, error };
+      if (torrentWatchers > 0) rebuildSnapshotAndNotify();
+    }
+    return;
+  }
+  if (torrentChanges !== changesBefore) return readTorrentLibrary();
+  const { nextRecords, changed } = reconcileTorrentRecords(recordsById, library, {
+    native: isNativeAndroidApp(),
+    busy: busyTorrentIds,
+  });
+  torrentLibraryState = { library, error: '' };
+  if (changed) {
+    recordsById.clear();
+    for (const [id, rec] of nextRecords) recordsById.set(id, rec);
+  }
+  if (changed || torrentWatchers > 0) rebuildSnapshotAndNotify();
+}
+
+/** Reads what torrents there are, and goes on reading while one is on its way or being watched. */
+export function syncTorrentDownloads(): Promise<void> {
+  if (isNativeAndroidApp() && !nativeTorrentListener) {
+    nativeTorrentListener = true;
+    void addTorrentTransferListener(() => {
+      if (torrentPollTimer === null && !torrentSync) void syncTorrentDownloads();
+    }).catch(() => {
+      nativeTorrentListener = false;
+    });
+  }
+  torrentSync ??= readTorrentLibrary().finally(() => {
+    torrentSync = null;
+    scheduleTorrentSync();
+  });
+  return torrentSync;
+}
+
+/** While a screen shows the transfers, they are kept up to date, also the ones only seeding. */
+export function watchTorrentTransfers(): () => void {
+  torrentWatchers += 1;
+  void syncTorrentDownloads();
+  return () => {
+    torrentWatchers -= 1;
+  };
+}
+
+/** Pauses a torrent, goes on with it or stops sharing it, and brings the list up to date. */
+export async function controlTorrentDownload(id: string, action: TorrentTransferAction): Promise<void> {
+  await controlTorrentTransfer(id, action);
+  // What is being read right now may be from before
+  torrentChanges += 1;
+  await syncTorrentDownloads();
+}
+
+export interface TorrentOfflineDownloadInput {
+  episodeUrl: string;
+  title: string;
+  seriesTitle: string;
+  seriesUrl?: string;
+  episodeLabel?: string;
+  poster?: string;
+  isMovie?: boolean;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  absoluteNumber?: number;
+  prevUrl?: string;
+  nextUrl?: string;
+  magnetUri?: string;
+  torrentUrl?: string;
+  infoHash?: string;
+  fileIndexHint?: number;
+  isSeasonPack?: boolean;
+  qualityLabel?: string;
+  serverLabel?: string;
+  sourceName?: string;
+  sourceId?: string;
+  audioType?: AudioType;
+  isMultiAudio?: boolean;
+  sizeBytes?: number;
+  releaseMeta?: OfflineReleaseComparisonMeta;
+  seeding?: TorrentIndexerSeedingConfig;
+  blockedExtensions?: readonly string[];
+}
+
+/** Fails, with the reason, when the torrent could not be started. */
+export async function startTorrentOfflineDownload(
+  params: TorrentOfflineDownloadInput
+): Promise<OfflineDownloadRecord> {
+  const id = buildOfflineDownloadId(params.episodeUrl);
+  const existing = recordsById.get(id);
+  if (existing?.status === 'completed') {
+    throw new Error('Este episódio já está salvo. Apague o vídeo salvo para baixar outro lançamento.');
+  }
+  // One download per episode: the one on its way, or that failed, gives its place.
+  if (existing) await deleteEpisodeOfflineDownload(id);
+
+  const info: TorrentDownloadInfo & Pick<OfflineDownloadRecord, 'episodeUrl' | 'title' | 'seriesTitle' | 'savedAt'> = {
+    episodeUrl: params.episodeUrl,
+    title: params.title,
+    seriesTitle: params.seriesTitle,
+    seriesUrl: params.seriesUrl,
+    episodeLabel: params.episodeLabel,
+    poster: params.poster,
+    isMovie: params.isMovie,
+    seasonNumber: params.seasonNumber,
+    episodeNumber: params.episodeNumber,
+    prevUrl: params.prevUrl,
+    nextUrl: params.nextUrl,
+    qualityLabel: params.qualityLabel,
+    serverLabel: params.serverLabel || 'Torrent',
+    sourceName: params.sourceName || 'Torrent',
+    sourceId: params.sourceId || 'torrent',
+    audioType: params.audioType ?? 'LEG',
+    isMultiAudio: params.isMultiAudio,
+    savedAt: Date.now(),
+    releaseMeta: params.releaseMeta,
+  };
+  const record: OfflineDownloadRecord = {
+    ...info,
+    id,
+    canonicalUrl: canonicalOfflineEpisodeUrl(params.episodeUrl),
+    status: 'downloading',
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: params.sizeBytes || 0,
+    sizeBytes: params.sizeBytes || 0,
+    engine: 'libtorrent',
+    format: 'mp4',
+    storageKind: isNativeAndroidApp() ? 'native' : 'server-disk',
+    subtitles: [],
+  };
+  cancelledDownloadIds.delete(id);
+  recordsById.set(id, record);
+  busyTorrentIds.add(id);
+  rebuildSnapshotAndNotify();
+
+  try {
+    await startPermanentTorrentDownload({
+      id,
+      magnetUri: params.magnetUri,
+      torrentUrl: params.torrentUrl,
+      infoHash: params.infoHash,
+      title: params.title,
+      seriesTitle: params.seriesTitle,
+      episodeUrl: params.episodeUrl,
+      seasonNumber: params.seasonNumber,
+      episodeNumber: params.episodeNumber,
+      absoluteNumber: params.absoluteNumber,
+      fileIndexHint: params.fileIndexHint,
+      isSeasonPack: params.isSeasonPack,
+      seeding: params.seeding,
+      blockedExtensions: params.blockedExtensions,
+      info,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err : new Error('Falha ao iniciar o download por torrent.');
+    if (!recordsById.has(id)) return record;
+    recordsById.set(id, { ...record, status: 'error', errorMessage: error.message });
+    rebuildSnapshotAndNotify();
+    throw error;
+  } finally {
+    busyTorrentIds.delete(id);
+    torrentChanges += 1;
+  }
+  // Cancelled before the engine had it: only now it can let go of it.
+  if (!recordsById.has(id)) await deleteDownloadFiles(id, record);
+  void syncTorrentDownloads();
+  return recordsById.get(id) ?? record;
 }

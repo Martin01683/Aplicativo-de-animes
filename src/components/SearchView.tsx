@@ -18,12 +18,15 @@ import {
   Star,
   X,
 } from 'lucide-react';
+import { useAvailabilityChecks } from '../hooks/useAvailabilityChecks';
+import { applyVerifiedDiscoverAvailability } from '../lib/catalog/discoverAvailability';
 import { createFavoriteLookup } from '../lib/favoriteAlerts';
 import { cleanDisplayTitle, inferAudioTypeFromText } from '../lib/libraryLists';
 import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import type {
   CatalogMediaItem,
   MediaKind,
+  ProviderAvailabilityInfo,
   SearchResultItem,
 } from '../lib/types';
 import { MediaPoster } from './MediaPoster';
@@ -113,10 +116,12 @@ function buildSeedFromSearchItem(item: SearchResultItem): MediaNavigationSeed {
   };
 }
 
+const NO_RESULTS: SearchResultItem[] = [];
+
 export function SearchView({
   query,
   onlyAvailable,
-  results,
+  results: foundResults,
   searching,
   hasNextPage,
   searchPage,
@@ -146,6 +151,22 @@ export function SearchView({
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  const [checkedById, setCheckedById] = useState<ReadonlyMap<string, ProviderAvailabilityInfo>>(new Map());
+  const handleChecked = useCallback(
+    (itemId: string, availability: ProviderAvailabilityInfo) =>
+      setCheckedById((checked) => new Map(checked).set(itemId, availability)),
+    []
+  );
+  useAvailabilityChecks(foundResults ?? NO_RESULTS, handleChecked, { isPaused: isHidden || searching });
+  const results = useMemo(
+    () =>
+      foundResults?.map((item) => {
+        const checked = item.providerAvailability?.unverified && checkedById.get(item.id);
+        return checked ? applyVerifiedDiscoverAvailability(item, checked, 'ALL') : item;
+      }) ?? null,
+    [foundResults, checkedById]
+  );
 
   const favoriteLookup = useMemo(() => createFavoriteLookup(favorites), [favorites]);
 
@@ -447,7 +468,7 @@ export function SearchView({
                 {searching
                   ? onlyAvailable
                     ? 'Consultando provedores disponíveis...'
-                    : 'Consultando catálogo completo (AniList + provedores)...'
+                    : 'Consultando catálogo conforme suas prioridades de metadados...'
                   : `${results?.length ?? 0} ${
                       (results?.length ?? 0) === 1 ? 'título encontrado' : 'títulos encontrados'
                     } · ${onlyAvailable ? 'Somente disponíveis' : 'Todos os títulos'}`}
@@ -533,7 +554,9 @@ export function SearchView({
                         : 'LEG'
                     : isUnreleased
                       ? 'Em breve'
-                      : 'Indisponível';
+                      : avail?.unverified
+                        ? 'Verificando…'
+                        : 'Indisponível';
 
                   const badgeClass = isAvailable
                     ? avail?.hasDub || resolvedAudio === 'DUB'
@@ -549,9 +572,6 @@ export function SearchView({
                     metaParts.push(item.mediaFormat);
                   } else if (item.kind !== 'anime') {
                     metaParts.push(kindDisplayLabel(item.kind));
-                  }
-                  if (isAvailable && item.sourceServerName) {
-                    metaParts.push(item.sourceServerName);
                   }
 
                   return (

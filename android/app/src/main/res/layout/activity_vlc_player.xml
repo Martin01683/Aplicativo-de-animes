@@ -407,7 +407,7 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- Right cluster: Prev, Episodes, Next, Quality, CC, Settings, Minimize -->
+                <!-- Right cluster: Prev, Episodes, Next, Quality, Legendas, Áudio, Settings, Minimize -->
                 <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -466,31 +466,138 @@
                         android:src="@drawable/ic_player_next_ep"
                         app:tint="#FFFFFF" />
 
-                    <TextView
+                    <!--
+                      Qualidade, Legendas and Áudio, like the web's bar (AnimePlayer.tsx): thin white
+                      icons, orange only while the button's own menu is open. With room each shows its
+                      text (1080p, the subtitle's language, DUB/LEG); with less, the icon alone; with
+                      even less they go into the gear, one at a time (PlayerBarButtons.Tier).
+                    -->
+                    <LinearLayout
                         android:id="@+id/vlc_btn_quality"
                         android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:layout_marginEnd="4dp"
-                        android:background="@drawable/bg_player_quality_chip"
-                        android:fontFamily="monospace"
-                        android:gravity="center"
-                        android:paddingLeft="8dp"
-                        android:paddingRight="8dp"
-                        android:text="Auto"
-                        android:textColor="#E2E8F0"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <ImageButton
-                        android:id="@+id/vlc_btn_tracks"
-                        android:layout_width="34dp"
                         android:layout_height="34dp"
                         android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:contentDescription="Qualidade de vídeo"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:minWidth="34dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp">
+
+                        <TextView
+                            android:id="@+id/vlc_btn_quality_label"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:importantForAccessibility="no"
+                            android:maxLines="1"
+                            android:text="Auto"
+                            android:textColor="#FFFFFF"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/vlc_btn_quality_badge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="16dp"
+                            android:gravity="center"
+                            android:importantForAccessibility="no"
+                            android:includeFontPadding="false"
+                            android:minWidth="23dp"
+                            android:paddingLeft="3dp"
+                            android:paddingRight="3dp"
+                            android:text="HD"
+                            android:textColor="#FFFFFF"
+                            android:textSize="8.5sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+
+                        <ImageView
+                            android:id="@+id/vlc_btn_quality_icon"
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_menu_sliders"
+                            android:visibility="gone"
+                            app:tint="#FFFFFF" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/vlc_btn_subtitles"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
                         android:contentDescription="Legendas"
-                        android:padding="7dp"
-                        android:scaleType="fitCenter"
-                        android:src="@drawable/ic_player_subtitles"
-                        app:tint="#CBD5E1" />
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:minWidth="34dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp">
+
+                        <ImageView
+                            android:id="@+id/vlc_btn_subtitles_icon"
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_player_subtitle_lines"
+                            app:tint="#FFFFFF" />
+
+                        <TextView
+                            android:id="@+id/vlc_btn_subtitles_label"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="5dp"
+                            android:fontFamily="monospace"
+                            android:importantForAccessibility="no"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFF"
+                            android:textSize="11sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/vlc_btn_audio"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:contentDescription="Áudio"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:minWidth="34dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp">
+
+                        <ImageView
+                            android:id="@+id/vlc_btn_audio_icon"
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_player_languages"
+                            app:tint="#FFFFFF" />
+
+                        <TextView
+                            android:id="@+id/vlc_btn_audio_label"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="5dp"
+                            android:ellipsize="end"
+                            android:importantForAccessibility="no"
+                            android:letterSpacing="-0.025"
+                            android:maxLines="1"
+                            android:maxWidth="108dp"
+                            android:text="Áudio"
+                            android:textColor="#FFFFFF"
+                            android:textSize="11sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+                    </LinearLayout>
 
                     <ImageButton
                         android:id="@+id/vlc_btn_settings"
@@ -517,6 +624,90 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Next Episode Notice Card (alternate audio, upcoming forecast, or no next episode) -->
+        <LinearLayout
+            android:id="@+id/vlc_next_notice_card"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_above="@id/vlc_bottom_bar"
+            android:layout_alignParentEnd="true"
+            android:layout_marginEnd="14dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_player_menu_panel"
+            android:clickable="true"
+            android:elevation="12dp"
+            android:focusable="true"
+            android:maxWidth="340dp"
+            android:minWidth="240dp"
+            android:orientation="vertical"
+            android:paddingLeft="14dp"
+            android:paddingTop="11dp"
+            android:paddingRight="10dp"
+            android:paddingBottom="11dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="top"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/vlc_next_notice_title"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Não há próximo episódio"
+                        android:textColor="#FFFFFF"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/vlc_next_notice_body"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Este é o último episódio disponível no momento."
+                        android:textColor="#CBD5E1"
+                        android:textSize="11.5sp" />
+
+                    <TextView
+                        android:id="@+id/vlc_next_notice_action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginTop="9dp"
+                        android:background="@drawable/bg_player_skip_intro"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingLeft="12dp"
+                        android:paddingRight="12dp"
+                        android:text="Continuar em Legendado"
+                        android:textColor="#FB923C"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/vlc_next_notice_close"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Fechar aviso"
+                    android:padding="5dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_player_close"
+                    app:tint="#94A3B8" />
+            </LinearLayout>
+        </LinearLayout>
+
         <!-- Center Circular Orange Play/Pause Button (last child so it always sits above top/bottom bars) -->
         <ImageButton
             android:id="@+id/vlc_btn_play_center"
@@ -533,80 +724,121 @@
             app:tint="#0D0F12" />
     </RelativeLayout>
 
-    <!-- In-Player Dark Settings Menu Overlay (bottom-right, matches Web Settings Popover) -->
+    <!-- The menus' layer (PlayerMenuRenderer draws them like the web's). Like the web in full screen it
+         does not dim the video, and it stops above the bar's button row (PlayerMenuRenderer.applyPlacement
+         sets that margin) so the buttons stay visible and usable; a tap on it closes the menu. -->
     <FrameLayout
         android:id="@+id/vlc_settings_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#66000000"
+        android:layout_marginBottom="44dp"
         android:clickable="true"
+        android:elevation="10dp"
         android:focusable="true"
         android:visibility="gone">
 
-        <LinearLayout
+        <!-- PlayerMenuRenderer.applyPlacement sets size, gravity and margins (PlayerMenuPlacement). -->
+        <com.topanimes.player.PlayerMenuCardLayout
             android:id="@+id/vlc_settings_card"
-            android:layout_width="290dp"
+            android:layout_width="344dp"
             android:layout_height="wrap_content"
             android:layout_gravity="bottom|end"
-            android:layout_marginTop="12dp"
-            android:layout_marginEnd="14dp"
-            android:layout_marginBottom="68dp"
+            android:layout_marginBottom="8dp"
             android:background="@drawable/bg_player_menu_panel"
             android:clickable="true"
             android:elevation="12dp"
             android:focusable="true"
             android:orientation="vertical"
-            android:padding="8dp">
+            android:paddingLeft="10dp"
+            android:paddingTop="6dp"
+            android:paddingRight="10dp"
+            android:paddingBottom="6dp">
 
             <LinearLayout
                 android:id="@+id/vlc_settings_header"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="44dp"
                 android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingLeft="6dp"
-                android:paddingTop="4dp"
-                android:paddingRight="6dp"
-                android:paddingBottom="8dp"
-                android:visibility="gone">
+                android:orientation="horizontal">
 
-                <ImageView
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
+                <ImageButton
+                    android:id="@+id/vlc_settings_back"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Voltar para configurações"
+                    android:padding="10dp"
+                    android:scaleType="fitCenter"
                     android:src="@drawable/ic_player_arrow_left"
-                    app:tint="#FFFFFF" />
+                    android:visibility="gone"
+                    app:tint="#CBD5E1" />
 
                 <TextView
                     android:id="@+id/vlc_settings_header_title"
-                    android:layout_width="wrap_content"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:text="Configurações"
                     android:textColor="#FFFFFF"
-                    android:textSize="13sp"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
-            </LinearLayout>
-
-            <View
-                android:id="@+id/vlc_settings_header_divider"
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:layout_marginBottom="6dp"
-                android:background="#1AFFFFFF"
-                android:visibility="gone" />
-
-            <ScrollView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:scrollbars="none">
 
                 <LinearLayout
-                    android:id="@+id/vlc_settings_items"
+                    android:id="@+id/vlc_settings_header_tabs"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone" />
+
+                <ImageButton
+                    android:id="@+id/vlc_settings_close"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Fechar configurações"
+                    android:padding="10dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_player_close"
+                    app:tint="#94A3B8" />
+            </LinearLayout>
+
+            <!-- Fixed top area under the header (Ativo strip + Filtrar/Ordenar controls) so they stay pinned while the list scrolls. -->
+            <LinearLayout
+                android:id="@+id/vlc_settings_pinned_top"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone" />
+
+            <!-- Scrollable menu body + optional floating filter/sort dropdown anchored right below the pinned toolbar. -->
+            <FrameLayout
+                android:id="@+id/vlc_settings_body_stack"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <ScrollView
+                    android:id="@+id/vlc_settings_scroll"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical" />
-            </ScrollView>
-        </LinearLayout>
+                    android:fadeScrollbars="false"
+                    android:scrollbarSize="3dp"
+                    android:scrollbarStyle="outsideOverlay"
+                    android:scrollbarThumbVertical="@drawable/bg_player_menu_scrollbar"
+                    android:scrollbars="vertical">
+
+                    <LinearLayout
+                        android:id="@+id/vlc_settings_items"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+                </ScrollView>
+            </FrameLayout>
+        </com.topanimes.player.PlayerMenuCardLayout>
     </FrameLayout>
 
     <!-- In-Fullscreen Episode Selector Drawer (right side, matches Web AnimePlayer Drawer) -->
@@ -616,6 +848,7 @@
         android:layout_height="match_parent"
         android:background="#99000000"
         android:clickable="true"
+        android:elevation="14dp"
         android:focusable="true"
         android:visibility="gone">
 
@@ -626,7 +859,7 @@
             android:layout_gravity="end"
             android:background="#F5151921"
             android:clickable="true"
-            android:elevation="14dp"
+            android:elevation="16dp"
             android:focusable="true"
             android:orientation="vertical">
 

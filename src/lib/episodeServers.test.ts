@@ -4,18 +4,24 @@ import {
   buildActiveTrackContextSummary,
   buildAudioServerPanelModel,
   buildSubtitlePanelModel,
+  pickPreferredEmbeddedAudioTrack,
+  pickPreferredWebSubtitleId,
   buildUnifiedAudioLanguageList,
   buildUnifiedSubtitleLanguageList,
   canonicalizeServerOptionKey,
   collapseTrackFilterSelectionForSingleMode,
+  describeNothingToFilter,
   formatTrackFilterButtonLabel,
+  hasTrackFilterChoices,
   groupTrackFilterChipsByCategory,
   matchesTrackFilterSelection,
   sanitizeActiveTrackFilters,
   sortAudioServerCards,
   toggleTrackFilterSelection,
   formatCleanServerOptionDisplay,
+  formatProbedTrackLabel,
   formatCompactAudioBarLabel,
+  GENERIC_AUDIO_BAR_LABEL,
   groupEpisodeServersByAudio,
   inferEpisodeAudioFromMetadata,
   inferPlayerOptionAudioType,
@@ -382,7 +388,7 @@ test('groupEpisodeServersByAudio organizes multi-audio torrent servers with clea
       ],
       torrentMeta: {
         resolution: '1080p',
-        sizeLabel: '1.4 GB',
+        sizeLabel: '1,4 GB',
         seeders: 84,
       },
     }),
@@ -406,13 +412,13 @@ test('groupEpisodeServersByAudio organizes multi-audio torrent servers with clea
   assert.equal(torrentDisplay.serverName, 'SubsPlease 1080p Dual Audio');
   assert.equal(torrentDisplay.providerName, 'Nyaa');
   assert.equal(torrentDisplay.isTorrent, true);
-  assert.deepEqual(torrentDisplay.audioLanguages, ['PT-BR', 'JP']);
+  assert.deepEqual(torrentDisplay.audioLanguages, ['JP', 'PT-BR']);
   assert.deepEqual(torrentDisplay.subtitleLanguages, ['PT-BR', 'EN']);
   assert.deepEqual(torrentDisplay.metaParts, [
     '1080p',
-    '1.4 GB',
+    '1,4 GB',
     '84 seeds',
-    'Áudio: PT-BR, JP',
+    'Áudio: JP, PT-BR',
   ]);
 
   // Unified Audio & Subtitle lists expose every language across all servers directly
@@ -467,13 +473,20 @@ test('groupEpisodeServersByAudio organizes multi-audio torrent servers with clea
   assert.equal(unifiedSubs[2].targetServerNume, 'torrent:nyaa:2');
 });
 
-test('formatCompactAudioBarLabel returns concise non-overflowing bar labels', () => {
+test('formatCompactAudioBarLabel returns concise standardized 2-letter bar labels (PT instead of POR)', () => {
   assert.equal(
     formatCompactAudioBarLabel({
       activeEmbeddedTrack: { id: '1', label: 'Português (Brasil)', language: 'pt-BR' },
       activeServerAudio: 'MULTI',
     }),
-    'PT-BR'
+    'PT'
+  );
+  assert.equal(
+    formatCompactAudioBarLabel({
+      activeEmbeddedTrack: { id: '7', label: 'Português (Brasil)', language: 'por' },
+      activeServerAudio: 'MULTI',
+    }),
+    'PT'
   );
   assert.equal(
     formatCompactAudioBarLabel({
@@ -482,9 +495,28 @@ test('formatCompactAudioBarLabel returns concise non-overflowing bar labels', ()
     }),
     'JP'
   );
+  assert.equal(
+    formatCompactAudioBarLabel({
+      activeEmbeddedTrack: { id: '3', label: 'English', language: 'eng' },
+      activeServerAudio: 'MULTI',
+    }),
+    'EN'
+  );
+  assert.equal(
+    formatCompactAudioBarLabel({
+      activeEmbeddedTrack: { id: '4', label: 'Alemão', language: 'deu' },
+      activeServerAudio: 'MULTI',
+    }),
+    'DE'
+  );
   assert.equal(formatCompactAudioBarLabel({ activeServerAudio: 'DUB' }), 'DUB');
   assert.equal(formatCompactAudioBarLabel({ activeServerAudio: 'LEG' }), 'LEG');
   assert.equal(formatCompactAudioBarLabel({ activeServerAudio: 'MULTI' }), 'MULTI');
+});
+
+test('the Áudio bar button says Áudio when the audio is unknown', () => {
+  assert.equal(GENERIC_AUDIO_BAR_LABEL, 'Áudio');
+  assert.equal(formatCompactAudioBarLabel({}), GENERIC_AUDIO_BAR_LABEL);
 });
 
 test('resolveAudioAwareSeriesNavigation detects end of DUB with LEG continuation and follows mid-episode audio switch', () => {
@@ -615,7 +647,7 @@ test('buildAudioServerPanelModel builds per-server cards, filter chips, and inli
   assert.equal(model.hasMultipleResolutions, true);
   assert.deepEqual(
     model.filters.map((f) => f.label),
-    ['Todos', 'PT-BR', 'Japonês', 'Inglês', '1080p', 'Torrent']
+    ['Todos', 'Dublado', 'Legendado', 'Inglês', '1080p', 'Torrent']
   );
 
   // Active KojimaCDN DUB card receives concrete activeQualityLabel and stream subtitle status
@@ -640,8 +672,8 @@ test('buildAudioServerPanelModel builds per-server cards, filter chips, and inli
   assert.deepEqual(
     torrentCard.trackChips.map((t) => ({ label: t.label, tone: t.tone })),
     [
-      { label: 'Português', tone: 'emerald' },
       { label: 'Japonês', tone: 'sky' },
+      { label: 'Português', tone: 'emerald' },
       { label: 'Inglês', tone: 'amber' },
     ]
   );
@@ -667,7 +699,7 @@ test('extreme torrent seed health, sorting, subtitle priority grouping, and acti
         { id: 'en', label: 'Inglês', language: 'en' },
         { id: 'es', label: 'Espanhol', language: 'es' },
       ],
-      torrentMeta: { resolution: '1080p', sizeLabel: '1.4 GB', seeders: 148 },
+      torrentMeta: { resolution: '1080p', sizeLabel: '1,4 GB', seeders: 148 },
     }),
     makeOpt({
       nume: 'torrent:erai:2',
@@ -695,7 +727,8 @@ test('extreme torrent seed health, sorting, subtitle priority grouping, and acti
   assert.equal(judas.seedHealth?.label, '148 seeds');
   assert.equal(erai.seedHealth?.status, 'slow');
   assert.equal(erai.seedHealth?.label, '2 seeds (lento)');
-  assert.equal(erai.trackChips[0].label, 'Japonês · Original');
+  // Just the language, like a multi-audio torrent's chips.
+  assert.equal(erai.trackChips[0].label, 'Japonês');
 
   const bySeeds = sortAudioServerCards(model.cards, 'seeds');
   assert.equal(bySeeds[0].nume, 'torrent:judas:1');
@@ -728,6 +761,64 @@ test('extreme torrent seed health, sorting, subtitle priority grouping, and acti
   assert.equal(summary?.serverLabel, 'Judas (Torrent)');
   assert.equal(summary?.audioLabel, 'PT-BR');
   assert.equal(summary?.subtitleLabel, 'Placas/Sinais');
+
+  // When full PT-BR subtitle is active, it must be pinned first ahead of forced/signs
+  const subModelFullActive = buildSubtitlePanelModel({
+    groupedServers: grouped,
+    activeServerSubtitles: [
+      { id: 's2', label: 'Português (Brasil) — Placas', language: 'pt-BR', format: 'ASS', kind: 'signs' },
+      { id: 's1', label: 'Português (Brasil)', language: 'pt-BR', format: 'ASS', kind: 'full' },
+      { id: 's3', label: 'Inglês (English)', language: 'en', format: 'ASS', kind: 'full' },
+      { id: 's4', label: 'Espanhol (América Latina)', language: 'es-LA', format: 'SRT', kind: 'full' },
+    ],
+    activeSubId: 's1',
+  });
+  assert.equal(subModelFullActive.priorityItems[0].id, 's1');
+  assert.equal(subModelFullActive.priorityItems[0].isActive, true);
+
+  // When an "other language" subtitle is active, it must be pinned first inside otherItems
+  const subModelOtherActive = buildSubtitlePanelModel({
+    groupedServers: grouped,
+    activeServerSubtitles: [
+      { id: 's1', label: 'Português (Brasil)', language: 'pt-BR', format: 'ASS', kind: 'full' },
+      { id: 's3', label: 'Inglês (English)', language: 'en', format: 'ASS', kind: 'full' },
+      { id: 's4', label: 'Espanhol (América Latina)', language: 'es-LA', format: 'SRT', kind: 'full' },
+    ],
+    activeSubId: 's4',
+  });
+  assert.equal(subModelOtherActive.otherItems[0].id, 's4');
+  assert.equal(subModelOtherActive.otherItems[0].isActive, true);
+
+  // Web auto-selection picks PT-BR full ("Portuguese(Brazil)") ahead of MKV's default English track
+  const autoSubLeg = pickPreferredWebSubtitleId(
+    [
+      { id: 'r0', label: 'English', language: 'eng', isDefault: true },
+      { id: 'r1', label: 'Portuguese(Brazil)', language: 'por', isDefault: false },
+      { id: 'r2', label: 'Portuguese(Brazil) (Forced)', language: 'por', kind: 'signs' },
+    ],
+    { isPortugueseAudio: false }
+  );
+  assert.equal(autoSubLeg, 'r1');
+
+  // For PT-BR dubbed audio, auto-selection prefers PT-BR signs/forced or turns off full dialogue subs
+  const autoSubDubWithSigns = pickPreferredWebSubtitleId(
+    [
+      { id: 'r0', label: 'English', language: 'eng', isDefault: true },
+      { id: 'r1', label: 'Portuguese(Brazil)', language: 'por', isDefault: false },
+      { id: 'r2', label: 'Portuguese(Brazil) (Forced)', language: 'por', kind: 'signs' },
+    ],
+    { isPortugueseAudio: true }
+  );
+  assert.equal(autoSubDubWithSigns, 'r2');
+
+  const autoSubDubNoSigns = pickPreferredWebSubtitleId(
+    [
+      { id: 'r0', label: 'English', language: 'eng', isDefault: true },
+      { id: 'r1', label: 'Portuguese(Brazil)', language: 'por', isDefault: false },
+    ],
+    { isPortugueseAudio: true }
+  );
+  assert.equal(autoSubDubNoSigns, 'off');
 });
 
 test('track filter selection supports fast 1-click single mode by default and opt-in combine mode', () => {
@@ -830,7 +921,7 @@ test('track filter selection supports fast 1-click single mode by default and op
   );
 });
 
-test('sortAudioServerCards defaults to quality descending, supports quality ascending with unknowns last, and pins offline first', () => {
+test('sortAudioServerCards pins active server first, then offline, then quality order with unknowns last', () => {
   const options: PlayerOption[] = [
     makeOpt({
       nume: 'stream-unknown',
@@ -886,13 +977,13 @@ test('sortAudioServerCards defaults to quality descending, supports quality asce
     activeEmbeddedAudioId: null,
   });
 
-  // Default (quality-desc): offline first, then 1080p (stable order), 720p, 480p, unknown last
+  // Default (quality-desc): active first, then offline, then remaining 1080p, 720p, 480p, unknown last
   const desc = sortAudioServerCards(model.cards);
   assert.deepEqual(
     desc.map((c) => c.nume),
     [
-      OFFLINE_LOCAL_SERVER_NUME,
       'stream-1080-a',
+      OFFLINE_LOCAL_SERVER_NUME,
       'stream-1080-b',
       'stream-720',
       'stream-480',
@@ -900,19 +991,29 @@ test('sortAudioServerCards defaults to quality descending, supports quality asce
     ]
   );
 
-  // Ascending (quality-asc): offline first, then 480p, 720p, 1080p (stable order), unknown last
+  // Ascending (quality-asc): active first, then offline, then 480p, 720p, 1080p, unknown last
   const asc = sortAudioServerCards(model.cards, 'quality-asc');
   assert.deepEqual(
     asc.map((c) => c.nume),
     [
+      'stream-1080-a',
       OFFLINE_LOCAL_SERVER_NUME,
       'stream-480',
       'stream-720',
-      'stream-1080-a',
       'stream-1080-b',
       'stream-unknown',
     ]
   );
+});
+
+test('formatProbedTrackLabel cleans raw MKV source labels like CR, Brazilian_CR, and Latin_America_CR into PT-BR names', () => {
+  assert.equal(formatProbedTrackLabel('por', 'Brazilian_CR'), 'Português (Brasil)');
+  assert.equal(formatProbedTrackLabel('eng', 'CR'), 'Inglês');
+  assert.equal(formatProbedTrackLabel('spa', 'Latin_America_CR'), 'Espanhol (América Latina)');
+  assert.equal(formatProbedTrackLabel('ara', 'CR'), 'Árabe');
+  assert.equal(formatProbedTrackLabel('fre', 'CR'), 'Francês');
+  assert.equal(formatProbedTrackLabel('por', 'Brazilian_CR Signs & Songs'), 'Português (Brasil) — Placas / Sinais');
+  assert.equal(formatProbedTrackLabel('jpn', 'Japanese'), 'Japonês');
 });
 
 test('buildSubtitlePanelModel only includes active server subtitles and server buttons omit subtitle lists', () => {
@@ -986,7 +1087,7 @@ test('formatCleanServerOptionDisplay surfaces audioType and rich metaParts for o
     qualityLabel: '1080p (Full HD)',
     offlineMeta: {
       sizeBytes: Math.round(183.4 * 1024 * 1024),
-      format: 'mp4',
+      formatLabel: 'MP4',
       originProviderName: 'TopAnimes',
       originServerName: 'KojimaCDN',
       subtitleSummary: 'Legenda PT-BR',
@@ -997,13 +1098,33 @@ test('formatCleanServerOptionDisplay surfaces audioType and rich metaParts for o
   assert.equal(display.isOffline, true);
   assert.equal(display.serverName, 'Salvo no dispositivo');
   assert.equal(display.audioType, 'DUB');
-  assert.equal(display.qualityLabel, '1080p (Full HD)');
+  assert.equal(display.qualityLabel, '1080p');
   assert.deepEqual(display.metaParts, [
-    '183.4 MB',
+    '183,4 MB',
     'TopAnimes · KojimaCDN',
     'MP4',
     'Legenda PT-BR',
   ]);
+
+  // Inside the player's Audio/Servers panel, the offline card must show the same rich metadata & audio badge
+  const grouped = groupEpisodeServersByAudio([offlineOpt], {
+    activeOptionNume: OFFLINE_LOCAL_SERVER_NUME,
+  });
+  const panel = buildAudioServerPanelModel({
+    groupedServers: grouped,
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    activeQualityLabel: '1080p (Full HD)',
+  });
+  const offlineCard = panel.cards[0];
+  assert.equal(offlineCard.isOffline, true);
+  assert.deepEqual(offlineCard.singleBadge, { label: 'Offline · Dublado', tone: 'emerald' });
+  assert.equal(offlineCard.resolution, '1080p');
+  assert.equal(offlineCard.sizeLabel, '183,4 MB');
+  assert.equal(
+    offlineCard.metaLine,
+    '1080p · 183,4 MB · TopAnimes · KojimaCDN · MP4 · Legenda PT-BR'
+  );
 });
 
 test('formatCleanServerOptionDisplay normalizes truncated TopAnimes server names like Ani / Anipla to Aniplay without touching distinct names', () => {
@@ -1057,6 +1178,502 @@ test('formatCleanServerOptionDisplay normalizes truncated TopAnimes server names
   assert.equal(odaCdn.serverName, 'OdaCDN');
 });
 
+const filterChips = (...chips: Array<[string, number]>) =>
+  chips.map(([id, count]) => ({ id, label: id, count }));
 
+test('the filter has choices only when an option keeps part of the list', () => {
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['JP', 5]), 5), false);
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 8], ['PT', 4], ['JP', 4]), 8), true);
+  // Two servers with unknown audio: "Dublado" keeps the other three.
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['PT', 3]), 5), true);
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 5], ['JP', 5], ['1080P', 3]), 5), true);
+  // Every option shows the same two servers.
+  assert.equal(
+    hasTrackFilterChoices(filterChips(['ALL', 2], ['JP', 2], ['EN', 2], ['MULTI', 2]), 2),
+    false
+  );
+  assert.equal(hasTrackFilterChoices(filterChips(['ALL', 0]), 0), false);
+});
 
+test('with nothing to filter, the Filtrar list says why', () => {
+  const audio = (total: number, ...chips: Array<[string, number]>) =>
+    describeNothingToFilter('audio', filterChips(['ALL', total], ...chips), total);
+  const subtitles = (total: number, ...chips: Array<[string, number]>) =>
+    describeNothingToFilter('subtitles', filterChips(['ALL', total], ...chips), total);
+  assert.equal(
+    audio(5, ['JP', 5]),
+    'Nada para filtrar: todos os 5 servidores deste episódio são legendados.'
+  );
+  assert.equal(
+    audio(3, ['PT', 3]),
+    'Nada para filtrar: todos os 3 servidores deste episódio são dublados.'
+  );
+  assert.equal(
+    audio(2, ['EN', 2]),
+    'Nada para filtrar: todos os 2 servidores deste episódio estão em inglês.'
+  );
+  assert.equal(audio(1, ['JP', 1]), 'Nada para filtrar: este episódio tem só 1 servidor.');
+  assert.equal(audio(0), 'Nada para filtrar: este episódio ainda não tem servidores.');
+  assert.equal(audio(4), 'Nada para filtrar: os 4 servidores deste episódio não informam o áudio.');
+  assert.equal(
+    audio(2, ['JP', 2], ['EN', 2], ['MULTI', 2]),
+    'Nada para filtrar: nenhuma opção mudaria a lista.'
+  );
+  assert.equal(subtitles(3, ['PT', 3]), 'Nada para filtrar: todas as 3 legendas estão em português.');
+  assert.equal(subtitles(1, ['PT', 1]), 'Nada para filtrar: só há 1 legenda.');
+  assert.equal(subtitles(0), 'Nada para filtrar: este episódio não tem legendas.');
+  assert.equal(subtitles(2), 'Nada para filtrar: as 2 legendas não informam o idioma.');
+});
 
+test('bitmap (PGS/VobSub) subtitles surface PGS badge and yield to text tracks when both exist', () => {
+  const mixed = [
+    {
+      id: 'sub-pgs-pt',
+      label: 'Português (BR) · PGS',
+      language: 'pt-BR',
+      format: 'bitmap',
+      url: '/api/torrent/stream/s1/subtitle/0?format=bitmap',
+    },
+    {
+      id: 'sub-ass-pt',
+      label: 'Português (BR)',
+      language: 'pt-BR',
+      format: 'ass',
+      url: '/api/torrent/stream/s1/subtitle/1?format=ass',
+    },
+  ];
+
+  // Prefer lightweight text track over bitmap burn-in when both match PT-BR
+  assert.equal(
+    pickPreferredWebSubtitleId(mixed, { isPortugueseAudio: false }),
+    'sub-ass-pt'
+  );
+
+  // Fall back to bitmap when it is the only PT-BR subtitle available
+  assert.equal(
+    pickPreferredWebSubtitleId([mixed[0]], { isPortugueseAudio: false }),
+    'sub-pgs-pt'
+  );
+
+  const grouped = groupEpisodeServersByAudio([
+    makeOpt({
+      nume: 'torrent:nyaa:pgs',
+      label: 'Nyaa · BluRay Remux',
+      embedUrl: 'magnet:?xt=urn:btih:pgs123',
+      providerKind: 'torrent',
+      sourceId: 'nyaa',
+      sourceName: 'Nyaa',
+      sourceKind: 'torrent',
+    }),
+  ], { activeOptionNume: 'torrent:nyaa:pgs' });
+
+  const panel = buildSubtitlePanelModel({
+    groupedServers: grouped,
+    activeServerSubtitles: mixed,
+    activeSubId: 'sub-pgs-pt',
+  });
+  const pgsItem = panel.items.find((i) => i.id === 'sub-pgs-pt');
+  assert.equal(pgsItem?.formatBadge, 'PGS');
+});
+
+test('tracks of the same language say what the file calls each one', () => {
+  const fileOption = makeOpt({
+    nume: 'torrent:nyaa:LEG:abc',
+    label: 'Erai-raws',
+    embedUrl: 'magnet:?xt=urn:btih:abc',
+    providerKind: 'torrent',
+    sourceId: 'torrent:nyaa',
+    sourceName: 'Nyaa (Torrent)',
+    sourceKind: 'torrent',
+  });
+  const grouped = groupEpisodeServersByAudio([fileOption], { activeOptionNume: fileOption.nume });
+  const same = { language: 'por', format: 'ass', label: 'Português (Brasil)' };
+  const { items } = buildSubtitlePanelModel({
+    groupedServers: grouped,
+    activeServerSubtitles: [
+      { id: 'a', ...same, title: 'Brazilian Portuguese (CR)' },
+      { id: 'b', ...same, title: 'Brazilian_Portuguese_(AMZN)' },
+      { id: 'c', language: 'eng', format: 'ass', label: 'Inglês', title: 'English (CR)' },
+      { id: 'd', language: 'fre', format: 'ass', label: 'Francês' },
+      { id: 'e', language: 'fre', format: 'ass', label: 'Francês' },
+    ],
+    activeSubId: 'a',
+  });
+  const detail = (id: string) => items.find((i) => i.id === id)?.detailLine;
+  assert.equal(detail('a'), '“Brazilian Portuguese (CR)” · Faixa #1 · Erai-raws · Diálogos completos');
+  assert.equal(detail('b'), '“Brazilian Portuguese (AMZN)” · Faixa #2 · Erai-raws · Diálogos completos');
+  // With nothing to mix it up with, or no name of its own, the line stays as it was.
+  assert.equal(detail('c'), 'Faixa #3 · Erai-raws · Diálogos completos');
+  assert.equal(detail('d'), 'Faixa #4 · Erai-raws · Diálogos completos');
+
+  const chips = (tracks: Array<{ title?: string; channels?: string; codec?: string }>) =>
+    buildAudioServerPanelModel({
+      groupedServers: grouped,
+      embeddedAudioTracks: tracks.map((t, i) => ({ id: String(i), label: 'Japonês', language: 'jpn', ...t })),
+      activeEmbeddedAudioId: '0',
+      activeQualityLabel: '1080p',
+      activeSubtitlesCount: 0,
+    }).cards[0].trackChips.map((c) => c.label);
+  assert.deepEqual(chips([{ title: 'Stereo', channels: '2.0' }, { title: 'Commentary', channels: '2.0' }]), ['Japonês · Stereo', 'Japonês · Commentary']);
+  assert.deepEqual(chips([{ channels: '2.0', codec: 'aac' }, { channels: '5.1', codec: 'aac' }]), ['Japonês · 2.0', 'Japonês · 5.1']);
+  assert.deepEqual(chips([{ codec: 'aac' }, { codec: 'flac' }]), ['Japonês · AAC', 'Japonês · FLAC']);
+  assert.deepEqual(chips([{}, {}]), ['Japonês · Faixa 1', 'Japonês · Faixa 2']);
+});
+
+test('the audio panel says the codec of a torrent, which two releases of a group may only differ in', () => {
+  const hevc = makeOpt({
+    nume: 'torrent:nyaa:LEG:hevc',
+    label: 'Erai-raws',
+    embedUrl: 'magnet:?xt=urn:btih:hevc',
+    providerKind: 'torrent',
+    sourceKind: 'torrent',
+    torrentMeta: { indexerId: 'nyaa', indexerName: 'Nyaa', resolution: '1080p', container: 'mkv', videoCodec: 'HEVC', sizeLabel: '538,7 MB' },
+  });
+  const { cards } = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([hevc], {}),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    activeQualityLabel: '',
+    activeSubtitlesCount: 0,
+  });
+  assert.deepEqual(cards[0].torrentMetaBeforeSeeds, ['1080p', 'HEVC', 'MKV', '538,7 MB']);
+});
+
+test('pins the active audio track chip to index 0 so it is never hidden behind +N áudios', () => {
+  const varyg = makeOpt({
+    nume: 'torrent:nyaa:DUB:varyg',
+    label: 'VARYG',
+    embedUrl: 'magnet:?xt=urn:btih:varyg',
+    providerKind: 'torrent',
+    sourceKind: 'torrent',
+    isMultiAudio: true,
+  });
+  const tracks = [
+    { id: '0', label: 'Japonês', language: 'jpn', isDefault: true },
+    { id: '1', label: 'Inglês', language: 'eng' },
+    { id: '2', label: 'Alemão', language: 'deu' },
+    { id: '3', label: 'Espanhol', language: 'es-LA', title: 'Latin American' },
+    { id: '4', label: 'Espanhol', language: 'es-ES', title: 'European' },
+    { id: '5', label: 'Francês', language: 'fra' },
+    { id: '6', label: 'Italiano', language: 'ita' },
+    { id: '7', label: 'Português (Brasil)', language: 'por' },
+  ];
+  const { cards } = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([varyg], { activeOptionNume: varyg.nume }),
+    embeddedAudioTracks: tracks,
+    activeEmbeddedAudioId: '7',
+    activeQualityLabel: '1080p',
+    activeSubtitlesCount: 22,
+  });
+
+  const chips = cards[0].trackChips;
+  assert.equal(chips.length, 8);
+  assert.equal(chips[0].id, '7');
+  assert.equal(chips[0].label, 'Português');
+  assert.equal(chips[0].isActive, true);
+  // Remaining chips keep JP, EN next, then alphabetical order (pt-BR)
+  assert.deepEqual(
+    chips.slice(1, 5).map((c) => c.label),
+    ['Japonês', 'Inglês', 'Alemão', 'Espanhol · European']
+  );
+});
+
+test('formatCleanServerOptionDisplay reports all distinct regional audio tracks, follows priority + alphabetical order, and summarizes overflow with +N', () => {
+  const varyg = makeOpt({
+    nume: 'torrent:nyaa:DUB:varyg-8',
+    label: 'VARYG',
+    embedUrl: 'magnet:?xt=urn:btih:varyg8',
+    providerKind: 'torrent',
+    sourceId: 'torrent:nyaa',
+    sourceName: 'Nyaa (Torrent)',
+    sourceKind: 'torrent',
+    audioType: 'DUB',
+    isMultiAudio: true,
+    audioTracks: [
+      { id: '0', label: 'Japonês', language: 'jpn', isDefault: true },
+      { id: '1', label: 'Inglês', language: 'eng' },
+      { id: '2', label: 'Alemão', language: 'deu' },
+      { id: '3', label: 'Espanhol', language: 'spa', title: 'Latin American' },
+      { id: '4', label: 'Espanhol', language: 'spa', title: 'European' },
+      { id: '5', label: 'Francês', language: 'fra' },
+      { id: '6', label: 'Italiano', language: 'ita' },
+      { id: '7', label: 'Português', language: 'por', title: 'Brazilian' },
+    ],
+    torrentMeta: {
+      indexerId: 'nyaa',
+      indexerName: 'Nyaa',
+      resolution: '1080p',
+      sizeLabel: '1,60 GB',
+      seeders: 25,
+    },
+  });
+
+  const display = formatCleanServerOptionDisplay(varyg);
+  assert.deepEqual(display.audioLanguages, [
+    'JP',
+    'PT-BR',
+    'EN',
+    'DE',
+    'ES-ES',
+    'ES-LA',
+    'FR',
+    'IT',
+  ]);
+  assert.deepEqual(display.metaPartsWithoutSeeds, [
+    '1080p',
+    '1,60 GB',
+    'Áudio: JP, PT-BR, EN +5',
+  ]);
+});
+
+test('buildAudioServerPanelModel shows Multi-áudio without fabricating language chips for an unprobed multi-audio torrent', () => {
+  const unprobedVaryg = makeOpt({
+    nume: 'torrent:nyaa:DUB:varyg-unprobed',
+    label: 'VARYG',
+    embedUrl: 'magnet:?xt=urn:btih:varygunprobed',
+    providerKind: 'torrent',
+    sourceId: 'torrent:nyaa',
+    sourceName: 'Nyaa (Torrent)',
+    sourceKind: 'torrent',
+    audioType: 'DUB',
+    isMultiAudio: true,
+    torrentMeta: {
+      indexerId: 'nyaa',
+      indexerName: 'Nyaa',
+      resolution: '1080p',
+      container: 'mkv',
+      sizeLabel: '1,60 GB',
+      seeders: 26,
+    },
+  });
+
+  const { cards } = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([unprobedVaryg], {}),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    activeQualityLabel: '',
+    activeSubtitlesCount: 0,
+  });
+
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].isMultiAudio, true);
+  assert.deepEqual(cards[0].trackChips, []);
+  assert.deepEqual(cards[0].torrentMetaAfterSeeds, ['Multi-áudio']);
+});
+
+test('pickPreferredEmbeddedAudioTrack and buildAudioServerPanelModel follow defaultAudioFilter priority (JP->PT for ALL/LEG, PT->JP for DUB) with alphabetical remaining languages', () => {
+  const tracks = [
+    { id: '0', label: 'Japonês', language: 'jpn', isDefault: true },
+    { id: '1', label: 'Inglês', language: 'eng' },
+    { id: '2', label: 'Alemão', language: 'deu' },
+    { id: '3', label: 'Espanhol', language: 'spa', title: 'Latin American' },
+    { id: '4', label: 'Espanhol', language: 'spa', title: 'European' },
+    { id: '5', label: 'Francês', language: 'fra' },
+    { id: '6', label: 'Italiano', language: 'ita' },
+    { id: '7', label: 'Português', language: 'por', title: 'Brazilian' },
+  ];
+
+  // Auto audio selection
+  assert.equal(pickPreferredEmbeddedAudioTrack(tracks, 'ALL')?.id, '0');
+  assert.equal(pickPreferredEmbeddedAudioTrack(tracks, 'LEG')?.id, '0');
+  assert.equal(pickPreferredEmbeddedAudioTrack(tracks, 'DUB')?.id, '7');
+
+  // Fallback when preferred primary languages are absent (EN comes before remaining languages)
+  const noJp = tracks.filter((t) => t.id !== '0');
+  assert.equal(pickPreferredEmbeddedAudioTrack(noJp, 'LEG')?.id, '7');
+  const noPt = tracks.filter((t) => t.id !== '7');
+  assert.equal(pickPreferredEmbeddedAudioTrack(noPt, 'DUB')?.id, '0');
+  const onlyRestAndEn = tracks.filter((t) => t.id !== '0' && t.id !== '7');
+  assert.equal(pickPreferredEmbeddedAudioTrack(onlyRestAndEn, 'ALL')?.id, '1');
+  assert.equal(pickPreferredEmbeddedAudioTrack(onlyRestAndEn, 'DUB')?.id, '1');
+
+  const varyg = makeOpt({
+    nume: 'torrent:nyaa:DUB:varyg-sort',
+    label: 'VARYG',
+    embedUrl: 'magnet:?xt=urn:btih:varygsort',
+    providerKind: 'torrent',
+    sourceId: 'torrent:nyaa',
+    sourceName: 'Nyaa (Torrent)',
+    sourceKind: 'torrent',
+    audioType: 'DUB',
+    isMultiAudio: true,
+    audioTracks: tracks,
+  });
+
+  // ALL / LEG chip order: Japonês -> Português -> Inglês -> remaining alphabetical (pt-BR)
+  const allModel = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([varyg], { preferredAudio: 'ALL' }),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    preferredAudio: 'ALL',
+  });
+  assert.deepEqual(
+    allModel.cards[0].trackChips.map((c) => c.label),
+    [
+      'Japonês',
+      'Português',
+      'Inglês',
+      'Alemão',
+      'Espanhol · European',
+      'Espanhol · Latin American',
+      'Francês',
+      'Italiano',
+    ]
+  );
+
+  // DUB chip order: Português -> Japonês -> Inglês -> remaining alphabetical (pt-BR)
+  const dubModel = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([varyg], { preferredAudio: 'DUB' }),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    preferredAudio: 'DUB',
+  });
+  assert.deepEqual(
+    dubModel.cards[0].trackChips.map((c) => c.label),
+    [
+      'Português',
+      'Japonês',
+      'Inglês',
+      'Alemão',
+      'Espanhol · European',
+      'Espanhol · Latin American',
+      'Francês',
+      'Italiano',
+    ]
+  );
+
+  // Server card compact language list also respects preferredAudio + EN + alphabetical remaining
+  const cardAll = formatCleanServerOptionDisplay(varyg, undefined, 'ALL');
+  assert.deepEqual(cardAll.audioLanguages, [
+    'JP',
+    'PT-BR',
+    'EN',
+    'DE',
+    'ES-ES',
+    'ES-LA',
+    'FR',
+    'IT',
+  ]);
+  const cardDub = formatCleanServerOptionDisplay(varyg, undefined, 'DUB');
+  assert.deepEqual(cardDub.audioLanguages, [
+    'PT-BR',
+    'JP',
+    'EN',
+    'DE',
+    'ES-ES',
+    'ES-LA',
+    'FR',
+    'IT',
+  ]);
+
+  // buildSubtitlePanelModel guarantees Português -> Inglês -> alphabetical PT-BR regardless of MKV track order
+  const subGrouped = groupEpisodeServersByAudio([varyg], { activeOptionNume: varyg.nume });
+  const scrambledSubModel = buildSubtitlePanelModel({
+    groupedServers: subGrouped,
+    activeServerSubtitles: [
+      { id: 's-vi', label: 'Vietnamita', language: 'vie', format: 'ass' },
+      { id: 's-ru', label: 'Russo', language: 'rus', format: 'ass' },
+      { id: 's-zh', label: 'Chinês', language: 'chi', format: 'ass' },
+      { id: 's-fr', label: 'Francês', language: 'fre', format: 'ass' },
+      { id: 's-ar', label: 'Árabe', language: 'ara', format: 'ass' },
+      { id: 's-de', label: 'Alemão', language: 'ger', format: 'ass' },
+      { id: 's-en', label: 'Inglês', language: 'eng', format: 'ass' },
+      { id: 's-es', label: 'Espanhol', language: 'spa', format: 'ass' },
+      { id: 's-pt', label: 'Português (Brasil)', language: 'por', format: 'ass' },
+    ],
+    activeSubId: 's-pt',
+  });
+  assert.deepEqual(
+    scrambledSubModel.priorityItems.map((s) => s.languageLabel),
+    ['Português']
+  );
+  assert.deepEqual(
+    scrambledSubModel.otherItems.map((s) => s.languageLabel),
+    ['Inglês', 'Alemão', 'Árabe', 'Chinês', 'Espanhol', 'Francês', 'Russo', 'Vietnamita']
+  );
+
+  // pickPreferredWebSubtitleId detects Forced/Signs from raw `title` even if `kind` is absent
+  const pickedForJp = pickPreferredWebSubtitleId(
+    [
+      { id: 's16', label: 'Português (Brasil)', language: 'por', title: 'Forced' },
+      { id: 's17', label: 'Português (Brasil)', language: 'por', title: 'Full' },
+    ],
+    { isPortugueseAudio: false }
+  );
+  assert.equal(pickedForJp, 's17');
+  const pickedForPt = pickPreferredWebSubtitleId(
+    [
+      { id: 's16', label: 'Português (Brasil)', language: 'por', title: 'Forced' },
+      { id: 's17', label: 'Português (Brasil)', language: 'por', title: 'Full' },
+    ],
+    { isPortugueseAudio: true }
+  );
+  assert.equal(pickedForPt, 's16');
+});
+
+test('distinguishes Português (Portugal) in audio chips even when alone and orders PT-BR -> generic PT -> PT-PT in subtitles and chips', () => {
+  const onlyPtPt = makeOpt({
+    nume: 'torrent:nyaa:DUB:ptpt-only',
+    label: 'FansubPT',
+    embedUrl: 'magnet:?xt=urn:btih:ptptonly',
+    providerKind: 'torrent',
+    sourceKind: 'torrent',
+    isMultiAudio: true,
+    audioTracks: [
+      { id: '0', label: 'Japonês', language: 'jpn', isDefault: true },
+      { id: '1', label: 'Português (Portugal)', language: 'pt-PT' },
+    ],
+  });
+  const onlyPtPtModel = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([onlyPtPt], { preferredAudio: 'DUB' }),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    preferredAudio: 'DUB',
+  });
+  assert.deepEqual(
+    onlyPtPtModel.cards[0].trackChips.map((c) => c.label),
+    ['Português (Portugal)', 'Japonês']
+  );
+
+  // When both PT-PT and PT-BR exist, PT-BR always comes ahead of PT-PT with clear regional names
+  const bothPt = makeOpt({
+    nume: 'torrent:nyaa:DUB:pt-both',
+    label: 'MultiPT',
+    embedUrl: 'magnet:?xt=urn:btih:ptboth',
+    providerKind: 'torrent',
+    sourceKind: 'torrent',
+    isMultiAudio: true,
+    audioTracks: [
+      { id: '0', label: 'Português', language: 'pt-PT' },
+      { id: '1', label: 'Português', language: 'pt-BR' },
+      { id: '2', label: 'Japonês', language: 'jpn' },
+    ],
+  });
+  const bothPtModel = buildAudioServerPanelModel({
+    groupedServers: groupEpisodeServersByAudio([bothPt], { preferredAudio: 'DUB' }),
+    embeddedAudioTracks: [],
+    activeEmbeddedAudioId: null,
+    preferredAudio: 'DUB',
+  });
+  assert.deepEqual(
+    bothPtModel.cards[0].trackChips.map((c) => c.label),
+    ['Português (Brasil)', 'Português (Portugal)', 'Japonês']
+  );
+
+  // Subtitles in priority Portuguese section must always sort PT-BR -> generic PT -> PT-PT
+  const grouped = groupEpisodeServersByAudio([bothPt], { activeOptionNume: bothPt.nume });
+  const subModel = buildSubtitlePanelModel({
+    groupedServers: grouped,
+    activeServerSubtitles: [
+      { id: 'pt-pt', label: 'Português (Portugal)', language: 'pt-PT', format: 'ass', kind: 'full' },
+      { id: 'pt-gen', label: 'Português', language: 'por', format: 'ass', kind: 'full' },
+      { id: 'pt-br-full', label: 'Português (Brasil)', language: 'pt-BR', format: 'ass', kind: 'full' },
+      { id: 'pt-br-signs', label: 'Português (Brasil) — Forçada', language: 'pt-BR', format: 'ass', kind: 'signs' },
+    ],
+    activeSubId: 'off',
+  });
+  assert.deepEqual(
+    subModel.priorityItems.map((s) => s.id),
+    ['pt-br-signs', 'pt-br-full', 'pt-gen', 'pt-pt']
+  );
+});

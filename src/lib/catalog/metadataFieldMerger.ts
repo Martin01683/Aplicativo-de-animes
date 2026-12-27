@@ -1,3 +1,4 @@
+import { withEpisodeImagesInOrder } from '../episodeImages.ts';
 import type { HttpFetcher } from '../httpTypes.ts';
 import type {
   AnimeDetails,
@@ -31,7 +32,10 @@ import {
   fetchMyAnimeListFallbackDetails,
   type MyAnimeListFallbackDetails,
 } from './providers/malProvider.ts';
-import type { PreloadedTvdbProfile } from './providers/thetvdbProvider.ts';
+import {
+  preloadTheTvdbProfileFromHints,
+  type PreloadedTvdbProfile,
+} from './providers/thetvdbProvider.ts';
 
 export interface SourceMetadataCandidate {
   sourceId: MetadataSourceId;
@@ -593,6 +597,12 @@ function hasAnyCustomFieldRuleOrGlobalDisable(prefs?: CatalogPreferences): boole
   if (prefs.metadataGlobalDisabledSources && prefs.metadataGlobalDisabledSources.length > 0) {
     return true;
   }
+  if (
+    prefs.metadataDisabledCapabilities &&
+    Object.values(prefs.metadataDisabledCapabilities).some((list) => Array.isArray(list) && list.length > 0)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -604,12 +614,23 @@ function hasAnyCustomFieldRuleOrGlobalDisable(prefs?: CatalogPreferences): boole
 export async function applyFieldLevelMetadataRulesToDetails(
   fetchHttp: HttpFetcher,
   currentDetails: AnimeDetails,
-  options: {
-    catalogPrefs?: CatalogPreferences;
-    rawProviderDetails?: AnimeDetails | null;
-    preloadedTvdb?: PreloadedTvdbProfile | null;
-    preloadedAniList?: AniListMediaLookupDetails | null;
-  } = {}
+  options: FieldRulesOptions = {}
+): Promise<AnimeDetails> {
+  const details = await applyFieldRules(fetchHttp, currentDetails, options);
+  return withEpisodeImagesInOrder(details, resolveEffectiveFieldOrder('artwork', options.catalogPrefs));
+}
+
+interface FieldRulesOptions {
+  catalogPrefs?: CatalogPreferences;
+  rawProviderDetails?: AnimeDetails | null;
+  preloadedTvdb?: PreloadedTvdbProfile | null;
+  preloadedAniList?: AniListMediaLookupDetails | null;
+}
+
+async function applyFieldRules(
+  fetchHttp: HttpFetcher,
+  currentDetails: AnimeDetails,
+  options: FieldRulesOptions
 ): Promise<AnimeDetails> {
   const { catalogPrefs } = options;
   if (!hasAnyCustomFieldRuleOrGlobalDisable(catalogPrefs)) {
@@ -700,11 +721,23 @@ export async function applyFieldLevelMetadataRulesToDetails(
     ...(fieldRules.seasonsAndEpisodes ? (['seasonsAndEpisodes'] as const) : []),
   ];
 
+  const loadTvdbCandidate = async (): Promise<SourceMetadataCandidate | null> => {
+    const pre = await preloadTheTvdbProfileFromHints(fetchHttp, {
+      tvdbId: currentDetails.externalIds?.tvdbId,
+      tvdbSlug: currentDetails.externalIds?.tvdbSlug,
+      title: titleHints[0] || currentDetails.title,
+      year: currentDetails.year,
+      mediaType,
+    }).catch(() => null);
+    return pre ? buildTvdbCandidate(pre) : null;
+  };
+
   const merged = await mergeFieldCandidatesWithFallback({
     config: catalogPrefs,
     preloaded,
     eagerFields,
     loaders: {
+      thetvdb: loadTvdbCandidate,
       anilist: loadAniListCandidate,
       myanimelist: loadMalCandidate,
     },

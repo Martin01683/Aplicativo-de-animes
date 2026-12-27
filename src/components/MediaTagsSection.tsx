@@ -614,22 +614,12 @@ export function MediaTagsSection({ tags, loading = false, resetKey }: MediaTagsS
           className="order-3 flex items-center gap-1.5 px-2 pt-2.5 sm:px-4 sm:pt-3.5 md:order-none md:col-start-2 md:row-start-1 md:justify-end md:border-b md:border-white/[0.07] md:px-0 md:py-2 md:pl-2 md:pr-4"
         >
           <div className="relative min-w-0 flex-1 md:w-[220px] md:flex-none lg:w-[240px]">
-            <SlidersHorizontal
-              aria-hidden="true"
-              className={`pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
-              }`}
-            />
             <select
               data-testid="tag-category-select"
               aria-label="Filtrar tags por categoria"
               value={effectiveCategory ?? ''}
               onChange={(e) => setSelectedCategory(e.target.value || null)}
-              className={`h-9 w-full cursor-pointer appearance-none truncate rounded-lg border pl-8 pr-7 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316] md:h-8 md:text-[11.5px] ${
-                effectiveCategory
-                  ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74] hover:border-[#f97316]/65'
-                  : 'border-white/[0.09] bg-[#12161e] text-slate-200 hover:border-white/[0.18] hover:text-white'
-              }`}
+              className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
             >
               <option value="" className="bg-[#11151d] text-slate-100">
                 Todas as categorias ({regularTags.length})
@@ -644,12 +634,30 @@ export function MediaTagsSection({ tags, loading = false, resetKey }: MediaTagsS
                 </option>
               ))}
             </select>
-            <ChevronDown
+            <div
               aria-hidden="true"
-              className={`pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${
-                effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+              className={`pointer-events-none flex h-9 w-full items-center gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors peer-focus-visible:ring-1 peer-focus-visible:ring-[#f97316] md:h-8 md:text-[11.5px] ${
+                effectiveCategory
+                  ? 'border-[#f97316]/45 bg-[#291f1d] text-[#fdba74] peer-hover:border-[#f97316]/65'
+                  : 'border-white/[0.09] bg-[#12161e] text-slate-200 peer-hover:border-white/[0.18] peer-hover:text-white'
               }`}
-            />
+            >
+              <SlidersHorizontal
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+                }`}
+              />
+              <span className="min-w-0 flex-1 truncate">
+                {effectiveCategory
+                  ? `${effectiveCategory} (${categories.find((c) => c.name === effectiveCategory)?.count ?? 0})`
+                  : `Todas as categorias (${regularTags.length})`}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  effectiveCategory ? 'text-[#fb923c]' : 'text-slate-400'
+                }`}
+              />
+            </div>
           </div>
 
           {effectiveCategory && (

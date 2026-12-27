@@ -67,6 +67,30 @@ describe('anilistRateLimit', () => {
     expect(sleeps).toEqual([2_000]);
   });
 
+  it('counts a request with many searches as many times as AniList does', async () => {
+    let clock = 100_000;
+    const limiter = createAniListRateLimiter({
+      maxRequestsPerWindow: 24,
+      maxWaitMs: 3_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    });
+    const okFn = async () => ({ status: 200, ok: true, finalUrl: 'https://graphql.anilist.co', body: '{}' });
+
+    await limiter.execute('10 titles', okFn, undefined, 10);
+    clock += 20_000;
+    await limiter.execute('12 titles', okFn, undefined, 12);
+    expect(limiter.getRemainingBudget()).toBe(2);
+    await expect(limiter.execute('5 titles', okFn, undefined, 5)).rejects.toBeInstanceOf(AniListRateLimitError);
+    // The first ones stop counting after a minute
+    clock = 158_000;
+    await limiter.execute('5 titles', okFn, undefined, 5);
+    expect(clock).toBe(160_000);
+    expect(limiter.getRemainingBudget()).toBe(7);
+  });
+
   it('records Retry-After cooldown on HTTP 429 and blocks follow-up bursts until expiry', async () => {
     let clock = 200_000;
     let upstreamCalls = 0;
@@ -160,5 +184,64 @@ describe('anilistRateLimit', () => {
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
     expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(AniListRateLimitError);
+  });
+
+  it('tracks remaining budget from local window and AniList X-RateLimit headers and honors AbortSignal', async () => {
+    const clock = 500_000;
+    const limiter = createAniListRateLimiter({
+      maxRequestsPerWindow: 24,
+      windowMs: 60_000,
+      maxWaitMs: 4_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        await new Promise<void>((resolve) => setTimeout(resolve, ms));
+      },
+    });
+
+    expect(limiter.getRemainingBudget()).toBe(24);
+
+    // Server header reports tighter remaining budget (5) -> getRemainingBudget reflects min(local, server)
+    await limiter.execute('hdr-1', async () => ({
+      status: 200,
+      ok: true,
+      finalUrl: 'https://graphql.anilist.co',
+      body: '{}',
+      rateLimitLimit: 30,
+      rateLimitRemaining: 5,
+      rateLimitReset: Math.floor((clock + 30_000) / 1000),
+    }));
+    expect(limiter.getRemainingBudget()).toBe(5);
+
+    // Server header reports 0 remaining with reset in 20s -> blocks proactively without sending doomed request
+    let upstreamCalls = 0;
+    await limiter.execute('hdr-2', async () => {
+      upstreamCalls += 1;
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: 'https://graphql.anilist.co',
+        body: '{}',
+        rateLimitLimit: 30,
+        rateLimitRemaining: 0,
+        rateLimitReset: Math.floor((clock + 20_000) / 1000),
+      };
+    });
+    expect(limiter.getRemainingBudget()).toBe(0);
+    expect(limiter.getRemainingCooldownSeconds()).toBe(20);
+
+    // Aborted signal rejects with AbortError immediately instead of waiting or hitting upstream
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      limiter.execute(
+        'hdr-aborted',
+        async () => {
+          upstreamCalls += 1;
+          return { status: 200, ok: true, finalUrl: 'https://graphql.anilist.co', body: '{}' };
+        },
+        controller.signal
+      )
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(upstreamCalls).toBe(1);
   });
 });

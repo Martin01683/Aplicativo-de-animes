@@ -16,14 +16,13 @@ import {
   parseSearchPageHtml,
   parseWpSearchJson,
 } from '../../topanimesParser.ts';
-import { extractHinataSoulSeasonNumber } from '../../hinatasoulParser.ts';
 import {
   isEpisodeUncensored,
   isUncensoredEpisodeTitle,
   markUncensoredOptions,
 } from '../../episodeAvailability.ts';
-import type { AnimeEpisodeLink, PlayerOption, ResolvedEmbed } from '../../types.ts';
-import { isSafeExternalHttpUrl, unwrapAvisoUrl } from '../../urlSafety.ts';
+import type { AnimeDetails, AnimeEpisodeLink, AudioType, PlayerOption, ResolvedEmbed } from '../../types.ts';
+import { isSafeExternalHttpUrl, isTopAnimesUrl, unwrapAvisoUrl } from '../../urlSafety.ts';
 import {
   expandTitleVariantsForMatch,
   scoreTitleSimilarity,
@@ -36,7 +35,20 @@ import {
   InMemoryCookieJar,
   isTapProtectorUrl,
   resolveTapProtectorUrl,
+  verifyAntivirusSignedMedia,
+  fetchWhileWanted,
 } from '../../topanimesProtector.ts';
+import {
+  chooseSeasonPages,
+  episodeRange,
+  findInSeasonPages,
+  textOfSeason,
+  textsOfSeries,
+  isSeriesName,
+  readSeasonNames,
+  seasonInTitle,
+} from '../seasonPages.ts';
+import { searchEveryPage } from '../../catalog/serverCatalog.ts';
 import type {
   AggregatedServerOption,
   EpisodeSourceConfig,
@@ -61,8 +73,10 @@ type TopAnimesSearchCandidate = {
   title: string;
   url: string;
   kind: 'anime' | 'movie' | 'episode' | 'series';
-  audioType: 'DUB' | 'LEG' | null;
+  audioType?: AudioType;
 };
+
+type TopAnimesSeasonPage = Pick<AnimeDetails, 'episodes' | 'year'>;
 
 let cachedNonce: { origin: string; value: string; expiresAt: number } | null = null;
 let inFlightNonce: { origin: string; promise: Promise<string | null> } | null = null;
@@ -73,7 +87,7 @@ const topAnimesSearchCacheByFetcher = new WeakMap<
 >();
 const topAnimesAnimeEpisodesCacheByFetcher = new WeakMap<
   HttpFetcher,
-  Map<string, CachedLookupEntry<AnimeEpisodeLink[]>>
+  Map<string, CachedLookupEntry<TopAnimesSeasonPage>>
 >();
 
 function getTopAnimesFetcherMap<T>(
@@ -226,9 +240,32 @@ export async function hydrateDooPlayEpisodeOptions(
 function pickMatchingEpisodeFromList(
   episodes: AnimeEpisodeLink[],
   seasonNumber = 1,
-  episodeNumber = 1
+  episodeNumber = 1,
+  {
+    onlyInSeason = false,
+    isOnlyPage = true,
+  }: {
+    /** The page has other seasons: the number alone would give the wrong one. */
+    onlyInSeason?: boolean;
+    /** Otherwise another page has the episodes that this one does not number. */
+    isOnlyPage?: boolean;
+  } = {}
 ): AnimeEpisodeLink | null {
   if (!episodes.length) return null;
+
+  // Specials (season 0) must NEVER fall back to regular Season 1 episodes
+  if (seasonNumber === 0) {
+    const exactSpecial = episodes.find(
+      (ep) => ep.seasonNumber === 0 && ep.episodeNumber === episodeNumber
+    );
+    if (exactSpecial) return exactSpecial;
+    const labeledSpecial = episodes.find(
+      (ep) =>
+        ep.episodeNumber === episodeNumber &&
+        /\b(?:especial|special|ova|oad|sp\s*\d+)\b/i.test(`${ep.numberLabel || ''} ${ep.title || ''}`)
+    );
+    return labeledSpecial || null;
+  }
 
   // 1. Exact season + episode number match
   const exactSeasonMatch = episodes.find(
@@ -236,15 +273,18 @@ function pickMatchingEpisodeFromList(
       ep.episodeNumber === episodeNumber &&
       (ep.seasonNumber === seasonNumber || (!ep.seasonNumber && seasonNumber === 1))
   );
-  if (exactSeasonMatch) return exactSeasonMatch;
+  if (exactSeasonMatch || onlyInSeason) return exactSeasonMatch ?? null;
 
   // 2. Match by episode number directly (common when TopAnimes lists each season as its own anime page)
-  const byEpNum = episodes.find((ep) => ep.episodeNumber === episodeNumber);
-  if (byEpNum) return byEpNum;
+  const byEpNum = episodes.find(
+    (ep) => ep.seasonNumber !== 0 && ep.episodeNumber === episodeNumber
+  );
+  if (byEpNum || !isOnlyPage) return byEpNum ?? null;
 
-  // 3. Fallback by index if episodes are ordered 1..N
-  if (episodeNumber >= 1 && episodeNumber <= episodes.length) {
-    return episodes[episodeNumber - 1];
+  // 3. Fallback by index if episodes are ordered 1..N (only for non-special episodes)
+  const nonSpecials = episodes.filter((ep) => ep.seasonNumber !== 0);
+  if (episodeNumber >= 1 && episodeNumber <= nonSpecials.length) {
+    return nonSpecials[episodeNumber - 1];
   }
   return null;
 }
@@ -356,11 +396,11 @@ async function searchTopAnimesCandidates(
   return storeResult(htmlResults);
 }
 
-async function fetchTopAnimesAnimeEpisodesCached(
+async function fetchTopAnimesSeasonPageCached(
   fetchHttp: HttpFetcher,
   origin: string,
   animeUrl: string
-): Promise<AnimeEpisodeLink[] | null> {
+): Promise<TopAnimesSeasonPage | null> {
   const cache = getTopAnimesFetcherMap(topAnimesAnimeEpisodesCacheByFetcher, fetchHttp);
   const cached = cache.get(animeUrl);
   if (cached && cached.expiresAt > Date.now()) {
@@ -372,16 +412,16 @@ async function fetchTopAnimesAnimeEpisodesCached(
     timeoutMs: 7000,
   });
   if (!animeRes.ok) return null;
-  const anime = parseAnimePageHtml(animeRes.body, animeUrl);
+  const { episodes, year } = parseAnimePageHtml(animeRes.body, animeUrl);
   if (cache.size > 60) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
   cache.set(animeUrl, {
-    value: anime.episodes,
+    value: { episodes, year },
     expiresAt: Date.now() + TOPANIMES_LOOKUP_CACHE_TTL_MS,
   });
-  return anime.episodes;
+  return { episodes, year };
 }
 
 /**
@@ -408,17 +448,15 @@ export async function resolveFromTopAnimesSource(
     rememberNonce(origin, res.body);
     const ep = parseEpisodePageHtml(res.body, query.legacyEpisodeUrl);
     const hydrated = await hydrateDooPlayEpisodeOptions(fetchHttp, res.body, query.legacyEpisodeUrl, ep.options);
-    const legacyOptions = hydrated
-      .filter((o) => o.providerKind !== 'abyss' && !/aniplay/i.test(o.label))
-      .map((o) => ({
-        ...o,
-        nume: `${source.id}:${o.nume}`,
-        label: `${source.name} · ${formatServerLabel(o.label, `Servidor ${o.nume}`)}`,
-        sourceId: source.id,
-        sourceName: source.name,
-        sourceKind: source.kind,
-        matchedPageUrl: query.legacyEpisodeUrl,
-      }));
+    const legacyOptions = hydrated.map((o) => ({
+      ...o,
+      nume: `${source.id}:${o.nume}`,
+      label: `${source.name} · ${formatServerLabel(o.label, `Servidor ${o.nume}`)}`,
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceKind: source.kind,
+      matchedPageUrl: query.legacyEpisodeUrl,
+    }));
     return {
       matchedTitle: ep.title,
       matchedUrl: query.legacyEpisodeUrl,
@@ -426,6 +464,41 @@ export async function resolveFromTopAnimesSource(
         legacyOptions,
         isUncensoredEpisodeTitle(ep.title) || isUncensoredEpisodeTitle(ep.episodeLabel)
       ),
+    };
+  }
+
+  const readEpisodePage = async (url: string, audioTag: 'DUB' | 'LEG', referer: string) => {
+    const epRes = await fetchHttp(url, { referer, timeoutMs: 7500 });
+    if (!epRes.ok) return null;
+    rememberNonce(origin, epRes.body);
+    const parsedEp = parseEpisodePageHtml(epRes.body, url);
+    const hydrated = await hydrateDooPlayEpisodeOptions(fetchHttp, epRes.body, url, parsedEp.options);
+    const options: AggregatedServerOption[] = [];
+    for (const opt of hydrated) {
+      const cleanLabel = formatServerLabel(opt.label, `Servidor ${opt.nume}`);
+      options.push({
+        ...opt,
+        nume: `${source.id}:${audioTag}:${opt.nume}`,
+        label: `${source.name} [${audioTag}] · ${cleanLabel}`,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        audioType: audioTag,
+        matchedPageUrl: url,
+      });
+    }
+    const isUncensored = isUncensoredEpisodeTitle(parsedEp.title) || isUncensoredEpisodeTitle(parsedEp.episodeLabel);
+    return { options, isUncensored };
+  };
+
+  if (query.seasonNumber === 0 && query.knownSpecials) {
+    const known = query.knownSpecials.filter(({ url }) => isTopAnimesUrl(url));
+    const read = await Promise.all(
+      known.map(({ audioType, url }) => readEpisodePage(url, audioType, `${origin}/`).catch(() => null))
+    );
+    return {
+      options: read.flatMap((page) => (page ? markUncensoredOptions(page.options, page.isUncensored) : [])),
+      ...(known.length > 0 ? { matchedTitle: query.title, matchedUrl: known[0].url } : {}),
     };
   }
 
@@ -444,9 +517,11 @@ export async function resolveFromTopAnimesSource(
 
   if (!rawTerms.length) return { options: [] };
 
-  const titleSeason = extractHinataSoulSeasonNumber(query.title || '');
+  const seasonNames = readSeasonNames(query, rawTerms);
+  const titleSeason = seasonInTitle(query.title || '');
   const targetSeason =
-    query.seasonNumber && query.seasonNumber > 1 ? query.seasonNumber : titleSeason;
+    seasonNames?.season ??
+    (query.seasonNumber && query.seasonNumber > 1 ? query.seasonNumber : titleSeason);
 
   const searchTerms: string[] = [];
   const pushTerm = (candidate: string) => {
@@ -455,6 +530,9 @@ export async function resolveFromTopAnimesSource(
     if (searchTerms.some((s) => s.toLowerCase() === clean.toLowerCase())) return;
     searchTerms.push(clean);
   };
+  const seriesTexts = textsOfSeries(query, rawTerms);
+  seriesTexts.forEach(({ start }) => pushTerm(start));
+  pushTerm(textOfSeason(query.seasonNames, targetSeason, seriesTexts) ?? '');
 
   for (const term of rawTerms) {
     const stripped = stripSeasonFromTitle(term);
@@ -484,8 +562,9 @@ export async function resolveFromTopAnimesSource(
       title: string;
       url: string;
       kind: 'anime' | 'movie' | 'episode' | 'series';
-      audioType: 'DUB' | 'LEG' | null;
+      audioType?: AudioType;
       score: number;
+      named?: { part: number | 'later arc' };
     }
   >();
 
@@ -493,7 +572,14 @@ export async function resolveFromTopAnimesSource(
     for (const item of found) {
       if (query.mediaType === 'movie' && item.kind === 'episode') continue;
       if (query.mediaType !== 'movie' && item.kind === 'movie') continue;
-      const candSeason = extractHinataSoulSeasonNumber(item.title);
+      const page = seasonNames?.read({ title: item.title });
+      if (page && page !== 'other') {
+        candidateMap.set(item.url, { ...item, ...page });
+        continue;
+      }
+      // The page with the name of the series may have all of its seasons
+      if (page === 'other' && !(targetSeason > 1 && isSeriesName(item.title, rawTerms))) continue;
+      const candSeason = seasonInTitle(item.title);
       const candVariants = expandTitleVariantsForMatch(item.title);
       const candBaseVariants = Array.from(
         new Set(candVariants.map((v) => stripSeasonFromTitle(v) || v))
@@ -504,7 +590,7 @@ export async function resolveFromTopAnimesSource(
       let matchedSeasonSpecificRef = false;
       for (const ref of rawTerms) {
         const refBase = stripSeasonFromTitle(ref) || ref;
-        const refSeason = extractHinataSoulSeasonNumber(ref);
+        const refSeason = seasonInTitle(ref);
         for (const cv of candVariants) {
           const full = scoreTitleSimilarity(ref, cv);
           if (full > bestFull) {
@@ -544,6 +630,11 @@ export async function resolveFromTopAnimesSource(
   const limitedTerms = searchTerms.slice(0, 4);
   if (limitedTerms.length > 0) {
     ingestFound(await searchTopAnimesCandidates(fetchHttp, origin, limitedTerms[0]));
+    // The quick search lists only a few of the pages it finds
+    const hasSeason = [...candidateMap.values()].some((page) => page.named?.part === 1 && page.audioType !== 'DUB');
+    if (seasonNames && !hasSeason) {
+      ingestFound((await searchEveryPage(fetchHttp, source.name, limitedTerms[0])).results);
+    }
     const strongThreshold = targetSeason > 1 ? 1.05 : 0.95;
     const hasStrongMatch = Array.from(candidateMap.values()).some(
       (c) => c.score >= strongThreshold
@@ -569,83 +660,49 @@ export async function resolveFromTopAnimesSource(
   const ranked = Array.from(candidateMap.values()).sort((a, b) => b.score - a.score);
   if (!ranked.length) return { options: [] };
 
-  // Pick up to 2 best matches (e.g. Legendado + Dublado versions of the same anime!)
-  const chosenTargets: typeof ranked = [];
-  const seenAudio = new Set<string>();
-  for (const cand of ranked) {
-    if (cand.score < ranked[0].score - 0.2) continue;
-    const audioKey = cand.audioType || 'LEG';
-    if (query.audioPreference === 'DUB' && audioKey !== 'DUB' && ranked.some((r) => r.audioType === 'DUB' && r.score >= 0.55)) {
-      continue;
-    }
-    if (query.audioPreference === 'LEG' && audioKey === 'DUB' && ranked.some((r) => r.audioType !== 'DUB' && r.score >= 0.55)) {
-      continue;
-    }
-    if (seenAudio.has(audioKey)) continue;
-    seenAudio.add(audioKey);
-    chosenTargets.push(cand);
-    if (chosenTargets.length >= 2) break;
-  }
+  const seasonNumber = typeof query.seasonNumber === 'number' ? query.seasonNumber : 1;
+  const seasonPageOf = (page: (typeof ranked)[number]) =>
+    fetchTopAnimesSeasonPageCached(fetchHttp, origin, page.url);
 
+  // Up to 2 best matches (e.g. Legendado + Dublado versions of the same anime!)
   const settledTargets = await Promise.all(
-    chosenTargets.map(async (target) => {
+    chooseSeasonPages(ranked, query).map(async (pages) => {
       try {
+        let target = pages[0];
         let episodePageUrl = target.url;
         let uncensoredPage = false;
         if (query.mediaType !== 'movie' && target.kind !== 'episode') {
-          const episodes = await fetchTopAnimesAnimeEpisodesCached(fetchHttp, origin, target.url);
-          if (!episodes) return null;
-          const epMatch = pickMatchingEpisodeFromList(
-            episodes,
-            query.seasonNumber || 1,
-            query.episodeNumber || 1
-          );
-          if (!epMatch) return null;
-          episodePageUrl = epMatch.url;
-          uncensoredPage = isEpisodeUncensored(epMatch);
-        }
-
-        const epRes = await fetchHttp(episodePageUrl, {
-          referer: target.url,
-          timeoutMs: 7500,
-        });
-        if (!epRes.ok) return null;
-        rememberNonce(origin, epRes.body);
-        const parsedEp = parseEpisodePageHtml(epRes.body, episodePageUrl);
-        const hydrated = await hydrateDooPlayEpisodeOptions(
-          fetchHttp,
-          epRes.body,
-          episodePageUrl,
-          parsedEp.options
-        );
-
-        const audioTag = target.audioType === 'DUB' ? 'DUB' : 'LEG';
-        const audioSuffix = ` [${audioTag}]`;
-        const targetOptions: AggregatedServerOption[] = [];
-        for (const opt of hydrated) {
-          if (opt.providerKind === 'abyss' || /aniplay/i.test(opt.label)) continue;
-          const cleanLabel = formatServerLabel(opt.label, `Servidor ${opt.nume}`);
-          targetOptions.push({
-            ...opt,
-            nume: `${source.id}:${audioTag || 'def'}:${opt.nume}`,
-            label: `${source.name}${audioSuffix} · ${cleanLabel}`,
-            sourceId: source.id,
-            sourceName: source.name,
-            sourceKind: source.kind,
-            audioType: audioTag,
-            matchedPageUrl: episodePageUrl,
+          const found = await findInSeasonPages(pages, query, {
+            find: async (page, epNum) =>
+              pickMatchingEpisodeFromList(
+                (await seasonPageOf(page))?.episodes ?? [],
+                seasonNumber,
+                epNum,
+                {
+                  onlyInSeason:
+                    targetSeason > 1 && seasonInTitle(page.title) === 1 && isSeriesName(page.title, rawTerms),
+                  isOnlyPage: pages.length === 1,
+                }
+              ),
+            range: async (page) => {
+              const { episodes = [], year } = (await seasonPageOf(page)) ?? {};
+              const range = episodeRange(episodes);
+              return range && { ...range, year };
+            },
           });
+          if (!found) return null;
+          target = found.page;
+          episodePageUrl = found.episode.url;
+          uncensoredPage = isEpisodeUncensored(found.episode);
         }
 
-        uncensoredPage =
-          uncensoredPage ||
-          isUncensoredEpisodeTitle(parsedEp.title) ||
-          isUncensoredEpisodeTitle(parsedEp.episodeLabel);
+        const page = await readEpisodePage(episodePageUrl, target.audioType === 'DUB' ? 'DUB' : 'LEG', target.url);
+        if (!page) return null;
 
         return {
           title: target.title,
           episodePageUrl,
-          options: markUncensoredOptions(targetOptions, uncensoredPage),
+          options: markUncensoredOptions(page.options, uncensoredPage || page.isUncensored),
         };
       } catch {
         return null;
@@ -673,6 +730,22 @@ export async function resolveFromTopAnimesSource(
   };
 }
 
+function unwrapBloggerTokenWrapperUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const idParam = (parsed.searchParams.get('id') || '').trim();
+    if (
+      /^\/bg\/?$/i.test(parsed.pathname) &&
+      /^[A-Za-z0-9_-]{16,}$/.test(idParam)
+    ) {
+      return `https://www.blogger.com/video.g?token=${encodeURIComponent(idParam)}`;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return rawUrl;
+}
+
 function buildMirrorEmbedFallbackUrl(rawUrl: string): string | null {
   const videoMatch = rawUrl.match(/^https?:\/\/(?:csst|fsst)\.online\/embed\/(video\/[^?#]+)/i);
   if (videoMatch?.[1]) {
@@ -690,10 +763,12 @@ function buildMirrorEmbedFallbackUrl(rawUrl: string): string | null {
  * into direct playable HLS/MP4 streams and subtitles.
  */
 export async function resolveTopAnimesEmbed(
-  fetchHttp: HttpFetcher,
+  siteFetch: HttpFetcher,
   rawEmbedUrl: string,
-  baseReferer = `${TOPANIMES_DEFAULT_ORIGIN}/`
+  baseReferer = `${TOPANIMES_DEFAULT_ORIGIN}/`,
+  options: { signal?: AbortSignal } = {}
 ): Promise<ResolvedEmbed> {
+  const fetchHttp = fetchWhileWanted(siteFetch, options.signal);
   const cleanEmbed = unwrapAvisoUrl(rawEmbedUrl) || rawEmbedUrl;
 
   if (!isSafeExternalHttpUrl(cleanEmbed)) {
@@ -712,7 +787,9 @@ export async function resolveTopAnimesEmbed(
 
   try {
     if (isTapProtectorUrl(cleanEmbed)) {
-      const protectorResult = await resolveTapProtectorUrl(fetchHttp, cleanEmbed);
+      const protectorResult = await resolveTapProtectorUrl(siteFetch, cleanEmbed, {
+        signal: options.signal,
+      });
       if (!protectorResult) {
         return {
           embedUrl: cleanEmbed,
@@ -758,7 +835,10 @@ export async function resolveTopAnimesEmbed(
       }
     }
 
-    let fetchTarget = resolvedEmbedUrl;
+    let fetchTarget = unwrapBloggerTokenWrapperUrl(resolvedEmbedUrl);
+    if (fetchTarget !== resolvedEmbedUrl) {
+      resolvedEmbedUrl = fetchTarget;
+    }
     if (/sk-boyceta\.booonceivu\.shop/i.test(resolvedEmbedUrl)) {
       const u = new URL(resolvedEmbedUrl);
       u.searchParams.set('mode', 'to-salvando-seu-ip');
@@ -865,6 +945,19 @@ export async function resolveTopAnimesEmbed(
         if (signRes.ok) {
           const signedUrl = (signRes.body || '').trim();
           if (signedUrl && isSafeExternalHttpUrl(signedUrl)) {
+            const mediaCheck = await verifyAntivirusSignedMedia(fetchHttp, signedUrl, baseReferer);
+            if (!mediaCheck.ok) {
+              return {
+                embedUrl: resolvedEmbedUrl,
+                provider: 'KojimaCDN',
+                status: 'error',
+                streams: [],
+                subtitles: [],
+                referer: baseReferer,
+                errorMessage:
+                  mediaCheck.reason || 'Os segmentos de vídeo deste servidor estão fora do ar no provedor.',
+              };
+            }
             const isHls = /\.m3u8(?:$|\?)/i.test(signedUrl);
             let csrfPoster = extracted.poster;
             if (!csrfPoster) {
@@ -955,6 +1048,7 @@ export async function resolveTopAnimesEmbed(
       preferDirect,
     };
   } catch (err) {
+    if (options.signal?.aborted) throw err;
     return {
       embedUrl: resolvedEmbedUrl,
       provider: 'Servidor',

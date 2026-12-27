@@ -42,6 +42,11 @@ jobs:
   validate-and-test:
     name: Validate, Lint & Test
     runs-on: ubuntu-latest
+    outputs:
+      release_version: ${{ steps.resolve-calver.outputs.release_version }}
+      release_tag: ${{ steps.resolve-calver.outputs.release_tag }}
+      version_code: ${{ steps.resolve-calver.outputs.version_code }}
+      release_iso_date: ${{ steps.resolve-calver.outputs.release_iso_date }}
 
     steps:
       - name: Checkout repository
@@ -56,6 +61,10 @@ jobs:
           # Sem o campo packageManager no package.json, o setup-node não liga o cache
           # do npm sozinho: pedimos explicitamente (chave = hash do package-lock.json).
           cache: npm
+
+      - name: Resolve release version (CalVer)
+        id: resolve-calver
+        run: node scripts/resolve-calver.mjs --github-output
 
       - name: Install npm dependencies
         run: npm install
@@ -76,6 +85,8 @@ jobs:
         run: npm run test
 
       - name: Build Web Bundle
+        env:
+          APP_VERSION_NAME: ${{ steps.resolve-calver.outputs.release_version }}
         run: npm run build
 
   build-apk:
@@ -85,6 +96,10 @@ jobs:
     outputs:
       aria2_tag: ${{ steps.resolve-engines.outputs.aria2_tag }}
       ytdlp_tag: ${{ steps.resolve-engines.outputs.ytdlp_tag }}
+      release_version: ${{ needs.validate-and-test.outputs.release_version }}
+      release_tag: ${{ needs.validate-and-test.outputs.release_tag }}
+      version_code: ${{ needs.validate-and-test.outputs.version_code }}
+      release_iso_date: ${{ needs.validate-and-test.outputs.release_iso_date }}
 
     steps:
       - name: Checkout repository
@@ -144,7 +159,7 @@ jobs:
 
       - name: Build web bundle and sync Capacitor Android
         env:
-          APP_VERSION_NAME: 1.0.${{ github.run_number }}
+          APP_VERSION_NAME: ${{ needs.validate-and-test.outputs.release_version }}
         run: npm run apk:sync
 
       # Testes Java do app (JUnit na JVM, sem emulador): os mesmos que o pre-push roda
@@ -191,10 +206,10 @@ jobs:
 
           {
             echo "ANDROID_KEYSTORE_PATH=$KEYSTORE"
-            # versionCode precisa sempre crescer para o Android aceitar como atualização.
-            # Minutos desde 1970: crescente em qualquer workflow e nunca reinicia.
-            echo "APP_VERSION_CODE=$(( $(date +%s) / 60 ))"
-            echo "APP_VERSION_NAME=1.0.${{ github.run_number }}"
+            # versionCode monotônico derivado de run_number + run_attempt (>= 100000000):
+            # sempre cresce mesmo em correções de emergência separadas por segundos.
+            echo "APP_VERSION_CODE=${{ needs.validate-and-test.outputs.version_code }}"
+            echo "APP_VERSION_NAME=${{ needs.validate-and-test.outputs.release_version }}"
           } >> "$GITHUB_ENV"
 
       - name: Build Release APK
@@ -226,12 +241,26 @@ jobs:
             "lib/arm64-v8a/libaria2c.so" \
             "lib/armeabi-v7a/libaria2c.so" \
             "lib/x86_64/libaria2c.so" \
+            "lib/arm64-v8a/libtorrent4j.so" \
+            "lib/armeabi-v7a/libtorrent4j.so" \
+            "lib/x86_64/libtorrent4j.so" \
             "assets/download-engines.json"; do
             if ! echo "$APK_ENTRIES" | grep -qxF "$required"; then
               echo "::error::Artefato obrigatório do motor de download ausente no APK: $required"
               exit 1
             fi
           done
+          # Verifica alinhamento ELF de 16 KB (0x4000) nas libs nativas 64-bit do libtorrent4j
+          TMP_ELF_DIR="$RUNNER_TEMP/verify-16kb"
+          mkdir -p "$TMP_ELF_DIR"
+          for abi_so in "lib/arm64-v8a/libtorrent4j.so" "lib/x86_64/libtorrent4j.so"; do
+            unzip -p "$APK" "$abi_so" > "$TMP_ELF_DIR/check.so"
+            if readelf -l "$TMP_ELF_DIR/check.so" | grep 'LOAD' | grep -q '0x1000$'; then
+              echo "::error::Biblioteca $abi_so não está alinhada para páginas de 16 KB (0x4000)!"
+              exit 1
+            fi
+          done
+          rm -rf "$TMP_ELF_DIR"
           if ! "$BUILD_TOOLS/aapt2" dump resources "$APK" | grep -q "raw/ytdlp"; then
             echo "::error::Recurso obrigatório raw/ytdlp ausente no APK."
             exit 1
@@ -280,11 +309,12 @@ jobs:
           TARGET_BRANCH: ${{ github.ref_name }}
           ARIA2_TAG: ${{ needs.build-apk.outputs.aria2_tag }}
           YTDLP_TAG: ${{ needs.build-apk.outputs.ytdlp_tag }}
+          RELEASE_ISO_DATE: ${{ needs.build-apk.outputs.release_iso_date }}
         run: |
-          BASE_TAG="v1.0.${{ github.run_number }}"
+          BASE_TAG="${{ needs.build-apk.outputs.release_tag }}"
           TAG="$BASE_TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            TAG="${BASE_TAG}-$(date -u +%Y%m%d%H%M%S)"
+            TAG="${BASE_TAG}.$(date -u +%Y%m%d%H%M%S)"
           fi
 
           # Versões antigas publicavam TopAnimes-debug.apk no release legado; garante limpeza sem apagar APKs assinados anteriores.
@@ -399,7 +429,7 @@ jobs:
             echo ""
             echo "Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release."
             echo ""
-            echo "## [$TAG] — $(date -u +%Y-%m-%d)"
+            echo "## [$TAG] — ${RELEASE_ISO_DATE:-$(date -u +%Y-%m-%d)}"
             echo ""
             format_commits_section "$COMMIT_RANGE"
 

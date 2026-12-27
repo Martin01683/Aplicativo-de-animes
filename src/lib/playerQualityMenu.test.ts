@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPlayerQualityMenuModel } from './playerQualityMenu';
+import { buildPlayerQualityMenuModel, resolveActiveQualityLabel } from './playerQualityMenu';
 
 describe('buildPlayerQualityMenuModel', () => {
   it('eliminates Nível 1 and redundant Automático for single-level HLS streams using detected video height', () => {
@@ -94,6 +94,78 @@ describe('buildPlayerQualityMenuModel', () => {
       tierBadge: 'HD',
       isActive: true,
       readOnly: true,
+    });
+  });
+
+  it('replaces Unknown / generic stream labels with the real detected video resolution', () => {
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: 'Unknown',
+        effectiveDetectedHeight: 1080,
+      })
+    ).toBe('1080p');
+
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: 'Torrent',
+        effectiveDetectedHeight: 720,
+      })
+    ).toBe('720p');
+
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: 'Unknown · Offline',
+        effectiveDetectedHeight: 1080,
+      })
+    ).toBe('1080p · Offline');
+
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: 'Unknown',
+        effectiveDetectedHeight: 0,
+      })
+    ).toBe('Unknown');
+
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: '1080p (Full HD)',
+        effectiveDetectedHeight: 1080,
+      })
+    ).toBe('1080p');
+
+    expect(
+      resolveActiveQualityLabel({
+        activeHlsLevel: -1,
+        hlsLevels: [],
+        activeStreamLabel: '720p (HD) · Offline',
+        effectiveDetectedHeight: 720,
+      })
+    ).toBe('720p · Offline');
+
+    const model = buildPlayerQualityMenuModel({
+      hlsLevels: [],
+      activeHlsLevel: -1,
+      sortedStreams: [
+        { label: 'Unknown', height: 0, url: 'http://127.0.0.1:43210/stream/tok/s1', format: 'unknown' },
+      ],
+      selectedStreamIdx: 0,
+      useNativeVlc: false,
+      effectiveDetectedHeight: 1080,
+      activeQualityLabel: '1080p',
+    });
+    expect(model.options[0]).toMatchObject({
+      label: '1080p',
+      tierBadge: 'Full HD',
     });
   });
 });

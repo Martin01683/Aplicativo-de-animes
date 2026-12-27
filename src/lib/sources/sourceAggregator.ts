@@ -1,3 +1,4 @@
+import { fetchXemSceneAliasesForTvdbId } from '../catalog/providers/xemProvider.ts';
 import type { HttpFetcher } from '../httpTypes.ts';
 import type { PlayerOption, ResolvedEmbed } from '../types.ts';
 import { isSafeExternalHttpUrl } from '../urlSafety.ts';
@@ -96,8 +97,14 @@ export async function aggregateEpisodeServers(
     .slice()
     .sort((a, b) => a.priority - b.priority);
 
+  const { externalIds, mediaType } = query;
+  const seasonNames =
+    query.seasonNames ??
+    (externalIds?.tvdbId && mediaType !== 'movie' && activeSources.length > 0
+      ? await fetchXemSceneAliasesForTvdbId(fetchHttp, externalIds.tvdbId)
+      : []);
   const settled = await Promise.all(
-    activeSources.map((source) => resolveFromSingleSource(fetchHttp, source, query))
+    activeSources.map((source) => resolveFromSingleSource(fetchHttp, source, { ...query, seasonNames }))
   );
 
   const aggregatedOptions: AggregatedServerOption[] = [];
@@ -124,12 +131,13 @@ export async function aggregateEpisodeServers(
 export async function resolveEmbedByUrl(
   fetchHttp: HttpFetcher,
   rawEmbedUrl: string,
-  baseReferer?: string
+  baseReferer?: string,
+  options: { signal?: AbortSignal } = {}
 ): Promise<ResolvedEmbed> {
   if (isHinataSoulEmbedUrl(rawEmbedUrl)) {
     return resolveHinataSoulEmbed(fetchHttp, rawEmbedUrl, baseReferer);
   }
-  return resolveTopAnimesEmbed(fetchHttp, rawEmbedUrl, baseReferer);
+  return resolveTopAnimesEmbed(fetchHttp, rawEmbedUrl, baseReferer, options);
 }
 
 /**
@@ -146,7 +154,8 @@ export async function resolveServerOptionToStreams(
     | 'directReferer'
     | 'directSubtitles'
     | 'qualityLabel'
-  >
+  >,
+  options: { signal?: AbortSignal } = {}
 ): Promise<ResolvedEmbed> {
   if (option.directStreamUrl && isSafeExternalHttpUrl(option.directStreamUrl)) {
     const format =
@@ -174,7 +183,7 @@ export async function resolveServerOptionToStreams(
     };
   }
 
-  return resolveEmbedByUrl(fetchHttp, option.embedUrl, option.directReferer);
+  return resolveEmbedByUrl(fetchHttp, option.embedUrl, option.directReferer, options);
 }
 
 /**

@@ -31,6 +31,7 @@ interface AniListTagPickerProps {
   onToggleTag: (tagName: string) => void;
   onChangeMinimumTagRank?: (nextValue: number) => void;
   onClearAll: () => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 function normalizeSearchToken(value: string): string {
@@ -186,6 +187,7 @@ export function AniListTagPicker({
   onToggleTag,
   onChangeMinimumTagRank,
   onClearAll,
+  onOpenChange,
 }: AniListTagPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -193,9 +195,41 @@ export function AniListTagPicker({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const didMountOpenSyncRef = useRef(false);
+  const openedSelectionSnapshotRef = useRef<string | null>(null);
 
   const clampedMinTagRank = Math.min(100, Math.max(0, Math.round(minimumTagRank)));
   const isCustomMinTagRank = clampedMinTagRank !== defaultMinimumTagRank;
+  const currentSelectionSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        g: [...selectedGenres].sort(),
+        eg: [...excludedGenres].sort(),
+        t: [...selectedTags].sort(),
+        et: [...excludedTags].sort(),
+        r: selectedTags.length > 0 ? clampedMinTagRank : defaultMinimumTagRank,
+      }),
+    [selectedGenres, excludedGenres, selectedTags, excludedTags, clampedMinTagRank, defaultMinimumTagRank]
+  );
+  const hasPendingChangesWhileOpen =
+    open &&
+    openedSelectionSnapshotRef.current !== null &&
+    openedSelectionSnapshotRef.current !== currentSelectionSnapshot;
+
+  useEffect(() => {
+    if (!didMountOpenSyncRef.current) {
+      didMountOpenSyncRef.current = true;
+      return;
+    }
+    if (open) {
+      openedSelectionSnapshotRef.current = currentSelectionSnapshot;
+    } else {
+      openedSelectionSnapshotRef.current = null;
+    }
+    onOpenChange?.(open);
+    // Intentionally sync only when `open` transitions so snapshot captures initial state on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, onOpenChange]);
   const latestRankRef = useRef(clampedMinTagRank);
   latestRankRef.current = clampedMinTagRank;
 
@@ -282,6 +316,7 @@ export function AniListTagPicker({
   useEffect(() => {
     if (!open) {
       setHoveredTag(null);
+      setQuery('');
       return;
     }
 
@@ -783,9 +818,13 @@ export function AniListTagPicker({
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 font-medium text-slate-200 hover:border-white/30 hover:text-white"
+                className={`rounded-md border px-2.5 py-0.5 font-medium transition-colors ${
+                  hasPendingChangesWhileOpen
+                    ? 'border-[#f97316] bg-[#f97316] text-[#0d0f12] hover:bg-[#fb923c]'
+                    : 'border-white/15 bg-white/5 text-slate-200 hover:border-white/30 hover:text-white'
+                }`}
               >
-                Fechar
+                {hasPendingChangesWhileOpen ? 'Aplicar' : 'Fechar'}
               </button>
             </div>
           </div>

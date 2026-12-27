@@ -50,6 +50,11 @@ describe('android/app/build.gradle - release signing and versioning', () => {
     assert.match(gradle, /versionName\s+appVersionName/);
     assert.doesNotMatch(gradle, /versionCode\s+\d+/);
   });
+  it('gives debug builds an isolated applicationIdSuffix and distinct test app name for side-by-side installs', () => {
+    assert.match(gradle, /debug\s*\{[\s\S]*?applicationIdSuffix\s+['"]\.debug['"]/);
+    const debugStrings = read('android/app/src/debug/res/values/strings.xml');
+    assert.match(debugStrings, /<string name="app_name">Anisync Teste<\/string>/);
+  });
 });
 
 describe('signing keys are never committed', () => {

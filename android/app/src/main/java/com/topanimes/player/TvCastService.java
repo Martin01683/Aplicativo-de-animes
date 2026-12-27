@@ -545,7 +545,7 @@ public class TvCastService extends Service {
         deliveryPreference = (modePref != null && !modePref.trim().isEmpty())
             ? modePref.trim().toLowerCase(Locale.ROOT)
             : "auto";
-        boolean isLocalOffline = TvCastProtocol.parseLocalOfflineAsset(streamUrl) != null;
+        boolean isLocalOnlySource = TvCastProtocol.isLocalOnlyCastSourceUrl(streamUrl);
         boolean sameDeviceReconnect = sessionActive
             && activeDevice != null
             && activeDevice.id.equals(parsedDevice.id)
@@ -553,7 +553,7 @@ public class TvCastService extends Service {
         activeDevice = parsedDevice;
         sessionActive = true;
         // Always reset deliveryMode immediately so controls never vanish after a previous lan-link session
-        deliveryMode = (!isLocalOffline && "direct".equals(deliveryPreference))
+        deliveryMode = (!isLocalOnlySource && "direct".equals(deliveryPreference))
             ? "direct"
             : "background-proxy";
         status = "connecting";
@@ -661,6 +661,15 @@ public class TvCastService extends Service {
             if (offline != null) {
                 return TvCastProtocol.buildLanOfflineAssetUrl(base, lanSecretToken, offline.downloadId, offline.fileName);
             }
+            TvCastProtocol.LocalTorrentStream localTorrent = TvCastProtocol.parseLocalTorrentStream(sUrl);
+            if (localTorrent != null) {
+                return TvCastProtocol.buildLanTorrentStreamUrl(
+                    base,
+                    lanSecretToken,
+                    localTorrent.sessionId,
+                    TorrentEnginePlugin.getActiveStreamFileExtension(sUrl)
+                );
+            }
             if (!TvCastProtocol.isSafeExternalHttpUrl(sUrl)) return "";
             boolean isHls = TvCastProtocol.isHlsStreamUrl(sUrl, sFmt);
             return TvCastProtocol.buildLanProxyUrl(base, lanSecretToken, sUrl, sRef, false, isHls);
@@ -731,6 +740,9 @@ public class TvCastService extends Service {
     private TvCastProtocol.HlsPlaylistInfo resolveDlnaHlsPlanIfApplicable(int gen, boolean knownHls) {
         if (gen != castSessionGen.get()) return null;
         try {
+            if (TvCastProtocol.parseLocalTorrentStream(streamUrl) != null) {
+                return null;
+            }
             TvCastProtocol.LocalOfflineAsset localOffline = TvCastProtocol.parseLocalOfflineAsset(streamUrl);
             if (localOffline != null) {
                 if (!knownHls && !localOffline.fileName.toLowerCase(Locale.ROOT).endsWith(".m3u8")) {
@@ -819,10 +831,13 @@ public class TvCastService extends Service {
 
         TvCastProtocol.LocalOfflineAsset localOffline = TvCastProtocol.parseLocalOfflineAsset(streamUrl);
         boolean isLocalOffline = localOffline != null;
-        boolean isHls = TvCastProtocol.isHlsStreamUrl(streamUrl, streamFormat);
+        TvCastProtocol.LocalTorrentStream localTorrent = TvCastProtocol.parseLocalTorrentStream(streamUrl);
+        boolean isLocalTorrent = localTorrent != null;
+        boolean isLocalOnlySource = isLocalOffline || isLocalTorrent;
+        boolean isHls = !isLocalTorrent && TvCastProtocol.isHlsStreamUrl(streamUrl, streamFormat);
         boolean isDlnaDevice = TvCastProtocol.PROTOCOL_DLNA.equals(activeDevice.protocol);
 
-        if (isDlnaDevice) {
+        if (isDlnaDevice && !isLocalTorrent) {
             boolean shouldProbeHls = isHls
                 || (!isLocalOffline && !"mp4".equalsIgnoreCase(streamFormat));
             if (shouldProbeHls) {
@@ -838,7 +853,9 @@ public class TvCastService extends Service {
             }
         }
 
-        String mimeType = TvCastProtocol.inferStreamMimeType(streamUrl, isHls ? "hls" : streamFormat);
+        String mimeType = isLocalTorrent
+            ? TorrentEnginePlugin.getActiveStreamContentType(streamUrl)
+            : TvCastProtocol.inferStreamMimeType(streamUrl, isHls ? "hls" : streamFormat);
         String builtLanUrl = ensureLanStreamUrlForCurrentMedia();
         lanStreamUrl = builtLanUrl;
         if (!builtLanUrl.isEmpty()) {
@@ -847,8 +864,9 @@ public class TvCastService extends Service {
 
         // For DLNA Smart TVs, use short query-free LAN URLs (/cast/<token>/m<gen>/video.mp4 or playlist.m3u8)
         // so strict UPnP XML parsers never choke on long URLs or &amp; query strings.
+        // Offline and local torrent LAN URLs are already query-free with their exact container extension.
         String dlnaStandardLanUrl = builtLanUrl;
-        if (isDlnaDevice && !isLocalOffline && !builtLanUrl.isEmpty()) {
+        if (isDlnaDevice && !isLocalOnlySource && !builtLanUrl.isEmpty()) {
             String cleanUrl = buildActiveLanCleanUrl(gen, isHls);
             if (!cleanUrl.isEmpty()) {
                 dlnaStandardLanUrl = cleanUrl;
@@ -860,7 +878,7 @@ public class TvCastService extends Service {
 
         boolean hasActiveSubtitle = !subtitleDisabled && !subtitleUrl.isEmpty();
         boolean canTryDirect = !forceProxy
-            && !isLocalOffline
+            && !isLocalOnlySource
             && !"proxy".equals(deliveryPreference)
             && !isHls
             && !hasActiveSubtitle;
@@ -877,7 +895,7 @@ public class TvCastService extends Service {
         if (targetUrl.isEmpty()) {
             String preferredProxyUrl = isDlnaDevice ? dlnaStandardLanUrl : builtLanUrl;
             if (preferredProxyUrl.isEmpty()) {
-                if (!isLocalOffline && probeDirectPlayable(streamUrl)) {
+                if (!isLocalOnlySource && probeDirectPlayable(streamUrl)) {
                     targetUrl = streamUrl;
                     chosenMode = "direct";
                 } else {
@@ -1680,6 +1698,9 @@ public class TvCastService extends Service {
         pollFuture = scheduler.scheduleAtFixedRate(() -> {
             if (gen != castSessionGen.get() || !sessionActive) return;
             try {
+                if (TvCastProtocol.parseLocalTorrentStream(streamUrl) != null) {
+                    TorrentEnginePlugin.touchStreamSession(streamUrl);
+                }
                 ChromecastController cc;
                 DlnaController dc;
                 synchronized (sessionLock) {
@@ -1828,6 +1849,15 @@ public class TvCastService extends Service {
         if (offline != null) {
             return TvCastProtocol.buildLanOfflineAssetUrl(base, lanSecretToken, offline.downloadId, offline.fileName);
         }
+        TvCastProtocol.LocalTorrentStream localTorrent = TvCastProtocol.parseLocalTorrentStream(streamUrl);
+        if (localTorrent != null) {
+            return TvCastProtocol.buildLanTorrentStreamUrl(
+                base,
+                lanSecretToken,
+                localTorrent.sessionId,
+                TorrentEnginePlugin.getActiveStreamFileExtension(streamUrl)
+            );
+        }
         boolean isHls = TvCastProtocol.isHlsStreamUrl(streamUrl, streamFormat);
         return TvCastProtocol.buildLanProxyUrl(base, lanSecretToken, streamUrl, referer, false, isHls);
     }
@@ -1965,6 +1995,21 @@ public class TvCastService extends Service {
                 return;
             }
 
+            if (relPath.startsWith("torrent/")) {
+                String torrentSpec = relPath.substring("torrent/".length());
+                int slashIdx = torrentSpec.indexOf('/');
+                String reqSessionId = slashIdx > 0 ? torrentSpec.substring(0, slashIdx) : torrentSpec;
+                String resolvedTorrentUrl = TorrentEnginePlugin.getActiveStreamPlaybackUrlBySessionId(reqSessionId);
+                if (resolvedTorrentUrl == null) {
+                    TvCastProtocol.LocalTorrentStream activeParsed = TvCastProtocol.parseLocalTorrentStream(streamUrl);
+                    if (activeParsed != null && activeParsed.sessionId.equals(reqSessionId)) {
+                        resolvedTorrentUrl = activeParsed.rawUrl;
+                    }
+                }
+                serveLanTorrentStream(resolvedTorrentUrl, method, reqHeaders, lanBase, out);
+                return;
+            }
+
             if (relPath.endsWith("/video.ts") || relPath.endsWith("/video-fmp4.mp4")) {
                 boolean isFmp4 = relPath.endsWith("/video-fmp4.mp4");
                 int reqSeekSeq = -1;
@@ -1998,6 +2043,10 @@ public class TvCastService extends Service {
                     lanBase,
                     out
                 );
+                return;
+            }
+            if (TvCastProtocol.parseLocalTorrentStream(targetUrl) != null) {
+                serveLanTorrentStream(targetUrl, method, reqHeaders, lanBase, out);
                 return;
             }
 
@@ -2731,6 +2780,92 @@ public class TvCastService extends Service {
             }
         }
         out.flush();
+    }
+
+    private void serveLanTorrentStream(
+        String localLoopbackUrl,
+        String method,
+        Map<String, String> reqHeaders,
+        String lanBase,
+        OutputStream out
+    ) throws IOException {
+        if (!"GET".equals(method) && !"HEAD".equals(method)) {
+            writeLanSimpleError(out, 405, "Method Not Allowed", "Method Not Allowed");
+            return;
+        }
+        TvCastProtocol.LocalTorrentStream parsed = TvCastProtocol.parseLocalTorrentStream(localLoopbackUrl);
+        if (parsed == null || !TorrentEnginePlugin.isActiveStreamPlaybackUrl(parsed.rawUrl)) {
+            writeLanSimpleError(out, 404, "Not Found", "Torrent stream session unavailable");
+            return;
+        }
+        TorrentEnginePlugin.touchStreamSession(parsed.rawUrl);
+
+        String captionHeaderUrl = (!subtitleDisabled && !activeSubtitleSourceUrl.isEmpty())
+            ? (lanBase + "/cast/" + lanSecretToken + "/subtitle.srt")
+            : null;
+        String rangeHeader = reqHeaders.get("range");
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(parsed.rawUrl).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(60000);
+            conn.setRequestMethod(method);
+            if (!"HEAD".equals(method) && rangeHeader != null && !rangeHeader.trim().isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader.trim());
+            }
+
+            int code = conn.getResponseCode();
+            String statusText = code == 206
+                ? "Partial Content"
+                : code == 416
+                    ? "Range Not Satisfiable"
+                    : code == 404
+                        ? "Not Found"
+                        : code >= 200 && code < 300
+                            ? "OK"
+                            : "Error";
+            String contentType = conn.getContentType();
+            if (contentType == null || contentType.trim().isEmpty()) {
+                contentType = TorrentEnginePlugin.getActiveStreamContentType(parsed.rawUrl);
+            }
+            long contentLen = conn.getContentLengthLong();
+            String contentRange = conn.getHeaderField("Content-Range");
+            String acceptRanges = conn.getHeaderField("Accept-Ranges");
+            if (acceptRanges == null || acceptRanges.trim().isEmpty()) {
+                acceptRanges = "bytes";
+            }
+
+            writeLanHeaders(
+                out,
+                code,
+                statusText,
+                contentType,
+                contentLen,
+                contentRange,
+                acceptRanges,
+                captionHeaderUrl
+            );
+            if ("HEAD".equals(method) || code >= 400) {
+                out.flush();
+                return;
+            }
+
+            try (InputStream bodyIn = conn.getInputStream()) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = bodyIn.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+        } catch (IOException ioe) {
+            Log.d(TAG, "LAN torrent stream connection closed: " + ioe.getMessage());
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     private void serveLanSubtitle(

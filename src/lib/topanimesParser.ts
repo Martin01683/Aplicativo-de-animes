@@ -25,6 +25,7 @@ import { decodeBasicHtmlEntities, splitAlternativeTitleString } from './catalog/
 import { formatServerLabel } from './serverLabel.ts';
 import {
   buildTapSecureEmbedUrl,
+  decodeHtmlEntitiesDeep,
   extractTapEpisodeButtons,
   parseTapEpisodeIssueScript,
 } from './topanimesProtector.ts';
@@ -388,7 +389,8 @@ function parseArchiveCard(
 
   const rawRating = cleanText(root.find('.rating').text());
   const numericRating = Number.parseFloat(rawRating);
-  const rating = Number.isFinite(numericRating) && numericRating > 0 ? rawRating : '';
+  const rating =
+    Number.isFinite(numericRating) && numericRating > 0 ? Number(numericRating.toFixed(1)).toString() : '';
   const quality = cleanText(root.find('.quality').text());
   const poster = upgradeImageUrl(
     root.find('.poster img').attr('src') || root.find('.poster img').attr('data-src')
@@ -1075,6 +1077,8 @@ export function parseAnimePageHtml(html: string, pageUrl: string): AnimeDetails 
     episodesTotalCount,
     averageDuration,
     myAnimeListUrl,
+    // Only the names of the videos tell it
+    siteKind: episodes.length > 0 && episodes.every((ep) => /^OVA\b/i.test(ep.title)) ? 'OVA' : undefined,
     allSeasonsUrl,
     genres,
     audioType: inferAudioType(title),
@@ -1096,7 +1100,13 @@ export function classifyProviderKind(
     return 'kojima';
   }
   if (lowerUrl.includes('sk-boyceta') || lowerLabel.includes('vidstreaming')) return 'vidstreaming';
-  if (lowerUrl.includes('booonceivu') || lowerLabel.includes('zuplay')) return 'zuplay';
+  if (
+    lowerUrl.includes('booonceivu') ||
+    lowerLabel.includes('zuplay') ||
+    lowerLabel.includes('cloudplay')
+  ) {
+    return 'zuplay';
+  }
   if (
     lowerUrl.includes('csst.online') ||
     lowerUrl.includes('fsst.online') ||
@@ -1311,13 +1321,21 @@ function labelToHeight(label: string, url = ''): number {
 
 function guessStreamFormat(url: string, hintType = ''): StreamFormat {
   let pathname = url;
+  let htParam = '';
   try {
-    pathname = new URL(url).pathname;
+    const parsed = new URL(url);
+    pathname = parsed.pathname;
+    htParam = parsed.searchParams.get('ht') || '';
   } catch {
     // ignore
   }
-  if (/\.m3u8(?:$|\/)/i.test(pathname) || /hls|mpegurl|m3u8/i.test(hintType)) return 'hls';
-  if (/\.(?:mp4|webm|m4v|mkv)\/?$/i.test(pathname) || /videoplayback\/?$/i.test(pathname) || /mp4/i.test(hintType)) {
+  const combinedHint = `${hintType} ${htParam}`;
+  if (/\.m3u8(?:$|\/)/i.test(pathname) || /hls|mpegurl|m3u8/i.test(combinedHint)) return 'hls';
+  if (
+    /\.(?:mp4|webm|m4v|mkv)\/?$/i.test(pathname) ||
+    /videoplayback\/?$/i.test(pathname) ||
+    /mp4/i.test(combinedHint)
+  ) {
     return 'mp4';
   }
   return 'unknown';
@@ -1356,12 +1374,44 @@ function dedupeSubtitles(list: SubtitleTrack[]): SubtitleTrack[] {
   return out;
 }
 
-function tryParseLooseJsArray(raw: string): unknown[] | null {
+function extractInlineJsStringVars(body: string): Map<string, string> {
+  const vars = new Map<string, string>();
+  if (!body) return vars;
+  const re = /(?:^|[\s;,(])(?:(?:var|let|const)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(["'])((?:\\.|(?!\2)[^\\\r\n])*)\2/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body)) !== null) {
+    const name = m[1];
+    const quote = m[2];
+    const val = m[3]
+      .replace(new RegExp(`\\\\${quote}`, 'g'), quote)
+      .replace(/\\\//g, '/')
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h: string) =>
+        String.fromCharCode(Number.parseInt(h, 16))
+      )
+      .replace(/\\\\/g, '\\');
+    if (name && val) {
+      vars.set(name, val);
+    }
+  }
+  return vars;
+}
+
+function tryParseLooseJsArray(raw: string, jsStringVars?: ReadonlyMap<string, string>): unknown[] | null {
   // Replace unquoted keys after `{` or `,`, convert single-quoted strings safely, strip trailing commas
   let normalized = raw.replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":');
   normalized = normalized.replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, inner: string) =>
     JSON.stringify(inner.replace(/\\'/g, "'"))
   );
+  if (jsStringVars && jsStringVars.size > 0) {
+    normalized = normalized.replace(
+      /(:\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*[,}\]])/g,
+      (full, prefix: string, ident: string, suffix: string) => {
+        if (ident === 'true' || ident === 'false' || ident === 'null') return full;
+        const resolved = jsStringVars.get(ident);
+        return resolved !== undefined ? `${prefix}${JSON.stringify(resolved)}${suffix}` : full;
+      }
+    );
+  }
   normalized = normalized.replace(/,\s*([}\]])/g, '$1');
   try {
     const parsed = JSON.parse(normalized);
@@ -1662,8 +1712,10 @@ export function extractStreamsFromEmbed(
 
   // 3. Blogger (<c-wiz data-p="..."> containing googlevideo.com/videoplayback)
   if (scanBody.includes('googlevideo.com/videoplayback')) {
-    const unescaped = scanBody.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
-      String.fromCharCode(Number.parseInt(h, 16))
+    const unescaped = decodeHtmlEntitiesDeep(
+      scanBody.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+        String.fromCharCode(Number.parseInt(h, 16))
+      )
     );
     const re = /\["(https:\/\/[^"\s]+?googlevideo\.com\/videoplayback\?[^"\s]+)",\[(\d+)\]\]/g;
     let m: RegExpExecArray | null;
@@ -1673,7 +1725,7 @@ export function extractStreamsFromEmbed(
       streams.push({
         label: height ? `${height}p` : `itag ${itag}`,
         height,
-        url: m[1],
+        url: decodeHtmlEntitiesDeep(m[1]),
         format: 'mp4',
       });
     }
@@ -1688,9 +1740,10 @@ export function extractStreamsFromEmbed(
   }
 
   // 4. JW Player (`jwplayer(...).setup({...})`) & generic inline stream scan
+  const jsStringVars = extractInlineJsStringVars(scanBody);
   const jwSourcesMatch = scanBody.match(/sources\s*:\s*(\[[\s\S]*?\])/);
   if (jwSourcesMatch) {
-    const parsed = tryParseLooseJsArray(jwSourcesMatch[1]) as
+    const parsed = tryParseLooseJsArray(jwSourcesMatch[1], jsStringVars) as
       | Array<{ file?: string; src?: string; url?: string; label?: string; type?: string }>
       | null;
     if (parsed) {
@@ -1717,7 +1770,7 @@ export function extractStreamsFromEmbed(
   // Extract JW Player tracks if present
   const tracksMatch = scanBody.match(/tracks\s*:\s*(\[[\s\S]*?\])/);
   if (tracksMatch) {
-    const parsed = tryParseLooseJsArray(tracksMatch[1]) as
+    const parsed = tryParseLooseJsArray(tracksMatch[1], jsStringVars) as
       | Array<{ file?: string; label?: string; kind?: string; default?: boolean }>
       | null;
     if (parsed) {
@@ -1763,6 +1816,13 @@ export function extractStreamsFromEmbed(
   const imageMatch = scanBody.match(/["']?image["']?\s*:\s*["'](https?:\/\/[^"']+)["']/i);
   if (!poster && imageMatch?.[1] && isSafeExternalHttpUrl(imageMatch[1])) {
     poster = imageMatch[1];
+  }
+  if (!poster) {
+    const imageVarMatch = scanBody.match(/["']?image["']?\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\b/);
+    const resolvedPoster = imageVarMatch?.[1] ? jsStringVars.get(imageVarMatch[1]) : undefined;
+    if (resolvedPoster && isSafeExternalHttpUrl(resolvedPoster)) {
+      poster = resolvedPoster;
+    }
   }
 
   return {

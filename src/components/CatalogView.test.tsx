@@ -1,4 +1,4 @@
-import { render } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { CatalogView, type ArchiveCategoryState } from './CatalogView';
 import type { CatalogMediaItem, WatchHistoryEntry } from '../lib/types';
@@ -120,6 +120,7 @@ function renderCatalogView(overrides: Partial<Parameters<typeof CatalogView>[0]>
       onToggleFavorite={vi.fn()}
       onToggleMuteFavorite={vi.fn()}
       onOpenDownloadSettings={vi.fn()}
+      onOpenSeedingSettings={vi.fn()}
       onClearHistory={vi.fn()}
       onRemoveHistoryEntry={vi.fn()}
       onRemoveHistoryAnime={vi.fn()}
@@ -139,6 +140,30 @@ function renderCatalogView(overrides: Partial<Parameters<typeof CatalogView>[0]>
     />
   );
 }
+
+describe('CatalogView A–Z index', () => {
+  it('tells the name on the sites of a work that is named with another letter', () => {
+    const card = { url: '', kind: 'anime' as const, poster: 'https://img/poster.jpg', audioType: 'LEG' as const };
+    const { container, getByText, getAllByText } = renderCatalogView({
+      activeSection: 'catalog',
+      selectedGlossary: 'D',
+      filteredCatalog: {
+        ...EMPTY_ARCHIVE,
+        initialized: true,
+        items: [
+          { ...card, id: '1', title: 'The Irregular Witch', indexedAs: 'Dekoboko Majo no Oyako Jijou' },
+          { ...card, id: '2', title: 'Death Note' },
+        ],
+      },
+    });
+    fireEvent.click(getByText('Nos Provedores'));
+    expect(getByText('The Irregular Witch').closest('button')).toBe(
+      getByText('Dekoboko Majo no Oyako Jijou').closest('button')
+    );
+    expect(getAllByText('Death Note')).toHaveLength(1);
+    expect(container.textContent).toContain('Títulos com "D"');
+  });
+});
 
 describe('CatalogView unified episode card hierarchy', () => {
   it('renders anime title BEFORE episode subtitle consistently on both Continuar Assistindo and Novos Lançamentos without duplicating the episode in metadata', () => {
@@ -161,7 +186,10 @@ describe('CatalogView unified episode card hierarchy', () => {
 
     const releaseCard = releaseHeading!.closest('button')!;
     const releaseEpisode = releaseCard.querySelector('[data-card-episode-label]');
-    expect(releaseEpisode?.textContent).toBe('Episódio 9 (Sem Censura)');
+    expect(releaseEpisode?.textContent).toBe('Episódio 9');
+    expect(releaseCard.querySelector('[data-episode-uncensored="true"]')?.textContent).toBe(
+      'Sem censura'
+    );
     expect(
       Boolean(
         releaseHeading!.compareDocumentPosition(releaseEpisode!) & Node.DOCUMENT_POSITION_FOLLOWING
@@ -194,5 +222,113 @@ describe('CatalogView unified episode card hierarchy', () => {
         knightHeading!.compareDocumentPosition(knightEpisode!) & Node.DOCUMENT_POSITION_FOLLOWING
       )
     ).toBe(true);
+  });
+
+  it('displays season >= 2 on the anime title (<h3>) rather than inside the episode label on Continuar Assistindo and Novos Lançamentos cards', () => {
+    const { container } = renderCatalogView({
+      activeSection: 'releases',
+      history: [
+        {
+          url: 'https://topanimes.net/episodio/frieren-2-episodio-1/',
+          title: 'T2 · EP 1 — Vamos então?',
+          seriesTitle: 'Frieren e a Jornada para o Além',
+          seriesUrl: 'https://topanimes.net/animes/frieren/',
+          poster: 'https://img.example.com/frieren-s2.jpg',
+          kind: 'episode',
+          watchedAt: '2026-12-20T10:00:00Z',
+          positionSec: 120,
+          durationSec: 1440,
+          completed: false,
+          seasonNumber: 2,
+          episodeNumber: 1,
+        },
+      ],
+      releases: [
+        {
+          id: 'rel-frieren-s2',
+          title: 'Sousou no Frieren',
+          episodeLabel: 'T2 · EP 3 — Novo Caminho',
+          url: 'https://topanimes.net/episodio/frieren-2-episodio-3/',
+          kind: 'episode',
+          poster: 'https://img.example.com/frieren-s2.jpg',
+          audioType: 'LEG',
+        },
+      ],
+    });
+
+    const headings = Array.from(container.querySelectorAll('h3'));
+    const cwHeading = headings.find((h) => h.textContent?.includes('Frieren e a Jornada para o Além'));
+    expect(cwHeading?.textContent).toBe('Frieren e a Jornada para o Além — 2ª Temporada');
+    const cwEpisode = cwHeading!.closest('button')!.querySelector('[data-card-episode-label]');
+    expect(cwEpisode?.textContent).toBe('EP 1 — Vamos então?');
+
+    const relHeading = headings.find((h) => h.textContent?.includes('Sousou no Frieren'));
+    expect(relHeading?.textContent).toBe('Sousou no Frieren — 2ª Temporada');
+    const relEpisode = relHeading!.closest('button')!.querySelector('[data-card-episode-label]');
+    expect(relEpisode?.textContent).toBe('EP 3 — Novo Caminho');
+  });
+});
+
+describe('cards of works', () => {
+  const card = (more: Partial<CatalogMediaItem>): CatalogMediaItem => ({
+    id: 'fool-night',
+    title: 'Fool Night',
+    url: 'https://topanimes.org/animes/fool-night/',
+    kind: 'anime',
+    poster: '',
+    audioType: null,
+    year: '2026',
+    rating: '8.27',
+    sourceServerName: 'TopAnimes',
+    ...more,
+  });
+  const showInHome = (item: CatalogMediaItem) => {
+    renderCatalogView({
+      catalog: {
+        calendar: [],
+        releases: [],
+        animes: [item],
+        movies: [],
+        sourceMode: 'live',
+        fetchedAt: '2026-12-23T00:00:00Z',
+      },
+    });
+    return screen.getByRole('heading', { name: item.title }).closest('button')!;
+  };
+
+  it('do not say which site has it', () => {
+    const shown = showInHome(card({}));
+    expect(shown.querySelector('[data-card-meta-line]')?.textContent).toBe('2026 · ★ 8.27');
+  });
+
+  it.each([
+    { hasLeg: true, hasDub: true, audios: 'DUB · LEG' },
+    { hasLeg: true, hasDub: false, audios: 'LEG' },
+    { hasLeg: false, hasDub: true, audios: 'DUB' },
+  ])('say every audio it has: $audios', ({ hasLeg, hasDub, audios }) => {
+    const providerAvailability = { available: true, hasLeg, hasDub, providerNames: ['TopAnimes'] };
+    expect(within(showInHome(card({ providerAvailability }))).getByText(audios)).toBeTruthy();
+  });
+});
+
+describe('an image that does not load', () => {
+  const [first, next] = ['https://artworks.thetvdb.com/1.jpg', 'https://image.tmdb.org/1.jpg'];
+  const imageAfterFailure = () => {
+    fireEvent.error(screen.getByRole('img', { name: 'Fool Night' }));
+    return screen.getByRole('img', { name: 'Fool Night' }).getAttribute('src');
+  };
+
+  it('of an episode gives way to that of the next source', () => {
+    const release = { id: '1', title: 'Fool Night', url: 'https://topanimes.org/episodio/fool-night-episodio-1/', kind: 'episode' as const, audioType: 'LEG' as const };
+    renderCatalogView({ releases: [{ ...release, poster: first, fallbackPoster: next }] });
+    expect(imageAfterFailure()).toBe(next);
+  });
+
+  it('of a film in "Filmes em Destaque" gives way to that of the next source', () => {
+    const film = { id: '1', title: 'Fool Night', url: 'https://topanimes.org/filmes/fool-night/', backdrop: first, fallbackBackdrop: next };
+    renderCatalogView({ activeSection: 'catalog', archiveCategory: 'movies', sliderMovies: [film] });
+    const providers = screen.queryByText('Nos Provedores');
+    if (providers) fireEvent.click(providers);
+    expect(imageAfterFailure()).toBe(next);
   });
 });

@@ -33,6 +33,7 @@ import {
   formatPopularAniListTagLabel,
 } from '../lib/catalog/anilistConstants';
 import { registerAndroidBackOverlay } from '../lib/androidBackStack';
+import { StyledSelect } from './StyledSelect';
 import {
   loadCatalogFiltersSession,
   loadCatalogTagSession,
@@ -44,10 +45,10 @@ import { getTagRelevanceLabel } from '../lib/mediaTags';
 import {
   fetchDiscoverCatalogCached,
   fetchDiscoverTaxonomyCached,
-  verifyDiscoverItemAvailability,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
 import { applyVerifiedDiscoverAvailability } from '../lib/catalog/discoverAvailability';
+import { useAvailabilityChecks } from '../hooks/useAvailabilityChecks';
 import type {
   AniListCountry,
   AniListDiscoverFilters,
@@ -174,26 +175,6 @@ export function computeAnchoredCardPosition(params: {
   return { left, top };
 }
 
-const MAX_PARALLEL_AVAILABILITY_CHECKS = 3;
-const NOT_FOUND_ON_PROVIDERS: ProviderAvailabilityInfo = {
-  available: false,
-  hasLeg: false,
-  hasDub: false,
-  providerNames: [],
-};
-
-interface AvailabilityChecksState {
-  requested: Set<string>;
-  queue: CatalogMediaItem[];
-  running: number;
-  forceRefresh: boolean;
-  cancelled: boolean;
-}
-
-function createAvailabilityChecksState(forceRefresh = false): AvailabilityChecksState {
-  return { requested: new Set(), queue: [], running: 0, forceRefresh, cancelled: false };
-}
-
 export function AniListDiscoverPanel({
   active,
   isHidden = false,
@@ -223,21 +204,13 @@ export function AniListDiscoverPanel({
   const [minimumTagRank, setMinimumTagRank] = useState<number>(
     () => initialTagSessionRef.current!.minimumTagRank
   );
-  const [debouncedMinTagRank, setDebouncedMinTagRank] = useState<number>(
-    () => initialTagSessionRef.current!.minimumTagRank
-  );
   const [tagMinRanks, setTagMinRanks] = useState<Record<string, number>>(
-    () => initialTagSessionRef.current!.tagMinRanks
-  );
-  const [debouncedTagMinRanks, setDebouncedTagMinRanks] = useState<Record<string, number>>(
     () => initialTagSessionRef.current!.tagMinRanks
   );
   const [excludeTagMinRanks, setExcludeTagMinRanks] = useState<Record<string, number>>(
     () => initialTagSessionRef.current!.excludeTagMinRanks
   );
-  const [debouncedExcludeTagMinRanks, setDebouncedExcludeTagMinRanks] = useState<
-    Record<string, number>
-  >(() => initialTagSessionRef.current!.excludeTagMinRanks);
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
   const [editingTagRankName, setEditingTagRankName] = useState<string | null>(null);
   const [inspectingExcludedTagName, setInspectingExcludedTagName] = useState<string | null>(null);
   const [genreRankInfoName, setGenreRankInfoName] = useState<string | null>(null);
@@ -267,12 +240,19 @@ export function AniListDiscoverPanel({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const [rateLimitRetry, setRateLimitRetry] = useState<{
+    seconds: number;
+    filterKey: string;
+  } | null>(null);
   const [loadMoreError, setLoadMoreError] = useState('');
   const [initialized, setInitialized] = useState(false);
 
   const requestSeqRef = useRef(0);
-  // Cards que chegam como "Verificando…" são conferidos nos provedores aos poucos, até 3 por vez.
-  const availabilityChecksRef = useRef<AvailabilityChecksState>(createAvailabilityChecksState());
+  const activeDiscoverAbortRef = useRef<AbortController | null>(null);
+  const lastCommittedFilterKeyRef = useRef<string | null>(null);
+  const prevTagPickerOpenRef = useRef(false);
+  const prevFloatingChipOpenRef = useRef(false);
+  const autoRetriedFilterKeyRef = useRef<string | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const chipSectionRef = useRef<HTMLDivElement | null>(null);
@@ -335,81 +315,25 @@ export function AniListDiscoverPanel({
     saveCatalogFiltersSession({ sort, onlyAvailable, audio, season, year, format, status, country });
   }, [sort, onlyAvailable, audio, season, year, format, status, country]);
 
-  // Debounce minimumTagRank commits so press-and-hold or dragging only fires 1 API call on release
-  useEffect(() => {
-    if (minimumTagRank === debouncedMinTagRank) return;
-    const timer = window.setTimeout(() => {
-      setDebouncedMinTagRank(minimumTagRank);
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [minimumTagRank, debouncedMinTagRank]);
-
-  const tagMinRanksKey = useMemo(
-    () =>
-      JSON.stringify(
-        Object.entries(tagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
-      ),
-    [tagMinRanks]
-  );
-  const debouncedTagMinRanksKey = useMemo(
-    () =>
-      JSON.stringify(
-        Object.entries(debouncedTagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
-      ),
-    [debouncedTagMinRanks]
-  );
-
-  // Debounce per-tag minimum rank slider drags and rapid preset clicks cleanly
-  useEffect(() => {
-    if (tagMinRanksKey === debouncedTagMinRanksKey) return;
-    const timer = window.setTimeout(() => {
-      setDebouncedTagMinRanks(tagMinRanks);
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [tagMinRanks, tagMinRanksKey, debouncedTagMinRanksKey]);
-
-  const excludeTagMinRanksKey = useMemo(
-    () =>
-      JSON.stringify(
-        Object.entries(excludeTagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
-      ),
-    [excludeTagMinRanks]
-  );
-  const debouncedExcludeTagMinRanksKey = useMemo(
-    () =>
-      JSON.stringify(
-        Object.entries(debouncedExcludeTagMinRanks).sort((a, b) => a[0].localeCompare(b[0]))
-      ),
-    [debouncedExcludeTagMinRanks]
-  );
-
-  useEffect(() => {
-    if (excludeTagMinRanksKey === debouncedExcludeTagMinRanksKey) return;
-    const timer = window.setTimeout(() => {
-      setDebouncedExcludeTagMinRanks(excludeTagMinRanks);
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [excludeTagMinRanks, excludeTagMinRanksKey, debouncedExcludeTagMinRanksKey]);
-
   const isCustomMinTagRank = minimumTagRank !== DEFAULT_ANILIST_MIN_TAG_RANK;
 
   const activeTagMinRanks = useMemo<Record<string, number> | undefined>(() => {
     if (selectedTags.length === 0) return undefined;
     const selectedSet = new Set(selectedTags);
-    const entries = Object.entries(debouncedTagMinRanks).filter(([tag]) =>
-      selectedSet.has(tag)
-    );
+    const entries = Object.entries(tagMinRanks)
+      .filter(([tag]) => selectedSet.has(tag))
+      .sort((a, b) => a[0].localeCompare(b[0]));
     return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-  }, [selectedTags, debouncedTagMinRanks]);
+  }, [selectedTags, tagMinRanks]);
 
   const activeExcludeTagMinRanks = useMemo<Record<string, number> | undefined>(() => {
     if (excludedTags.length === 0) return undefined;
     const excludedSet = new Set(excludedTags);
-    const entries = Object.entries(debouncedExcludeTagMinRanks).filter(([tag]) =>
-      excludedSet.has(tag)
-    );
+    const entries = Object.entries(excludeTagMinRanks)
+      .filter(([tag]) => excludedSet.has(tag))
+      .sort((a, b) => a[0].localeCompare(b[0]));
     return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-  }, [excludedTags, debouncedExcludeTagMinRanks]);
+  }, [excludedTags, excludeTagMinRanks]);
 
   const activeFilters = useMemo<AniListDiscoverFilters>(
     () => ({
@@ -419,8 +343,8 @@ export function AniListDiscoverPanel({
       tags: selectedTags.length > 0 ? selectedTags : undefined,
       excludeTags: excludedTags.length > 0 ? excludedTags : undefined,
       minimumTagRank:
-        selectedTags.length > 0 && debouncedMinTagRank !== DEFAULT_ANILIST_MIN_TAG_RANK
-          ? debouncedMinTagRank
+        selectedTags.length > 0 && minimumTagRank !== DEFAULT_ANILIST_MIN_TAG_RANK
+          ? minimumTagRank
           : undefined,
       tagMinRanks: activeTagMinRanks,
       excludeTagMinRanks: activeExcludeTagMinRanks,
@@ -438,7 +362,7 @@ export function AniListDiscoverPanel({
       excludedGenres,
       selectedTags,
       excludedTags,
-      debouncedMinTagRank,
+      minimumTagRank,
       activeTagMinRanks,
       activeExcludeTagMinRanks,
       season,
@@ -449,6 +373,30 @@ export function AniListDiscoverPanel({
       audio,
       onlyAvailable,
     ]
+  );
+
+  const activeFiltersKey = useMemo(
+    () =>
+      JSON.stringify({
+        sort: activeFilters.sort,
+        genres: activeFilters.genres ? [...activeFilters.genres].sort() : undefined,
+        excludeGenres: activeFilters.excludeGenres
+          ? [...activeFilters.excludeGenres].sort()
+          : undefined,
+        tags: activeFilters.tags ? [...activeFilters.tags].sort() : undefined,
+        excludeTags: activeFilters.excludeTags ? [...activeFilters.excludeTags].sort() : undefined,
+        minimumTagRank: activeFilters.minimumTagRank,
+        tagMinRanks: activeFilters.tagMinRanks,
+        excludeTagMinRanks: activeFilters.excludeTagMinRanks,
+        season: activeFilters.season,
+        year: activeFilters.year,
+        format: activeFilters.format,
+        status: activeFilters.status,
+        country: activeFilters.country,
+        audio: activeFilters.audio,
+        onlyAvailable: activeFilters.onlyAvailable,
+      }),
+    [activeFilters]
   );
 
   const activeFilterCount =
@@ -462,12 +410,6 @@ export function AniListDiscoverPanel({
 
   const prunePerTagRank = useCallback((tagName: string) => {
     setTagMinRanks((prev) => {
-      if (!Object.hasOwn(prev, tagName)) return prev;
-      const next = { ...prev };
-      delete next[tagName];
-      return next;
-    });
-    setDebouncedTagMinRanks((prev) => {
       if (!Object.hasOwn(prev, tagName)) return prev;
       const next = { ...prev };
       delete next[tagName];
@@ -488,22 +430,10 @@ export function AniListDiscoverPanel({
       delete next[tagName];
       return next;
     });
-    setDebouncedTagMinRanks((prev) => {
-      if (!Object.hasOwn(prev, tagName)) return prev;
-      const next = { ...prev };
-      delete next[tagName];
-      return next;
-    });
   }, []);
 
   const pruneExcludedTagRank = useCallback((tagName: string) => {
     setExcludeTagMinRanks((prev) => {
-      if (!Object.hasOwn(prev, tagName)) return prev;
-      const next = { ...prev };
-      delete next[tagName];
-      return next;
-    });
-    setDebouncedExcludeTagMinRanks((prev) => {
       if (!Object.hasOwn(prev, tagName)) return prev;
       const next = { ...prev };
       delete next[tagName];
@@ -519,12 +449,6 @@ export function AniListDiscoverPanel({
 
   const resetExcludedTagMinRank = useCallback((tagName: string) => {
     setExcludeTagMinRanks((prev) => {
-      if (!Object.hasOwn(prev, tagName)) return prev;
-      const next = { ...prev };
-      delete next[tagName];
-      return next;
-    });
-    setDebouncedExcludeTagMinRanks((prev) => {
       if (!Object.hasOwn(prev, tagName)) return prev;
       const next = { ...prev };
       delete next[tagName];
@@ -890,11 +814,8 @@ export function AniListDiscoverPanel({
       excludedTags: [],
     });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
-    setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setTagMinRanks({});
-    setDebouncedTagMinRanks({});
     setExcludeTagMinRanks({});
-    setDebouncedExcludeTagMinRanks({});
     setEditingTagRankName(null);
     setInspectingExcludedTagName(null);
     setGenreRankInfoName(null);
@@ -909,11 +830,8 @@ export function AniListDiscoverPanel({
       excludedTags: [],
     });
     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
-    setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
     setTagMinRanks({});
-    setDebouncedTagMinRanks({});
     setExcludeTagMinRanks({});
-    setDebouncedExcludeTagMinRanks({});
     setEditingTagRankName(null);
     setInspectingExcludedTagName(null);
     setGenreRankInfoName(null);
@@ -943,18 +861,41 @@ export function AniListDiscoverPanel({
     return map;
   }, [taxonomyTags]);
 
+  // Cards que chegam como "Verificando…" são conferidos nos provedores aos poucos.
+  const audioFilter: DiscoverAudioFilter = activeFilters.audio || 'ALL';
+  const handleAvailabilityChecked = useCallback(
+    (itemId: string, availability: ProviderAvailabilityInfo) =>
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId && (it.providerAvailability?.unverified || it.providerAvailability?.mayHaveOtherAudio)
+            ? applyVerifiedDiscoverAvailability(it, availability, audioFilter)
+            : it
+        )
+      ),
+    [audioFilter]
+  );
+  const restartAvailabilityChecks = useAvailabilityChecks(items, handleAvailabilityChecked, {
+    audio: audioFilter,
+    isPaused: !active || isHidden,
+  });
+
   const loadPage = useCallback(
     async (pageToLoad: number, append: boolean, forceRefresh = false) => {
       const seq = ++requestSeqRef.current;
+      let controller: AbortController | null = null;
       if (append) {
         setLoadingMore(true);
         setLoadMoreError('');
       } else {
+        activeDiscoverAbortRef.current?.abort();
+        controller = new AbortController();
+        activeDiscoverAbortRef.current = controller;
+        lastCommittedFilterKeyRef.current = activeFiltersKey;
         // Nova lista (outros filtros ou atualização): descarta as conferências da lista anterior.
-        availabilityChecksRef.current.cancelled = true;
-        availabilityChecksRef.current = createAvailabilityChecksState(forceRefresh);
+        restartAvailabilityChecks({ forceRefresh });
         setLoading(true);
         setError('');
+        setRateLimitRetry(null);
         setLoadMoreError('');
         setNextPage(null);
         setHasNextPage(false);
@@ -963,10 +904,12 @@ export function AniListDiscoverPanel({
       try {
         const res = await fetchDiscoverCatalogCached(
           { ...activeFilters, page: pageToLoad },
-          { forceRefresh }
+          { forceRefresh, ...(controller ? { signal: controller.signal } : {}) }
         );
         if (seq !== requestSeqRef.current) return;
 
+        autoRetriedFilterKeyRef.current = null;
+        setRateLimitRetry(null);
         setIndexedTitlesCount(res.indexedTitlesCount || 0);
         setNextPage(res.nextAniListPage);
         setHasNextPage(res.hasNextPage);
@@ -987,6 +930,7 @@ export function AniListDiscoverPanel({
         });
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
         const msg =
           err instanceof Error
             ? err.message
@@ -995,82 +939,37 @@ export function AniListDiscoverPanel({
           setLoadMoreError(msg);
         } else {
           setError(msg);
+          const explicitRetry = (err as { retryAfterSeconds?: number })?.retryAfterSeconds;
+          const parsedRetry =
+            typeof explicitRetry === 'number' && Number.isFinite(explicitRetry) && explicitRetry > 0
+              ? Math.ceil(explicitRetry)
+              : (() => {
+                  const match = msg.match(/Aguarde\s+(\d+)s/i);
+                  return match ? Number.parseInt(match[1], 10) : null;
+                })();
+          setRateLimitRetry(
+            parsedRetry && parsedRetry > 0
+              ? { seconds: parsedRetry, filterKey: activeFiltersKey }
+              : null
+          );
         }
       } finally {
         if (seq === requestSeqRef.current) {
+          if (controller && activeDiscoverAbortRef.current === controller) {
+            activeDiscoverAbortRef.current = null;
+          }
           setLoading(false);
           setLoadingMore(false);
         }
       }
     },
-    [activeFilters]
+    [activeFilters, activeFiltersKey, restartAvailabilityChecks]
   );
-
-  useEffect(() => {
-    const checks = availabilityChecksRef.current;
-    for (const item of items) {
-      if (
-        item.providerAvailability?.unverified &&
-        item.externalIds?.aniListId &&
-        !checks.requested.has(item.id)
-      ) {
-        checks.requested.add(item.id);
-        checks.queue.push(item);
-      }
-    }
-
-    const audioFilter: DiscoverAudioFilter = activeFilters.audio || 'ALL';
-    const startNextCheck = (): void => {
-      if (checks.cancelled) return;
-      const item = checks.queue.shift();
-      const aniListId = item?.externalIds?.aniListId;
-      if (!item || !aniListId) return;
-      checks.running += 1;
-      const parsedYear = Number.parseInt(item.year || '', 10);
-      const titles = item.alternativeTitles?.length
-        ? item.alternativeTitles
-        : [item.title, item.englishTitle].filter((t): t is string => Boolean(t));
-      void verifyDiscoverItemAvailability(
-        {
-          aniListId,
-          titles,
-          kind: item.kind,
-          ...(Number.isFinite(parsedYear) ? { year: parsedYear } : {}),
-        },
-        { audio: audioFilter, forceRefresh: checks.forceRefresh }
-      )
-        .catch(() => null)
-        .then((availability) => {
-          if (checks.cancelled) return;
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id && it.providerAvailability?.unverified
-                ? applyVerifiedDiscoverAvailability(
-                    it,
-                    availability ?? NOT_FOUND_ON_PROVIDERS,
-                    audioFilter
-                  )
-                : it
-            )
-          );
-        })
-        .finally(() => {
-          checks.running -= 1;
-          startNextCheck();
-        });
-    };
-    while (
-      !checks.cancelled &&
-      checks.running < MAX_PARALLEL_AVAILABILITY_CHECKS &&
-      checks.queue.length > 0
-    ) {
-      startNextCheck();
-    }
-  }, [items, activeFilters.audio]);
 
   const hasTriggeredInitialLoadRef = useRef(false);
 
-  // Load page 1 immediately on first activation, and briefly coalesce rapid filter clicks afterward
+  // Load page 1 immediately on first activation; pause live queries while the multi-select
+  // tag picker dialog is open (applying once on close), and coalesce rapid outside edits cleanly.
   useEffect(() => {
     if (!active) return;
     if (!hasTriggeredInitialLoadRef.current) {
@@ -1078,15 +977,72 @@ export function AniListDiscoverPanel({
       void loadPage(1, false);
       return;
     }
+    if (tagPickerOpen) {
+      prevTagPickerOpenRef.current = true;
+      if (activeFiltersKey !== lastCommittedFilterKeyRef.current) {
+        activeDiscoverAbortRef.current?.abort();
+        setRateLimitRetry(null);
+      }
+      return;
+    }
+
+    const justClosedPicker = prevTagPickerOpenRef.current;
+    prevTagPickerOpenRef.current = false;
+    const justClosedChipEditor = prevFloatingChipOpenRef.current && !isFloatingChipCardOpen;
+    prevFloatingChipOpenRef.current = isFloatingChipCardOpen;
+
+    if (activeFiltersKey === lastCommittedFilterKeyRef.current) {
+      return;
+    }
+
+    // Clear any stale 429 countdown from an older filter combination before loading the new one
+    setRateLimitRetry(null);
+
+    if (justClosedPicker || justClosedChipEditor) {
+      void loadPage(1, false);
+      return;
+    }
+
     const timer = window.setTimeout(() => {
       void loadPage(1, false);
-    }, 280);
+    }, 450);
     return () => window.clearTimeout(timer);
-  }, [active, loadPage]);
+  }, [active, tagPickerOpen, isFloatingChipCardOpen, activeFiltersKey, loadPage]);
 
-  // Cleanup hover prefetch timer on unmount
+  // Live 1s countdown when AniList rate limit is temporarily reached + 1x automatic retry
+  // Scoped strictly to the filterKey that actually hit 429 so closing the picker on new filters never double-fires!
+  useEffect(() => {
+    if (!rateLimitRetry) return;
+    if (rateLimitRetry.filterKey !== activeFiltersKey) {
+      setRateLimitRetry(null);
+      return;
+    }
+    if (rateLimitRetry.seconds <= 0) {
+      if (tagPickerOpen) return;
+      setRateLimitRetry(null);
+      if (
+        lastCommittedFilterKeyRef.current === rateLimitRetry.filterKey &&
+        autoRetriedFilterKeyRef.current !== activeFiltersKey
+      ) {
+        autoRetriedFilterKeyRef.current = activeFiltersKey;
+        void loadPage(1, false, false);
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRateLimitRetry((prev) =>
+        prev && prev.filterKey === activeFiltersKey
+          ? { ...prev, seconds: Math.max(0, prev.seconds - 1) }
+          : null
+      );
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [rateLimitRetry, tagPickerOpen, activeFiltersKey, loadPage]);
+
+  // Cleanup hover prefetch timer and any in-flight discover fetch on unmount
   useEffect(() => {
     return () => {
+      activeDiscoverAbortRef.current?.abort();
       if (hoverTimerRef.current !== null) {
         window.clearTimeout(hoverTimerRef.current);
       }
@@ -1231,90 +1187,83 @@ export function AniListDiscoverPanel({
             onToggleTag={toggleTag}
             onChangeMinimumTagRank={setMinimumTagRank}
             onClearAll={clearGenresAndTags}
+            onOpenChange={setTagPickerOpen}
           />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por áudio disponível"
             value={audio}
             onChange={(e) => setAudio(e.target.value as DiscoverAudioFilter)}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            {ANILIST_AUDIO_FILTERS.map((a) => (
-              <option key={a.value} value={a.value}>
-                {a.label}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[126px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={ANILIST_AUDIO_FILTERS.map((a) => ({ value: a.value, label: a.label }))}
+          />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por temporada no AniList"
             value={season}
             onChange={(e) => setSeason(e.target.value as AniListSeason | '')}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            <option value="">Temporada</option>
-            {ANILIST_SEASONS.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.label}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[120px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={[
+              { value: '', label: 'Temporada' },
+              ...ANILIST_SEASONS.map((s) => ({ value: s.value, label: s.label })),
+            ]}
+          />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por ano no AniList"
             value={year}
             onChange={(e) => setYear(e.target.value)}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            <option value="">Ano</option>
-            {YEAR_OPTIONS.map((y) => (
-              <option key={y} value={y}>
-                {y}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[92px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={[
+              { value: '', label: 'Ano' },
+              ...YEAR_OPTIONS.map((y) => ({ value: String(y), label: String(y) })),
+            ]}
+          />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por formato no AniList"
             value={format}
             onChange={(e) => setFormat(e.target.value as AniListFormat | '')}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            <option value="">Formato</option>
-            {ANILIST_FORMATS.map((f) => (
-              <option key={f.value} value={f.value}>
-                {f.label}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[110px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={[
+              { value: '', label: 'Formato' },
+              ...ANILIST_FORMATS.map((f) => ({ value: f.value, label: f.label })),
+            ]}
+          />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por status no AniList"
             value={status}
             onChange={(e) => handleStatusChange(e.target.value as AniListStatus | '')}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            <option value="">Status</option>
-            {ANILIST_STATUSES.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.label}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[116px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={[
+              { value: '', label: 'Status' },
+              ...ANILIST_STATUSES.map((s) => ({ value: s.value, label: s.label })),
+            ]}
+          />
 
-          <select
+          <StyledSelect
             aria-label="Filtrar por país de origem"
             value={country}
             onChange={(e) => setCountry(e.target.value as AniListCountry | '')}
-            className="w-full rounded-lg border border-white/12 bg-[#0d0f12] px-2.5 py-1.5 text-xs font-medium text-slate-200 focus:border-[#f97316] focus:outline-none sm:w-auto sm:px-3"
-          >
-            <option value="">País</option>
-            {ANILIST_COUNTRIES.map((c) => (
-              <option key={c.value} value={c.value}>
-                {c.label}
-              </option>
-            ))}
-          </select>
+            size="sm"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[100px]"
+            surfaceClassName="font-medium text-slate-200"
+            options={[
+              { value: '', label: 'País' },
+              ...ANILIST_COUNTRIES.map((c) => ({ value: c.value, label: c.label })),
+            ]}
+          />
 
           {hasCustomFilter && (
             <button
@@ -1545,7 +1494,6 @@ export function AniListDiscoverPanel({
                   data-testid="min-tag-rank-chip"
                   onClick={() => {
                     setMinimumTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
-                    setDebouncedMinTagRank(DEFAULT_ANILIST_MIN_TAG_RANK);
                   }}
                   aria-label={`Restaurar porcentagem mínima padrão das tags (${DEFAULT_ANILIST_MIN_TAG_RANK}%)`}
                   className="inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-md border border-white/20 bg-white/[0.06] px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-[#f97316]/50 hover:text-white"
@@ -2008,10 +1956,14 @@ export function AniListDiscoverPanel({
       {/* Results Area */}
       {error && items.length === 0 ? (
         <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-8 text-center">
-          <p className="text-sm text-rose-200">{error}</p>
+          <p className="text-sm text-rose-200">
+            {rateLimitRetry !== null && rateLimitRetry.seconds > 0
+              ? `Limite temporário da API do AniList atingido. Tentando novamente em ${rateLimitRetry.seconds}s...`
+              : error}
+          </p>
           <button
             type="button"
-            onClick={() => void loadPage(1, false, true)}
+            onClick={() => void loadPage(1, false, rateLimitRetry === null)}
             className="mt-4 inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#151921] px-4 py-2 text-xs font-semibold text-white transition-colors hover:border-[#f97316]/60"
           >
             <RefreshCw className="h-3.5 w-3.5 text-[#f97316]" />
@@ -2064,10 +2016,14 @@ export function AniListDiscoverPanel({
               data-testid="anilist-discover-inline-error"
               className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/25 px-3.5 py-2.5 text-xs text-rose-200"
             >
-              <span>{error}</span>
+              <span>
+                {rateLimitRetry !== null && rateLimitRetry.seconds > 0
+                  ? `Limite temporário da API do AniList atingido. Tentando novamente em ${rateLimitRetry.seconds}s...`
+                  : error}
+              </span>
               <button
                 type="button"
-                onClick={() => void loadPage(1, false, true)}
+                onClick={() => void loadPage(1, false, rateLimitRetry === null)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-500/25"
               >
                 <RefreshCw className="h-3 w-3" />

@@ -21,7 +21,6 @@ import {
   getAggregatedMediaDetails,
   getAggregatedRandomMedia,
   getAggregatedRecentEpisodes,
-  getAggregatedSearch,
   getAggregatedSearchSuggest,
   getAggregatedWeeklyCalendar,
   verifyDiscoverItemAvailability,
@@ -29,6 +28,7 @@ import {
 } from './catalog/catalogAggregator.ts';
 import {
   buildFastMetadataDetailsFromAniList,
+  clearAniListDiscoverPageCache,
   enrichDetailsWithAniListMetadata,
   fetchAniListMediaById,
   fetchAniListMetadataForAnime,
@@ -50,7 +50,18 @@ import {
   type MetadataPriorityRule,
 } from './catalog/metadataPriorities.ts';
 import { applyFieldLevelMetadataRulesToDetails } from './catalog/metadataFieldMerger.ts';
-import { extractSeasonAndPartInfo } from './catalog/seasonUnifier.ts';
+import { keepOriginalName } from './catalog/originalNames.ts';
+import { splitPartFromTitle } from './catalog/seasonParts.ts';
+import { nameAsSpecials, seriesNameOfSpecials, type KindOfPage } from './catalog/specialPages.ts';
+import { titleWithoutAudio } from './catalog/siteSearch.ts';
+import { getAggregatedSearch } from './catalog/titleSearch.ts';
+import {
+  extractSeasonAndPartInfo,
+  isNamedAfterSeries,
+  isPageOfLaterArc,
+  placePartPage,
+  type SeasonAlias,
+} from './catalog/seasonUnifier.ts';
 import {
   buildEpisodeUri,
   buildExternalDatabaseLinks,
@@ -60,15 +71,19 @@ import {
   parseAnisyncUri,
   parseLiveChartExternalId,
   splitAlternativeTitleString,
+  normalizeTitleForMatch,
 } from './catalog/idCodec.ts';
 import {
   buildFastMetadataDetailsFromTvdbProfile,
   doesPreloadedTvdbMatchServerTitles,
+  fetchTheTvdbEpisodeList,
   findBestTheTvdbMatch,
   preloadTheTvdbProfileFromHints,
   resolveLocalizedEpisodeMetadataByIds,
   type PreloadedTvdbProfile,
+  findSpecialsOfPage,
 } from './catalog/providers/thetvdbProvider.ts';
+import { fetchXemSceneAliasesForTvdbId, preloadXemSceneAliases } from './catalog/providers/xemProvider.ts';
 import {
   clearLiveChartNoticesCache,
   clearLiveChartScheduleAudioCache,
@@ -78,13 +93,15 @@ import { liveChartRequestLimiter } from './catalog/livechartRateLimit.ts';
 import {
   enrichDetailsWithMyAnimeListFallback,
   enrichDetailsWithMyAnimeListRating,
+  fetchMyAnimeListCardSummary,
   fetchMyAnimeListFallbackDetails,
 } from './catalog/providers/malProvider.ts';
 import {
   AniListRateLimitError,
   resetAniListRateLimiterForTests,
 } from './catalog/anilistRateLimit.ts';
-import type { SnapshotAssetReader } from './catalog/serverCatalog.ts';
+import { searchSite, type SnapshotAssetReader } from './catalog/serverCatalog.ts';
+import { CoalescedTtlCache } from './coalescedTtlCache.ts';
 import {
   inferEpisodeAudioFromMetadata,
   mergeEpisodeServerOptionsAndReports,
@@ -105,6 +122,7 @@ import {
   extractHinataSoulSeasonNumber,
   parseHinataSoulEpisodePageHtml,
 } from './hinatasoulParser.ts';
+import { withFilmPage } from './filmPage.ts';
 import type { HttpFetcher } from './httpTypes.ts';
 import {
   aggregateEpisodeServers,
@@ -112,6 +130,8 @@ import {
   resolveServerOptionToStreams,
   testEpisodeSource,
 } from './sources/sourceAggregator.ts';
+import { readSeasonNames } from './sources/seasonPages.ts';
+import { SharedRuns } from './sharedRuns.ts';
 import {
   fetchHinataSoulAnimeWithEpisodes,
   prefetchHinataSoulAdScript,
@@ -133,7 +153,11 @@ import {
   parseAnimePageHtml,
   parseEpisodePageHtml,
 } from './topanimesParser.ts';
-import { isUncensoredEpisodeTitle, markUncensoredOptions } from './episodeAvailability.ts';
+import {
+  isEpisodeAvailableOnServer,
+  isUncensoredEpisodeTitle,
+  markUncensoredOptions,
+} from './episodeAvailability.ts';
 import {
   createEmbedCacheEntry,
   isEmbedCacheEntryValid,
@@ -147,6 +171,7 @@ import type {
   AniListSortOption,
   AniListStatus,
   AnimeDetails,
+  AnimeEpisodeLink,
   AnimeMediaTag,
   CalendarDubLanguage,
   CatalogArchiveCategory,
@@ -170,6 +195,27 @@ import type {
   WeeklyCalendarResponse,
 } from './types.ts';
 import {
+  evaluateAndRankReleases,
+  sanitizeMediaReleaseConfig,
+} from './releases/releaseEvaluator.ts';
+import type { OfflineReleaseComparisonMeta } from './releases/types.ts';
+import {
+  isValidIndexerBaseUrl,
+  sanitizeTorrentIndexersSettings,
+  type TorrentIndexerConfig,
+} from './torrents/indexerTypes.ts';
+import { testNyaaIndexer } from './torrents/nyaaIndexer.ts';
+import {
+  checkAnimeTorrentAvailability,
+  searchAndEvaluateEpisodeTorrents,
+  selectApprovedReleasesForPlayer,
+  type AnimeTorrentAvailabilityQuery,
+  type EpisodeTorrentSearchQuery,
+} from './torrents/torrentEpisodeMatcher.ts';
+import { evaluatedReleaseToPlayerOption } from './torrents/torrentPlayerOption.ts';
+import { syncTorrentRssForFavorites } from './torrents/torrentRssMonitor.ts';
+import { testTorznabIndexer } from './torrents/torznabIndexer.ts';
+import {
   isHinataSoulUrl,
   isSupportedServerSiteUrl,
   normalizeHinataSoulUrl,
@@ -183,92 +229,13 @@ export interface AnisyncApiResponse {
 
 export interface AnisyncRouterContext {
   fetchHttp: HttpFetcher;
+  /** Optional fetcher permitting explicitly configured local/LAN Torznab indexers. */
+  indexerFetchHttp?: HttpFetcher;
   serviceName: string;
   catalogPrefs?: CatalogPreferences;
   snapshotReader?: SnapshotAssetReader;
   useCache?: boolean;
-}
-
-interface CacheEntry<T> {
-  value: T;
-  expiresAt: number;
-}
-
-class CoalescedTtlCache<T> {
-  private readonly entries = new Map<string, CacheEntry<T>>();
-  private readonly inFlight = new Map<string, Promise<T>>();
-  private readonly maxEntries: number;
-  private readonly ttlMs: number;
-
-  constructor(ttlMs: number, maxEntries = 60) {
-    this.ttlMs = ttlMs;
-    this.maxEntries = maxEntries;
-  }
-
-  get(key: string): T | undefined {
-    const hit = this.entries.get(key);
-    if (!hit) return undefined;
-    if (hit.expiresAt <= Date.now()) {
-      this.entries.delete(key);
-      return undefined;
-    }
-    // Refresh recency order for LRU eviction
-    this.entries.delete(key);
-    this.entries.set(key, hit);
-    return hit.value;
-  }
-
-  set(key: string, value: T, ttlOverrideMs?: number): void {
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
-    } else if (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey !== undefined) this.entries.delete(oldestKey);
-    }
-    this.entries.set(key, {
-      value,
-      expiresAt: Date.now() + (ttlOverrideMs ?? this.ttlMs),
-    });
-  }
-
-  async getOrLoad(
-    key: string,
-    loader: () => Promise<T>,
-    options: {
-      useCache: boolean;
-      forceRefresh?: boolean;
-      shouldCache?: (value: T) => boolean;
-    }
-  ): Promise<T> {
-    if (options.useCache && !options.forceRefresh) {
-      const cached = this.get(key);
-      if (cached !== undefined) return cached;
-      const pending = this.inFlight.get(key);
-      if (pending) return pending;
-    }
-
-    const promise = loader();
-    if (options.useCache && !options.forceRefresh) {
-      this.inFlight.set(key, promise);
-    }
-    try {
-      const value = await promise;
-      const canStore = options.shouldCache ? options.shouldCache(value) : value !== null && value !== undefined;
-      if (options.useCache && canStore) {
-        this.set(key, value);
-      }
-      return value;
-    } finally {
-      if (this.inFlight.get(key) === promise) {
-        this.inFlight.delete(key);
-      }
-    }
-  }
-
-  clear(): void {
-    this.entries.clear();
-    this.inFlight.clear();
-  }
+  signal?: AbortSignal;
 }
 
 const HOME_TTL_MS = 3 * 60 * 1000;
@@ -284,7 +251,7 @@ const EPISODE_DETAILS_TTL_MS = 3 * 60 * 1000;
 const homeCache = new CoalescedTtlCache<HomeCatalog>(HOME_TTL_MS, 8);
 const episodesFeedCache = new CoalescedTtlCache<PaginatedCatalogResponse>(EPISODES_FEED_TTL_MS, 20);
 const catalogPageCache = new CoalescedTtlCache<PaginatedCatalogResponse>(CATALOG_TTL_MS, 50);
-const discoverCache = new CoalescedTtlCache<DiscoverCatalogResponse>(CATALOG_TTL_MS, 60);
+const discoverCache = new CoalescedTtlCache<DiscoverCatalogResponse>(10 * 60 * 1000, 120);
 const discoverTaxonomyCache = new CoalescedTtlCache<DiscoverTaxonomyResponse>(24 * 60 * 60 * 1000, 4);
 const glossaryCache = new CoalescedTtlCache<GlossaryResponse>(GLOSSARY_TTL_MS, 40);
 const searchSuggestCache = new CoalescedTtlCache<SearchSuggestResponse>(SEARCH_TTL_MS, 60);
@@ -296,12 +263,16 @@ const rawServerDetailsCache = new CoalescedTtlCache<AnimeDetails>(RAW_SERVER_DET
 const episodeDetailsRouterCache = new CoalescedTtlCache<EpisodeDetails>(EPISODE_DETAILS_TTL_MS, 50);
 
 const resolvedEmbedCache = new Map<string, CachedEmbedEntry>();
-const resolvedEmbedInFlight = new Map<string, Promise<ResolvedEmbed>>();
+const resolvedEmbedRuns = new SharedRuns<ResolvedEmbed>();
 const MAX_RESOLVED_EMBED_CACHE = 80;
 
 // In-flight coalescer per HttpFetcher for raw server anime page scrapes so `stage=quick`
 // and full enriched `/api/media` fired together always share 1 single HTTP request.
 const rawServerInFlightByFetcher = new WeakMap<HttpFetcher, Map<string, Promise<AnimeDetails>>>();
+
+/** One without it is asked for again the next time. */
+const hasOfficialListOfNow = (details: AnimeDetails | null): boolean =>
+  details !== null && !details.officialEpisodesFailed && !details.officialEpisodesSavedAt;
 
 export function clearAnisyncRouterCaches(): void {
   homeCache.clear();
@@ -320,10 +291,11 @@ export function clearAnisyncRouterCaches(): void {
   rawServerDetailsCache.clear();
   episodeDetailsRouterCache.clear();
   resolvedEmbedCache.clear();
-  resolvedEmbedInFlight.clear();
+  resolvedEmbedRuns.clear();
   clearEpisodeSynopsisCache();
   clearAnimeSynopsisCache();
   clearTopAnimesCaches();
+  clearAniListDiscoverPageCache();
   resetAniListRateLimiterForTests();
 }
 
@@ -350,7 +322,14 @@ function deriveTitleHintFromMediaTarget(target: string): string | undefined {
     const segments = u.pathname.split('/').filter(Boolean);
     const rawSlug = segments[segments.length - 1] || '';
     if (!rawSlug) return undefined;
-    const cleaned = rawSlug
+    let decodedSlug = rawSlug;
+    try {
+      decodedSlug = decodeURIComponent(rawSlug);
+    } catch {
+      decodedSlug = rawSlug;
+    }
+    const cleaned = decodedSlug
+      .replace(/½/g, ' 1/2 ')
       .replace(/-(?:dublado|legendado|online|hd|fhd|sub|dub)$/i, '')
       .replace(/[-_]+/g, ' ')
       .replace(/\s+/g, ' ')
@@ -374,6 +353,9 @@ const VALID_CATEGORIES = new Set<CatalogArchiveCategory>([
 
 const VALID_SCHEDULE_MODES = new Set<LiveChartScheduleMode>(['streams', 'dub', 'jp']);
 const VALID_DUB_LANGUAGES = new Set<CalendarDubLanguage>(['pt-br', 'en', 'es-419', 'any']);
+
+const siteAddressOf = (url: string): string =>
+  (isHinataSoulUrl(url) ? normalizeHinataSoulUrl(url) : normalizeTopAnimesUrl(url)) || url;
 
 function isAllowedServerSiteUrl(rawUrl: string): boolean {
   return isSupportedServerSiteUrl(rawUrl);
@@ -447,7 +429,10 @@ async function getCachedMediaDetails(
     prefs?.metadataDisabledCapabilities,
     prefs?.metadataGlobalDisabledSources
   );
-  const cacheKey = buildPriorityScopedCacheKey(uri, prefs);
+  // A release card's lookup may pick another work of the same name (the one on air), so it keeps
+  // its own entry.
+  const cacheKey =
+    buildPriorityScopedCacheKey(uri, prefs) + (hints?.hintReleaseEpisode ? '#release' : '');
   return mediaDetailsCache.getOrLoad(
     cacheKey,
     async () => {
@@ -465,9 +450,24 @@ async function getCachedMediaDetails(
     },
     {
       useCache,
-      shouldCache: (val) => Boolean(val),
+      shouldCache: hasOfficialListOfNow,
     }
   );
+}
+
+/** What the page of an anime or film on TopAnimes says. */
+function readTopAnimesPage(fetchHttp: HttpFetcher, html: string, liveTarget: string): AnimeDetails {
+  const details = parseAnimePageHtml(html, liveTarget);
+  keepOriginalName(fetchHttp, liveTarget, details.originalTitle);
+  return {
+    ...details,
+    ...(details.synopsis ? { synopsisSource: 'provider' as const, synopsisLanguage: 'pt-BR' as const } : {}),
+    ...(details.genres?.length ? { genresSource: 'provider' as const } : {}),
+    ...(details.rating ? { ratingSource: 'provider' as const } : {}),
+    kind: inferMediaKindFromUrl(liveTarget),
+    enrichmentSources: ['providers'],
+    sourceServerName: TOPANIMES_BUILTIN_SOURCE.name,
+  };
 }
 
 async function fetchRawServerAnimeDetailsCoalesced(
@@ -492,10 +492,7 @@ async function fetchRawServerAnimeDetailsCoalesced(
 
   const promise = (async (): Promise<AnimeDetails> => {
     if (isHinataSoul) {
-      const fetched = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, target, {
-        maxPages: 8,
-        timeoutMs: 10000,
-      });
+      const fetched = await fetchHinataSoulAnimeWithEpisodes(fetchHttp, target, { timeoutMs: 10000 });
       if (!fetched) {
         throw new Error('Não foi possível carregar os detalhes deste título no Hinata Soul.');
       }
@@ -523,16 +520,7 @@ async function fetchRawServerAnimeDetailsCoalesced(
       throw err;
     }
 
-    const rawDetails = parseAnimePageHtml(response.body, liveTarget);
-    return {
-      ...rawDetails,
-      ...(rawDetails.synopsis ? { synopsisSource: 'provider' as const, synopsisLanguage: 'pt-BR' as const } : {}),
-      ...(rawDetails.genres?.length ? { genresSource: 'provider' as const } : {}),
-      ...(rawDetails.rating ? { ratingSource: 'provider' as const } : {}),
-      kind: inferMediaKindFromUrl(target),
-      enrichmentSources: ['providers'],
-      sourceServerName: TOPANIMES_BUILTIN_SOURCE.name,
-    };
+    return readTopAnimesPage(fetchHttp, response.body, liveTarget);
   })();
 
   inFlightMap.set(normKey, promise);
@@ -551,28 +539,22 @@ async function fetchRawServerAnimeDetailsCoalesced(
 
 async function resolveEmbedCachedInRouter(
   cacheKey: string,
-  loader: () => Promise<ResolvedEmbed>,
-  useCache: boolean
+  loader: (signal?: AbortSignal) => Promise<ResolvedEmbed>,
+  useCache: boolean,
+  signal?: AbortSignal
 ): Promise<ResolvedEmbed> {
-  if (useCache) {
-    const cached = resolvedEmbedCache.get(cacheKey);
-    if (isEmbedCacheEntryValid(cached)) {
-      return cached.data;
-    }
-    if (cached) {
-      resolvedEmbedCache.delete(cacheKey);
-    }
-    const pending = resolvedEmbedInFlight.get(cacheKey);
-    if (pending) return pending;
+  if (!useCache) return loader(signal);
+  const cached = resolvedEmbedCache.get(cacheKey);
+  if (isEmbedCacheEntryValid(cached)) {
+    return cached.data;
   }
-
-  const req = loader();
-  if (useCache) {
-    resolvedEmbedInFlight.set(cacheKey, req);
+  if (cached) {
+    resolvedEmbedCache.delete(cacheKey);
   }
-  try {
-    const resolved = await req;
-    if (useCache) {
+  return resolvedEmbedRuns.run(
+    cacheKey,
+    async (stillWanted) => {
+      const resolved = await loader(stillWanted);
       const entry = createEmbedCacheEntry(resolved);
       if (entry) {
         if (resolvedEmbedCache.size >= MAX_RESOLVED_EMBED_CACHE) {
@@ -581,13 +563,10 @@ async function resolveEmbedCachedInRouter(
         }
         resolvedEmbedCache.set(cacheKey, entry);
       }
-    }
-    return resolved;
-  } finally {
-    if (resolvedEmbedInFlight.get(cacheKey) === req) {
-      resolvedEmbedInFlight.delete(cacheKey);
-    }
-  }
+      return resolved;
+    },
+    signal
+  );
 }
 
 function getCachedSeriesMeta(
@@ -597,6 +576,8 @@ function getCachedSeriesMeta(
     episodeUrl?: string;
     seasonNumber?: number;
     episodeNumber?: number;
+    /** The site's own season and number are not TheTVDB's (see `isLaterPartPage`). */
+    onlyFromTheTvdb?: boolean;
   }
 ): {
   seriesTitle?: string;
@@ -610,6 +591,8 @@ function getCachedSeriesMeta(
   externalIds?: ExternalMediaIds;
   mediaTags?: AnimeMediaTag[];
   catalogSource?: EpisodeDetails['catalogSource'];
+  /** Whether `matchedEpisode` has TheTVDB's season and number, and not the site's. */
+  isNumberedByTheTvdb?: boolean;
   matchedEpisode?: {
     title?: string;
     overview?: string;
@@ -620,7 +603,7 @@ function getCachedSeriesMeta(
   };
 } {
   if (!seriesUrl) return {};
-  const { prefs, episodeUrl, seasonNumber, episodeNumber } = opts || {};
+  const { prefs, episodeUrl, seasonNumber, episodeNumber, onlyFromTheTvdb } = opts || {};
   const normSeries = isHinataSoulUrl(seriesUrl)
     ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
     : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
@@ -662,7 +645,8 @@ function getCachedSeriesMeta(
     ...(cachedMedia.audioTracks?.DUB?.episodes || []),
     ...(cachedMedia.audioTracks?.LEG?.episodes || []),
   ];
-  if (allEps.length > 0) {
+  const isFromTheTvdb = Boolean(cachedMedia.enrichmentSources?.includes('thetvdb'));
+  if (allEps.length > 0 && (!onlyFromTheTvdb || isFromTheTvdb)) {
     const normEp = episodeUrl
       ? (isHinataSoulUrl(episodeUrl)
           ? normalizeHinataSoulUrl(episodeUrl) || episodeUrl
@@ -678,7 +662,7 @@ function getCachedSeriesMeta(
         })
       : undefined;
     const byNum =
-      !byUrl && typeof episodeNumber === 'number' && episodeNumber > 0
+      !byUrl && !onlyFromTheTvdb && typeof episodeNumber === 'number' && episodeNumber > 0
         ? allEps.find((ep) => {
             const epS = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
             const targetS = typeof seasonNumber === 'number' ? seasonNumber : 1;
@@ -698,10 +682,15 @@ function getCachedSeriesMeta(
     }
   }
 
+  const hasEnrichedMeta =
+    cachedMedia.catalogSource === 'thetvdb' ||
+    cachedMedia.catalogSource === 'anilist' ||
+    Boolean(cachedMedia.enrichmentSources?.some((source) => source !== 'providers'));
+
   return {
-    seriesTitle: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.title : undefined,
-    poster: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.poster : undefined,
-    backdrop: cachedMedia.catalogSource === 'thetvdb' ? cachedMedia.backdrop : undefined,
+    seriesTitle: hasEnrichedMeta ? cachedMedia.title : undefined,
+    poster: hasEnrichedMeta ? cachedMedia.poster : undefined,
+    backdrop: hasEnrichedMeta ? cachedMedia.backdrop : undefined,
     year: cachedMedia.year,
     genres: cachedMedia.genres?.length ? cachedMedia.genres : undefined,
     genresSource: cachedMedia.genresSource,
@@ -710,14 +699,59 @@ function getCachedSeriesMeta(
     externalIds: cachedMedia.externalIds,
     mediaTags: cachedMedia.mediaTags?.length ? cachedMedia.mediaTags : undefined,
     catalogSource: cachedMedia.catalogSource,
+    isNumberedByTheTvdb: isFromTheTvdb && matchedEpisode !== undefined,
     matchedEpisode,
   };
 }
 
+/** The result of `work`, or null when it fails or takes longer than `timeoutMs`. */
+async function withinTime<T>(work: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** The site's page of an episode's series (cached for the anime screen that opens next). */
+async function fetchSeriesPage(
+  fetchHttp: HttpFetcher,
+  ep: EpisodeDetails,
+  useCache: boolean,
+  timeoutMs: number
+): Promise<AnimeDetails | null> {
+  const seriesUrl = ep.seriesUrl;
+  if (ep.isMovie || !seriesUrl || !isSupportedServerSiteUrl(seriesUrl)) return null;
+  const isHinataSoul = isHinataSoulUrl(seriesUrl);
+  const normKey = isHinataSoul
+    ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
+    : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
+  return withinTime(
+    fetchRawServerAnimeDetailsCoalesced(fetchHttp, seriesUrl, normKey, isHinataSoul, useCache),
+    timeoutMs
+  );
+}
+
 /**
- * Reads the premiere year from an episode's series page (cached for the anime screen that opens
- * next), so TheTVDB can tell a reboot from its original. Later seasons and arcs are skipped: their
- * pages often carry the franchise year, and TheTVDB lists them under the original series anyway.
+ * Whether the year of an episode's page is the one its series started in. The pages of later seasons
+ * and arcs have their own, and TheTVDB lists them under the original series.
+ */
+function hasYearOfSeries(ep: Pick<EpisodeDetails, 'seriesTitle' | 'seriesUrl'>): boolean {
+  const titleInfo = extractSeasonAndPartInfo(ep.seriesTitle || '', ep.seriesUrl);
+  return !((titleInfo.seasonNumber ?? 1) > 1 || titleInfo.isFinalSeason || titleInfo.hasColonSubtitle);
+}
+
+/**
+ * Reads the premiere year from an episode's series page, so TheTVDB can tell a reboot from its
+ * original.
  */
 async function fetchSeriesPageYearForTvdbMatch(
   fetchHttp: HttpFetcher,
@@ -725,34 +759,137 @@ async function fetchSeriesPageYearForTvdbMatch(
   useCache: boolean,
   timeoutMs: number
 ): Promise<string | undefined> {
-  const seriesUrl = ep.seriesUrl;
-  if (ep.isMovie || !seriesUrl || !isSupportedServerSiteUrl(seriesUrl)) return undefined;
-  const titleInfo = extractSeasonAndPartInfo(ep.seriesTitle || '', seriesUrl);
-  if (
-    (titleInfo.seasonNumber ?? 1) > 1 ||
-    titleInfo.isFinalSeason ||
-    titleInfo.hasColonSubtitle
-  ) {
-    return undefined;
-  }
-  const isHinataSoul = isHinataSoulUrl(seriesUrl);
-  const normKey = isHinataSoul
-    ? normalizeHinataSoulUrl(seriesUrl) || seriesUrl
-    : normalizeTopAnimesUrl(seriesUrl) || seriesUrl;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const details = await Promise.race([
-      fetchRawServerAnimeDetailsCoalesced(fetchHttp, seriesUrl, normKey, isHinataSoul, useCache),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
-      }),
-    ]);
-    return details?.year?.trim() || undefined;
-  } catch {
-    return undefined;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  if (!hasYearOfSeries(ep)) return undefined;
+  const details = await fetchSeriesPage(fetchHttp, ep, useCache, timeoutMs);
+  return details?.year?.trim() || undefined;
+}
+
+/**
+ * Whether the episode is from a "… Part 2" page. Such a page restarts at EP 1, while TheTVDB keeps
+ * both parts in one season and goes on counting, so its season and number are not TheTVDB's.
+ */
+function isLaterPartPage(ep: Pick<EpisodeDetails, 'seriesTitle' | 'title' | 'isMovie'>): boolean {
+  return !ep.isMovie && (splitPartFromTitle(ep.seriesTitle || ep.title).part ?? 1) > 1;
+}
+
+/** The same of the page of an arc, which only the names of the seasons tell ("Bleach: Sennen Kessen-hen - Ketsubetsu-tan"). */
+async function isLaterArcPage(fetchHttp: HttpFetcher, ep: EpisodeDetails, tvdbId?: number): Promise<boolean> {
+  if (ep.isMovie || !tvdbId) return false;
+  return isPageOfLaterArc(ep.seriesTitle || ep.title, await fetchXemSceneAliasesForTvdbId(fetchHttp, tvdbId));
+}
+
+/**
+ * The season and number to look for on the other site: the page's own or, for the page of a later
+ * part or of specials, those of TheTVDB, without a season when it could not be told.
+ */
+async function crossSourceNumbers(
+  fetchHttp: HttpFetcher,
+  page: EpisodeDetails,
+  tvdbId: number | undefined,
+  enriched: EpisodeDetails | Promise<EpisodeDetails>
+): Promise<Pick<EpisodeSourceLookupQuery, 'seasonNumber' | 'episodeNumber'>> {
+  const hasOwnCount =
+    isNamedAsSpecials(page) ||
+    isLaterPartPage(page) ||
+    (mayBeOfSpecials(page) && (await enriched).seasonNumber === 0) ||
+    (await isLaterArcPage(fetchHttp, page, tvdbId));
+  const { seasonNumber, episodeNumber } = hasOwnCount ? await enriched : page;
+  return { seasonNumber, episodeNumber };
+}
+
+/** The TheTVDB episode that an episode of the page of a later part is, or null when it can't be told. */
+async function findPartPageEpisodeOnTheTvdb(
+  fetchHttp: HttpFetcher,
+  ep: EpisodeDetails,
+  tvdb: ExternalMediaIds,
+  names: { series: readonly string[]; seasons: readonly SeasonAlias[] },
+  seriesPage: Promise<AnimeDetails | null>
+): Promise<AnimeEpisodeLink | null> {
+  const [{ episodes }, page] = await Promise.all([
+    fetchTheTvdbEpisodeList(fetchHttp, {
+      tvdbId: tvdb.tvdbId,
+      tvdbSlug: tvdb.tvdbSlug,
+      mediaType: ep.mediaType,
+    }),
+    seriesPage,
+  ]);
+  const justThisEpisode = {
+    title: ep.seriesTitle || ep.title,
+    url: ep.seriesUrl || ep.url,
+    episodes: [
+      {
+        numberLabel: ep.episodeLabel || ep.title,
+        episodeNumber: ep.episodeNumber ?? null,
+        title: ep.title,
+        url: ep.url,
+      },
+    ],
+  };
+  const placement = placePartPage(page?.episodes.length ? page : justThisEpisode, episodes, names);
+  if (!placement) return null;
+  const number = (ep.episodeNumber ?? 0) + placement.episodeOffset;
+  return (
+    episodes.find(
+      (e) => (e.seasonNumber ?? 1) === placement.seasonNumber && e.episodeNumber === number
+    ) ?? null
+  );
+}
+
+const isNamedAsSpecials = (ep: Pick<EpisodeDetails, 'seriesTitle' | 'title' | 'isMovie'>): boolean =>
+  !ep.isMovie && seriesNameOfSpecials(ep.seriesTitle || ep.title) !== null;
+
+/** With the ones such as "One Punch Man: Road to Hero", which only their pages tell. */
+const mayBeOfSpecials = (ep: Pick<EpisodeDetails, 'seriesTitle' | 'title' | 'isMovie'>): boolean =>
+  isNamedAsSpecials(ep) ||
+  (!ep.isMovie && isNamedAfterSeries(extractSeasonAndPartInfo(ep.seriesTitle || ep.title)));
+
+interface PlacedSpecial {
+  /** The page only looks like one of specials: it is of a season, or TheTVDB has it as a series. */
+  isSeries: boolean;
+  kind?: KindOfPage;
+  /** Its number on its page, which the page of the video may not say. */
+  number?: number;
+  /** Missing when it cannot be told which special of the series it is. */
+  episode?: AnimeEpisodeLink;
+  externalIds?: ExternalMediaIds;
+}
+
+/** The special of "Nanatsu no Taizai" that a video of the page "Nanatsu no Taizai OVA" is. */
+async function findSpecialOnTheTvdb(
+  fetchHttp: HttpFetcher,
+  ep: EpisodeDetails,
+  useCache: boolean
+): Promise<PlacedSpecial> {
+  const page = await fetchSeriesPage(fetchHttp, ep, useCache, 4000);
+  if (!page) return { isSeries: !isNamedAsSpecials(ep) };
+  const specials = await findSpecialsOfPage(fetchHttp, page, { skipEpisodePageHydration: true });
+  if (!specials) return { isSeries: true };
+  const videos = page.episodes
+    .filter(isEpisodeAvailableOnServer)
+    .sort((a, b) => (a.episodeNumber ?? 0) - (b.episodeNumber ?? 0));
+  const byAddress = videos.findIndex(({ url }) => siteAddressOf(url) === siteAddressOf(ep.url));
+  const place = byAddress >= 0 ? byAddress : videos.findIndex(({ episodeNumber }) => episodeNumber === ep.episodeNumber);
+  const episode = specials.episodes[place];
+  const what = { isSeries: false, kind: specials.kind, number: videos[place]?.episodeNumber ?? undefined };
+  return episode ? { ...what, episode, externalIds: specials.externalIds } : what;
+}
+
+/** How long the video of a film waits for what the catalogs have about it. The app asks for the rest later. */
+const FILM_PAGE_WAIT_MS = 700;
+const FILM_PAGE_WAIT_WITH_ALL_SERVERS_MS = 8000;
+
+/** A film with what its page has, the same that is shown for it everywhere else. */
+async function enrichFilmPayload(
+  ctx: AnisyncRouterContext,
+  film: EpisodeDetails,
+  pageUrl: string,
+  timeoutMs: number
+): Promise<EpisodeDetails> {
+  const path = `/api/media?fast=1&url=${encodeURIComponent(pageUrl)}`;
+  const answer = await withinTime(dispatchAnisyncApiRequest(path, { method: 'GET' }, ctx), timeoutMs);
+  if (answer?.status === 200) return withFilmPage(film, answer.body as AnimeDetails);
+  const { originalTitle, alternativeTitles, year } = rawServerDetailsCache.get(siteAddressOf(pageUrl)) ?? {};
+  return { ...film, originalTitle, alternativeTitles, year, ...(answer ? {} : { isFilmPagePending: true }) };
 }
 
 async function enrichEpisodePayloadWithTheTvdb(
@@ -766,21 +903,64 @@ async function enrichEpisodePayloadWithTheTvdb(
     catalogPrefs?.metadataDisabledCapabilities,
     catalogPrefs?.metadataGlobalDisabledSources
   );
+  const globalDisabledSet = new Set<string>(catalogPrefs?.metadataGlobalDisabledSources || []);
   const generalInfoOrder = getMetadataPriorityRule('generalInfo', activePriorityRules).order;
+  const titleOrder = resolveEffectiveFieldOrder('title', catalogPrefs).filter(
+    (s) => !globalDisabledSet.has(s)
+  );
+  const artworkOrder = resolveEffectiveFieldOrder('artwork', catalogPrefs).filter(
+    (s) => !globalDisabledSet.has(s)
+  );
   const genresOrder = getMetadataPriorityRule('genres', activePriorityRules).order;
-  const tvdbGeneralEnabled = isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules);
+  const hasCustomTitleRule = Boolean(catalogPrefs?.metadataFieldRules?.title);
+  const hasCustomArtworkRule = Boolean(catalogPrefs?.metadataFieldRules?.artwork);
+  const tvdbGeneralEnabled =
+    !globalDisabledSet.has('thetvdb') &&
+    (isSourceActiveForDomain('generalInfo', 'thetvdb', activePriorityRules) ||
+      (hasCustomTitleRule && titleOrder.includes('thetvdb')) ||
+      (hasCustomArtworkRule && artworkOrder.includes('thetvdb')));
   const tvdbGenresEnabled = isSourceActiveForDomain('genres', 'thetvdb', activePriorityRules);
-  const anilistGeneralEnabled = isSourceActiveForDomain('generalInfo', 'anilist', activePriorityRules);
+  const anilistGeneralEnabled =
+    !globalDisabledSet.has('anilist') &&
+    (isSourceActiveForDomain('generalInfo', 'anilist', activePriorityRules) ||
+      (hasCustomTitleRule && titleOrder.includes('anilist')) ||
+      (hasCustomArtworkRule && artworkOrder.includes('anilist')));
   const anilistGenresEnabled = isSourceActiveForDomain('genres', 'anilist', activePriorityRules);
   const anilistTagsEnabled = isSourceActiveForDomain('tags', 'anilist', activePriorityRules);
   const tvdbIsPrimaryGeneral = generalInfoOrder[0] === 'thetvdb';
+  const tvdbTitleWinsOverProvider =
+    tvdbGeneralEnabled &&
+    titleOrder.includes('thetvdb') &&
+    (titleOrder.indexOf('providers') === -1 ||
+      titleOrder.indexOf('thetvdb') < titleOrder.indexOf('providers'));
+  const tvdbArtworkWinsOverProvider =
+    tvdbGeneralEnabled &&
+    artworkOrder.includes('thetvdb') &&
+    (artworkOrder.indexOf('providers') === -1 ||
+      artworkOrder.indexOf('thetvdb') < artworkOrder.indexOf('providers'));
+  const anilistIsPrimaryTitle = anilistGeneralEnabled && titleOrder[0] === 'anilist';
+  const anilistIsPrimaryArtwork = anilistGeneralEnabled && artworkOrder[0] === 'anilist';
+  const malIsPrimaryTitle = !globalDisabledSet.has('myanimelist') && titleOrder[0] === 'myanimelist';
+  const malIsPrimaryArtwork =
+    !globalDisabledSet.has('myanimelist') && artworkOrder[0] === 'myanimelist';
 
+  const found =
+    mayBeOfSpecials(ep) && tvdbGeneralEnabled
+      ? await withinTime(findSpecialOnTheTvdb(fetchHttp, ep, useCache), 4000)
+      : null;
+  const isSpecial = found ? !found.isSeries : isNamedAsSpecials(ep);
+  const special = found?.episode;
+  const isLaterPart = !isSpecial && isLaterPartPage(ep);
   const cachedMeta = getCachedSeriesMeta(ep.seriesUrl, {
     prefs: catalogPrefs,
     episodeUrl: ep.url,
     seasonNumber: ep.seasonNumber,
     episodeNumber: ep.episodeNumber,
+    onlyFromTheTvdb: isLaterPart,
   });
+  const fetchPartPage = () => fetchSeriesPage(fetchHttp, ep, useCache, 4000);
+  const isPlaced = isLaterPart && cachedMeta.matchedEpisode;
+  const partPagePromise = isLaterPart && !isPlaced ? fetchPartPage() : undefined;
 
   let externalIds = ep.externalIds || cachedMeta.externalIds;
   let catalogSource = ep.catalogSource || cachedMeta.catalogSource;
@@ -801,9 +981,10 @@ async function enrichEpisodePayloadWithTheTvdb(
   let synopsis = ep.synopsis;
   let synopsisSource = ep.synopsisSource || (ep.synopsis ? ('provider' as const) : undefined);
   let synopsisLanguage = ep.synopsisLanguage;
-  const seasonNumber = cachedMeta.matchedEpisode?.seasonNumber ?? ep.seasonNumber;
-  const episodeNumber = cachedMeta.matchedEpisode?.episodeNumber ?? ep.episodeNumber;
-  const episodeLabel = cachedMeta.matchedEpisode?.numberLabel || ep.episodeLabel;
+  const listedEpisode = cachedMeta.matchedEpisode;
+  let seasonNumber = listedEpisode?.seasonNumber ?? ep.seasonNumber;
+  let episodeNumber = listedEpisode?.episodeNumber ?? ep.episodeNumber;
+  let episodeLabel = listedEpisode?.numberLabel || ep.episodeLabel;
 
   const isGenericEpTitle = (raw?: string): boolean =>
     !raw ||
@@ -811,6 +992,20 @@ async function enrichEpisodePayloadWithTheTvdb(
 
   if (cachedMeta.matchedEpisode?.title && !isGenericEpTitle(cachedMeta.matchedEpisode.title)) {
     title = cachedMeta.matchedEpisode.title;
+  }
+
+  if (isSpecial) {
+    const { episodeNumber: number = found?.number, title: ownTitle } = ep;
+    const named = special ?? nameAsSpecials(
+      [{ numberLabel: ep.episodeLabel || '', episodeNumber: number ?? null, title: ownTitle, url: ep.url }],
+      { title: ep.seriesTitle || ownTitle, kind: found?.kind }
+    )[0];
+    seasonNumber = 0;
+    episodeNumber = named.episodeNumber ?? number;
+    episodeLabel = named.numberLabel;
+    title = named.title;
+    externalIds = special ? { ...externalIds, ...found?.externalIds } : externalIds;
+    if (special?.thumb) backdrop = special.thumb;
   }
 
   // Prioritize TheTVDB lookup even when the user opened an episode directly (without visiting the
@@ -821,8 +1016,8 @@ async function enrichEpisodePayloadWithTheTvdb(
     ...(alternativeTitles || []),
   ].filter((t): t is string => Boolean(t && t.trim()));
 
-  if (tvdbGeneralEnabled && !externalIds?.tvdbId && queryTerms.length > 0) {
-    const tvdbMediaType = ep.isMovie ? 'movie' : ep.mediaType || 'anime';
+  if (tvdbGeneralEnabled && !isSpecial && !externalIds?.tvdbId && queryTerms.length > 0) {
+    const tvdbMediaType = ep.mediaType || 'anime';
     // Without a year a reboot and its original share titles ("Keroro Gunsou" 2026 vs "Sgt. Frog"
     // 2004), so read it from the series page while TheTVDB is searched, then re-rank the cached hits.
     const seriesPageYearPromise = year
@@ -831,9 +1026,10 @@ async function enrichEpisodePayloadWithTheTvdb(
     const tvdbLookup = await Promise.race([
       (async () => {
         const [matchWithoutSeriesYear, seriesPageYear] = await Promise.all([
-          findBestTheTvdbMatch(fetchHttp, queryTerms, { mediaType: tvdbMediaType, year }).catch(
-            () => null
-          ),
+          findBestTheTvdbMatch(fetchHttp, queryTerms, {
+            mediaType: tvdbMediaType,
+            year: hasYearOfSeries(ep) ? year : undefined,
+          }).catch(() => null),
           seriesPageYearPromise,
         ]);
         if (!seriesPageYear) return { match: matchWithoutSeriesYear, seriesPageYear };
@@ -857,15 +1053,15 @@ async function enrichEpisodePayloadWithTheTvdb(
         tvdbId: tvdbMatch.tvdbId,
         ...(tvdbMatch.slug ? { tvdbSlug: tvdbMatch.slug } : {}),
       };
-      if (tvdbIsPrimaryGeneral) {
-        catalogSource = 'thetvdb';
-        if (tvdbMatch.title && tvdbMatch.title.trim()) {
+      if (tvdbIsPrimaryGeneral || tvdbTitleWinsOverProvider || tvdbArtworkWinsOverProvider) {
+        if (tvdbIsPrimaryGeneral) catalogSource = 'thetvdb';
+        if (tvdbTitleWinsOverProvider && !cachedMeta.seriesTitle && tvdbMatch.title && tvdbMatch.title.trim()) {
           seriesTitle = tvdbMatch.title.trim();
         }
-        if (tvdbMatch.poster) {
+        if (tvdbArtworkWinsOverProvider && !cachedMeta.poster && tvdbMatch.poster) {
           poster = tvdbMatch.poster;
         }
-        if (tvdbMatch.backdrop || tvdbMatch.poster) {
+        if (tvdbArtworkWinsOverProvider && !cachedMeta.backdrop && (tvdbMatch.backdrop || tvdbMatch.poster)) {
           backdrop = cachedMeta.matchedEpisode?.thumb || tvdbMatch.backdrop || tvdbMatch.poster;
         }
       }
@@ -896,10 +1092,56 @@ async function enrichEpisodePayloadWithTheTvdb(
     }
   }
 
+  // "Dr. Stone: Stone Wars" is season 2, which only the names of the seasons tell
+  const seasonNames =
+    tvdbGeneralEnabled && externalIds?.tvdbId && !isSpecial && !cachedMeta.isNumberedByTheTvdb
+      ? await fetchXemSceneAliasesForTvdbId(fetchHttp, externalIds.tvdbId)
+      : [];
+  const mustPlacePart = isLaterPart ? !isPlaced : isPageOfLaterArc(ep.seriesTitle || ep.title, seasonNames);
+  let partEpisode: AnimeEpisodeLink | null = null;
+  if (mustPlacePart) {
+    if (tvdbGeneralEnabled && externalIds && (externalIds.tvdbId || externalIds.tvdbSlug)) {
+      partEpisode = await withinTime(
+        findPartPageEpisodeOnTheTvdb(
+          fetchHttp,
+          ep,
+          externalIds,
+          {
+            series: [seriesTitle, originalTitle, ...(alternativeTitles ?? [])].filter((t) => t !== undefined),
+            seasons: seasonNames,
+          },
+          partPagePromise ?? fetchPartPage()
+        ),
+        2600
+      );
+    }
+    if (partEpisode) {
+      seasonNumber = partEpisode.seasonNumber;
+      episodeNumber = partEpisode.episodeNumber ?? episodeNumber;
+      episodeLabel = partEpisode.numberLabel;
+      if (!isGenericEpTitle(partEpisode.title)) title = partEpisode.title;
+      if (partEpisode.thumb) backdrop = partEpisode.thumb;
+    } else {
+      // Not known which episode of the series it is: shown in the site's words, "… Part 2" and EP n
+      seasonNumber = undefined;
+      episodeLabel = episodeNumber ? `EP ${episodeNumber}` : ep.episodeLabel;
+      seriesTitle = ep.seriesTitle;
+    }
+  } else if (seasonNames.length > 0) {
+    const names = [seriesTitle, originalTitle, ...(alternativeTitles ?? [])].filter((t) => t !== undefined);
+    const page = { title: ep.seriesTitle || '', mediaType: ep.mediaType || 'anime', seasonNumber, seasonNames };
+    const season = readSeasonNames(page, names)?.season ?? 1;
+    if (season > 1 && season !== seasonNumber) {
+      seasonNumber = season;
+      episodeLabel = episodeNumber ? `T${season} · EP ${episodeNumber}` : ep.episodeLabel;
+    }
+  }
+
   // If we now have a TheTVDB ID/slug and an episode number, try quick localized episode synopsis/title/still
   if (
     tvdbGeneralEnabled &&
-    !ep.isMovie &&
+    !(mustPlacePart && !partEpisode) &&
+    !(isSpecial && !special) &&
     (externalIds?.tvdbId || externalIds?.tvdbSlug) &&
     typeof episodeNumber === 'number' &&
     episodeNumber > 0 &&
@@ -916,6 +1158,8 @@ async function enrichEpisodePayloadWithTheTvdb(
         year,
         tvdbId: externalIds?.tvdbId,
         tvdbSlug: externalIds?.tvdbSlug,
+        tvdbEpisodeId: (special ?? partEpisode)?.tvdbEpisodeId,
+        fallbackEnglishOverview: (special ?? partEpisode)?.overview,
         malId: externalIds?.malId,
         aniListId: externalIds?.aniListId,
         providerSynopsis: ep.synopsis,
@@ -934,7 +1178,9 @@ async function enrichEpisodePayloadWithTheTvdb(
         const sNum = typeof seasonNumber === 'number' ? seasonNumber : 1;
         const badge =
           sNum === 0
-            ? `ESP ${episodeNumber}`
+            ? episodeLabel?.startsWith('OVA ')
+              ? episodeLabel
+              : `ESP ${episodeNumber}`
             : sNum > 1
               ? `T${sNum} · EP ${episodeNumber}`
               : `EP ${episodeNumber}`;
@@ -965,6 +1211,8 @@ async function enrichEpisodePayloadWithTheTvdb(
     ep.mediaType !== 'series' &&
     ((anilistTagsEnabled && !mediaTags?.length) ||
       anilistOutranksCurrentGenres ||
+      (anilistIsPrimaryTitle && !cachedMeta.seriesTitle) ||
+      (anilistIsPrimaryArtwork && !cachedMeta.poster) ||
       (anilistGeneralEnabled && !externalIds?.tvdbId && !externalIds?.aniListId));
 
   if (needsAniListEpisodeEnrichment) {
@@ -982,7 +1230,7 @@ async function enrichEpisodePayloadWithTheTvdb(
           malId: externalIds?.malId,
           titles: alTitles,
           year,
-          kind: ep.isMovie ? 'movie' : 'anime',
+          kind: 'anime',
         }).catch(() => null),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 2200)),
       ]);
@@ -999,13 +1247,41 @@ async function enrichEpisodePayloadWithTheTvdb(
           genres = alMeta.genres;
           genresSource = 'anilist';
         }
-        if (anilistGeneralEnabled && generalInfoOrder[0] === 'anilist') {
-          if (alMeta.title) seriesTitle = alMeta.title;
-          if (!poster && alMeta.poster) poster = alMeta.poster;
-          if (!backdrop && (alMeta.backdrop || alMeta.poster)) {
-            backdrop = alMeta.backdrop || alMeta.poster || backdrop;
+        if (anilistGeneralEnabled && (generalInfoOrder[0] === 'anilist' || anilistIsPrimaryTitle)) {
+          if (!cachedMeta.seriesTitle && alMeta.title) seriesTitle = alMeta.title;
+        }
+        if (anilistGeneralEnabled && (generalInfoOrder[0] === 'anilist' || anilistIsPrimaryArtwork)) {
+          if (!cachedMeta.poster && alMeta.poster) poster = alMeta.poster;
+          if (!cachedMeta.backdrop && (alMeta.backdrop || alMeta.poster)) {
+            backdrop = cachedMeta.matchedEpisode?.thumb || alMeta.backdrop || alMeta.poster || backdrop;
           }
         }
+      }
+    }
+  }
+
+  if (
+    ep.mediaType !== 'series' &&
+    ((malIsPrimaryTitle && !cachedMeta.seriesTitle) || (malIsPrimaryArtwork && !cachedMeta.poster))
+  ) {
+    const malSummary = await fetchMyAnimeListCardSummary(
+      fetchHttp,
+      {
+        title: seriesTitle || ep.seriesTitle || '',
+        alternativeTitles,
+        year,
+      },
+      { timeoutMs: 2200 }
+    ).catch(() => null);
+    if (malSummary) {
+      if (malIsPrimaryTitle && !cachedMeta.seriesTitle && malSummary.title) {
+        seriesTitle = malSummary.title;
+      }
+      if (malIsPrimaryArtwork && !cachedMeta.poster && malSummary.poster) {
+        poster = malSummary.poster;
+      }
+      if (malSummary.malId && !externalIds?.malId) {
+        externalIds = { ...(externalIds || {}), malId: malSummary.malId };
       }
     }
   }
@@ -1015,13 +1291,13 @@ async function enrichEpisodePayloadWithTheTvdb(
   // and full metadata completely decoupled from provider HTML breakage.
   const resolvedSeriesUrl =
     ep.seriesUrl ||
-    (!ep.isMovie && externalIds?.tvdbId
+    (externalIds?.tvdbId
       ? buildMediaUri(
           ep.mediaType === 'series' ? 'series' : 'anime',
           'thetvdb',
           String(externalIds.tvdbId)
         )
-      : !ep.isMovie && externalIds?.aniListId
+      : externalIds?.aniListId
         ? buildMediaUri('anime', 'anilist', String(externalIds.aniListId))
         : undefined);
 
@@ -1048,6 +1324,12 @@ async function enrichEpisodePayloadWithTheTvdb(
     ...(catalogSource ? { catalogSource } : {}),
   };
 }
+
+/** What the other site may know a film by. */
+const namesOfFilm = (film: EpisodeDetails) => {
+  const { title, originalTitle, alternativeTitles = [], genres, genresSource, externalIds, mediaTags } = film;
+  return { title, originalTitle, alternativeTitles, genres, genresSource, externalIds, mediaTags };
+};
 
 async function resolveCrossSourceAliasesForEpisode(
   fetchHttp: HttpFetcher,
@@ -1197,7 +1479,7 @@ async function resolveCanonicalEpisodeDetails(
   const epLabel = isMovie
     ? 'Filme'
     : parsed.seasonNumber === 0
-      ? `ESP ${parsed.episodeNumber}`
+      ? matchedEp?.numberLabel || `ESP ${parsed.episodeNumber}`
       : parsed.seasonNumber > 1
         ? `T${parsed.seasonNumber} · EP ${parsed.episodeNumber}`
         : `EP ${parsed.episodeNumber}`;
@@ -1254,6 +1536,92 @@ async function resolveCanonicalEpisodeDetails(
     isMovie,
     sourceMode: 'live',
   };
+}
+
+/** The first video of a page of Hinata Soul, which is how the app opens a film, or the video itself. */
+async function findVideoOfPage(
+  fetchHttp: HttpFetcher,
+  target: string,
+  useCache: boolean
+): Promise<{ videoUrl: string; isFilm: boolean }> {
+  if (!isHinataSoulUrl(target) || /\/videos\//i.test(target)) return { videoUrl: target, isFilm: false };
+  const page = await fetchRawServerAnimeDetailsCoalesced(
+    fetchHttp,
+    target,
+    siteAddressOf(target),
+    true,
+    useCache
+  ).catch(() => null);
+  const videoUrl = page?.episodes.find(isEpisodeAvailableOnServer)?.url ?? target;
+  return { videoUrl, isFilm: page?.kind === 'movie' };
+}
+
+const audioOfPage = ({ title, url, audioType }: AnimeDetails): 'LEG' | 'DUB' =>
+  extractSeasonAndPartInfo(title, url, audioType).audioType === 'DUB' ? 'DUB' : 'LEG';
+
+/** The same special on the pages that the other site has with the name of this one, which have the same videos. */
+async function findSpecialOnOtherSite(
+  { fetchHttp, useCache = true }: AnisyncRouterContext,
+  pageUrl: string,
+  videoUrl: string
+): Promise<NonNullable<EpisodeSourceLookupQuery['knownSpecials']>> {
+  const readPage = (url: string) =>
+    fetchRawServerAnimeDetailsCoalesced(fetchHttp, url, siteAddressOf(url), isHinataSoulUrl(url), useCache);
+  const videosOf = ({ episodes }: AnimeDetails) =>
+    episodes.filter(isEpisodeAvailableOnServer).sort((a, b) => (a.episodeNumber ?? 0) - (b.episodeNumber ?? 0));
+
+  const page = await readPage(pageUrl);
+  const videos = videosOf(page);
+  const place = videos.findIndex(({ url }) => siteAddressOf(url) === siteAddressOf(videoUrl));
+  if (place < 0) return [];
+
+  const nameOf = (title: string) => normalizeTitleForMatch(titleWithoutAudio(title));
+  const otherSite = isHinataSoulUrl(pageUrl) ? TOPANIMES_BUILTIN_SOURCE.name : HINATASOUL_BUILTIN_SOURCE.name;
+  const { results } = await searchSite(fetchHttp, otherSite, titleWithoutAudio(page.title));
+  // One of each audio
+  const samePages = results.filter(({ title }) => nameOf(title) === nameOf(page.title)).slice(0, 2);
+  const found = await Promise.all(
+    samePages.map(async ({ url }) => {
+      const other = await readPage(url).catch(() => null);
+      const others = other ? videosOf(other) : [];
+      // A page may start at another number, or have fewer videos than the other
+      const video =
+        others.length === videos.length
+          ? others[place]
+          : others.find(({ episodeNumber }) => episodeNumber === videos[place].episodeNumber);
+      return other && video ? [{ audioType: audioOfPage(other), url: video.url }] : [];
+    })
+  );
+  return found.flat();
+}
+
+/**
+ * The videos that the sites have of the special that is open. The page of its OVAs has one of each audio,
+ * and the other site may have more. It is looked for by its address: the page has the numbers of the
+ * site when TheTVDB does not answer.
+ */
+async function findKnownSpecials(
+  ctx: AnisyncRouterContext,
+  { seriesUrl, episodeUrl, seasonNumber }: Pick<EpisodeSourceLookupQuery, 'seriesUrl' | 'episodeUrl' | 'seasonNumber'>
+): Promise<EpisodeSourceLookupQuery['knownSpecials']> {
+  if (seasonNumber !== 0 || !seriesUrl || !episodeUrl || !isAllowedServerSiteUrl(seriesUrl)) return undefined;
+  const path = `/api/media?fast=1&url=${encodeURIComponent(seriesUrl)}`;
+  const { status, body } = await dispatchAnisyncApiRequest(path, { method: 'GET' }, ctx);
+  if (status !== 200) return undefined;
+  const page = body as AnimeDetails;
+  const specials = (['LEG', 'DUB'] as const).flatMap((audioType) =>
+    (page.audioTracks?.[audioType]?.episodes ?? (audioType === audioOfPage(page) ? page.episodes : []))
+      .filter((e) => e.seasonNumber === 0 && isEpisodeAvailableOnServer(e))
+      .map(({ episodeNumber, url }) => ({ audioType, episodeNumber, url }))
+  );
+  const { videoUrl } = await findVideoOfPage(ctx.fetchHttp, episodeUrl, ctx.useCache ?? true);
+  const open = specials.find(({ url }) => siteAddressOf(url) === siteAddressOf(videoUrl));
+  if (!open) return undefined;
+
+  const isOfSpecials = page.episodes.every((e) => e.seasonNumber === 0);
+  const others = isOfSpecials ? await findSpecialOnOtherSite(ctx, seriesUrl, videoUrl).catch(() => []) : [];
+  const videos = [...specials.filter(({ episodeNumber }) => episodeNumber === open.episodeNumber), ...others];
+  return [...new Map(videos.map(({ audioType, url }) => [siteAddressOf(url), { audioType, url }])).values()];
 }
 
 export async function dispatchAnisyncApiRequest(
@@ -1414,12 +1782,16 @@ export async function dispatchAnisyncApiRequest(
   if (pathname === '/api/home') {
     const forceRefresh = url.searchParams.get('refresh') === '1';
     try {
-      const ck = DEFAULT_EPISODE_SOURCES.map((s) => s.id).join('+');
+      const ck = buildPriorityScopedCacheKey(
+        DEFAULT_EPISODE_SOURCES.map((s) => s.id).join('+'),
+        catalogPrefs
+      );
       const catalog = await homeCache.getOrLoad(
         ck,
         () =>
           getAggregatedHomeCatalog(fetchHttp, {
             snapshotReader,
+            catalogPrefs,
           }),
         { useCache, forceRefresh }
       );
@@ -1490,11 +1862,13 @@ export async function dispatchAnisyncApiRequest(
     const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
     const forceRefresh = url.searchParams.get('refresh') === '1';
     try {
+      const ck = buildPriorityScopedCacheKey(`p:${page}`, catalogPrefs);
       const result = await episodesFeedCache.getOrLoad(
-        `p:${page}`,
+        ck,
         () =>
           getAggregatedRecentEpisodes(fetchHttp, page, {
             snapshotReader,
+            catalogPrefs,
           }),
         {
           useCache,
@@ -1523,14 +1897,17 @@ export async function dispatchAnisyncApiRequest(
     const forceRefresh = url.searchParams.get('refresh') === '1';
 
     try {
-      const ck = `${category}|g:${genre.toLowerCase()}|y:${year}|p:${page}`;
+      const ck = buildPriorityScopedCacheKey(
+        `${category}|g:${genre.toLowerCase()}|y:${year}|p:${page}`,
+        catalogPrefs
+      );
       const result = await catalogPageCache.getOrLoad(
         ck,
         () =>
           getAggregatedCatalogPage(
             fetchHttp,
             { category, genre, year, page },
-            { snapshotReader }
+            { snapshotReader, catalogPrefs }
           ),
         {
           useCache,
@@ -1580,7 +1957,7 @@ export async function dispatchAnisyncApiRequest(
     const rawItems = Array.isArray(body.items) ? body.items : [];
     const items = rawItems
       .map((raw) => {
-        const item = (raw || {}) as { id?: unknown; titles?: unknown; kind?: unknown; year?: unknown };
+        const item = (raw || {}) as Partial<Record<'id' | 'titles' | 'kind' | 'format' | 'year', unknown>>;
         const id = typeof item.id === 'number' && Number.isInteger(item.id) && item.id > 0 ? item.id : 0;
         const titles = Array.isArray(item.titles)
           ? item.titles
@@ -1597,6 +1974,7 @@ export async function dispatchAnisyncApiRequest(
           id,
           titles,
           mediaKind: item.kind === 'movie' ? ('movie' as const) : ('anime' as const),
+          mediaFormat: typeof item.format === 'string' ? item.format : undefined,
           year,
         };
       })
@@ -1614,6 +1992,7 @@ export async function dispatchAnisyncApiRequest(
           aniListId: item.id,
           titles: item.titles,
           mediaKind: item.mediaKind,
+          mediaFormat: item.mediaFormat,
           year: item.year,
           audioFilter,
           forceRefresh: body.refresh === true,
@@ -1767,23 +2146,51 @@ export async function dispatchAnisyncApiRequest(
             )
           : undefined,
       });
-      const result = await discoverCache.getOrLoad(
-        ck,
-        () =>
-          getAggregatedDiscoverCatalog(fetchHttp, filters, {
-            forceRefresh,
-            // Em "Todos os títulos" a tela confere nos provedores o que a lista não conhece.
-            deferLiveVerification: !onlyAvailable,
-          }),
-        {
-          useCache,
-          forceRefresh,
-          shouldCache: (val) => val.items.length > 0 || val.indexedTitlesCount > 0,
+      const shouldCacheResult = (val: DiscoverCatalogResponse) =>
+        val.items.length > 0 || val.indexedTitlesCount > 0;
+      let result: DiscoverCatalogResponse;
+      if (useCache && !forceRefresh) {
+        const cached = discoverCache.get(ck);
+        if (cached !== undefined) {
+          return { status: 200, body: cached };
         }
-      );
+      }
+      if (ctx.signal) {
+        result = await getAggregatedDiscoverCatalog(fetchHttp, filters, {
+          forceRefresh,
+          // Em "Todos os títulos" a tela confere nos provedores o que a lista não conhece.
+          deferLiveVerification: !onlyAvailable,
+          signal: ctx.signal,
+        });
+        if (useCache && !ctx.signal.aborted && shouldCacheResult(result)) {
+          discoverCache.set(ck, result);
+        }
+      } else {
+        result = await discoverCache.getOrLoad(
+          ck,
+          () =>
+            getAggregatedDiscoverCatalog(fetchHttp, filters, {
+              forceRefresh,
+              // Em "Todos os títulos" a tela confere nos provedores o que a lista não conhece.
+              deferLiveVerification: !onlyAvailable,
+            }),
+          {
+            useCache,
+            forceRefresh,
+            shouldCache: shouldCacheResult,
+          }
+        );
+      }
       return { status: 200, body: result };
     } catch (err) {
-      const status = err instanceof AniListRateLimitError ? 429 : 502;
+      if (err instanceof Error && err.name === 'AbortError') {
+        return {
+          status: 499,
+          body: { error: 'Consulta cancelada.' },
+        };
+      }
+      const isRateLimit = err instanceof AniListRateLimitError;
+      const status = isRateLimit ? 429 : 502;
       return {
         status,
         body: {
@@ -1791,6 +2198,7 @@ export async function dispatchAnisyncApiRequest(
             err instanceof Error
               ? err.message
               : 'Não foi possível consultar o catálogo de descoberta do AniList agora.',
+          ...(isRateLimit ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
         },
       };
     }
@@ -1805,13 +2213,17 @@ export async function dispatchAnisyncApiRequest(
     if (!validLetter) {
       return { status: 400, body: { error: 'Informe uma letra válida (A-Z ou #).' } };
     }
+    const rawPage = Number.parseInt(url.searchParams.get('page') || '1', 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
     try {
-      const ck = `${validLetter}|${rawType}`;
+      const ck = buildPriorityScopedCacheKey(`${validLetter}|${rawType}|p:${page}`, catalogPrefs);
       const glossary = await glossaryCache.getOrLoad(
         ck,
         () =>
           getAggregatedGlossary(fetchHttp, validLetter, rawType, {
+            page,
             snapshotReader,
+            catalogPrefs,
           }),
         {
           useCache,
@@ -1819,10 +2231,10 @@ export async function dispatchAnisyncApiRequest(
         }
       );
       return { status: 200, body: glossary };
-    } catch {
+    } catch (err) {
       return {
-        status: 200,
-        body: { term: validLetter, type: rawType, items: [], sourceMode: 'fallback' },
+        status: 502,
+        body: { error: err instanceof Error ? err.message : 'Erro ao consultar índice alfabético.' },
       };
     }
   }
@@ -1870,10 +2282,13 @@ export async function dispatchAnisyncApiRequest(
       };
     }
     try {
-      const ck = `${query.toLowerCase()}|p:${page}|avail:${onlyAvailable ? '1' : '0'}`;
+      const ck = buildPriorityScopedCacheKey(
+        `${query.toLowerCase()}|p:${page}|avail:${onlyAvailable ? '1' : '0'}`,
+        catalogPrefs
+      );
       const res = await searchPageCache.getOrLoad(
         ck,
-        () => getAggregatedSearch(fetchHttp, query, { page, onlyAvailable }),
+        () => getAggregatedSearch(fetchHttp, query, { page, onlyAvailable, catalogPrefs }),
         {
           useCache,
           shouldCache: (val) => val.sourceMode === 'live',
@@ -1923,6 +2338,12 @@ export async function dispatchAnisyncApiRequest(
         ? rawHintKind
         : undefined;
     const hintYear = (url.searchParams.get('year') || '').trim() || undefined;
+    // The episode of a "Novos lançamentos" card, which came out just now.
+    const rawHintReleaseEpisode = Number.parseInt(url.searchParams.get('episode') || '', 10);
+    const hintReleaseEpisode =
+      Number.isFinite(rawHintReleaseEpisode) && rawHintReleaseEpisode > 0 && rawHintReleaseEpisode < 10000
+        ? rawHintReleaseEpisode
+        : undefined;
 
     const inferredKind = !isAnisyncUri(target) ? inferMediaKindFromUrl(target) : undefined;
     const hintMediaType =
@@ -1961,7 +2382,7 @@ export async function dispatchAnisyncApiRequest(
             ).catch(() => null),
           {
             useCache,
-            shouldCache: (val) => Boolean(val),
+            shouldCache: (val) => val !== null && (!val.fullTvdb || hasOfficialListOfNow(val.fullTvdb)),
           }
         )
         .catch(() => null);
@@ -1977,12 +2398,20 @@ export async function dispatchAnisyncApiRequest(
       catalogPrefs?.metadataGlobalDisabledSources
     );
 
+    // Every page of a series needs them, after those of the site and of TheTVDB
+    if (hintMediaType !== 'movie') preloadXemSceneAliases(fetchHttp);
+
+    const baseCacheKey = isAnisyncUri(target)
+      ? target
+      : isHinataSoulUrl(target)
+        ? normalizeHinataSoulUrl(target) || target
+        : normalizeTopAnimesUrl(target) || target;
+    if (url.searchParams.get('refresh') === '1') {
+      mediaDetailsCache.delete(buildPriorityScopedCacheKey(baseCacheKey, catalogPrefs));
+      rawServerDetailsCache.delete(baseCacheKey);
+    }
+
     if (stage === 'metadata') {
-      const baseCacheKey = isAnisyncUri(target)
-        ? target
-        : isHinataSoulUrl(target)
-          ? normalizeHinataSoulUrl(target) || target
-          : normalizeTopAnimesUrl(target) || target;
       const cacheKey = buildPriorityScopedCacheKey(baseCacheKey, catalogPrefs);
       if (useCache) {
         const cachedFull = mediaDetailsCache.get(cacheKey);
@@ -2222,6 +2651,7 @@ export async function dispatchAnisyncApiRequest(
             hintTvdbSlug,
             hintYear,
             hintMediaType: explicitHintMediaType,
+            hintReleaseEpisode,
           }
         );
         if (!details) {
@@ -2414,7 +2844,7 @@ export async function dispatchAnisyncApiRequest(
         },
         {
           useCache,
-          shouldCache: (val) => Boolean(val),
+          shouldCache: hasOfficialListOfNow,
         }
       );
 
@@ -2714,6 +3144,16 @@ export async function dispatchAnisyncApiRequest(
       `${normEpTarget}|a:${audioPref || 'ALL'}|d:${deferCrossSources ? 1 : 0}`,
       catalogPrefs
     );
+    const isComplete = ({ options, isFilmPagePending }: EpisodeDetails) => options.length > 0 && !isFilmPagePending;
+    const enrich = (episode: EpisodeDetails): Promise<EpisodeDetails> =>
+      episode.isMovie
+        ? enrichFilmPayload(
+            ctx,
+            episode,
+            normEpTarget,
+            deferCrossSources ? FILM_PAGE_WAIT_MS : FILM_PAGE_WAIT_WITH_ALL_SERVERS_MS
+          )
+        : enrichEpisodePayloadWithTheTvdb(fetchHttp, episode, catalogPrefs, useCache);
 
     if (useCache && !forceRefresh) {
       const cachedEp = episodeDetailsRouterCache.get(epCacheKey);
@@ -2772,7 +3212,8 @@ export async function dispatchAnisyncApiRequest(
           async () => {
             const startedAt = Date.now();
             const origin = new URL(target).origin;
-            const response = await fetchHttp(target, {
+            const { videoUrl, isFilm } = await findVideoOfPage(fetchHttp, target, useCache);
+            const response = await fetchHttp(videoUrl, {
               referer: `${origin}/`,
               timeoutMs: 10000,
             });
@@ -2781,13 +3222,15 @@ export async function dispatchAnisyncApiRequest(
                 'Não foi possível extrair os servidores deste episódio no Hinata Soul.'
               );
             }
-            const parsedFull = parseHinataSoulEpisodePageHtml(response.body, target, origin);
-            rememberHinataSoulEpisodePage(fetchHttp, target, parsedFull);
+            const parsedFull = parseHinataSoulEpisodePageHtml(response.body, videoUrl, origin);
+            rememberHinataSoulEpisodePage(fetchHttp, videoUrl, parsedFull);
             void prefetchHinataSoulAdScript(fetchHttp);
 
-            const { episode: parsed } = parsedFull;
+            const parsed: EpisodeDetails = isFilm
+              ? { ...parsedFull.episode, isMovie: true, mediaType: 'movie', seasonNumber: undefined, episodeLabel: undefined }
+              : parsedFull.episode;
             const primaryAudio = inferEpisodeAudioFromMetadata({
-              url: target,
+              url: videoUrl,
               title: parsed.title,
               seriesTitle: parsed.seriesTitle,
               seriesUrl: parsed.seriesUrl,
@@ -2799,7 +3242,7 @@ export async function dispatchAnisyncApiRequest(
                 sourceName: HINATASOUL_BUILTIN_SOURCE.name,
                 sourceKind: HINATASOUL_BUILTIN_SOURCE.kind,
                 audioType: o.audioType || primaryAudio,
-                matchedPageUrl: o.matchedPageUrl || target,
+                matchedPageUrl: o.matchedPageUrl || videoUrl,
               })),
               isUncensoredEpisodeTitle(parsed.title) || isUncensoredEpisodeTitle(parsed.episodeLabel)
             );
@@ -2814,35 +3257,28 @@ export async function dispatchAnisyncApiRequest(
               durationMs: Date.now() - startedAt,
             };
 
+            // The app goes by the address that it asked for
+            const openedUrl = normEpTarget;
             if (deferCrossSources && primaryOptions.length > 0) {
-              return enrichEpisodePayloadWithTheTvdb(
-                fetchHttp,
-                {
-                  ...parsed,
-                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                  options: primaryOptions,
-                  sourceReports: [primaryReport],
-                  sourceMode: 'live' as const,
-                },
-                catalogPrefs,
-                useCache
-              );
+              const enriched = await enrich({
+                ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                options: primaryOptions,
+                sourceReports: [primaryReport],
+                sourceMode: 'live' as const,
+              });
+              return { ...enriched, url: openedUrl };
             }
 
             const [tvdbEnrichedBase, crossAliases] = await Promise.all([
-              enrichEpisodePayloadWithTheTvdb(
-                fetchHttp,
-                {
-                  ...parsed,
-                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                  options: primaryOptions,
-                  sourceReports: [primaryReport],
-                  sourceMode: 'live' as const,
-                },
-                catalogPrefs,
-                useCache
-              ),
-              parsed.seriesTitle
+              enrich({
+                ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                options: primaryOptions,
+                sourceReports: [primaryReport],
+                sourceMode: 'live' as const,
+              }),
+              parsed.seriesTitle && !isFilm
                 ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
                     seriesTitle: parsed.seriesTitle,
                     seriesUrl: parsed.seriesUrl,
@@ -2861,18 +3297,33 @@ export async function dispatchAnisyncApiRequest(
                   }),
             ]);
 
+            const numbers = await crossSourceNumbers(
+              fetchHttp,
+              {
+                ...parsed,
+                seasonNumber: parsed.seasonNumber ?? 1,
+                episodeNumber: parsed.episodeNumber || 1,
+              },
+              tvdbEnrichedBase.externalIds?.tvdbId,
+              tvdbEnrichedBase
+            );
             const extra = parsed.seriesTitle
               ? await aggregateEpisodeServers(
                   fetchHttp,
                   {
-                    title: parsed.seriesTitle,
+                    title: isFilm ? tvdbEnrichedBase.title : parsed.seriesTitle,
                     originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
                     alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
                       ? tvdbEnrichedBase.alternativeTitles
                       : crossAliases.alternativeTitles,
                     mediaType: parsed.mediaType || 'anime',
-                    seasonNumber: parsed.seasonNumber ?? 1,
-                    episodeNumber: parsed.episodeNumber || 1,
+                    externalIds: tvdbEnrichedBase.externalIds,
+                    ...numbers,
+                    knownSpecials: await findKnownSpecials(ctx, {
+                      seriesUrl: parsed.seriesUrl,
+                      episodeUrl: videoUrl,
+                      ...numbers,
+                    }),
                     audioPreference: 'ALL',
                   }
                 ).catch(() => ({ options: [], reports: [] }))
@@ -2887,6 +3338,7 @@ export async function dispatchAnisyncApiRequest(
 
             return {
               ...tvdbEnrichedBase,
+              url: openedUrl,
               genres: tvdbEnrichedBase.genres?.length
                 ? tvdbEnrichedBase.genres
                 : crossAliases.genres?.length
@@ -2917,7 +3369,7 @@ export async function dispatchAnisyncApiRequest(
           {
             useCache,
             forceRefresh,
-            shouldCache: (val) => val.options.length > 0,
+            shouldCache: isComplete,
           }
         );
         return { status: 200, body: resultEp };
@@ -2946,6 +3398,9 @@ export async function dispatchAnisyncApiRequest(
             throw new Error('Não foi possível extrair os servidores deste episódio.');
           }
           const parsed = parseEpisodePageHtml(response.body, liveTarget);
+          if (parsed.isMovie) {
+            rawServerDetailsCache.set(siteAddressOf(target), readTopAnimesPage(fetchHttp, response.body, liveTarget));
+          }
           const inferredEpNum =
             parsed.episodeNumber ??
             extractEpisodeNumber(liveTarget) ??
@@ -2954,6 +3409,12 @@ export async function dispatchAnisyncApiRequest(
             1;
           const inferredSeason =
             parsed.seasonNumber || extractHinataSoulSeasonNumber(parsed.seriesTitle || parsed.title);
+
+          const numberedPage: EpisodeDetails = {
+            ...parsed,
+            episodeNumber: inferredEpNum,
+            seasonNumber: inferredSeason,
+          };
 
           const primaryAudio = inferEpisodeAudioFromMetadata({
             url: liveTarget,
@@ -2992,42 +3453,32 @@ export async function dispatchAnisyncApiRequest(
             };
 
             if (primaryOptions.length > 0) {
-              return enrichEpisodePayloadWithTheTvdb(
-                fetchHttp,
-                {
-                  ...parsed,
-                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                  episodeNumber: inferredEpNum,
-                  seasonNumber: inferredSeason,
-                  options: primaryOptions,
-                  sourceReports: [primaryReport],
-                  sourceMode: 'live' as const,
-                },
-                catalogPrefs,
-                useCache
-              );
+              return enrich({
+                ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                episodeNumber: inferredEpNum,
+                seasonNumber: inferredSeason,
+                options: primaryOptions,
+                sourceReports: [primaryReport],
+                sourceMode: 'live' as const,
+              });
             }
 
             const [tvdbEnrichedBase, crossAliases] = await Promise.all([
-              enrichEpisodePayloadWithTheTvdb(
-                fetchHttp,
-                {
-                  ...parsed,
-                  synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
-                  episodeNumber: inferredEpNum,
-                  seasonNumber: inferredSeason,
-                  options: primaryOptions,
-                  sourceReports: [primaryReport],
-                  sourceMode: 'live' as const,
-                },
-                catalogPrefs,
-                useCache
-              ),
-              parsed.seriesTitle
+              enrich({
+                ...parsed,
+                synopsisSource: parsed.synopsis ? ('provider' as const) : undefined,
+                episodeNumber: inferredEpNum,
+                seasonNumber: inferredSeason,
+                options: primaryOptions,
+                sourceReports: [primaryReport],
+                sourceMode: 'live' as const,
+              }),
+              parsed.seriesTitle && !parsed.isMovie
                 ? resolveCrossSourceAliasesForEpisode(fetchHttp, {
                     seriesTitle: parsed.seriesTitle,
                     seriesUrl: parsed.seriesUrl,
-                    mediaType: parsed.isMovie ? 'movie' : 'anime',
+                    mediaType: 'anime',
                     originalTitle: parsed.originalTitle,
                     alternativeTitles: parsed.alternativeTitles,
                     prefs: catalogPrefs,
@@ -3046,14 +3497,19 @@ export async function dispatchAnisyncApiRequest(
               ? await aggregateEpisodeServers(
                   fetchHttp,
                   {
-                    title: parsed.seriesTitle,
+                    title: parsed.isMovie ? tvdbEnrichedBase.title : parsed.seriesTitle,
                     originalTitle: tvdbEnrichedBase.originalTitle || crossAliases.originalTitle,
                     alternativeTitles: tvdbEnrichedBase.alternativeTitles?.length
                       ? tvdbEnrichedBase.alternativeTitles
                       : crossAliases.alternativeTitles,
                     mediaType: parsed.isMovie ? 'movie' : 'anime',
-                    seasonNumber: inferredSeason,
-                    episodeNumber: inferredEpNum,
+                    externalIds: tvdbEnrichedBase.externalIds,
+                    ...(await crossSourceNumbers(
+                      fetchHttp,
+                      numberedPage,
+                      tvdbEnrichedBase.externalIds?.tvdbId,
+                      tvdbEnrichedBase
+                    )),
                     audioPreference: 'ALL',
                   }
                 ).catch(() => ({ options: [], reports: [] }))
@@ -3090,47 +3546,41 @@ export async function dispatchAnisyncApiRequest(
                 : crossAliases.alternativeTitles.length
                   ? crossAliases.alternativeTitles
                   : undefined,
-              episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
-              seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
               options: mergedServers.options,
               sourceReports: mergedServers.sourceReports,
               sourceMode: 'live' as const,
             };
           }
 
+          const enriching = enrich({ ...numberedPage, options: [], sourceMode: 'live' as const });
           const [hydrated, tvdbEnrichedBase, extraWithAliases] = await Promise.all([
             hydrateDooPlayEpisodeOptions(fetchHttp, response.body, liveTarget, parsed.options),
-            enrichEpisodePayloadWithTheTvdb(
-              fetchHttp,
-              {
-                ...parsed,
-                episodeNumber: inferredEpNum,
-                seasonNumber: inferredSeason,
-                options: [],
-                sourceMode: 'live' as const,
-              },
-              catalogPrefs,
-              useCache
-            ),
+            enriching,
             parsed.seriesTitle
               ? (async () => {
-                  const crossAliases = await resolveCrossSourceAliasesForEpisode(fetchHttp, {
-                    seriesTitle: parsed.seriesTitle!,
-                    seriesUrl: parsed.seriesUrl,
-                    mediaType: parsed.isMovie ? 'movie' : 'anime',
-                    originalTitle: parsed.originalTitle,
-                    alternativeTitles: parsed.alternativeTitles,
-                    prefs: catalogPrefs,
-                  });
+                  const crossAliases = parsed.isMovie
+                    ? namesOfFilm(await enriching)
+                    : {
+                        title: parsed.seriesTitle,
+                        ...(await resolveCrossSourceAliasesForEpisode(fetchHttp, {
+                          seriesTitle: parsed.seriesTitle,
+                          seriesUrl: parsed.seriesUrl,
+                          mediaType: 'anime',
+                          originalTitle: parsed.originalTitle,
+                          alternativeTitles: parsed.alternativeTitles,
+                          prefs: catalogPrefs,
+                        })),
+                      };
+                  const externalIds = crossAliases.externalIds ?? (await enriching).externalIds;
                   const extraRes = await aggregateEpisodeServers(
                     fetchHttp,
                     {
-                      title: parsed.seriesTitle!,
+                      title: crossAliases.title,
                       originalTitle: crossAliases.originalTitle,
                       alternativeTitles: crossAliases.alternativeTitles,
                       mediaType: parsed.isMovie ? 'movie' : 'anime',
-                      seasonNumber: inferredSeason,
-                      episodeNumber: inferredEpNum,
+                      externalIds,
+                      ...(await crossSourceNumbers(fetchHttp, numberedPage, externalIds?.tvdbId, enriching)),
                       audioPreference: 'ALL',
                     }
                   ).catch(() => ({ options: [], reports: [] }));
@@ -3140,6 +3590,7 @@ export async function dispatchAnisyncApiRequest(
                   options: [],
                   reports: [],
                   crossAliases: {
+                    title: '',
                     originalTitle: undefined,
                     alternativeTitles: [] as string[],
                     genres: undefined as string[] | undefined,
@@ -3203,8 +3654,6 @@ export async function dispatchAnisyncApiRequest(
               : extraWithAliases.crossAliases.alternativeTitles.length
                 ? extraWithAliases.crossAliases.alternativeTitles
                 : undefined,
-            episodeNumber: tvdbEnrichedBase.episodeNumber ?? inferredEpNum,
-            seasonNumber: tvdbEnrichedBase.seasonNumber ?? inferredSeason,
             options: mergedServers.options,
             sourceReports: mergedServers.sourceReports,
             sourceMode: 'live' as const,
@@ -3213,7 +3662,7 @@ export async function dispatchAnisyncApiRequest(
         {
           useCache,
           forceRefresh,
-          shouldCache: (val) => val.options.length > 0,
+          shouldCache: isComplete,
         }
       );
       return { status: 200, body: resultEp };
@@ -3244,10 +3693,12 @@ export async function dispatchAnisyncApiRequest(
     }).catch(() => ({
       originalTitle: bodyObj.query?.originalTitle,
       alternativeTitles: bodyObj.query?.alternativeTitles || [],
+      externalIds: undefined,
     }));
     const enrichedQuery: EpisodeSourceLookupQuery = {
       ...bodyObj.query,
       originalTitle: bodyObj.query.originalTitle || crossAliases.originalTitle,
+      externalIds: bodyObj.query.externalIds ?? crossAliases.externalIds,
       alternativeTitles:
         crossAliases.alternativeTitles.length > 0
           ? Array.from(
@@ -3257,6 +3708,7 @@ export async function dispatchAnisyncApiRequest(
               ])
             )
           : bodyObj.query.alternativeTitles,
+      knownSpecials: await findKnownSpecials(ctx, bodyObj.query),
     };
     const result = await aggregateEpisodeServers(fetchHttp, enrichedQuery, {
       excludeSourceIds: Array.isArray(bodyObj.excludeSourceIds)
@@ -3424,7 +3876,169 @@ export async function dispatchAnisyncApiRequest(
     }
   }
 
+  if (pathname === '/api/torrents/search' && method === 'POST') {
+    const bodyObj = (
+      options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
+    ) as {
+      query?: EpisodeTorrentSearchQuery;
+      releaseConfig?: unknown;
+      indexersSettings?: unknown;
+      mode?: 'automatic' | 'interactive';
+      profileId?: string;
+      existingOffline?: OfflineReleaseComparisonMeta | null;
+    };
+    if (!bodyObj.query?.title) {
+      return { status: 400, body: { error: 'Informe query.title para buscar torrents.' } };
+    }
+    const releaseConfig = sanitizeMediaReleaseConfig(bodyObj.releaseConfig);
+    const indexersSettings = sanitizeTorrentIndexersSettings(bodyObj.indexersSettings);
+    const torrentFetcher = ctx.indexerFetchHttp ?? fetchHttp;
+    const searchResult = await searchAndEvaluateEpisodeTorrents(torrentFetcher, bodyObj.query, {
+      releaseConfig,
+      indexersSettings,
+      mode: bodyObj.mode === 'interactive' ? 'interactive' : 'automatic',
+      profileId: typeof bodyObj.profileId === 'string' ? bodyObj.profileId : undefined,
+      existingOffline: bodyObj.existingOffline ?? null,
+      metadataFetchHttp: fetchHttp,
+    });
+    const playerOptions = selectApprovedReleasesForPlayer(searchResult.evaluated, 6).map(
+      (e, idx) => evaluatedReleaseToPlayerOption(e, idx)
+    );
+    return {
+      status: 200,
+      body: {
+        ...searchResult,
+        playerOptions,
+      },
+    };
+  }
+
+  if (pathname === '/api/torrents/anime-availability' && method === 'POST') {
+    const bodyObj = (
+      options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
+    ) as {
+      query?: AnimeTorrentAvailabilityQuery;
+      releaseConfig?: unknown;
+      indexersSettings?: unknown;
+    };
+    if (!bodyObj.query?.title) {
+      return { status: 400, body: { error: 'Informe query.title para verificar torrents.' } };
+    }
+    const releaseConfig = sanitizeMediaReleaseConfig(bodyObj.releaseConfig);
+    const indexersSettings = sanitizeTorrentIndexersSettings(bodyObj.indexersSettings);
+    const torrentFetcher = ctx.indexerFetchHttp ?? fetchHttp;
+    const availability = await checkAnimeTorrentAvailability(torrentFetcher, bodyObj.query, {
+      releaseConfig,
+      indexersSettings,
+      metadataFetchHttp: fetchHttp,
+    });
+    return { status: 200, body: availability };
+  }
+
+  if (pathname === '/api/torrents/indexers/test' && method === 'POST') {
+    const bodyObj = (
+      options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
+    ) as { indexer?: Partial<TorrentIndexerConfig> };
+    const rawIdx = bodyObj.indexer;
+    if (!rawIdx || !rawIdx.baseUrl || !isValidIndexerBaseUrl(rawIdx.baseUrl, rawIdx.kind !== 'nyaa')) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          indexerId: rawIdx?.id || 'unknown',
+          indexerName: rawIdx?.name || 'Indexador',
+          message: 'Informe uma URL válida para o indexador.',
+          latencyMs: 0,
+        },
+      };
+    }
+    const sanitized = sanitizeTorrentIndexersSettings({ indexers: [rawIdx] }).indexers[0];
+    const torrentFetcher = ctx.indexerFetchHttp ?? fetchHttp;
+    const result =
+      sanitized.kind === 'nyaa'
+        ? await testNyaaIndexer(torrentFetcher, sanitized)
+        : await testTorznabIndexer(torrentFetcher, sanitized);
+    return { status: 200, body: result };
+  }
+
+  if (pathname === '/api/torrents/rss/sync' && method === 'POST') {
+    const bodyObj = (
+      options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
+    ) as {
+      favorites?: import('./types.ts').CatalogMediaItem[];
+      mutedFavoriteUrls?: string[];
+      seenIds?: string[];
+      releaseConfig?: unknown;
+      indexersSettings?: unknown;
+    };
+    const releaseConfig = sanitizeMediaReleaseConfig(bodyObj.releaseConfig);
+    const indexersSettings = sanitizeTorrentIndexersSettings(bodyObj.indexersSettings);
+    const torrentFetcher = ctx.indexerFetchHttp ?? fetchHttp;
+    const result = await syncTorrentRssForFavorites(torrentFetcher, {
+      favorites: Array.isArray(bodyObj.favorites) ? bodyObj.favorites : [],
+      mutedFavoriteUrls: new Set(
+        Array.isArray(bodyObj.mutedFavoriteUrls) ? bodyObj.mutedFavoriteUrls : []
+      ),
+      seenIds: Array.isArray(bodyObj.seenIds) ? bodyObj.seenIds : [],
+      releaseConfig,
+      indexersSettings,
+    });
+    return { status: 200, body: result };
+  }
+
+  if (pathname === '/api/torrents/rules/preview' && method === 'POST') {
+    const bodyObj = (
+      options.jsonBody && typeof options.jsonBody === 'object' ? options.jsonBody : {}
+    ) as {
+      title?: string;
+      sizeBytes?: number;
+      runtimeMinutes?: number;
+      indexerId?: string;
+      indexerFlags?: number;
+      seeders?: number;
+      releaseConfig?: unknown;
+      profileId?: string;
+    };
+    const title = String(bodyObj.title || '').trim();
+    if (!title) {
+      return { status: 400, body: { error: 'Informe um título de lançamento para testar.' } };
+    }
+    const releaseConfig = sanitizeMediaReleaseConfig(bodyObj.releaseConfig);
+    const profile =
+      releaseConfig.qualityProfiles.find((p) => p.id === bodyObj.profileId) ??
+      releaseConfig.qualityProfiles[0];
+    const [evaluated] = evaluateAndRankReleases(
+      [
+        {
+          id: 'preview-1',
+          title,
+          indexerId: bodyObj.indexerId || 'nyaa',
+          indexerName: 'Teste',
+          indexerPriority: 25,
+          sizeBytes:
+            typeof bodyObj.sizeBytes === 'number' && Number.isFinite(bodyObj.sizeBytes)
+              ? bodyObj.sizeBytes
+              : 1400 * 1024 * 1024,
+          seeders: typeof bodyObj.seeders === 'number' ? bodyObj.seeders : 50,
+          leechers: 5,
+          indexerFlags: typeof bodyObj.indexerFlags === 'number' ? bodyObj.indexerFlags : 0,
+        },
+      ],
+      {
+        config: releaseConfig,
+        profile,
+        runtimeMinutes:
+          typeof bodyObj.runtimeMinutes === 'number' && bodyObj.runtimeMinutes > 0
+            ? bodyObj.runtimeMinutes
+            : 24,
+      }
+    );
+    return { status: 200, body: { evaluated, profile } };
+  }
+
   if (pathname === '/api/resolve-embed') {
+    let cacheKey: string;
+    let loader: (signal?: AbortSignal) => Promise<ResolvedEmbed>;
     if (method === 'POST' && options.jsonBody && typeof options.jsonBody === 'object') {
       const opt = options.jsonBody as PlayerOption;
       if (!opt.embedUrl && !opt.directStreamUrl) {
@@ -3433,25 +4047,24 @@ export async function dispatchAnisyncApiRequest(
           body: { error: 'Parâmetro embedUrl ou directStreamUrl obrigatório.' },
         };
       }
-      const cacheKey = opt.directStreamUrl || opt.embedUrl;
-      const resolved = await resolveEmbedCachedInRouter(
-        cacheKey,
-        () => resolveServerOptionToStreams(fetchHttp, opt),
-        useCache
-      );
+      cacheKey = opt.directStreamUrl || opt.embedUrl;
+      loader = (signal) => resolveServerOptionToStreams(fetchHttp, opt, { signal });
+    } else {
+      const target = (url.searchParams.get('url') || '').trim();
+      if (!target) {
+        return { status: 400, body: { error: 'Parâmetro url obrigatório.' } };
+      }
+      cacheKey = target;
+      loader = (signal) => resolveEmbedByUrl(fetchHttp, target, undefined, { signal });
+    }
+    try {
+      const resolved = await resolveEmbedCachedInRouter(cacheKey, loader, useCache, ctx.signal);
       return { status: 200, body: resolved };
+    } catch (err) {
+      // The app gave up on this video: nobody reads this answer.
+      if (ctx.signal?.aborted) return { status: 499, body: { error: 'Pedido cancelado.' } };
+      throw err;
     }
-
-    const target = (url.searchParams.get('url') || '').trim();
-    if (!target) {
-      return { status: 400, body: { error: 'Parâmetro url obrigatório.' } };
-    }
-    const resolved = await resolveEmbedCachedInRouter(
-      target,
-      () => resolveEmbedByUrl(fetchHttp, target),
-      useCache
-    );
-    return { status: 200, body: resolved };
   }
 
   return { status: 404, body: { error: `Rota desconhecida: ${pathname}` } };

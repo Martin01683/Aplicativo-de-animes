@@ -54,6 +54,7 @@ export function applyVerifiedDiscoverAvailability(
 ): CatalogMediaItem {
   const settled: ProviderAvailabilityInfo = { ...availability };
   delete settled.unverified;
+  delete settled.mayHaveOtherAudio;
   const fields = describeDiscoverAvailability(settled, audioFilter, item.anilistStatus);
   return {
     ...item,

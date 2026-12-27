@@ -15,13 +15,21 @@ const isWindows = process.platform === 'win32';
 // Reads .env the way server.ts does, and says what it read when it boots. It imports node:process
 // as the real server does through Vite: in an ES module that sets up process.stdin, which is where
 // the real server used to freeze on Windows.
-const STAND_IN_SERVER = `import http from 'node:http';
+const STAND_IN_SERVER = `import fs from 'node:fs';
+import http from 'node:http';
 import process from 'node:process';
 import dotenv from 'dotenv';
 
 dotenv.config({ quiet: true });
 
-const server = http.createServer((_req, res) => res.end(String(process.pid)));
+const server = http.createServer((req, res) => {
+  // A server that stops may leave a request that it had already accepted without any answer.
+  if (req.url === '/left' && !fs.existsSync('left')) {
+    fs.writeFileSync('left', '');
+    process.exit();
+  }
+  res.end(String(process.pid));
+});
 let closing = false;
 process.on('SIGINT', () => {
   if (closing) return;
@@ -34,7 +42,7 @@ process.on('SIGINT', () => {
 // Like the real server, it takes a moment to start listening.
 setTimeout(() => {
   server.listen(Number(process.env.PORT), '127.0.0.1', () => {
-    console.log(\`booted \${process.pid} with A=\${process.env.A}\`);
+    console.log(\`booted \${process.pid} with A=\${process.env.A} on port \${process.env.PORT}\`);
   });
 }, 300);
 `;
@@ -189,15 +197,70 @@ describe('npm run dev launcher (scripts/dev.mjs)', () => {
     expect(await answer).toBe(String(launcher.bootedPids()[1]));
   }, 60_000);
 
-  it('exits with a message when its port is taken', async () => {
-    const blocker = net.createServer();
-    await new Promise<void>((resolve) => blocker.listen(0, '0.0.0.0', resolve));
+  it('hands the new server a page that the old one accepted and left without an answer', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+    const [firstPid] = launcher.bootedPids();
+
+    const answer = fetch(`${launcher.url}left`).then(
+      (res) => res.text(),
+      (error: unknown) => error,
+    );
+    await launcher.waitFor('the old server to stop', () => !isRunning(firstPid));
+    launcher.child.stdin.write('\n');
+    await launcher.waitFor('the new server', () => launcher.bootedPids().length === 2);
+    expect(await answer).toBe(String(launcher.bootedPids()[1]));
+  }, 60_000);
+
+  it('does not repeat a request that may have changed something before the old server stopped', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+    await expect(fetch(`${launcher.url}left`, { method: 'POST', body: 'a=1' })).rejects.toThrow();
+  }, 60_000);
+
+  // While the server is down, connections to its port are tried over and over. The system gives them
+  // ports of their own from 32768 on (49152 on Windows and macOS), and one that got the server's
+  // would connect to itself: nothing would close it, and the server could not listen there again.
+  it('runs the server on a port that no connection to it can be given', async () => {
+    const launcher = await startLauncher();
+    await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+    const serverPort = Number(/on port (\d+)/.exec(launcher.output())?.[1]);
+    expect(serverPort).toBeGreaterThan(1023);
+    expect(serverPort).toBeLessThan(32768);
+  }, 60_000);
+
+  it('opens on the next free port when another npm run dev holds its port, leaving that one open', async () => {
+    const first = await startLauncher();
+    await first.waitFor('the first boot', () => first.bootedPids().length === 1);
+    const port = Number(new URL(first.url).port);
+
+    const second = await startLauncher({ port });
+    await second.waitFor('the second boot', () => second.bootedPids().length === 1);
+    expect(second.output()).toContain(`porta ${port} já está em uso`);
+    const movedTo = Number(/na porta (\d+)/.exec(second.output())?.[1]);
+    expect(movedTo).toBeGreaterThan(port);
+
+    const fromSecond = await fetch(`http://127.0.0.1:${movedTo}/`);
+    expect(await fromSecond.text()).toBe(String(second.bootedPids()[0]));
+    const fromFirst = await fetch(first.url);
+    expect(await fromFirst.text()).toBe(String(first.bootedPids()[0]));
+  }, 60_000);
+
+  // On Windows a listener on 0.0.0.0 can share a port with one on 127.0.0.1, and the browser,
+  // asked for localhost, would reach the other program.
+  it('also moves when another program listens on that port on 127.0.0.1 only', async () => {
+    // The launcher only connects to see whether something answers, and hangs up at once.
+    const blocker = net.createServer((socket) => socket.on('error', () => {}).end('blocker'));
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve));
     const { port } = blocker.address() as AddressInfo;
     try {
       const launcher = await startLauncher({ port });
-      expect(await launcher.exited).toBe(1);
-      expect(launcher.output()).toContain(`porta ${port}`);
-      expect(launcher.bootedPids()).toHaveLength(0);
+      await launcher.waitFor('the first boot', () => launcher.bootedPids().length === 1);
+      const movedTo = Number(/na porta (\d+)/.exec(launcher.output())?.[1]);
+      expect(movedTo).toBeGreaterThan(port);
+
+      const res = await fetch(`http://127.0.0.1:${movedTo}/`);
+      expect(await res.text()).toBe(String(launcher.bootedPids()[0]));
     } finally {
       await new Promise((resolve) => blocker.close(resolve));
     }

@@ -19,6 +19,7 @@ import {
   type TvCastMediaTrack,
   type TvCastStateSnapshot,
 } from './tvCast.ts';
+import { toTvPlaybackUrl } from './torrents/torrentPlayback.ts';
 import { isSafeExternalHttpUrl } from './urlSafety.ts';
 
 const MDNS_ADDR = '224.0.0.251';
@@ -620,6 +621,50 @@ export function isGenuineServerDlnaCompletion(
   return positionMs >= minThreshold;
 }
 
+function formatAssTimeToVtt(raw: string): string | null {
+  const m = raw.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})$/);
+  if (!m) return null;
+  const h = m[1].padStart(2, '0');
+  const min = m[2].padStart(2, '0');
+  const sec = m[3].padStart(2, '0');
+  const frac = m[4].length === 2 ? `${m[4]}0` : m[4].padEnd(3, '0').slice(0, 3);
+  return `${h}:${min}:${sec}.${frac}`;
+}
+
+export function convertAssToVtt(raw: string): string {
+  const clean = String(raw || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  const cues: string[] = [];
+  for (const line of clean.split('\n')) {
+    if (!/^Dialogue:/i.test(line)) continue;
+    const body = line.slice(line.indexOf(':') + 1);
+    // ASS Dialogue has 9 comma-separated header fields before Text
+    const parts: string[] = [];
+    let start = 0;
+    for (let i = 0; i < 9; i += 1) {
+      const idx = body.indexOf(',', start);
+      if (idx < 0) break;
+      parts.push(body.slice(start, idx));
+      start = idx + 1;
+    }
+    if (parts.length < 9) continue;
+    const startTs = formatAssTimeToVtt(parts[1] || '');
+    const endTs = formatAssTimeToVtt(parts[2] || '');
+    if (!startTs || !endTs) continue;
+    const text = body
+      .slice(start)
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/\\N|\\n/g, '\n')
+      .replace(/\\h/g, ' ')
+      .trim();
+    if (!text) continue;
+    cues.push(`${startTs} --> ${endTs}\n${text}`);
+  }
+  return cues.length > 0 ? `WEBVTT\n\n${cues.join('\n\n')}\n` : 'WEBVTT\n\n';
+}
+
 export function convertSrtToVtt(raw: string): string {
   const clean = String(raw || '')
     .replace(/^\uFEFF/, '')
@@ -720,11 +765,41 @@ export function resolveServerOfflineAsset(rawUrl: string): StagedOfflineAsset | 
   return asset;
 }
 
+const LOCAL_TORRENT_STREAM_PATH_RE =
+  /^\/api\/torrent\/(?:stream|offline)\/[^/?#]+\/(?:playback|file)(?:\?.*)?$/i;
+
+export function extractLocalTorrentPlaybackPath(rawUrl: string | undefined): string | null {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return null;
+  if (LOCAL_TORRENT_STREAM_PATH_RE.test(clean)) {
+    return toTvPlaybackUrl(clean);
+  }
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+      return null;
+    }
+    const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+    return LOCAL_TORRENT_STREAM_PATH_RE.test(pathAndQuery) ? toTvPlaybackUrl(pathAndQuery) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isLocalTorrentPlaybackUrl(rawUrl: string | undefined): boolean {
+  return extractLocalTorrentPlaybackPath(rawUrl) !== null;
+}
+
 export function isSupportedServerCastUrl(rawUrl: string | undefined): boolean {
   const clean = (rawUrl || '').trim();
   if (!clean) return false;
   if (clean.startsWith(OFFLINE_URL_PREFIX)) {
     return resolveServerOfflineAsset(clean) !== null;
+  }
+  if (isLocalTorrentPlaybackUrl(clean)) {
+    return true;
   }
   return isSafeExternalHttpUrl(clean);
 }
@@ -777,7 +852,7 @@ export function rewriteM3u8ForServerLanProxy(
 // LAN Interface Helpers (handles Windows Wi-Fi vs WSL/Docker/VPN adapters)
 // -----------------------------------------------------------------------------
 
-interface LanInterfaceInfo {
+export interface LanInterfaceInfo {
   name: string;
   address: string;
   isVirtual: boolean;
@@ -785,7 +860,7 @@ interface LanInterfaceInfo {
 
 const VIRTUAL_IFACE_RE = /(vethernet|wsl|docker|vmware|virtualbox|vbox|hyper-v|loopback|tailscale|zerotier|hamachi|tun|tap)/i;
 
-function getLanIpv4Interfaces(): LanInterfaceInfo[] {
+export function getLanIpv4Interfaces(): LanInterfaceInfo[] {
   const nets = os.networkInterfaces();
   const list: LanInterfaceInfo[] = [];
   for (const [name, entries] of Object.entries(nets)) {
@@ -1904,16 +1979,20 @@ export async function startServerTvCast(params: {
   const lanIp = selectLanIpForDeviceHost(device.host);
   const lanBaseUrl = lanIp ? `http://${lanIp}:${serverPort}` : '';
   const isOffline = media.streamUrl.startsWith(OFFLINE_URL_PREFIX);
-  const isHls = !isOffline && (media.streamFormat === 'hls' || M3U8_EXT_RE.test(media.streamUrl));
+  const localTorrentPath = !isOffline ? extractLocalTorrentPlaybackPath(media.streamUrl) : null;
+  const isLocalTorrent = Boolean(localTorrentPath);
+  const isHls = !isOffline && !isLocalTorrent && (media.streamFormat === 'hls' || M3U8_EXT_RE.test(media.streamUrl));
   const mimeType = isHls ? 'application/x-mpegurl' : 'video/mp4';
   const suffix = isHls ? 'playlist.m3u8' : 'stream.mp4';
   const safeRef = isSafeExternalHttpUrl(media.referer) ? media.referer : 'https://topanimes.net/';
   const lanStreamUrl = lanBaseUrl
     ? isOffline
       ? `${lanBaseUrl}/api/tv-cast/media/${token}/offline.mp4`
-      : `${lanBaseUrl}/api/tv-cast/media/${token}/${suffix}?url=${encodeURIComponent(
-          media.streamUrl
-        )}&referer=${encodeURIComponent(safeRef)}`
+      : localTorrentPath
+        ? `${lanBaseUrl}${localTorrentPath}`
+        : `${lanBaseUrl}/api/tv-cast/media/${token}/${suffix}?url=${encodeURIComponent(
+            media.streamUrl
+          )}&referer=${encodeURIComponent(safeRef)}`
     : '';
   const hasActiveSub = !media.subtitleDisabled && Boolean(media.subtitleUrl);
   const lanSubtitleUrl =
@@ -1927,6 +2006,7 @@ export async function startServerTvCast(params: {
 
   const canTryDirect =
     !isOffline &&
+    !isLocalTorrent &&
     deliveryPref !== 'proxy' &&
     !isHls &&
     !hasActiveSub;
@@ -1942,7 +2022,7 @@ export async function startServerTvCast(params: {
     if (lanStreamUrl) {
       chosenUrl = lanStreamUrl;
       chosenDelivery = 'background-proxy';
-    } else if (!isOffline && (await probeDirectPlayable(media.streamUrl))) {
+    } else if (!isOffline && !isLocalTorrent && (await probeDirectPlayable(media.streamUrl))) {
       chosenUrl = media.streamUrl;
       chosenDelivery = 'direct';
     } else {
@@ -2623,7 +2703,8 @@ export async function controlServerTvCast(command: {
           ? `${sess.lanBaseUrl}/api/tv-cast/media/${sess.token}/subtitle.srt`
           : '';
       sess.lanSubtitleSrtUrl = nextSrtUrl;
-      const isHls = sess.media.streamFormat === 'hls' || M3U8_EXT_RE.test(sess.media.streamUrl);
+      const isLocalTorrent = isLocalTorrentPlaybackUrl(sess.media.streamUrl);
+      const isHls = !isLocalTorrent && (sess.media.streamFormat === 'hls' || M3U8_EXT_RE.test(sess.media.streamUrl));
       const mimeType = isHls ? 'application/x-mpegurl' : 'video/mp4';
       const resumePos = Math.max(0, sess.state.positionMs || 0);
       await setDlnaTransportUri(sess, sess.lanStreamUrl || sess.media.streamUrl, mimeType, nextSrtUrl);
@@ -2661,16 +2742,20 @@ export function prepareServerLanLink(
   const token = crypto.randomBytes(16).toString('hex');
   const lanIp = selectLanIpForDeviceHost();
   const isOffline = media.streamUrl.startsWith(OFFLINE_URL_PREFIX);
-  const isHls = !isOffline && (media.streamFormat === 'hls' || M3U8_EXT_RE.test(media.streamUrl));
+  const localTorrentPath = !isOffline ? extractLocalTorrentPlaybackPath(media.streamUrl) : null;
+  const isLocalTorrent = Boolean(localTorrentPath);
+  const isHls = !isOffline && !isLocalTorrent && (media.streamFormat === 'hls' || M3U8_EXT_RE.test(media.streamUrl));
   const suffix = isOffline ? 'offline.mp4' : isHls ? 'playlist.m3u8' : 'stream.mp4';
   const safeRef = isSafeExternalHttpUrl(media.referer) ? media.referer : 'https://topanimes.net/';
   const lanBaseUrl = lanIp ? `http://${lanIp}:${serverPort}` : '';
   const lanStreamUrl = lanBaseUrl
     ? isOffline
       ? `${lanBaseUrl}/api/tv-cast/media/${token}/offline.mp4`
-      : `${lanBaseUrl}/api/tv-cast/media/${token}/${suffix}?url=${encodeURIComponent(
-          media.streamUrl
-        )}&referer=${encodeURIComponent(safeRef)}`
+      : localTorrentPath
+        ? `${lanBaseUrl}${localTorrentPath}`
+        : `${lanBaseUrl}/api/tv-cast/media/${token}/${suffix}?url=${encodeURIComponent(
+            media.streamUrl
+          )}&referer=${encodeURIComponent(safeRef)}`
     : '';
 
   if (lanStreamUrl) {

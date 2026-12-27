@@ -30,6 +30,10 @@ export interface ProviderAvailabilityInfo {
   unreleased?: boolean;
   /** Ainda não conferido nos provedores; a tela do catálogo confere e atualiza o card. */
   unverified?: boolean;
+  /** As páginas são de outra temporada, porque a lista não conhece a do próprio título. */
+  isOfOtherSeason?: boolean;
+  /** Encontrado em um provedor, sem perguntar ao outro se ele tem o áudio que falta. */
+  mayHaveOtherAudio?: boolean;
 }
 
 export interface AniListDiscoverFilters {
@@ -146,6 +150,26 @@ export interface ScheduleNotice {
   sentiment?: 'negative' | 'neutral' | 'positive';
   translationSource?: 'deepl' | 'google' | 'original';
   sourceUrl?: string;
+  /** Whose schedule the notice and its times are about ("TV (JP)", "Crunchyroll"). */
+  serviceName?: string;
+  /** Episode the notice is about, as LiveChart counts it ("EP 13"). */
+  episodeLabel?: string;
+  /** When that episode airs (Unix s): after `timestampSec` when the notice put it off. */
+  episodeAiringAt?: number;
+}
+
+/** A LiveChart scheduling note of one day of the calendar ("Sem episódio", "Programa especial"). */
+export interface CalendarDayNotice extends ScheduleNotice {
+  livechartId: number;
+  /** Anime the notice is about, as LiveChart names it. */
+  title: string;
+  /** Its romanized title, the one on the calendar's cards. */
+  romanizedTitle?: string;
+  /** Opens the anime in the app. */
+  url: string;
+  hasDub: boolean;
+  hasSub: boolean;
+  isJapaneseBroadcast: boolean;
 }
 
 export interface ScheduleReleaseInfo {
@@ -169,6 +193,7 @@ export interface CatalogMediaItem {
   id: string;
   title: string;
   episodeLabel?: string;
+  uncensored?: boolean;
   url: string;
   kind: MediaKind;
   poster: string;
@@ -193,7 +218,13 @@ export interface CatalogMediaItem {
   providerAvailability?: ProviderAvailabilityInfo;
   providerTitle?: string;
   providerPoster?: string;
+  /** The image of the next source, for when `poster` does not load. */
+  fallbackPoster?: string;
   metadataPriorityKey?: string;
+  /** Only when TheTVDB says what the seasons are ("Metadados e Prioridades"). */
+  work?: SearchResultWork;
+  /** In the A–Z index, the name that the sites have, when the title begins with another letter. */
+  indexedAs?: string;
 }
 
 export interface DiscoverCatalogResponse {
@@ -215,6 +246,7 @@ export interface CalendarDaySection {
   dateLabel?: string;
   isToday: boolean;
   items: CatalogMediaItem[];
+  notices?: CalendarDayNotice[];
 }
 
 export interface WeeklyCalendarResponse {
@@ -236,6 +268,8 @@ export interface GlossaryResponse {
   term: string;
   type: string;
   items: CatalogMediaItem[];
+  currentPage: number;
+  totalPages: number;
   sourceMode: 'live' | 'fallback';
 }
 
@@ -256,6 +290,8 @@ export interface SliderMovieItem {
   title: string;
   url: string;
   backdrop: string;
+  /** The image of the next source, for when `backdrop` does not load. */
+  fallbackBackdrop?: string;
   year?: string;
   kind?: MediaKind;
   rating?: string;
@@ -285,6 +321,22 @@ export interface PaginatedCatalogResponse {
   sourceMode?: 'live' | 'snapshot';
 }
 
+/**
+ * The work on TheTVDB that a search result belongs to. Sites and AniList give every season a page or
+ * an entry of its own, TheTVDB keeps them together in one series.
+ */
+export interface SearchResultWork {
+  /** `anime:424536` or `movie:8904`. */
+  key: string;
+  /** The name of the whole work. */
+  title: string;
+  /** The season, and the part of it, that the result is about. */
+  season?: number;
+  part?: number;
+  /** An OVA, a special or a short of the series, not one of its seasons. */
+  isExtra?: boolean;
+}
+
 export interface SearchResultItem {
   id: string;
   title: string;
@@ -306,6 +358,8 @@ export interface SearchResultItem {
   anilistStatus?: AniListStatus;
   episodesCount?: number;
   providerAvailability?: ProviderAvailabilityInfo;
+  /** Only when TheTVDB says what the seasons are ("Metadados e Prioridades"). */
+  work?: SearchResultWork;
 }
 
 export interface SearchSuggestResponse {
@@ -418,6 +472,8 @@ export interface AnimeDetails {
   originalCountry?: string;
   originalLanguage?: string;
   myAnimeListUrl?: string;
+  /** What the site calls it: "TV", "OVA", "Especial"… */
+  siteKind?: string;
   allSeasonsUrl?: string;
   genres: string[];
   genresSource?: MediaGenresSource;
@@ -427,6 +483,10 @@ export interface AnimeDetails {
   audioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   relations?: CatalogMediaItem[];
   scheduleNotices?: ScheduleNotice[];
+  /** The official list of episodes could not be had for the moment, so the seasons may be wrong. */
+  officialEpisodesFailed?: boolean;
+  /** When it was had, if it is not the one of now, which could not be had. */
+  officialEpisodesSavedAt?: number;
 }
 
 export type MediaDetails = AnimeDetails;
@@ -449,21 +509,41 @@ export interface AudioTrackOption {
   language?: string;
   codec?: string;
   channels?: string;
+  /** The name the file gives it. */
+  title?: string;
   isDefault?: boolean;
 }
 
 export interface TorrentServerMeta {
+  infoHash?: string;
+  magnetUri?: string;
+  torrentUrl?: string;
   seeders?: number;
   leechers?: number;
+  sizeBytes?: number;
   sizeLabel?: string;
   resolution?: string;
   container?: string;
   releaseGroup?: string;
+  releaseTitle?: string;
+  videoCodec?: 'HEVC' | 'H.264' | 'AV1' | 'VP9';
+  bitDepth?: '10bit';
+  revisionTag?: string;
+  customFormatScore?: number;
+  matchedFormatNames?: string[];
+  qualityId?: number;
+  qualityLabel?: string;
+  meetsCutoff?: boolean;
+  isSeasonPack?: boolean;
+  indexerId?: string;
+  indexerName?: string;
+  profileId?: string;
+  profileName?: string;
 }
 
 export interface OfflineServerMeta {
   sizeBytes?: number;
-  format?: StreamFormat;
+  formatLabel?: string;
   originProviderName?: string;
   originServerName?: string;
   subtitleSummary?: string;
@@ -500,6 +580,8 @@ export interface StreamQuality {
   height: number;
   url: string;
   format: StreamFormat;
+  /** The file it comes from, as shown to the person ("MKV"), when it is not what `format` says. */
+  container?: string;
 }
 
 export interface SubtitleTrack {
@@ -509,6 +591,8 @@ export interface SubtitleTrack {
   language?: string;
   format?: string;
   kind?: 'full' | 'signs' | 'sdh';
+  /** The name the file gives it. */
+  title?: string;
 }
 
 export interface ResolvedEmbed {
@@ -518,6 +602,8 @@ export interface ResolvedEmbed {
   streams: StreamQuality[];
   subtitles: SubtitleTrack[];
   audioTracks?: AudioTrackOption[];
+  /** Known beforehand: a video converted while it plays does not say how long it is. */
+  durationSec?: number;
   poster?: string;
   referer: string;
   preferDirect?: boolean;
@@ -563,6 +649,8 @@ export interface EpisodeDetails {
   options: PlayerOption[];
   sourceReports?: EpisodeSourceReportSummary[];
   isMovie: boolean;
+  /** The catalogs had not answered yet about this film: its page has the rest. */
+  isFilmPagePending?: boolean;
   sourceMode?: 'live' | 'snapshot';
 }
 

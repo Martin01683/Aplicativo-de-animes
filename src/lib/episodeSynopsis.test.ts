@@ -346,6 +346,7 @@ test('parseTvdbMediaPageTranslations extracts PT-BR/EN synopses and official The
       </head>
       <body>
         <img class="img-responsive" src="/banners/v4/series/424536/posters/poster.jpg" />
+        <img src="https://artworks.thetvdb.com/banners/v4/series/424536/banners/strip.jpg" />
         <div style="background-image:url('https://artworks.thetvdb.com/banners/v4/series/424536/backgrounds/bg.jpg')"></div>
         <div class="change_translation_text" data-language="por">
           <p>Português europeu ignorado.</p>
@@ -883,5 +884,16 @@ test('formatSynopsisSourceCaption and resolveLocalizedEpisodeDisplayTitle handle
   assert.equal(malTitleWins.headingTitle, 'Título Episódio MAL');
 });
 
-
-
+test('asks TheTVDB once for each episode, however many times its title is asked for at once', async () => {
+  clearTvdbEpisodePageCache();
+  const asked: string[] = [];
+  const mockFetch: HttpFetcher = async (url) => {
+    asked.push(url);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return { status: 200, ok: true, finalUrl: url, body: '<html></html>' };
+  };
+  await Promise.all(
+    [1, 2, 3].map(() => resolveLocalizedEpisodeMetadataByIds(mockFetch, [9001, 9002], { useCache: true }))
+  );
+  assert.equal(asked.length, 2);
+});

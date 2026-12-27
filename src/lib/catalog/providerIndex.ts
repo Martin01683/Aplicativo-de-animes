@@ -9,6 +9,7 @@ import type {
 import { isHinataSoulUrl, normalizeHinataSoulUrl, normalizeTopAnimesUrl } from '../urlSafety.ts';
 import {
   expandTitleVariantsForMatch,
+  isInLatinLetters,
   levenshteinDistance,
   normalizeTitleForMatch,
   scoreTitleSimilarity,
@@ -33,6 +34,8 @@ export interface ParsedProviderSlugEntry {
 
 export interface ProviderIndexRecord {
   key: string;
+  /** Of a title that has it: "Hunter X Hunter" and "Hunter x Hunter (2011)" are two series. */
+  year?: number;
   normalizedTitle: string;
   baseNormalizedTitle: string;
   compactTitle: string;
@@ -56,11 +59,31 @@ export interface ProviderIndexStats {
 const INDEX_TTL_MS = 24 * 60 * 60 * 1000;
 const RATE_LIMIT_BACKOFF_MS = 3 * 60 * 1000;
 const NETWORK_ERROR_BACKOFF_MS = 2 * 60 * 1000;
-const MAX_PASSIVE_ENTRIES = 1500;
+/** More than Hinata Soul has: past it, what the searches find would no longer be known. */
+const MAX_PASSIVE_ENTRIES = 8000;
 const STORAGE_KEY = 'anisync:provider_index:v1';
 const DEFAULT_DELAY_MS = 140;
 const DEFAULT_MAX_TVSHOW_PAGES = 20;
 const DEFAULT_MAX_MOVIE_PAGES = 4;
+
+function yearInTitle(title: string): number | undefined {
+  const year = title.match(/\(((?:19|20)\d{2})\)/)?.[1];
+  return year ? Number(year) : undefined;
+}
+
+const recordKeyOf = (kind: ProviderIndexRecord['kind'], title: string): string =>
+  [kind, normalizeTitleForMatch(title), yearInTitle(title)].filter(Boolean).join(':');
+
+/** Without the namesakes of other years. A page with no year in its name is of the others, if one has it. */
+function onlyOfYear(records: ProviderIndexRecord[], year: number | undefined): ProviderIndexRecord[] {
+  if (!year) return records;
+  const isOfYear = (record: ProviderIndexRecord) =>
+    record.year !== undefined && Math.abs(record.year - year) <= 1;
+  const namesOfYear = new Set(records.filter(isOfYear).map((record) => record.normalizedTitle));
+  return records.filter((record) =>
+    record.year === undefined ? !namesOfYear.has(record.normalizedTitle) : isOfYear(record)
+  );
+}
 
 const STOP_TOKENS = new Set([
   'the',
@@ -229,6 +252,12 @@ function extractSignificantTokens(normalizedTitle: string): string[] {
   return Array.from(new Set(raw.filter((t) => t.length >= 2)));
 }
 
+/** What tells "Movie 08" from "Movie 01", which look alike. Only some write the year of a work. */
+function numbersIn(normalizedTitle: string): string {
+  const numbers = [...normalizedTitle.matchAll(/\bs?(\d+)\b/g)].map((match) => Number(match[1]));
+  return numbers.filter((number) => number < 1900).join(' ');
+}
+
 function sleepMs(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -302,7 +331,7 @@ class ProviderAvailabilityIndexStore {
     const baseNormalizedTitle = normalizeTitleForMatch(stripped) || normalizedTitle;
     const compactTitle = toCompactTitleKey(normalizedTitle);
     const baseCompactTitle = toCompactTitleKey(baseNormalizedTitle);
-    const recordKey = `${entry.kind}:${normalizedTitle}`;
+    const recordKey = recordKeyOf(entry.kind, entry.displayTitle);
 
     let rec = this.recordsByKey.get(recordKey);
     let isNew = false;
@@ -311,6 +340,7 @@ class ProviderAvailabilityIndexStore {
       const tokens = extractSignificantTokens(normalizedTitle);
       rec = {
         key: recordKey,
+        year: yearInTitle(entry.displayTitle),
         normalizedTitle,
         baseNormalizedTitle,
         compactTitle,
@@ -342,7 +372,7 @@ class ProviderAvailabilityIndexStore {
     }
 
     if (entry.aliases?.length) {
-      for (const alias of entry.aliases) {
+      for (const alias of entry.aliases.filter(isInLatinLetters)) {
         const aliasNorm = normalizeTitleForMatch(alias);
         if (!aliasNorm || aliasNorm.length < 2) continue;
         this.addToMultiMap(this.exactLookup, aliasNorm, recordKey);
@@ -432,8 +462,7 @@ class ProviderAvailabilityIndexStore {
           });
         }
         if (providers.length > 1) {
-          const normTitle = normalizeTitleForMatch(item.t);
-          const rec = normTitle ? this.recordsByKey.get(`${kind}:${normTitle}`) : undefined;
+          const rec = this.recordsByKey.get(recordKeyOf(kind, item.t));
           if (rec) {
             for (const p of providers) {
               if (p && !rec.providerNames.includes(p)) rec.providerNames.push(p);
@@ -732,6 +761,7 @@ class ProviderAvailabilityIndexStore {
     mediaKind?: 'anime' | 'movie' | 'series';
     audioFilter?: DiscoverAudioFilter;
     allowSeasonStripFallback?: boolean;
+    year?: number;
   }): ProviderAvailabilityInfo {
     this.hydrateFromLocalStorageOnce();
 
@@ -741,7 +771,7 @@ class ProviderAvailabilityIndexStore {
     const expandedTitles: string[] = [];
     const seenRaw = new Set<string>();
     for (const raw of query.titles) {
-      if (!raw || typeof raw !== 'string') continue;
+      if (!raw || typeof raw !== 'string' || !isInLatinLetters(raw)) continue;
       for (const variant of expandTitleVariantsForMatch(raw)) {
         const key = variant.toLowerCase();
         if (seenRaw.has(key)) continue;
@@ -769,11 +799,20 @@ class ProviderAvailabilityIndexStore {
           baseCandidates.push(baseNorm);
         }
         // Also try clause before colon for subtitle-heavy sequel names (e.g. "Kimetsu no Yaiba: Hashira Geiko-hen")
-        // Require either >= 2 significant words or >= 8 chars so 1-word franchise prefixes don't false-match spin-offs
-        const beforeColon = title.split(/\s*[:–—]\s*/)[0]?.trim() || '';
+        // Require either >= 2 significant words or >= 8 chars so 1-word franchise prefixes don't false-match spin-offs,
+        // and skip spin-off/mini-anime/short subtitles (e.g. "Sousou no Frieren: ●● no Mahou").
+        const colonSplit = title.split(/\s*[:–—]\s*/);
+        const beforeColon = colonSplit[0]?.trim() || '';
+        const afterColon = colonSplit.slice(1).join(' ').trim();
+        const afterColonLooksSpinoff =
+          /[●○◯★☆]/.test(afterColon) ||
+          /\b(?:mini|short|shorts|chibi|omake|ova|oad|ona|recap|summary|special|specials|picture\s*drama|gaiden|spin[- ]?off|cm|pv|teaser|trailer)\b/i.test(
+            afterColon
+          );
         const colonNorm = normalizeTitleForMatch(beforeColon);
         const colonTokens = colonNorm ? extractSignificantTokens(colonNorm) : [];
         if (
+          !afterColonLooksSpinoff &&
           colonNorm &&
           (colonTokens.length >= 2 || colonNorm.length >= 8) &&
           !seenBase.has(colonNorm)
@@ -848,10 +887,9 @@ class ProviderAvailabilityIndexStore {
     }
     let partialExactResult: ProviderAvailabilityInfo | null = null;
     if (exactHits.length > 0) {
-      const usableExact =
-        preferredKind === 'movie'
-          ? exactHits.filter((r) => r.kind === 'movie')
-          : exactHits.filter((r) => r.kind !== 'movie');
+      const usableExact = onlyOfYear(exactHits, query.year).filter(
+        (r) => (r.kind === 'movie') === (preferredKind === 'movie')
+      );
       if (usableExact.length > 0) {
         const res = buildResult(usableExact);
         if (res.available || !allowSeasonFallback) {
@@ -882,7 +920,7 @@ class ProviderAvailabilityIndexStore {
         if (usable.length > 0) {
           const baseRes = buildResult(usable);
           if (baseRes.available || !partialExactResult) {
-            return baseRes;
+            return baseRes.available ? { ...baseRes, isOfOtherSeason: true } : baseRes;
           }
         }
       }
@@ -913,6 +951,25 @@ class ProviderAvailabilityIndexStore {
     let bestScore = 0;
     let bestRecord: ProviderIndexRecord | null = null;
 
+    const SPINOFF_GUARD_TOKENS = new Set([
+      'mini',
+      'short',
+      'shorts',
+      'chibi',
+      'omake',
+      'ova',
+      'oad',
+      'recap',
+      'summary',
+      'special',
+      'specials',
+      'gaiden',
+      'spinoff',
+      'drama',
+      'cm',
+      'pv',
+    ]);
+
     const evaluatePair = (
       queryNorm: string,
       recNorm: string,
@@ -920,6 +977,15 @@ class ProviderAvailabilityIndexStore {
       rec: ProviderIndexRecord
     ) => {
       if (queryNorm.length < 4 || recNorm.length < 4) return;
+      if (numbersIn(queryNorm) !== numbersIn(recNorm)) return;
+      const queryRawTokens = new Set(queryNorm.split(' ').filter(Boolean));
+      const recRawTokens = new Set(recNorm.split(' ').filter(Boolean));
+      for (const tok of SPINOFF_GUARD_TOKENS) {
+        if (queryRawTokens.has(tok) !== recRawTokens.has(tok)) {
+          return;
+        }
+      }
+
       const queryCompact = toCompactTitleKey(queryNorm);
       const minCompactLen = Math.min(queryCompact.length, recCompact.length);
       const maxCompactLen = Math.max(queryCompact.length, recCompact.length);
@@ -936,7 +1002,8 @@ class ProviderAvailabilityIndexStore {
       if (effectiveSim < 0.87) return;
 
       // Guard against short single-token substring collisions (e.g. "monster" vs "monster rancher")
-      // Skip strict space-delimited token count guard when compactSim >= 0.90 proves near-identical string
+      // and prevent non-TV ONA/OVA/Special shorts ("Sousou no Frieren: ●● no Mahou") from matching
+      // a shorter parent TV title via one-sided containment.
       if (compactSim < 0.9) {
         const aToks = extractSignificantTokens(queryNorm);
         const bToks =
@@ -946,6 +1013,7 @@ class ProviderAvailabilityIndexStore {
         const maxToks = Math.max(aToks.length, bToks.length);
         if (minToks === 1 && maxToks >= 2 && effectiveSim < 0.94) return;
         if (minToks >= 2 && shared < Math.ceil(minToks * 0.75)) return;
+        if (!allowSeasonFallback && maxToks > 0 && shared / maxToks < 0.85) return;
       }
 
       const kindBonus = rec.kind === preferredKind ? 0.02 : 0;
@@ -1044,6 +1112,7 @@ export function matchTitlesAgainstProviderIndex(query: {
   mediaKind?: 'anime' | 'movie' | 'series';
   audioFilter?: DiscoverAudioFilter;
   allowSeasonStripFallback?: boolean;
+  year?: number;
 }): ProviderAvailabilityInfo {
   return defaultStore.matchTitles(query);
 }

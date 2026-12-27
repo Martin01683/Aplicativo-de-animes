@@ -66,6 +66,7 @@ public class OfflineDownloadsPlugin extends Plugin {
     private static final String TAG = "TopAnimesOfflineDL";
     private static final String CHANNEL_OFFLINE_DOWNLOADS_ID = "anisync_offline_downloads";
     private static final int NOTIFICATION_ID_BASE = 5200;
+    private static final Locale PT_BR = Locale.forLanguageTag("pt-BR");
     private static final int TS_PROBE_BUFFER_SIZE = 32768;
     private static final int MP4_MAX_ATTEMPTS = 4;
     private static final int SEGMENT_MAX_ATTEMPTS = 3;
@@ -316,11 +317,15 @@ public class OfflineDownloadsPlugin extends Plugin {
         private long lastSampleBytes = 0L;
         private long smoothedSpeedBps = 0L;
         private String lastEngine = "";
+        private final ActiveDownloadTask task;
+        /** Of aria2c, which says how many it has; -1 while it did not. */
+        volatile int aria2Connections = -1;
 
-        ProgressEmitter(OfflineDownloadsPlugin plugin, Context ctx, DownloadRequest req) {
+        ProgressEmitter(OfflineDownloadsPlugin plugin, Context ctx, DownloadRequest req, ActiveDownloadTask task) {
             this.plugin = plugin;
             this.ctx = ctx;
             this.req = req;
+            this.task = task;
         }
 
         synchronized String getLastEngine() {
@@ -393,6 +398,10 @@ public class OfflineDownloadsPlugin extends Plugin {
                 }
                 if (engine != null && !engine.isEmpty()) {
                     payload.put("engine", engine);
+                }
+                int connections = "aria2c".equals(engine) ? aria2Connections : task.activeConnections.size();
+                if (connections > 0) {
+                    payload.put("connections", connections);
                 }
                 plugin.emitProgressEvent(payload);
             }
@@ -1058,7 +1067,7 @@ public class OfflineDownloadsPlugin extends Plugin {
             return;
         }
 
-        ProgressEmitter progress = new ProgressEmitter(this, ctx, req);
+        ProgressEmitter progress = new ProgressEmitter(this, ctx, req, task);
         try {
             writeMetaFile(itemDir, buildMetaJson(req, "downloading", "", req.format, 0L, new JSONArray(), ""));
             progress.emit(0, 0L, 0L, 0, 0, true);
@@ -1353,6 +1362,8 @@ public class OfflineDownloadsPlugin extends Plugin {
                         long bps = parseAria2SpeedToBps(sm.group(1), sm.group(2));
                         if (bps >= 0L) parsedSpeedBps.set(bps);
                     }
+                    int connections = Aria2Progress.connections(line);
+                    if (connections >= 0) progress.aria2Connections = connections;
                     if (line.contains("ERROR") || line.contains("errorCode=")) {
                         if (errorTail.length() < 600) {
                             errorTail.append(line).append('\n');
@@ -2012,6 +2023,8 @@ public class OfflineDownloadsPlugin extends Plugin {
                         long bps = parseAria2SpeedToBps(sm.group(1), sm.group(2));
                         if (bps >= 0L) parsedSpeedBps.set(bps);
                     }
+                    int connections = Aria2Progress.connections(line);
+                    if (connections >= 0) progress.aria2Connections = connections;
                 }
             } catch (Exception ignored) {
             }
@@ -2980,7 +2993,7 @@ public class OfflineDownloadsPlugin extends Plugin {
     private static String formatShortSpeed(long bytesPerSec) {
         double mbps = bytesPerSec / (1024.0 * 1024.0);
         if (mbps >= 1.0) {
-            return String.format(Locale.US, "%.1f MB/s", mbps);
+            return String.format(PT_BR, "%.1f MB/s", mbps);
         }
         return Math.max(1L, bytesPerSec / 1024L) + " KB/s";
     }
@@ -2996,8 +3009,8 @@ public class OfflineDownloadsPlugin extends Plugin {
     private static String formatShortMb(long bytes) {
         double mb = bytes / (1024.0 * 1024.0);
         if (mb >= 1024.0) {
-            return String.format(Locale.US, "%.2f GB", mb / 1024.0);
+            return String.format(PT_BR, "%.2f GB", mb / 1024.0);
         }
-        return String.format(Locale.US, "%.1f MB", mb);
+        return String.format(PT_BR, "%.1f MB", mb);
     }
 }

@@ -6,7 +6,9 @@ import {
 } from '../../episodeAvailability.ts';
 import type { HttpFetcher } from '../../httpTypes.ts';
 import type {
+  AnimeEpisodeLink,
   AudioType,
+  CalendarDayNotice,
   CalendarDaySection,
   CalendarDubLanguage,
   CatalogMediaItem,
@@ -480,10 +482,75 @@ interface LiveChartScheduleGrouping {
 }
 
 /** Schedule cards of a LiveChart.me /schedule page (Compact Grid, else Timetable layout). */
-function extractLiveChartScheduleEntries(html: string): LiveChartScheduleEntry[] {
+type NoteSentiment = NonNullable<ScheduleNotice['sentiment']>;
+
+/** LiveChart shows how a note sounds only through its icon. */
+function sentimentOfNoteIcon($icon: ReturnType<cheerio.CheerioAPI>): NoteSentiment {
+  const look = `${$icon.attr('class') || ''} ${$icon.find('use').first().attr('href') || ''}`.toLowerCase();
+  if (look.includes('color-error') || look.includes('negative')) return 'negative';
+  if (look.includes('color-success') || look.includes('positive')) return 'positive';
+  return 'neutral';
+}
+
+/** A note of one day of the weekly schedule, behind the button beside the day's name. */
+interface LiveChartDayNote {
+  dateIso: string;
+  livechartId: number;
+  scheduleId?: number;
+  title: string;
+  /** "Simulcast: Subbed", "Streaming: Dubbed", "Broadcast (Japan)". */
+  release: string;
+  originalMessage: string;
+  sentiment: NoteSentiment;
+  sourceUrl: string;
+}
+
+function extractDayNotes($: cheerio.CheerioAPI): LiveChartDayNote[] {
+  const notes: LiveChartDayNote[] = [];
+  $('dialog[id^="notes-"]').each((_, dialogEl) => {
+    const dateIso = ($(dialogEl).attr('id') || '').match(/^notes-(\d{4}-\d{2}-\d{2})$/)?.[1];
+    if (!dateIso) return;
+    $(dialogEl)
+      .find('.lcm3-list-item')
+      .each((__, itemEl) => {
+        const $item = $(itemEl);
+        const link = cleanText($item.find('a[href*="/anime/"]').first().attr('href')).match(
+          /\/anime\/(\d+)(?:\/schedules\/(\d+))?/
+        );
+        const about = $item
+          .find('.lcm3-list-item__overline > span')
+          .map((___, el) => cleanText($(el).text()))
+          .get();
+        const title = about[about.length - 1];
+        const originalMessage = cleanText($item.find('.lcm3-list-item__label-text').first().text());
+        if (!link || !title || !originalMessage) return;
+        notes.push({
+          dateIso,
+          livechartId: Number.parseInt(link[1], 10),
+          ...(link[2] ? { scheduleId: Number.parseInt(link[2], 10) } : {}),
+          title,
+          release: about.length > 1 ? about[0] : '',
+          originalMessage,
+          sentiment: sentimentOfNoteIcon($item.find('svg').first()),
+          sourceUrl: `${LIVECHART_ORIGIN}${link[0]}`,
+        });
+      });
+  });
+  return notes;
+}
+
+interface LiveChartSchedulePage {
+  entries: LiveChartScheduleEntry[];
+  dayNotes: LiveChartDayNote[];
+}
+
+function readLiveChartSchedulePage(html: string): LiveChartSchedulePage {
   const $ = cheerio.load(html);
   const entries = extractCompactGridEntries($);
-  return entries.length > 0 ? entries : extractTimetableEntries($);
+  return {
+    entries: entries.length > 0 ? entries : extractTimetableEntries($),
+    dayNotes: extractDayNotes($),
+  };
 }
 
 /**
@@ -494,12 +561,13 @@ export function parseLiveChartScheduleHtml(
   html: string,
   options: LiveChartScheduleGrouping = {}
 ): WeeklyCalendarResponse {
-  return groupLiveChartEntriesByDay(extractLiveChartScheduleEntries(html), options);
+  return groupLiveChartEntriesByDay(readLiveChartSchedulePage(html).entries, options);
 }
 
 function groupLiveChartEntriesByDay(
   rawEntries: LiveChartScheduleEntry[],
-  options: LiveChartScheduleGrouping
+  options: LiveChartScheduleGrouping,
+  dayNotices: readonly DayNoticeEntry[] = []
 ): WeeklyCalendarResponse {
   const mode = options.mode || 'streams';
   const tzOffsetMin = Number.isFinite(options.tzOffsetMinutes)
@@ -513,33 +581,42 @@ function groupLiveChartEntriesByDay(
     todayShifted.getUTCMonth() + 1
   ).padStart(2, '0')}-${String(todayShifted.getUTCDate()).padStart(2, '0')}`;
 
+  type DayMeta = { id: string; label: string; dateIso: string; dateLabel: string; isToday: boolean };
   const byDateIso = new Map<
     string,
     {
-      meta: { id: string; label: string; dateIso: string; dateLabel: string; isToday: boolean };
+      meta: DayMeta;
       items: CatalogMediaItem[];
+      notices: CalendarDayNotice[];
       seenKeys: Set<string>;
     }
   >();
-
-  for (const entry of rawEntries) {
-    let meta: { id: string; label: string; dateIso: string; dateLabel: string; isToday: boolean };
-    if (entry.item.airingAt && entry.item.airingAt > 0) {
-      const shifted = new Date(entry.item.airingAt * 1000 + tzShiftMs);
-      meta = formatDayMetaFromUtcDate(shifted, todayIso);
-    } else if (entry.fallbackDateIso) {
-      const [y, m, d] = entry.fallbackDateIso.split('-').map((n) => Number.parseInt(n, 10));
+  /** The day something falls on for the reader: by its time, or by LiveChart's own date. */
+  const dayOf = (atSec: number | undefined, liveChartDateIso: string | undefined) => {
+    let meta: DayMeta;
+    if (atSec && atSec > 0) {
+      meta = formatDayMetaFromUtcDate(new Date(atSec * 1000 + tzShiftMs), todayIso);
+    } else if (liveChartDateIso) {
+      const [y, m, d] = liveChartDateIso.split('-').map((n) => Number.parseInt(n, 10));
       const synthetic = new Date(Date.UTC(y, (m || 1) - 1, d || 1, 12, 0, 0));
       meta = formatDayMetaFromUtcDate(synthetic, todayIso);
     } else {
       meta = formatDayMetaFromUtcDate(todayShifted, todayIso);
     }
-
     let bucket = byDateIso.get(meta.dateIso);
     if (!bucket) {
-      bucket = { meta, items: [], seenKeys: new Set<string>() };
+      bucket = { meta, items: [], notices: [], seenKeys: new Set<string>() };
       byDateIso.set(meta.dateIso, bucket);
     }
+    return bucket;
+  };
+
+  for (const { dateIso, notice } of dayNotices) {
+    dayOf(notice.timestampSec, dateIso).notices.push(notice);
+  }
+
+  for (const entry of rawEntries) {
+    const bucket = dayOf(entry.item.airingAt, entry.fallbackDateIso);
 
     const dedupeKey = `${entry.item.externalIds?.livechartId || entry.item.title}::${entry.item.episodeLabel || ''}::${entry.item.airingAt || 0}`;
     if (bucket.seenKeys.has(dedupeKey)) continue;
@@ -563,6 +640,7 @@ function groupLiveChartEntriesByDay(
       dateLabel: bucket.meta.dateLabel,
       isToday: bucket.meta.isToday,
       items: bucket.items,
+      ...(bucket.notices.length > 0 ? { notices: bucket.notices } : {}),
     };
   });
 
@@ -824,11 +902,11 @@ function rememberLiveChartItems(response: WeeklyCalendarResponse): void {
   }
 }
 
-async function fetchLiveChartScheduleEntries(
+async function fetchLiveChartSchedulePage(
   fetchHttp: HttpFetcher,
   mode: LiveChartScheduleMode,
   dubLanguage: CalendarDubLanguage
-): Promise<LiveChartScheduleEntry[]> {
+): Promise<LiveChartSchedulePage> {
   const res = await liveChartRequestLimiter.run(() =>
     fetchHttp(LIVECHART_SCHEDULE_URL, {
       referer: `${LIVECHART_ORIGIN}/`,
@@ -840,7 +918,7 @@ async function fetchLiveChartScheduleEntries(
   if (!res.ok) {
     throw new Error(`LiveChart.me retornou HTTP ${res.status}.`);
   }
-  return extractLiveChartScheduleEntries(res.body);
+  return readLiveChartSchedulePage(res.body);
 }
 
 async function forEachWithConcurrency<T>(
@@ -926,10 +1004,121 @@ function liveChartIdOf(entry: LiveChartScheduleEntry): number | undefined {
   return entry.item.scheduleMeta?.livechartId;
 }
 
+function isDubNote(note: LiveChartDayNote): boolean {
+  return /\bdub/i.test(note.release);
+}
+
+/** The notes about a dub in `dubLanguage`; one that cannot be checked is left out, as DUB tags are. */
+async function dubNotesInLanguage(
+  fetchHttp: HttpFetcher,
+  notes: readonly LiveChartDayNote[],
+  dubLanguage: CalendarDubLanguage,
+  useCache: boolean
+): Promise<LiveChartDayNote[]> {
+  const checked = await Promise.all(
+    notes.map(async (note) => {
+      if (!isDubNote(note) || note.scheduleId === undefined) return false;
+      const audio = await fetchLiveChartReleaseScheduleAudio(fetchHttp, note.livechartId, {
+        useCache,
+        needScheduleIds: [note.scheduleId],
+      });
+      return dubLanguageMatches(audio?.get(note.scheduleId) || [], dubLanguage);
+    })
+  );
+  return notes.filter((_, index) => checked[index]);
+}
+
+/** A calendar notice, with the day LiveChart puts it on. */
+interface DayNoticeEntry {
+  dateIso: string;
+  notice: CalendarDayNotice;
+}
+
+/** How long the calendar waits for what its notes still lack (translation, episode, new date). */
+const DAY_NOTE_DETAILS_BUDGET_MS = 2500;
+
+async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+  });
+  try {
+    return await Promise.race([work.catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Runs `load` once per key, however many ask for it. */
+function oncePerKey<K, V>(load: (key: K) => Promise<V>): (key: K) => Promise<V> {
+  const started = new Map<K, Promise<V>>();
+  return (key) => {
+    const known = started.get(key);
+    if (known) return known;
+    const run = load(key);
+    started.set(key, run);
+    return run;
+  };
+}
+
+/**
+ * Turns the weekly schedule's notes into notices: in Portuguese, and with the episode that waits
+ * and its new date, which only the anime's schedules page tells. A note never waits long for
+ * those: without them it still says what LiveChart's own dialog says.
+ */
+async function describeDayNotes(
+  fetchHttp: HttpFetcher,
+  notes: readonly LiveChartDayNote[],
+  useCache: boolean
+): Promise<DayNoticeEntry[]> {
+  const translate = oncePerKey((text: string) =>
+    withinBudget(translateScheduleNoticeToPtBr(fetchHttp, text, { useCache }), DAY_NOTE_DETAILS_BUDGET_MS)
+  );
+  const pageOf = oncePerKey((livechartId: number) =>
+    withinBudget(fetchLiveChartReleaseNotes(fetchHttp, livechartId, useCache), DAY_NOTE_DETAILS_BUDGET_MS)
+  );
+  return Promise.all(
+    notes.map(async (note): Promise<DayNoticeEntry> => {
+      const [translated, page] = await Promise.all([translate(note.originalMessage), pageOf(note.livechartId)]);
+      const details = page?.notes.find(
+        (candidate) =>
+          candidate.scheduleId === note.scheduleId && candidate.originalMessage === note.originalMessage
+      );
+      const isDub = isDubNote(note);
+      const isSub = /\bsub|\bsimulcast/i.test(note.release);
+      return {
+        dateIso: note.dateIso,
+        notice: {
+          livechartId: note.livechartId,
+          title: note.title,
+          ...(page?.romanizedTitle ? { romanizedTitle: page.romanizedTitle } : {}),
+          url: buildLiveChartScheduleUri(
+            note.livechartId,
+            page?.romanizedTitle || note.title,
+            page?.englishTitle
+          ),
+          message: translated?.text || note.originalMessage,
+          originalMessage: note.originalMessage,
+          translationSource: translated?.engine || 'original',
+          sentiment: note.sentiment,
+          sourceUrl: note.sourceUrl,
+          ...(details?.timestampSec ? { timestampSec: details.timestampSec } : {}),
+          ...(details?.episodeLabel ? { episodeLabel: details.episodeLabel } : {}),
+          ...(details?.episodeAiringAt ? { episodeAiringAt: details.episodeAiringAt } : {}),
+          hasDub: isDub,
+          hasSub: isSub,
+          isJapaneseBroadcast: !isDub && !isSub && /japan|\(jp\)/i.test(note.release),
+        },
+      };
+    })
+  );
+}
+
 /**
  * Weekly LiveChart.me schedule. With a `dubLanguage` other than 'any', DUB tags only mark
  * dubs in that language, and the dub mode shows, per anime, its dub cards in that language
- * when it has any this week and its Streaming cards otherwise.
+ * when it has any this week and its Streaming cards otherwise. Each day also brings LiveChart's
+ * notes ("No episode"), about the releases the calendar shows.
  */
 export async function fetchLiveChartWeeklySchedule(
   fetchHttp: HttpFetcher,
@@ -940,6 +1129,8 @@ export async function fetchLiveChartWeeklySchedule(
     dubLanguage?: CalendarDubLanguage;
     useCache?: boolean;
     nowMs?: number;
+    /** Default true: false leaves out the days' notes, whose details take more requests. */
+    withNotices?: boolean;
   } = {}
 ): Promise<WeeklyCalendarResponse> {
   const mode = options.mode || 'streams';
@@ -950,34 +1141,54 @@ export async function fetchLiveChartWeeklySchedule(
   const settled: SettledDubChecks = new Map();
   let streamsGridFailed = false;
   let entries: LiveChartScheduleEntry[];
+  const describeNotes = async (notes: readonly LiveChartDayNote[]) =>
+    options.withNotices === false ? [] : describeDayNotes(fetchHttp, notes, useCache);
+  let dayNotices: DayNoticeEntry[];
   if (mode === 'dub' && dubLanguage !== 'any') {
-    const [dubEntries, streamEntries] = await Promise.all([
-      fetchLiveChartScheduleEntries(fetchHttp, 'dub', dubLanguage),
-      fetchLiveChartScheduleEntries(fetchHttp, 'streams', dubLanguage).catch(() => null),
+    const [dubPage, streamsPage] = await Promise.all([
+      fetchLiveChartSchedulePage(fetchHttp, 'dub', dubLanguage),
+      fetchLiveChartSchedulePage(fetchHttp, 'streams', dubLanguage).catch(() => null),
     ]);
+    const dubEntries = dubPage.entries;
     await confirmDubLanguage(fetchHttp, dubEntries, dubLanguage, useCache, settled);
-    if (streamEntries) {
+    const dubNotes = await dubNotesInLanguage(fetchHttp, dubPage.dayNotes, dubLanguage, useCache);
+    const animeWithDub = new Set<number | undefined>(dubNotes.map((note) => note.livechartId));
+    if (streamsPage) {
       const dubbedEntries = dubEntries.filter((e) => e.item.scheduleMeta?.hasDub);
       const dubbedAnime = new Set(dubbedEntries.map(liveChartIdOf));
-      const otherAnime = streamEntries.filter((e) => !dubbedAnime.has(liveChartIdOf(e)));
-      await confirmDubLanguage(fetchHttp, otherAnime, dubLanguage, useCache, settled);
+      const otherAnime = streamsPage.entries.filter((e) => !dubbedAnime.has(liveChartIdOf(e)));
+      for (const livechartId of dubbedAnime) animeWithDub.add(livechartId);
+      const otherNotes = streamsPage.dayNotes.filter((note) => !animeWithDub.has(note.livechartId));
+      [dayNotices] = await Promise.all([
+        describeNotes([...dubNotes, ...otherNotes]),
+        confirmDubLanguage(fetchHttp, otherAnime, dubLanguage, useCache, settled),
+      ]);
       entries = [...dubbedEntries, ...otherAnime];
     } else {
       streamsGridFailed = true;
       entries = dubEntries;
+      dayNotices = await describeNotes([...dubNotes, ...dubPage.dayNotes.filter((note) => !isDubNote(note))]);
     }
   } else {
-    entries = await fetchLiveChartScheduleEntries(fetchHttp, mode, dubLanguage);
-    await confirmDubLanguage(fetchHttp, entries, dubLanguage, useCache, settled);
+    const page = await fetchLiveChartSchedulePage(fetchHttp, mode, dubLanguage);
+    entries = page.entries;
+    [dayNotices] = await Promise.all([
+      describeNotes(page.dayNotes),
+      confirmDubLanguage(fetchHttp, entries, dubLanguage, useCache, settled),
+    ]);
   }
   const pageFailed = [...settled.values()].some((audio) => audio === null);
 
   const parsed: WeeklyCalendarResponse = {
-    ...groupLiveChartEntriesByDay(entries, {
-      mode,
-      tzOffsetMinutes: options.tzOffsetMinutes,
-      nowMs: options.nowMs,
-    }),
+    ...groupLiveChartEntriesByDay(
+      entries,
+      {
+        mode,
+        tzOffsetMinutes: options.tzOffsetMinutes,
+        nowMs: options.nowMs,
+      },
+      dayNotices
+    ),
     ...(dubLanguage !== 'any' ? { dubLanguage } : {}),
     ...(pageFailed || streamsGridFailed ? { dubCheckIncomplete: true } : {}),
   };
@@ -1009,7 +1220,7 @@ export async function findLiveChartScheduleHint(
   if (!items) {
     let pending = inFlightLiveChartScheduleByFetcher.get(fetchHttp);
     if (!pending) {
-      pending = fetchLiveChartWeeklySchedule(fetchHttp, { mode: 'streams' })
+      pending = fetchLiveChartWeeklySchedule(fetchHttp, { mode: 'streams', withNotices: false })
         .then((fetched) => fetched.days.flatMap((d) => d.items))
         .catch(() => [] as CatalogMediaItem[])
         .finally(() => {
@@ -1082,22 +1293,41 @@ export async function findLiveChartScheduleHint(
 export interface RawLiveChartSchedulingNote {
   originalMessage: string;
   timestampSec?: number;
-  sentiment: 'negative' | 'neutral' | 'positive';
+  sentiment: NoteSentiment;
   sourceUrl?: string;
+  serviceName?: string;
+  episodeLabel?: string;
+  episodeAiringAt?: number;
+  /** Release schedule the note belongs to. */
+  scheduleId?: number;
 }
 
+const DAY_SECONDS = 24 * 60 * 60;
+const WEEK_SECONDS = 7 * DAY_SECONDS;
+
 /**
- * Extracts LiveChart.me scheduling notices (e.g. "Recap episode in Japan", delays, special
- * broadcast times) from `/anime/<id>` or `/anime/<id>/schedules` HTML pages.
+ * The episode a scheduling note is about. A note sits on the card of a release schedule, which
+ * names the next episode and when it airs. "No episode" on 29 Dec with EP 13 on 5 Jan: EP 13 was
+ * put off to 5 Jan. With EP 12 still to air on 22 Dec, 29 Dec was the week of EP 13.
  */
-export function parseLiveChartSchedulingNotesHtml(
-  html: string,
-  baseUrl: string = LIVECHART_ORIGIN
-): RawLiveChartSchedulingNote[] {
-  if (!html || !html.includes('scheduling-note-gist')) return [];
-  const $ = cheerio.load(html);
+function episodeOfSchedulingNote(
+  episodeLabel: string | undefined,
+  airingAt: number | undefined,
+  noteAt: number | undefined
+): Pick<RawLiveChartSchedulingNote, 'episodeLabel' | 'episodeAiringAt'> {
+  if (!episodeLabel || !parseEpisodeNumberFromLabel(episodeLabel)) return {};
+  if (!airingAt) return { episodeLabel };
+  const late = noteAt ? noteAt - airingAt : 0;
+  if (late < DAY_SECONDS / 2) return { episodeLabel, episodeAiringAt: airingAt };
+  const weeks = Math.round(late / WEEK_SECONDS);
+  const lastNumber = Number.parseInt(episodeLabel.match(/(\d+)$/)?.[1] || '', 10);
+  if (weeks < 1 || Math.abs(late - weeks * WEEK_SECONDS) > DAY_SECONDS || !lastNumber) return {};
+  return { episodeLabel: `EP ${lastNumber + weeks}` };
+}
+
+/** Every scheduling note of an anime's `/anime/<id>` or `/anime/<id>/schedules` page. */
+function readSchedulingNotes($: cheerio.CheerioAPI, baseUrl: string): RawLiveChartSchedulingNote[] {
   const results: RawLiveChartSchedulingNote[] = [];
-  const seen = new Set<string>();
 
   $('.lc-grid-template-scheduling-note-gist').each((_, el) => {
     const $el = $(el);
@@ -1113,24 +1343,7 @@ export function parseLiveChartSchedulingNotesHtml(
       }
     }
 
-    const iconClass = (
-      $el.find('.lc-scheduling-note-gist__icon').first().attr('class') || ''
-    ).toLowerCase();
-    const useHref = ($el.find('use').first().attr('href') || '').toLowerCase();
-    let sentiment: 'negative' | 'neutral' | 'positive' = 'neutral';
-    if (
-      iconClass.includes('color-error') ||
-      iconClass.includes('negative') ||
-      useHref.includes('sentiment_negative')
-    ) {
-      sentiment = 'negative';
-    } else if (
-      iconClass.includes('color-success') ||
-      iconClass.includes('positive') ||
-      useHref.includes('sentiment_positive')
-    ) {
-      sentiment = 'positive';
-    }
+    const sentiment = sentimentOfNoteIcon($el.find('.lc-scheduling-note-gist__icon').first());
 
     const hrefAttr = cleanText($el.attr('href'));
     let sourceUrl: string | undefined;
@@ -1145,19 +1358,51 @@ export function parseLiveChartSchedulingNotesHtml(
       }
     }
 
-    const dedupeKey = `${timestampSec || 0}::${message.toLowerCase()}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
+    const $card = $el.closest('.lcm3-card');
+    const $countdown = $card.find('[data-countdown-bar-timestamp], time[data-timestamp]').first();
+    const airingAt = Number.parseInt(
+      $countdown.attr('data-countdown-bar-timestamp') || $countdown.attr('data-timestamp') || '',
+      10
+    );
+    // "EP13" on the schedules page, "EP13 · TV (JP)" on the anime's own.
+    const release = parseLiveChartReleaseLabel(
+      $countdown.attr('data-label') || $card.find('strong').first().parent().text()
+    );
+    const scheduleId = Number.parseInt(
+      ($card.find('a[href*="/schedules/"]').first().attr('href') || '').match(/\/schedules\/(\d+)/)?.[1] || '',
+      10
+    );
 
     results.push({
       originalMessage: message,
       ...(timestampSec ? { timestampSec } : {}),
       sentiment,
       ...(sourceUrl ? { sourceUrl } : {}),
+      ...(release.serviceName ? { serviceName: release.serviceName } : {}),
+      ...episodeOfSchedulingNote(release.episodeLabel, airingAt > 0 ? airingAt : undefined, timestampSec),
+      ...(scheduleId > 0 ? { scheduleId } : {}),
     });
   });
 
   return results;
+}
+
+/**
+ * Extracts LiveChart.me scheduling notices (e.g. "Recap episode in Japan", delays, special
+ * broadcast times) from `/anime/<id>` or `/anime/<id>/schedules` HTML pages.
+ */
+export function parseLiveChartSchedulingNotesHtml(
+  html: string,
+  baseUrl: string = LIVECHART_ORIGIN
+): RawLiveChartSchedulingNote[] {
+  if (!html || !html.includes('scheduling-note-gist')) return [];
+  const seen = new Set<string>();
+  return readSchedulingNotes(cheerio.load(html), baseUrl).filter((note) => {
+    const key = `${note.timestampSec || 0}::${note.originalMessage.toLowerCase()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 const LIVECHART_NOTICES_TTL_MS = 15 * 60 * 1000;
@@ -1168,6 +1413,64 @@ const inFlightLiveChartNotices = new Map<number, Promise<ScheduleNotice[]>>();
 export function clearLiveChartNoticesCache(): void {
   liveChartNoticesCache.clear();
   inFlightLiveChartNotices.clear();
+  liveChartReleaseNotesCache.clear();
+}
+
+/** What an anime's schedules page tells about its notes, per release schedule. */
+interface LiveChartReleaseNotes {
+  romanizedTitle?: string;
+  englishTitle?: string;
+  notes: RawLiveChartSchedulingNote[];
+}
+
+const liveChartReleaseNotesCache = new Map<
+  number,
+  { page: Promise<LiveChartReleaseNotes | null>; expiresAt: number }
+>();
+
+async function fetchLiveChartReleaseNotes(
+  fetchHttp: HttpFetcher,
+  livechartId: number,
+  useCache: boolean
+): Promise<LiveChartReleaseNotes | null> {
+  const kept = useCache ? liveChartReleaseNotesCache.get(livechartId) : undefined;
+  if (kept && kept.expiresAt > Date.now()) return kept.page;
+
+  const url = `${LIVECHART_ORIGIN}/anime/${livechartId}/schedules`;
+  const page = (async (): Promise<LiveChartReleaseNotes | null> => {
+    const res = await liveChartRequestLimiter.run(() =>
+      fetchHttp(url, {
+        referer: `${LIVECHART_ORIGIN}/`,
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        timeoutMs: 6000,
+      })
+    );
+    if (!res.ok || !res.body) return null;
+    const $ = cheerio.load(res.body);
+    const $anime = $('[data-anime-details-romanized-native-title]').first();
+    return {
+      romanizedTitle: cleanText($anime.attr('data-anime-details-romanized-native-title')) || undefined,
+      englishTitle: cleanText($anime.attr('data-anime-details-english-title')) || undefined,
+      notes: readSchedulingNotes($, url),
+    };
+  })().catch(() => null);
+
+  if (useCache) {
+    liveChartReleaseNotesCache.delete(livechartId);
+    if (liveChartReleaseNotesCache.size >= MAX_LIVECHART_NOTICES_CACHE) {
+      const oldest = liveChartReleaseNotesCache.keys().next().value;
+      if (oldest !== undefined) liveChartReleaseNotesCache.delete(oldest);
+    }
+    const entry = { page, expiresAt: Date.now() + LIVECHART_NOTICES_TTL_MS };
+    liveChartReleaseNotesCache.set(livechartId, entry);
+    // A page that failed is asked for again next time.
+    void page.then((read) => {
+      if (!read && liveChartReleaseNotesCache.get(livechartId) === entry) {
+        liveChartReleaseNotesCache.delete(livechartId);
+      }
+    });
+  }
+  return page;
 }
 
 /**
@@ -1222,6 +1525,9 @@ export async function fetchLiveChartAnimeSchedulingNotices(
             sentiment: note.sentiment,
             translationSource: trans?.engine || 'original',
             ...(note.sourceUrl ? { sourceUrl: note.sourceUrl } : {}),
+            ...(note.serviceName ? { serviceName: note.serviceName } : {}),
+            ...(note.episodeLabel ? { episodeLabel: note.episodeLabel } : {}),
+            ...(note.episodeAiringAt ? { episodeAiringAt: note.episodeAiringAt } : {}),
           };
         })
       );
@@ -1255,14 +1561,55 @@ export async function fetchLiveChartAnimeSchedulingNotices(
   }
 }
 
+/** Catalogs may give only the day of an episode, in Japan's time or in the reader's. */
+const EPISODE_DATE_SLACK_SECONDS = 1.5 * DAY_SECONDS;
+
+/**
+ * Which of the app's episodes a notice is about: the first one that had not aired by then. The
+ * app counts by its own seasons, while LiveChart starts each "Part 2" from one; and TheTVDB may
+ * still give the date the episode had before it was put off.
+ */
+export function episodeOfScheduleNotice<
+  T extends Pick<AnimeEpisodeLink, 'seasonNumber' | 'episodeNumber' | 'airingAt'>,
+>(notice: ScheduleNotice, episodes: readonly T[]): T | null {
+  const noticeAt = notice.timestampSec || notice.episodeAiringAt;
+  if (!notice.episodeLabel || !noticeAt) return null;
+  const inOrder = episodes
+    .filter((ep) => ep.seasonNumber !== 0 && ep.episodeNumber !== null)
+    .sort(
+      (a, b) =>
+        (a.seasonNumber ?? 1) - (b.seasonNumber ?? 1) || (a.episodeNumber ?? 0) - (b.episodeNumber ?? 0)
+    );
+  let aired = -1;
+  inOrder.forEach((ep, index) => {
+    if (ep.airingAt && ep.airingAt < noticeAt - EPISODE_DATE_SLACK_SECONDS) aired = index;
+  });
+  const next = inOrder[aired + 1];
+  if (!next) return null;
+  if (!next.airingAt) return aired >= 0 && next.seasonNumber === inOrder[aired].seasonNumber ? next : null;
+  const latest = notice.episodeAiringAt ?? noticeAt + 3 * WEEK_SECONDS;
+  return next.airingAt <= latest + EPISODE_DATE_SLACK_SECONDS ? next : null;
+}
+
+/** "05 jan", in the reader's time zone. */
+function formatNoticeDay(date: Date): string {
+  const monthLabel = MONTH_ABBR_PT[date.getMonth()] || String(date.getMonth() + 1).padStart(2, '0');
+  return `${String(date.getDate()).padStart(2, '0')} ${monthLabel}`;
+}
+
+function formatNoticeTime(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
 /**
  * Formats a schedule notice line for display (e.g. "11:30: Episódio de recapitulação no Japão",
- * plus the date label when the timestamp falls on another day).
+ * plus the date label when the timestamp falls on another day, and the new date and time of an
+ * episode that was put off).
  */
 export function formatScheduleNoticeDisplay(
   notice: ScheduleNotice,
   nowMs: number = Date.now()
-): { timePrefix?: string; dateLabel?: string; text: string } {
+): { timePrefix?: string; dateLabel?: string; newDateLabel?: string; text: string } {
   const message = cleanText(notice.message || notice.originalMessage);
   if (!notice.timestampSec || !Number.isFinite(notice.timestampSec) || notice.timestampSec <= 0) {
     return { text: message };
@@ -1271,22 +1618,23 @@ export function formatScheduleNoticeDisplay(
   if (Number.isNaN(dt.getTime())) {
     return { text: message };
   }
-  const hh = String(dt.getHours()).padStart(2, '0');
-  const mm = String(dt.getMinutes()).padStart(2, '0');
-  const timePrefix = `${hh}:${mm}`;
+  const timePrefix = formatNoticeTime(dt);
 
   const now = new Date(nowMs);
   const isSameDay =
     dt.getFullYear() === now.getFullYear() &&
     dt.getMonth() === now.getMonth() &&
     dt.getDate() === now.getDate();
-  const dd = String(dt.getDate()).padStart(2, '0');
-  const monthLabel = MONTH_ABBR_PT[dt.getMonth()] || String(dt.getMonth() + 1).padStart(2, '0');
-  const dateLabel = isSameDay ? undefined : `${dd} ${monthLabel}`;
+  const dateLabel = isSameDay ? undefined : formatNoticeDay(dt);
+  const airsAt =
+    notice.episodeAiringAt && notice.episodeAiringAt > notice.timestampSec
+      ? new Date(notice.episodeAiringAt * 1000)
+      : null;
 
   return {
     timePrefix,
     ...(dateLabel ? { dateLabel } : {}),
+    ...(airsAt ? { newDateLabel: `${formatNoticeDay(airsAt)}, ${formatNoticeTime(airsAt)}` } : {}),
     text: `${timePrefix}: ${message}`,
   };
 }

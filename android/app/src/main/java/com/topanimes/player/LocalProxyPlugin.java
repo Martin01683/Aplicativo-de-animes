@@ -639,6 +639,10 @@ public class LocalProxyPlugin extends Plugin {
                 : "GET";
         String requestBody = call.getString("body", null);
         String contentType = call.getString("contentType", null);
+        String rawRange = call.getString("range", null);
+        String rangeHeader = (rawRange != null && rawRange.trim().matches("(?i)^bytes=\\d*-\\d*$"))
+            ? rawRange.trim()
+            : null;
         JSObject rawHeaders = call.getObject("headers", null);
         Map<String, String> customHeaders = new HashMap<>();
         if (rawHeaders != null) {
@@ -667,7 +671,7 @@ public class LocalProxyPlugin extends Plugin {
                     rawUrl,
                     referer,
                     accept,
-                    null,
+                    rangeHeader,
                     timeoutMs,
                     timeoutMs,
                     method,
@@ -683,7 +687,9 @@ public class LocalProxyPlugin extends Plugin {
                 String body = "";
                 if (stream != null) {
                     try (InputStream managedStream = stream) {
-                        body = readStreamAsString(managedStream);
+                        body = rangeHeader != null
+                            ? readStreamAsStringBounded(managedStream, 65536)
+                            : readStreamAsString(managedStream);
                     }
                 }
 
@@ -4055,6 +4061,18 @@ public class LocalProxyPlugin extends Plugin {
         int n;
         while ((n = in.read(buf)) != -1) {
             out.write(buf, 0, n);
+        }
+        return out.toString(StandardCharsets.UTF_8.name());
+    }
+
+    static String readStreamAsStringBounded(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int remaining = Math.max(0, maxBytes);
+        int n;
+        while (remaining > 0 && (n = in.read(buf, 0, Math.min(buf.length, remaining))) != -1) {
+            out.write(buf, 0, n);
+            remaining -= n;
         }
         return out.toString(StandardCharsets.UTF_8.name());
     }

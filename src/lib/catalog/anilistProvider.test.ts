@@ -1674,6 +1674,7 @@ test('discoverAniListCatalog in "Todos os títulos" leaves titles missing from t
       liveVerifier,
       deferLiveVerification: true,
       isKnownUnavailable: ({ aniListId }) => aniListId === 3,
+      areAudiosKnown: () => false,
     }
   );
   assert.equal(checkedWhileLoading.length, 0, 'The page must not wait for provider searches');
@@ -1682,6 +1683,8 @@ test('discoverAniListCatalog in "Todos os títulos" leaves titles missing from t
   const frieren = byId.get('anilist-1');
   assert.equal(frieren?.providerAvailability?.available, true);
   assert.equal(frieren?.providerAvailability?.unverified, undefined);
+  // The list only has the pages of TopAnimes: the screen still asks the other site for the dub
+  assert.equal(frieren?.providerAvailability?.mayHaveOtherAudio, true);
 
   const toradora = byId.get('anilist-2');
   assert.equal(toradora?.providerAvailability?.available, false);
@@ -1712,6 +1715,7 @@ test('discoverAniListCatalog in "Todos os títulos" leaves titles missing from t
     }
   );
   assert.deepEqual(onlyAvailRes.items.map((item) => item.id), ['anilist-1']);
+  assert.equal(onlyAvailRes.items[0].providerAvailability?.mayHaveOtherAudio, undefined);
   assert.deepEqual(
     [...checkedWhileLoading].sort((a, b) => a.id - b.id),
     [
@@ -1748,6 +1752,7 @@ test('POST /api/discover/verify checks the providers for the titles the catalog 
         items: [
           { id: 20605, titles: ['Tokyo Ghoul'], kind: 'anime', year: 2014 },
           { id: 900002, titles: ['Outro Titulo Sem Provedor'], kind: 'anime', year: 2014 },
+          { id: 900003, titles: ['Tokyo Ghoul: Jack'], kind: 'anime', format: 'OVA', year: 2015 },
         ],
       },
     },
@@ -1762,6 +1767,7 @@ test('POST /api/discover/verify checks the providers for the titles the catalog 
     [
       [20605, true, 'https://www.hinatasoul.com/animes/tokyo-ghoul'],
       [900002, false, undefined],
+      [900003, false, undefined],
     ]
   );
 
@@ -1771,4 +1777,122 @@ test('POST /api/discover/verify checks the providers for the titles the catalog 
     { fetchHttp: mockFetch, serviceName: 'test', useCache: false }
   );
   assert.equal(invalid.status, 400);
+});
+
+test('discoverAniListCatalog caches raw GraphQL pages across audio/local-rank changes, uses perPage 50, and stops backfill on AbortSignal', async () => {
+  const store = createProviderIndexStore();
+  store.upsertEntry({
+    displayTitle: 'Frieren',
+    url: 'https://topanimes.net/animes/frieren/',
+    kind: 'anime',
+    audioType: 'LEG',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+  store.upsertEntry({
+    displayTitle: 'Frieren',
+    url: 'https://topanimes.net/animes/frieren-dublado/',
+    kind: 'anime',
+    audioType: 'DUB',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+
+  const capturedRequests: Array<{ page?: number; perPage?: number; minimumTagRank?: number }> = [];
+  const mockFetch: HttpFetcher = async (url, opts) => {
+    const parsed = JSON.parse(opts?.body || '{}') as {
+      variables?: { page?: number; perPage?: number; minimumTagRank?: number };
+    };
+    capturedRequests.push({
+      page: parsed.variables?.page,
+      perPage: parsed.variables?.perPage,
+      minimumTagRank: parsed.variables?.minimumTagRank,
+    });
+    return {
+      status: 200,
+      ok: true,
+      finalUrl: url,
+      body: JSON.stringify({
+        data: {
+          Page: {
+            pageInfo: { total: 100, currentPage: parsed.variables?.page || 1, lastPage: 2, hasNextPage: (parsed.variables?.page || 1) < 2 },
+            media: [
+              {
+                id: parsed.variables?.page === 2 ? 202 : 201,
+                title: { romaji: parsed.variables?.page === 2 ? 'Unmatched Second Page' : 'Frieren' },
+                format: 'TV',
+                status: 'FINISHED',
+                genres: ['Fantasy'],
+                tags: [
+                  { name: 'Magic', rank: 95 },
+                  { name: 'Elf', rank: 60 },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    };
+  };
+
+  // First call with 2 tags (Magic >= 80%, Elf >= 18%) -> GraphQL minimumTagRank = 17, perPage = 50
+  const res1 = await discoverAniListCatalog(
+    mockFetch,
+    { onlyAvailable: true, audio: 'ALL', tags: ['Magic', 'Elf'], tagMinRanks: { Magic: 80 } },
+    { targetPageSize: 20, maxScanPages: 2, matcher: (q) => store.matchTitles(q), ensureIndex: async () => store.getStats() }
+  );
+  assert.equal(res1.items.length, 1);
+  assert.equal(capturedRequests.length, 2);
+  assert.equal(capturedRequests[0].perPage, 50);
+
+  // Changing audio to DUB and adjusting Magic from 80% -> 90% keeps exact same GraphQL variables -> 0 extra upstream requests!
+  const res2 = await discoverAniListCatalog(
+    mockFetch,
+    { onlyAvailable: true, audio: 'DUB', tags: ['Magic', 'Elf'], tagMinRanks: { Magic: 90 } },
+    { targetPageSize: 20, maxScanPages: 2, matcher: (q) => store.matchTitles(q), ensureIndex: async () => store.getStats() }
+  );
+  assert.equal(res2.items.length, 1);
+  assert.equal(res2.items[0].audioType, 'DUB');
+  assert.equal(capturedRequests.length, 2, 'Raw GraphQL page cache should serve identical upstream queries with 0 extra HTTP calls');
+
+  // Aborting right after page 1 must stop backfill before page 2 is requested
+  const abortController = new AbortController();
+  let abortTestPages = 0;
+  const abortFetch: HttpFetcher = async (url, opts) => {
+    abortTestPages += 1;
+    const parsed = JSON.parse(opts?.body || '{}') as { variables?: { page?: number } };
+    if (parsed.variables?.page === 1) {
+      abortController.abort();
+    }
+    return {
+      status: 200,
+      ok: true,
+      finalUrl: url,
+      body: JSON.stringify({
+        data: {
+          Page: {
+            pageInfo: { total: 100, currentPage: 1, lastPage: 5, hasNextPage: true },
+            media: [{ id: 301, title: { romaji: 'Unmatched Title' }, format: 'TV', status: 'FINISHED' }],
+          },
+        },
+      }),
+    };
+  };
+
+  await assert.rejects(
+    () =>
+      discoverAniListCatalog(
+        abortFetch,
+        { onlyAvailable: true, page: 1 },
+        {
+          targetPageSize: 20,
+          maxScanPages: 3,
+          matcher: (q) => store.matchTitles(q),
+          ensureIndex: async () => store.getStats(),
+          signal: abortController.signal,
+        }
+      ),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError'
+  );
+  assert.equal(abortTestPages, 1, 'Aborted discover request must not fetch backfill page 2');
 });

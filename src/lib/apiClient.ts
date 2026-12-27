@@ -6,11 +6,14 @@ import {
   type CachedUpdateApkInfo,
 } from './appUpdater.ts';
 import type { HttpFetchOptions, HttpFetchResult, HttpFetcher } from './httpTypes.ts';
+import { deviceAnswers } from './deviceAnswers.ts';
 import { createResilientHttpFetcher } from './hostResilience.ts';
+import { keepLastAnswers } from './lastAnswers.ts';
 import { loadAppSettings } from './storage.ts';
 import type { CatalogPreferences, MediaKind } from './types.ts';
 import type { NotificationPermissionStatus } from './notifications.ts';
 import { isSafeExternalHttpUrl } from './urlSafety.ts';
+import { isValidIndexerBaseUrl } from './torrents/indexerTypes.ts';
 
 export type NativeFetchPageOptions = HttpFetchOptions & {
   url: string;
@@ -408,11 +411,32 @@ const rawNativePageFetcher: PageFetcher = async (url, options = {}) => {
     body: options.body,
     contentType: options.contentType,
     headers: options.headers,
+    range: options.range,
     redirect: options.redirect,
   });
 };
 
-const nativePageFetcher: PageFetcher = createResilientHttpFetcher(rawNativePageFetcher);
+const nativePageFetcher: PageFetcher = keepLastAnswers(createResilientHttpFetcher(rawNativePageFetcher), deviceAnswers());
+
+const rawNativeIndexerFetcher: PageFetcher = async (url, options = {}) => {
+  if (!isValidIndexerBaseUrl(url, true)) {
+    throw new Error('URL de indexador inválida ou bloqueada por segurança.');
+  }
+  return LocalProxy.fetchPage({
+    url,
+    referer: options.referer,
+    accept: options.accept,
+    timeoutMs: options.timeoutMs,
+    method: options.method,
+    body: options.body,
+    contentType: options.contentType,
+    headers: options.headers,
+    range: options.range,
+    redirect: options.redirect,
+  });
+};
+
+const nativeIndexerFetcher: PageFetcher = createResilientHttpFetcher(rawNativeIndexerFetcher);
 
 export async function exportBackupJsonFile(
   filename: string,
@@ -589,10 +613,12 @@ export async function routeNativeApiRequest(
     },
     {
       fetchHttp,
+      indexerFetchHttp: deps.fetchPage || nativeIndexerFetcher,
       serviceName: 'anisync-android',
       catalogPrefs: deps.catalogPrefs || stored.catalogPrefs,
       snapshotReader: deps.readSnapshot || defaultBrowserSnapshotReader,
       useCache,
+      signal: init?.signal ?? undefined,
     }
   );
 }

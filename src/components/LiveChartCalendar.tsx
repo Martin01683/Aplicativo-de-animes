@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Calendar,
   ChevronDown,
   Clock,
@@ -17,6 +18,7 @@ import {
 import { isItemFavorited } from '../lib/favoriteAlerts';
 import type { MediaNavigationSeed } from '../lib/prefetchCache';
 import type {
+  CalendarDayNotice,
   CalendarDaySection,
   CalendarDubLanguage,
   CalendarLayout,
@@ -25,6 +27,8 @@ import type {
   MediaKind,
 } from '../lib/types';
 import { MediaPoster } from './MediaPoster';
+import { ScheduleNoticeLine, scheduleNoticeCredit } from './ScheduleNoticeLine';
+import { StyledSelect } from './StyledSelect';
 
 interface LiveChartCalendarProps {
   days: CalendarDaySection[];
@@ -49,6 +53,9 @@ interface LiveChartCalendarProps {
 }
 
 type AudioTrackFilter = 'ALL' | 'DUB' | 'SUB' | 'JP';
+
+/** How many notices a day shows before folding the rest. */
+const SHOWN_DAY_NOTICES = 3;
 
 /** How long a load that checks dub languages runs before the calendar explains the wait. */
 const SLOW_DUB_CHECK_NOTE_MS = 3000;
@@ -207,6 +214,24 @@ function toCalendarSeed(item: CatalogMediaItem): MediaNavigationSeed {
   };
 }
 
+function countLabel(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/** The anime a notice is about, as a calendar card would open it. */
+function noticeItem(notice: CalendarDayNotice): CatalogMediaItem {
+  return {
+    id: `lc-notice-${notice.livechartId}`,
+    title: notice.title,
+    url: notice.url,
+    kind: 'anime',
+    poster: '',
+    audioType: null,
+    catalogSource: 'livechart',
+    externalIds: { livechartId: notice.livechartId },
+  };
+}
+
 export function LiveChartCalendar({
   days,
   selectedDayId,
@@ -240,6 +265,7 @@ export function LiveChartCalendar({
   const [serviceFilter, setServiceFilter] = useState<string>('ALL');
   const [searchFilter, setSearchFilter] = useState('');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [unfoldedNoticeDays, setUnfoldedNoticeDays] = useState<ReadonlySet<string>>(new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hoverTimerRef = useRef<number | null>(null);
 
@@ -394,7 +420,18 @@ export function LiveChartCalendar({
         }
         return true;
       });
-      return { ...day, items };
+      const notices = (day.notices || []).filter((notice) => {
+        // LiveChart does not say which service a notice is about.
+        if (serviceFilter !== 'ALL') return false;
+        if (audioFilter === 'DUB' && !notice.hasDub) return false;
+        if (audioFilter === 'SUB' && !notice.hasSub) return false;
+        if (audioFilter === 'JP' && !notice.isJapaneseBroadcast) return false;
+        return (
+          !q ||
+          `${notice.title} ${notice.romanizedTitle || ''} ${notice.message}`.toLowerCase().includes(q)
+        );
+      });
+      return { ...day, items, notices };
     });
   }, [audioFilter, searchFilter, selectedDaysBase, serviceFilter]);
 
@@ -402,6 +439,8 @@ export function LiveChartCalendar({
     () => visibleDays.reduce((acc, d) => acc + d.items.length, 0),
     [visibleDays]
   );
+
+  const hasVisibleNotices = visibleDays.some((day) => day.notices.length > 0);
 
   const hasActiveFilters = audioFilter !== 'ALL' || serviceFilter !== 'ALL' || Boolean(searchFilter.trim());
 
@@ -617,6 +656,68 @@ export function LiveChartCalendar({
           <Heart className={`h-3.5 w-3.5 ${favActive ? 'fill-white' : ''}`} />
         </button>
       </article>
+    );
+  };
+
+  const renderDayNotices = (dayId: string, dateIso: string | undefined, notices: CalendarDayNotice[]) => {
+    const unfolded = unfoldedNoticeDays.has(dayId);
+    const hiddenCount = notices.length - SHOWN_DAY_NOTICES;
+    return (
+      <div
+        role="group"
+        aria-label="Avisos do dia"
+        data-calendar-day-notices={dateIso || dayId}
+        className="rounded-xl border border-rose-500/30 bg-rose-500/[0.08] px-2 py-2 text-xs leading-relaxed"
+      >
+        <ul className="grid gap-0.5 lg:grid-cols-2 lg:gap-x-2">
+          {(unfolded ? notices : notices.slice(0, SHOWN_DAY_NOTICES)).map((notice, idx) => {
+            const item = noticeItem(notice);
+            return (
+              <li key={`${notice.livechartId}-${notice.sourceUrl || idx}`} data-calendar-day-notice="true">
+                <button
+                  type="button"
+                  title={`Abrir ${notice.title}`}
+                  onClick={() => onOpenItem(item.url, 'anime', toCalendarSeed(item))}
+                  onMouseEnter={() => scheduleCardPrefetch(item)}
+                  onMouseLeave={cancelCardPrefetch}
+                  onFocus={() => scheduleCardPrefetch(item)}
+                  onTouchStart={() => scheduleCardPrefetch(item, true)}
+                  className="w-full rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-white/[0.06]"
+                >
+                  <ScheduleNoticeLine
+                    notice={notice}
+                    nowMs={nowMs}
+                    title={notice.title}
+                    episodeLabel={notice.episodeLabel}
+                    hideDay
+                  />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1.5">
+          <span className="text-[10.5px] text-slate-400">{scheduleNoticeCredit(notices)}</span>
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              aria-expanded={unfolded}
+              onClick={() =>
+                setUnfoldedNoticeDays((current) => {
+                  const next = new Set(current);
+                  if (!next.delete(dayId)) next.add(dayId);
+                  return next;
+                })
+              }
+              className="rounded-md px-1.5 py-1 text-[11px] font-semibold text-rose-200 transition-colors hover:text-white"
+            >
+              {unfolded
+                ? 'Mostrar menos avisos'
+                : `Ver mais ${countLabel(hiddenCount, 'aviso', 'avisos')}`}
+            </button>
+          )}
+        </div>
+      </div>
     );
   };
 
@@ -866,37 +967,32 @@ export function LiveChartCalendar({
         {days.length > 0 && (
           <div className="px-3.5 py-2.5 sm:px-5 sm:py-3">
             {/* Mobile Dropdown (< 640px) */}
-            <div className="relative sm:hidden">
-              <Calendar
-                aria-hidden="true"
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#f97316]"
-              />
-              <select
+            <div className="sm:hidden">
+              <StyledSelect
                 data-testid="calendar-day-select"
                 aria-label="Selecionar dia da semana"
                 value={selectedDayId}
                 onChange={(e) => onSelectDay(e.target.value)}
-                className="min-h-[42px] w-full appearance-none truncate rounded-xl border border-white/10 bg-[#0d0f12] py-2 pl-9 pr-9 text-xs font-semibold text-white transition-colors focus:border-[#f97316] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
-              >
-                <option value="all" className="bg-[#11151d] text-slate-100">
-                  Semana inteira ({totalWeekCount}{' '}
-                  {totalWeekCount === 1 ? 'anime' : 'animes'})
-                </option>
-                {days.map((day) => (
-                  <option
-                    key={day.id}
-                    value={day.id}
-                    className="bg-[#11151d] text-slate-100"
-                  >
-                    {day.label}
-                    {day.dateLabel ? ` · ${day.dateLabel}` : ''} ({day.items.length}{' '}
-                    {day.items.length === 1 ? 'anime' : 'animes'})
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                aria-hidden="true"
-                className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                surfaceClassName="min-h-[42px] rounded-xl border-white/10 px-3 font-semibold"
+                leadingIcon={<Calendar className="h-4 w-4 shrink-0 text-[#f97316]" />}
+                options={[
+                  {
+                    value: 'all',
+                    label: `Semana inteira (${totalWeekCount} ${
+                      totalWeekCount === 1 ? 'anime' : 'animes'
+                    })`,
+                  },
+                  ...days.map((day) => ({
+                    value: day.id,
+                    label: `${day.label}${day.dateLabel ? ` · ${day.dateLabel}` : ''} (${countLabel(
+                      day.items.length,
+                      'anime',
+                      'animes'
+                    )}${
+                      day.notices?.length ? ` · ${countLabel(day.notices.length, 'aviso', 'avisos')}` : ''
+                    })`,
+                  })),
+                ]}
               />
             </div>
 
@@ -925,6 +1021,8 @@ export function LiveChartCalendar({
 
               {days.map((day) => {
                 const active = selectedDayId === day.id;
+                const noticeCount = day.notices?.length ?? 0;
+                const noticeLabel = countLabel(noticeCount, 'aviso', 'avisos');
                 return (
                   <button
                     key={day.id}
@@ -948,9 +1046,20 @@ export function LiveChartCalendar({
                         {day.items.length}
                       </span>
                     </span>
-                    {day.dateLabel && (
-                      <span className="mt-0.5 whitespace-nowrap text-[10.5px] tabular-nums opacity-75">
-                        {day.dateLabel}
+                    {(day.dateLabel || noticeCount > 0) && (
+                      <span className="mt-0.5 flex items-center justify-between gap-2 whitespace-nowrap text-[10.5px] tabular-nums">
+                        <span className="opacity-75">{day.dateLabel}</span>
+                        {noticeCount > 0 && (
+                          <span
+                            data-calendar-day-notice-count="true"
+                            title={noticeLabel}
+                            className="inline-flex items-center gap-0.5 font-mono font-semibold text-rose-300"
+                          >
+                            <AlertCircle aria-hidden="true" className="h-3 w-3" />
+                            <span aria-hidden="true">{noticeCount}</span>
+                            <span className="sr-only">{noticeLabel}</span>
+                          </span>
+                        )}
                       </span>
                     )}
                   </button>
@@ -1333,7 +1442,7 @@ export function LiveChartCalendar({
             <span>Tentar novamente</span>
           </button>
         </div>
-      ) : totalFilteredCount === 0 ? (
+      ) : totalFilteredCount === 0 && !hasVisibleNotices ? (
         <div className="rounded-xl border border-white/10 bg-[#151921] p-10 text-center">
           <p className="text-sm text-slate-300">
             Nenhum anime encontrado no calendário com os filtros atuais.
@@ -1359,7 +1468,7 @@ export function LiveChartCalendar({
           }`}
         >
           {visibleDays
-            .filter((d) => d.items.length > 0)
+            .filter((d) => d.items.length > 0 || d.notices.length > 0)
             .map((day) => (
               <div key={day.id} className="space-y-4">
                 <div className="flex items-baseline justify-between gap-2 border-b border-white/10 pb-2.5">
@@ -1377,6 +1486,8 @@ export function LiveChartCalendar({
                     {day.items.length} lançamento{day.items.length === 1 ? '' : 's'}
                   </span>
                 </div>
+
+                {day.notices.length > 0 && renderDayNotices(day.id, day.dateIso, day.notices)}
 
                 {layout === 'grid' ? (
                   <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">

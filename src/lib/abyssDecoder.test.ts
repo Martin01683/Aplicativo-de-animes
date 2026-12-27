@@ -13,7 +13,8 @@ import {
 } from './abyssDecoder.ts';
 import type { HttpFetcher } from './httpTypes.ts';
 import { pickPrimaryEmbedOption } from './prefetchCache.ts';
-import { resolveTopAnimesEmbed } from './sources/providers/topanimesSource.ts';
+import { resolveFromTopAnimesSource, resolveTopAnimesEmbed } from './sources/providers/topanimesSource.ts';
+import { TOPANIMES_BUILTIN_SOURCE } from './sources/types.ts';
 import { extractStreamsFromEmbed, parseEpisodePageHtml } from './topanimesParser.ts';
 
 function readRepoFile(relPath: string): string {
@@ -209,5 +210,89 @@ describe('Aniplay / Abyss native protocol decoder', () => {
 
     const workspace = readRepoFile('src/components/EpisodeWorkspace.tsx');
     assert.doesNotMatch(workspace, /o\.providerKind !== 'abyss'/);
+
+    const topanimesSource = readRepoFile('src/lib/sources/providers/topanimesSource.ts');
+    assert.doesNotMatch(topanimesSource, /providerKind\s*[!=]==\s*'abyss'/);
+
+    const appTsx = readRepoFile('src/App.tsx');
+    assert.doesNotMatch(appTsx, /o\.providerKind !== 'abyss'/);
+  });
+
+  it('keeps Aniplay (abyss) options in resolveFromTopAnimesSource for both legacy URLs and cross-audio lookups', async () => {
+    const dubEpisodeHtml = `
+      <html><body>
+        <div id="tap-episode-player">
+          <div class="tap-episode-title">Sousou no Frieren 2 Dublado – Episódio 7</div>
+          <div class="tap-servers">
+            <button class="tap-open" data-num="1">OdaCDN</button>
+            <button class="tap-open" data-num="3">Ruplay</button>
+            <button class="tap-open" data-num="4">aniplay</button>
+          </div>
+          <script>
+            const params = new URLSearchParams();
+            params.set('action', 'tap_secure_issue');
+            params.set('episode', '77007');
+            params.set('nonce', 'nonce7777');
+            fetch('https://topanimes.org/wp-admin/admin-ajax.php', { method: 'POST', body: params });
+          </script>
+        </div>
+      </body></html>
+    `;
+    const dubAnimeHtml = `
+      <div class="sheader"><div class="data"><h1>Sousou no Frieren 2 Dublado</h1></div></div>
+      <div id="seasons">
+        <div class="se-cu">
+          <div class="se-q"><span class="se-t">2</span><span class="title">Temporada 2</span></div>
+          <ul class="episodios">
+            <li><div class="numerando">2 - 7</div><div class="epnumber">7</div><div class="episodiotitle"><a href="https://topanimes.org/episodio/sousou-no-frieren-2-dublado-episodio-7/">Episódio 7</a></div></li>
+          </ul>
+        </div>
+      </div>
+    `;
+    const searchHtml = `
+      <div class="search-page">
+        <div class="result-item">
+          <div class="details">
+            <div class="title"><a href="https://topanimes.org/animes/sousou-no-frieren-2-dublado/">Sousou no Frieren 2 Dublado</a></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const mockFetch: HttpFetcher = async (url) => {
+      if (url.includes('/episodio/sousou-no-frieren-2-dublado-episodio-7')) {
+        return { ok: true, status: 200, finalUrl: url, body: dubEpisodeHtml };
+      }
+      if (url.includes('/animes/sousou-no-frieren-2-dublado')) {
+        return { ok: true, status: 200, finalUrl: url, body: dubAnimeHtml };
+      }
+      if (url.includes('?s=')) {
+        return { ok: true, status: 200, finalUrl: url, body: searchHtml };
+      }
+      return { ok: false, status: 404, finalUrl: url, body: '' };
+    };
+
+    const legacy = await resolveFromTopAnimesSource(mockFetch, TOPANIMES_BUILTIN_SOURCE, {
+      title: 'Sousou no Frieren',
+      mediaType: 'anime',
+      seasonNumber: 2,
+      episodeNumber: 7,
+      legacyEpisodeUrl: 'https://topanimes.org/episodio/sousou-no-frieren-2-dublado-episodio-7/',
+    });
+    assert.ok(
+      legacy.options.some((o) => o.providerKind === 'abyss' && /Aniplay/i.test(o.label)),
+      'Legacy episode lookup must retain Aniplay (abyss) options'
+    );
+
+    const canonical = await resolveFromTopAnimesSource(mockFetch, TOPANIMES_BUILTIN_SOURCE, {
+      title: 'Sousou no Frieren',
+      mediaType: 'anime',
+      seasonNumber: 2,
+      episodeNumber: 7,
+    });
+    assert.ok(
+      canonical.options.some((o) => o.providerKind === 'abyss' && /Aniplay/i.test(o.label)),
+      'Cross-audio/canonical lookup must retain Aniplay (abyss) options'
+    );
   });
 });

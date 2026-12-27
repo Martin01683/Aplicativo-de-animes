@@ -349,7 +349,8 @@ export async function resolveLocalizedEpisodeSynopsis(
         resolvedResult = { ...resolvedResult, episodeTitle: input.providerEpisodeTitle.trim() };
         break;
       }
-      if (titleSource === 'anilist') {
+      // Its list is only of the regular episodes
+      if (titleSource === 'anilist' && input.seasonNumber !== 0) {
         const al = await fetchAniListMetadataForAnime(fetchHttp, {
           aniListId: input.aniListId,
           malId: input.malId,

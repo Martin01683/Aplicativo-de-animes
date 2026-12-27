@@ -14,6 +14,7 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
@@ -44,6 +45,17 @@ public class NativeVlcPlayerPlugin extends Plugin {
         data.put("title", title != null ? title : "");
         data.put("isMovie", isMovie);
         plugin.notifyListeners("episodeChanged", data);
+    }
+
+    /** Publishes what the native player has now (src/lib/nativePlayerMenu.ts, NativeMenuState). */
+    static void notifyMenuState(JSONObject state) {
+        NativeVlcPlayerPlugin plugin = activePluginRef.get();
+        if (plugin == null || state == null) return;
+        try {
+            plugin.notifyListeners("menuState", new JSObject(state.toString()));
+        } catch (JSONException ignored) {
+            // A state the snapshot wrote is always valid JSON.
+        }
     }
 
     private static long readLongParam(PluginCall call, String key, long defaultValue) {
@@ -92,8 +104,12 @@ public class NativeVlcPlayerPlugin extends Plugin {
         boolean hasNext = Boolean.TRUE.equals(call.getBoolean("hasNext", false));
         String prevUrl = call.getString("prevUrl", "");
         String nextUrl = call.getString("nextUrl", "");
+        String upcomingNextNoticeTitle = call.getString("upcomingNextNoticeTitle", "");
+        String upcomingNextNoticeBody = call.getString("upcomingNextNoticeBody", "");
+        JSObject alternateAudioNext = call.getObject("alternateAudioNext");
         int skipIntroSeconds = call.getInt("skipIntroSeconds", 85);
         boolean autoPlayNextEpisode = Boolean.TRUE.equals(call.getBoolean("autoPlayNextEpisode", false));
+        boolean allowTorrentFailover = Boolean.TRUE.equals(call.getBoolean("allowTorrentFailover", false));
         String proxyBaseUrl = call.getString("proxyBaseUrl", LocalProxyPlugin.sharedProxyBaseUrl);
 
         Intent intent = new Intent(getContext(), VlcPlayerActivity.class);
@@ -131,8 +147,15 @@ public class NativeVlcPlayerPlugin extends Plugin {
         intent.putExtra(VlcPlayerActivity.EXTRA_HAS_NEXT, hasNext);
         intent.putExtra(VlcPlayerActivity.EXTRA_PREV_URL, prevUrl);
         intent.putExtra(VlcPlayerActivity.EXTRA_NEXT_URL, nextUrl);
+        intent.putExtra(VlcPlayerActivity.EXTRA_UPCOMING_NOTICE_TITLE, upcomingNextNoticeTitle);
+        intent.putExtra(VlcPlayerActivity.EXTRA_UPCOMING_NOTICE_BODY, upcomingNextNoticeBody);
+        intent.putExtra(
+            VlcPlayerActivity.EXTRA_ALT_AUDIO_NEXT_JSON,
+            alternateAudioNext != null ? alternateAudioNext.toString() : ""
+        );
         intent.putExtra(VlcPlayerActivity.EXTRA_SKIP_INTRO_SECONDS, skipIntroSeconds);
         intent.putExtra(VlcPlayerActivity.EXTRA_AUTO_PLAY_NEXT, autoPlayNextEpisode);
+        intent.putExtra(VlcPlayerActivity.EXTRA_ALLOW_TORRENT_FAILOVER, allowTorrentFailover);
         intent.putExtra(VlcPlayerActivity.EXTRA_PROXY_BASE_URL, proxyBaseUrl);
 
         startActivityForResult(call, intent, "onPlayerResult");
@@ -155,6 +178,21 @@ public class NativeVlcPlayerPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("updated", merged);
+        call.resolve(ret);
+    }
+
+    /** The menu model JavaScript built for a published state (same episode and revision). */
+    @PluginMethod
+    public void updateMenuModel(PluginCall call) {
+        String episodeUrl = call.getString("episodeUrl", "");
+        long revision = readLongParam(call, "revision", -1L);
+        JSObject model = call.getObject("model");
+        boolean accepted = false;
+        if (model != null && revision >= 0L) {
+            accepted = VlcPlayerActivity.applyExternalMenuModel(episodeUrl, revision, model.toString());
+        }
+        JSObject ret = new JSObject();
+        ret.put("accepted", accepted);
         call.resolve(ret);
     }
 

@@ -13,6 +13,8 @@ import {
   formatUpcomingEpisodeNotice,
   isEpisodeAvailableOnServer,
   isEpisodeMarkableAsWatched,
+  isEpisodePlayable,
+  isEpisodeTorrentOnlyAvailable,
   isEpisodeUncensored,
   isUncensoredEpisodeTitle,
   markUncensoredOptions,
@@ -189,6 +191,14 @@ test('mergeServerAndCatalogEpisodes shows all episodes, enriches playable ones, 
   assert.ok(latest);
   assert.equal(latest.episodeNumber, 2);
   assert.equal(latest.episodeUrl, 'https://topanimes.net/episodio/goblin-ep-2/');
+});
+
+test('pickLatestAnimeEpisode tells an OVA from the other specials', () => {
+  const special = (numberLabel: string) => [
+    { numberLabel, episodeNumber: 3, seasonNumber: 0, title: numberLabel, url: 'https://www.hinatasoul.com/videos/3' },
+  ];
+  assert.equal(pickLatestAnimeEpisode(special('OVA 3'), 'Akatsuki no Yona OVA', '')?.episodeLabel, 'OVA 3');
+  assert.equal(pickLatestAnimeEpisode(special('ESP 3'), 'Diamond no Ace OVA', '')?.episodeLabel, 'ESP 3');
 });
 
 test('mergeServerAndCatalogEpisodes scopes single-season server pages cleanly', () => {
@@ -667,6 +677,10 @@ test('uncensored detection, tag stripping, and Option 2 episode card formatters 
     }),
     'Assistir Episódio 1'
   );
+  // Its name in Portuguese does not say that it is an OVA
+  const ova = { title: 'Extra: A tragédia de M?', numberLabel: 'OVA 2', episodeNumber: 2, seasonNumber: 0 };
+  assert.equal(formatEpisodePlayCtaLabel(ova), 'Assistir OVA 2');
+  assert.equal(formatEpisodePlayCtaLabel({ ...ova, numberLabel: 'ESP 2' }), 'Assistir Especial 2');
   assert.equal(
     formatEpisodePlayCtaLabel(
       { title: 'Filme Completo', episodeNumber: 1, seasonNumber: 1 },
@@ -1289,4 +1303,29 @@ test('markUncensoredOptions flags only the servers of an uncensored episode page
     { nume: '2', uncensored: true },
   ]);
   assert.equal(markUncensoredOptions(options, false), options);
+});
+
+test('isEpisodePlayable unlocks aired unavailable episodes when torrent indexers are enabled while keeping future/TBA locked', () => {
+  const nowMs = Date.UTC(2026, 10, 23, 12, 0, 0);
+  const nowSec = Math.floor(nowMs / 1000);
+
+  const onServer = { availableOnServer: true, airingAt: nowSec - 86400 };
+  const airedMissing = { availableOnServer: false, airingAt: nowSec - 7200 };
+  const justAiredMissing = { availableOnServer: false, airingAt: nowSec - 600 };
+  const futureMissing = { availableOnServer: false, airingAt: nowSec + 86400 };
+  const tbaMissing = { availableOnServer: false };
+
+  // Without torrents enabled -> only onServer is playable
+  assert.equal(isEpisodePlayable(onServer, { allowTorrentForAired: false, nowMs }), true);
+  assert.equal(isEpisodePlayable(airedMissing, { allowTorrentForAired: false, nowMs }), false);
+  assert.equal(isEpisodeTorrentOnlyAvailable(airedMissing, { allowTorrentForAired: false, nowMs }), false);
+
+  // With torrents enabled -> aired & just-aired become playable (and flagged torrent-only), future/TBA stay locked
+  assert.equal(isEpisodePlayable(onServer, { allowTorrentForAired: true, nowMs }), true);
+  assert.equal(isEpisodeTorrentOnlyAvailable(onServer, { allowTorrentForAired: true, nowMs }), false);
+  assert.equal(isEpisodePlayable(airedMissing, { allowTorrentForAired: true, nowMs }), true);
+  assert.equal(isEpisodeTorrentOnlyAvailable(airedMissing, { allowTorrentForAired: true, nowMs }), true);
+  assert.equal(isEpisodePlayable(justAiredMissing, { allowTorrentForAired: true, nowMs }), true);
+  assert.equal(isEpisodePlayable(futureMissing, { allowTorrentForAired: true, nowMs }), false);
+  assert.equal(isEpisodePlayable(tbaMissing, { allowTorrentForAired: true, nowMs }), false);
 });

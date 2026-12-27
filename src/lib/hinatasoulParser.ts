@@ -14,12 +14,12 @@ import {
   isSafeExternalHttpUrl,
   normalizeHinataSoulUrl,
 } from './urlSafety.ts';
-import { isUncensoredEpisodeTitle } from './episodeAvailability.ts';
+import { isUncensoredEpisodeTitle, parseEpisodeDateToTimestampSec } from './episodeAvailability.ts';
 import { splitAlternativeTitleString } from './catalog/idCodec.ts';
 
 export const HINATASOUL_ORIGIN = 'https://www.hinatasoul.com';
 export const HINATASOUL_R2_ORIGIN =
-  'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com';
+  'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com';
 
 export interface HinataSoulQualityTab {
   target: string;
@@ -65,7 +65,7 @@ const WIN1252_REVERSE_MAP: Record<number, number> = {
   0x0178: 0x9f,
 };
 
-const MOJIBAKE_RE = /Ã[\u0080-\u00bf\u0152-\u017e\u2013-\u203a]|â€[\u0080-\u00bf\u0152-\u017e\u2013-\u203a\u2122]|Â[\u00a0-\u00bf]/;
+const MOJIBAKE_RE = /Ã[\u0080-\u00bf\u0152-\u017e\u2013-\u203a]|â(?:€|[\u0080-\u00bf\u0152-\u017e\u2013-\u203a])[\u0080-\u00bf\u0152-\u017e\u2013-\u203a\u2122]|Â[\u00a0-\u00bf]/;
 
 function cleanText(raw: string | undefined): string {
   return String(raw || '')
@@ -75,7 +75,7 @@ function cleanText(raw: string | undefined): string {
 }
 
 /**
- * Repairs double-encoded UTF-8-as-Windows-1252 mojibake occasionally emitted in Hinata Soul synopses
+ * Repairs double-encoded UTF-8-as-Windows-1252 mojibake that Hinata Soul has in some synopses and names
  * (e.g. "ApÃ³s ... â€“ ... Ã©lfico" -> "Após ... – ... élfico").
  */
 export function fixHinataSoulMojibake(raw: string | undefined): string {
@@ -104,11 +104,17 @@ export function fixHinataSoulMojibake(raw: string | undefined): string {
   }
 }
 
+/** A name written by the site: of an anime, an episode, a genre. */
+function readName(raw: string | undefined): string {
+  return cleanText(fixHinataSoulMojibake(raw));
+}
+
+/** The lists have the image of a video in 256x144, and the page of the video has the same one in 640x360. */
 function normalizeImageUrl(raw: string | undefined, baseOrigin = HINATASOUL_ORIGIN): string {
   const trimmed = cleanText(raw);
   if (!trimmed) return '';
   try {
-    const resolved = new URL(trimmed, baseOrigin).href;
+    const resolved = new URL(trimmed, baseOrigin).href.replace(/(\/media\/videos\/tmb\/\d+)\/1\.jpg$/, '$1/default.jpg');
     return isSafeExternalHttpUrl(resolved) ? resolved : '';
   } catch {
     return '';
@@ -148,26 +154,64 @@ export function inferHinataSoulMediaKind(
 
 export function cleanHinataSoulSeriesTitle(rawTitle: string): string {
   return cleanText(rawTitle)
-    .replace(/\s*[-–—]\s*(?:ep\.?|epis[oó]dio)\s*\d+(?:\s*[-–]\s*\d+)?(?:\.\d+)?.*$/i, '')
-    .replace(/\s+(?:ep\.?|epis[oó]dio)\s*\d+(?:\s*[-–]\s*\d+)?(?:\.\d+)?.*$/i, '')
+    .replace(/\s*[-–—]\s*(?:ep\.?|epis[oó]dio)\s*\d+(?:\s*[-–]\s*\d+)?(?:[.,]\d+)?.*$/i, '')
+    .replace(/\s+(?:ep\.?|epis[oó]dio)\s*\d+(?:\s*[-–]\s*\d+)?(?:[.,]\d+)?.*$/i, '')
     .replace(/\s+(?:online|full\s*hd)\s*$/i, '')
     .trim();
 }
 
-export function extractHinataSoulEpisodeNumber(text: string): number | null {
+export function extractHinataSoulEpisodeNumber(
+  text: string,
+  options?: { allowTrailingInteger?: boolean }
+): number | null {
   const cleaned = cleanText(text);
   if (!cleaned) return null;
-  const epMatch = cleaned.match(/(?:epis[oó]dio|ep\.?)\s*0*(\d+(?:\.\d+)?)/i);
+  const epMatch = cleaned.match(/(?:epis[oó]dio|ep\.?)\s*0*(\d+(?:[.,]\d+)?)/i);
   if (epMatch?.[1]) {
-    const n = Number.parseFloat(epMatch[1]);
+    const n = Number.parseFloat(epMatch[1].replace(',', '.'));
     return Number.isFinite(n) ? n : null;
   }
-  const trailing = cleaned.match(/\b0*(\d+)\s*$/);
+  if (options?.allowTrailingInteger === false) {
+    return null;
+  }
+  const trailing = cleaned.match(/\b0*(\d+(?:[.,]\d+)?)\s*$/);
   if (trailing?.[1]) {
-    const n = Number.parseInt(trailing[1], 10);
+    const n = Number.parseFloat(trailing[1].replace(',', '.'));
     return Number.isFinite(n) && n > 0 ? n : null;
   }
   return null;
+}
+
+/** The episodes of a video that has two, as in "Episódio 1,2" in the list and "ep 1-2" in its page. */
+function episodesOfDoubleVideo(label: string): [number, number] | null {
+  const [, first, second] = cleanText(label).match(/(?:epis[oó]dio|ep\.?)\s*(\d+)\s*[,-]\s*(\d+)\s*$/i) ?? [];
+  return first && Number(second) === Number(first) + 1 ? [Number(first), Number(second)] : null;
+}
+
+/**
+ * One video for each episode: of those posted twice, the newest one. The second episode of a video
+ * that has two has "?ep=" in its address, and is only used when the episode has no video of its own.
+ */
+export function oneVideoPerEpisode(episodes: readonly AnimeEpisodeLink[]): AnimeEpisodeLink[] {
+  const shared = new Set(episodes.filter((ep) => ep.url.includes('?ep=')).map((ep) => ep.url.split('?')[0]));
+  const rank = ({ url, date }: AnimeEpisodeLink): number[] => {
+    const video = url.split('?')[0];
+    // "29/09/2016 às 06:13"
+    const postedAt = parseEpisodeDateToTimestampSec(date?.split(' ')[0]) ?? 0;
+    return [shared.has(video) ? 0 : 1, postedAt, Number(video.split('/').pop())];
+  };
+  const isBetter = (a: AnimeEpisodeLink, b: AnimeEpisodeLink) => {
+    const other = rank(b);
+    const difference = rank(a).map((value, i) => value - other[i]).find((d) => d !== 0);
+    return (difference ?? 0) > 0;
+  };
+  const best = new Map<string, AnimeEpisodeLink>();
+  for (const ep of episodes) {
+    const key = ep.episodeNumber === null ? ep.url : `${ep.seasonNumber}|${ep.episodeNumber}|${Boolean(ep.uncensored)}`;
+    const known = best.get(key);
+    if (!known || isBetter(ep, known)) best.set(key, ep);
+  }
+  return [...best.values()];
 }
 
 export function extractHinataSoulSeasonNumber(title: string): number {
@@ -262,9 +306,9 @@ function parseAnimeCardNodes(
     const link = anchorEl.attr('href') || '';
     const url = normalizeHinataSoulUrl(link, baseOrigin);
     const title =
-      cleanText(root.find('.ultimosAnimesHomeItemInfosNome').first().text()) ||
-      cleanText(root.find('img').first().attr('alt')) ||
-      cleanText(anchorEl.attr('title'));
+      readName(root.find('.ultimosAnimesHomeItemInfosNome').first().text()) ||
+      readName(root.find('img').first().attr('alt')) ||
+      readName(anchorEl.attr('title'));
     if (!url || !title || seen.has(url)) return;
     seen.add(url);
 
@@ -310,9 +354,9 @@ function parseEpisodeCardNodes(
     const link = aEl.attr('href') || '';
     const url = normalizeHinataSoulUrl(link, baseOrigin);
     const rawName =
-      cleanText(root.find('.ultimosEpisodiosHomeItemInfosNome').first().text()) ||
-      cleanText(aEl.attr('title')) ||
-      cleanText(root.find('img').first().attr('alt'));
+      readName(root.find('.ultimosEpisodiosHomeItemInfosNome').first().text()) ||
+      readName(aEl.attr('title')) ||
+      readName(root.find('img').first().attr('alt'));
     if (!url || !rawName || seen.has(url)) return;
     seen.add(url);
 
@@ -320,7 +364,8 @@ function parseEpisodeCardNodes(
       root.find('.ultimosEpisodiosHomeItemInfosNum').first().text()
     );
     const epNum =
-      extractHinataSoulEpisodeNumber(epNumText) ?? extractHinataSoulEpisodeNumber(rawName);
+      extractHinataSoulEpisodeNumber(epNumText) ??
+      extractHinataSoulEpisodeNumber(rawName, { allowTrailingInteger: false });
     const seriesTitle = cleanHinataSoulSeriesTitle(rawName) || rawName;
     const epLabel = epNumText || (epNum !== null ? `Episódio ${epNum}` : undefined);
     const imgEl = root.find('.ultimosEpisodiosHomeItemImg img, img').first();
@@ -497,8 +542,8 @@ export function parseHinataSoulAnimePageHtml(
   const $ = cheerio.load(html);
   const canonicalUrl = normalizeHinataSoulUrl(pageUrl, baseOrigin) || pageUrl;
 
-  const rawH1 = cleanText($('.tituloPage h1').first().text());
-  const ogTitle = cleanText($('meta[property="og:title"]').attr('content'))
+  const rawH1 = readName($('.tituloPage h1').first().text());
+  const ogTitle = readName($('meta[property="og:title"]').attr('content'))
     .replace(/\s*-\s*Hinata\s*Soul.*$/i, '')
     .trim();
   const title = rawH1 || ogTitle || 'Anime';
@@ -535,7 +580,7 @@ export function parseHinataSoulAnimePageHtml(
 
   $('.aniInfosSingleInfoItem').each((_, el) => {
     const label = cleanText($(el).find('b').first().text()).toLowerCase();
-    const val = cleanText($(el).find('span').first().text());
+    const val = readName($(el).find('span').first().text());
     if (!val || /^desconhecido$/i.test(val)) return;
     if (label.includes('alternativo')) {
       alternativeTitle = val;
@@ -549,7 +594,7 @@ export function parseHinataSoulAnimePageHtml(
 
   const genres: string[] = [];
   $('.aniInfosSingleGeneros span').each((_, el) => {
-    const g = cleanText($(el).text());
+    const g = readName($(el).text());
     if (g && !genres.includes(g)) genres.push(g);
   });
 
@@ -565,8 +610,10 @@ export function parseHinataSoulAnimePageHtml(
 
   // Scope episodes strictly to `.mainSingle .right .aniContainer` so we skip recommended cards in `.cbox`
   const episodesScope = $('.mainSingle .right .aniContainer').first();
-  const episodes: AnimeEpisodeLink[] = [];
+  const listed: AnimeEpisodeLink[] = [];
+  const doubleVideos = new Map<AnimeEpisodeLink, [number, number]>();
   const seenEp = new Set<string>();
+  const labelOf = (number: number) => (inferredSeason > 1 ? `T${inferredSeason} - EP ${number}` : `EP ${number}`);
 
   const epContainer = episodesScope.length ? episodesScope : $('.mainSingle .right').first();
   epContainer.find('.ultimosEpisodiosHomeItem').each((idx, el) => {
@@ -576,7 +623,7 @@ export function parseHinataSoulAnimePageHtml(
     if (!epUrl || !/\/videos\/\d+/i.test(epUrl) || seenEp.has(epUrl)) return;
     seenEp.add(epUrl);
 
-    const rawName = cleanText(
+    const rawName = readName(
       root.find('.ultimosEpisodiosHomeItemInfosNome').first().text() ||
         aEl.attr('title')
     );
@@ -591,19 +638,14 @@ export function parseHinataSoulAnimePageHtml(
 
     const epNum =
       extractHinataSoulEpisodeNumber(rawNumText) ??
-      extractHinataSoulEpisodeNumber(rawName);
+      extractHinataSoulEpisodeNumber(rawName, { allowTrailingInteger: false });
 
-    const numberLabel =
-      epNum !== null
-        ? inferredSeason > 1
-          ? `T${inferredSeason} - EP ${epNum}`
-          : `EP ${epNum}`
-        : rawNumText || `EP ${idx + 1}`;
+    const numberLabel = epNum !== null ? labelOf(epNum) : rawNumText || `EP ${idx + 1}`;
     const epTitle = rawNumText || (epNum !== null ? `Episódio ${epNum}` : rawName || `Episódio ${idx + 1}`);
 
     const uncensored = isUncensoredEpisodeTitle(rawNumText) || isUncensoredEpisodeTitle(rawName);
 
-    episodes.push({
+    const episode: AnimeEpisodeLink = {
       numberLabel,
       episodeNumber: epNum,
       seasonNumber: inferredSeason,
@@ -613,8 +655,27 @@ export function parseHinataSoulAnimePageHtml(
       date: date || undefined,
       thumb: thumb || undefined,
       ...(uncensored ? { uncensored: true } : {}),
-    });
+    };
+    listed.push(episode);
+    const double = episodesOfDoubleVideo(rawNumText);
+    if (double) doubleVideos.set(episode, double);
   });
+
+  const numbers = new Set(listed.map((ep) => ep.episodeNumber));
+  const episodes = oneVideoPerEpisode(
+    listed.flatMap((ep) => {
+      const double = doubleVideos.get(ep);
+      // "4,5" is also the one between episodes 4 and 5
+      if (!double || (double[1] === 5 && numbers.has(4))) return [ep];
+      return double.map((number, i) => ({
+        ...ep,
+        numberLabel: labelOf(number),
+        episodeNumber: number,
+        title: `Episódio ${number}`,
+        url: i === 0 ? ep.url : `${ep.url}?ep=${number}`,
+      }));
+    })
+  );
 
   const relations = parseAnimeCardNodes($, $('.cbox'), 'anime', null, baseOrigin);
   const { currentPage, totalPages } = parsePaginationFromLetterBoxes($, currentPageHint);
@@ -634,6 +695,7 @@ export function parseHinataSoulAnimePageHtml(
     episodesTotalCount,
     studio,
     myAnimeListUrl,
+    siteKind: typeText || undefined,
     genres,
     audioType,
     episodes,
@@ -656,9 +718,12 @@ function qualityHeightFromLabel(label: string, target: string): number {
 }
 
 function formatQualityTabLabel(height: number, rawLabel: string): string {
-  if (height >= 1080) return '1080p (Full HD)';
-  if (height >= 720) return '720p (HD)';
-  if (height >= 480) return '480p (SD)';
+  if (height >= 2160) return '2160p';
+  if (height >= 1440) return '1440p';
+  if (height >= 1080) return '1080p';
+  if (height >= 720) return '720p';
+  if (height >= 480) return '480p';
+  if (height >= 360) return '360p';
   return rawLabel || 'SD';
 }
 
@@ -742,15 +807,18 @@ export function parseHinataSoulEpisodePageHtml(
   const canonicalUrl = normalizeHinataSoulUrl(pageUrl, baseOrigin) || pageUrl;
 
   const rawTitle =
-    cleanText($('h1.epTituloNome').first().text()) ||
-    cleanText($('meta[itemprop="name"]').first().attr('content')) ||
-    cleanText($('title').first().text())
+    readName($('h1.epTituloNome').first().text()) ||
+    readName($('meta[itemprop="name"]').first().attr('content')) ||
+    readName($('title').first().text())
       .replace(/\s*Online\s*-\s*Hinata\s*Soul.*$/i, '')
       .trim() ||
     'Episódio';
 
   const seriesTitle = cleanHinataSoulSeriesTitle(rawTitle) || rawTitle;
-  const epNum = extractHinataSoulEpisodeNumber(rawTitle);
+  const openedNumber = Number(canonicalUrl.match(/[?&]ep=(\d+)/)?.[1]);
+  const epNum = episodesOfDoubleVideo(rawTitle)?.includes(openedNumber)
+    ? openedNumber
+    : extractHinataSoulEpisodeNumber(rawTitle);
   const seasonNum = extractHinataSoulSeasonNumber(seriesTitle);
   const audioType = inferHinataSoulAudioType(canonicalUrl, rawTitle);
 

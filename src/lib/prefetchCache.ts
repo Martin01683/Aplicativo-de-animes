@@ -1,12 +1,24 @@
 import { apiFetch, clearNativeApiCaches } from './apiClient.ts';
 import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './catalog/idCodec.ts';
+import { deleteKvFromDb, getAnisyncDb, readKvFromDb, writeKvToDb } from './db/anisyncDb.ts';
 import { computeAdaptiveMediaCacheTtlMs } from './episodeAvailability.ts';
+import {
+  anisyncQueryClient,
+  clearAnisyncQueryScope,
+  fetchWithAnisyncQuery,
+  hasFreshQueryData,
+  queryKeys,
+} from './query/queryClient.ts';
+import { clearSavedAnimePages } from './savedAnimePages.ts';
 import {
   createEmbedCacheEntry,
   isEmbedCacheEntryValid,
   type CachedEmbedEntry,
 } from './embedCache.ts';
 import { normalizeTopAnimesUrl } from './favoriteAlerts.ts';
+import { withFilmPage } from './filmPage.ts';
+import type { KnownReleases } from './releaseCards.ts';
+import { SharedRuns } from './sharedRuns.ts';
 import type { EpisodeSourceConfig } from './sources/types.ts';
 import type {
   AniListDiscoverFilters,
@@ -95,6 +107,7 @@ export interface PersistedSwrSnapshot {
   featuredAnimes?: CatalogMediaItem[];
   sliderMovies?: SliderMovieItem[];
   catalogFilters?: CatalogFilters;
+  knownReleases?: KnownReleases;
 }
 
 interface TtlEntry<T> {
@@ -209,20 +222,12 @@ const GLOSSARY_TTL_MS = 10 * 60 * 1000;
 const RELEASES_TTL_MS = 2 * 60 * 1000;
 const SEARCH_TTL_MS = 3 * 60 * 1000;
 
+const DISCOVER_TTL_MS = 10 * 60 * 1000;
+const DISCOVER_TAXONOMY_TTL_MS = 24 * 60 * 60 * 1000;
+
 const animeDetailsFullCache = new ClientCoalescedCache<AnimeDetails>(ANIME_FULL_TTL_MS, 50);
 const animeDetailsQuickCache = new ClientCoalescedCache<AnimeDetails>(ANIME_QUICK_TTL_MS, 50);
 const episodeDetailsCache = new ClientCoalescedCache<EpisodeDetails>(EPISODE_DETAILS_TTL_MS, 50);
-const animeSynopsisCache = new ClientCoalescedCache<AnimeSynopsisResult | null>(SYNOPSIS_TTL_MS, 100);
-const episodeSynopsisCache = new ClientCoalescedCache<EpisodeSynopsisResult | null>(SYNOPSIS_TTL_MS, 120);
-const calendarCache = new ClientCoalescedCache<WeeklyCalendarResponse>(CALENDAR_TTL_MS, 12);
-const archivePageCache = new ClientCoalescedCache<PaginatedCatalogResponse>(ARCHIVE_TTL_MS, 40);
-const filteredCatalogCache = new ClientCoalescedCache<PaginatedCatalogResponse>(ARCHIVE_TTL_MS, 40);
-const discoverCatalogCache = new ClientCoalescedCache<DiscoverCatalogResponse>(ARCHIVE_TTL_MS, 50);
-const discoverTaxonomyCache = new ClientCoalescedCache<DiscoverTaxonomyResponse>(24 * 60 * 60 * 1000, 4);
-const glossaryCache = new ClientCoalescedCache<GlossaryResponse>(GLOSSARY_TTL_MS, 40);
-const releasesPageCache = new ClientCoalescedCache<PaginatedCatalogResponse>(RELEASES_TTL_MS, 15);
-const searchPageCache = new ClientCoalescedCache<PaginatedSearchResponse>(SEARCH_TTL_MS, 30);
-const searchSuggestCache = new ClientCoalescedCache<SearchSuggestResponse>(SEARCH_TTL_MS, 60);
 
 const episodeTitlesCache = new Map<
   number,
@@ -231,17 +236,19 @@ const episodeTitlesCache = new Map<
 const MAX_EPISODE_TITLE_CACHE = 600;
 
 const embedCache = new Map<string, CachedEmbedEntry>();
-const embedInFlight = new Map<string, Promise<ResolvedEmbed>>();
+const embedRuns = new SharedRuns<ResolvedEmbed>();
 const MAX_EMBED_CACHE = 80;
 
-// --- Persistent SWR snapshot (localStorage) ---
+// --- Persistent SWR snapshot (Dexie IndexedDB primary, localStorage fallback) ---
 
 const SWR_STORAGE_KEY = 'anisync:swr_snapshot:v1';
+const KV_SWR_SNAPSHOT_KEY = 'swrSnapshot';
 const MAX_PERSISTED_SWR_AGE_MS = 24 * 60 * 60 * 1000;
 export const SWR_SOFT_FRESH_TTL_MS = 2 * 60 * 1000;
 
 let inMemorySwrSnapshot: PersistedSwrSnapshot | null = null;
 let swrSaveTimer: number | null = null;
+let swrClearGeneration = 0;
 
 function isLocalStorageAvailable(): boolean {
   try {
@@ -249,6 +256,14 @@ function isLocalStorageAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+function parseValidSwrSnapshot(raw: unknown): PersistedSwrSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = raw as Partial<PersistedSwrSnapshot>;
+  if (parsed.version !== 1 || typeof parsed.savedAt !== 'number') return null;
+  if (Date.now() - parsed.savedAt > MAX_PERSISTED_SWR_AGE_MS) return null;
+  return parsed as PersistedSwrSnapshot;
 }
 
 export function loadPersistedSwrSnapshot(): PersistedSwrSnapshot | null {
@@ -262,19 +277,48 @@ export function loadPersistedSwrSnapshot(): PersistedSwrSnapshot | null {
   try {
     const raw = localStorage.getItem(SWR_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedSwrSnapshot>;
-    if (!parsed || parsed.version !== 1 || typeof parsed.savedAt !== 'number') {
-      return null;
-    }
-    if (Date.now() - parsed.savedAt > MAX_PERSISTED_SWR_AGE_MS) {
+    const valid = parseValidSwrSnapshot(JSON.parse(raw));
+    if (!valid) {
       localStorage.removeItem(SWR_STORAGE_KEY);
       return null;
     }
-    inMemorySwrSnapshot = parsed as PersistedSwrSnapshot;
+    inMemorySwrSnapshot = valid;
     return inMemorySwrSnapshot;
   } catch {
     return null;
   }
+}
+
+/** Loads the persisted SWR snapshot from Dexie (migrating any legacy localStorage snapshot). */
+export async function hydratePersistedSwrSnapshot(): Promise<PersistedSwrSnapshot | null> {
+  const gen = swrClearGeneration;
+  const fromDb = parseValidSwrSnapshot(await readKvFromDb<PersistedSwrSnapshot>(KV_SWR_SNAPSHOT_KEY));
+  if (gen !== swrClearGeneration) return null;
+  if (fromDb) {
+    if (!inMemorySwrSnapshot || fromDb.savedAt > inMemorySwrSnapshot.savedAt) {
+      inMemorySwrSnapshot = fromDb;
+    }
+    if (isLocalStorageAvailable()) {
+      try {
+        localStorage.removeItem(SWR_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    return inMemorySwrSnapshot;
+  }
+  const fromLs = loadPersistedSwrSnapshot();
+  if (fromLs && getAnisyncDb()) {
+    void writeKvToDb(KV_SWR_SNAPSHOT_KEY, fromLs);
+    if (isLocalStorageAvailable()) {
+      try {
+        localStorage.removeItem(SWR_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return fromLs;
 }
 
 export function isSwrDataFresh(fetchedAtMs: number | undefined, ttlMs = SWR_SOFT_FRESH_TTL_MS): boolean {
@@ -283,7 +327,19 @@ export function isSwrDataFresh(fetchedAtMs: number | undefined, ttlMs = SWR_SOFT
 }
 
 function flushSwrSnapshotNow(): void {
-  if (!inMemorySwrSnapshot || !isLocalStorageAvailable()) return;
+  if (!inMemorySwrSnapshot) return;
+  if (getAnisyncDb()) {
+    void writeKvToDb(KV_SWR_SNAPSHOT_KEY, inMemorySwrSnapshot);
+    if (isLocalStorageAvailable()) {
+      try {
+        localStorage.removeItem(SWR_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  if (!isLocalStorageAvailable()) return;
   try {
     localStorage.setItem(SWR_STORAGE_KEY, JSON.stringify(inMemorySwrSnapshot));
   } catch {
@@ -308,7 +364,7 @@ function flushSwrSnapshotNow(): void {
 }
 
 function scheduleSwrSnapshotFlush(): void {
-  if (!isLocalStorageAvailable()) return;
+  if (!getAnisyncDb() && !isLocalStorageAvailable()) return;
   if (typeof window === 'undefined') {
     flushSwrSnapshotNow();
     return;
@@ -363,6 +419,14 @@ export function persistSwrReleases(
     totalPages: Math.max(1, totalPages),
     fetchedAtMs: now,
   };
+  scheduleSwrSnapshotFlush();
+}
+
+export const loadKnownReleases = (): KnownReleases | undefined => loadPersistedSwrSnapshot()?.knownReleases;
+
+export function persistKnownReleases(known: KnownReleases): void {
+  if (known === loadKnownReleases()) return;
+  ensureSwrSnapshot().knownReleases = known;
   scheduleSwrSnapshotFlush();
 }
 
@@ -440,11 +504,13 @@ export function persistSwrArchive(
 }
 
 export function clearPersistedSwrSnapshot(): void {
+  swrClearGeneration += 1;
   inMemorySwrSnapshot = null;
   if (swrSaveTimer !== null && typeof window !== 'undefined') {
     window.clearTimeout(swrSaveTimer);
     swrSaveTimer = null;
   }
+  void deleteKvFromDb(KV_SWR_SNAPSHOT_KEY);
   if (!isLocalStorageAvailable()) return;
   try {
     localStorage.removeItem(SWR_STORAGE_KEY);
@@ -602,9 +668,30 @@ export function setCachedAnimeDetailsFull(url: string, details: AnimeDetails): v
   indexAnimeDetailsFullAliases(key, details, adaptiveTtlMs);
 }
 
+const receivedAt = new WeakMap<AnimeDetails, number>();
+
+/** When the sites were asked for these details, which may be a while before they are shown. */
+export function animeDetailsReceivedAt(details: AnimeDetails): number {
+  return receivedAt.get(details) ?? Date.now();
+}
+
+/** Forgets an answer that is not to be shown as the current page, by any of its addresses. */
+export function forgetAnimeDetails(url: string): void {
+  const key = normalizeMediaCacheKey(url);
+  const details = animeDetailsFullCache.get(key);
+  for (const address of [url, details?.url, details?.audioTracks?.DUB?.sourceUrl, details?.audioTracks?.LEG?.sourceUrl]) {
+    if (address) animeDetailsFullCache.delete(normalizeMediaCacheKey(address));
+  }
+}
+
 export function getCachedAnimeDetailsQuick(url: string): AnimeDetails | undefined {
   const key = normalizeMediaCacheKey(url);
   return animeDetailsFullCache.get(key) || animeDetailsQuickCache.get(key);
+}
+
+function isEnrichedFullMediaDetails(data: AnimeDetails): boolean {
+  if (data.officialEpisodesFailed || data.officialEpisodesSavedAt) return false;
+  return Boolean(data.enrichmentSources?.some((source) => source !== 'providers'));
 }
 
 export async function fetchAnimeDetailsQuick(url: string): Promise<AnimeDetails> {
@@ -616,8 +703,8 @@ export async function fetchAnimeDetailsQuick(url: string): Promise<AnimeDetails>
     const res = await apiFetch(`/api/media?url=${encodeURIComponent(url)}&stage=quick`);
     const data = (await res.json()) as AnimeDetails & { error?: string };
     if (!res.ok) throw new Error(data.error || 'Erro ao carregar detalhes do título');
-    if (data.enrichmentSources && data.enrichmentSources.length > 0) {
-      // Router returned an already-enriched cache hit!
+    if (isEnrichedFullMediaDetails(data)) {
+      // Router returned an already-enriched cache hit (not a raw single-season stage=quick scrape)!
       setCachedAnimeDetailsFull(url, data);
     }
     return data;
@@ -630,6 +717,11 @@ export interface AnimeDetailsLookupHints {
   tvdbSlug?: string;
   kind?: MediaKind;
   year?: string;
+  /**
+   * The episode of a "Novos lançamentos" card, which came out just now: the server then prefers
+   * the work on air among those with the same name.
+   */
+  releaseEpisode?: number;
 }
 
 const animeDetailsMetadataCache = new ClientCoalescedCache<AnimeDetails>(5 * 60 * 1000, 60);
@@ -656,6 +748,10 @@ function buildAnimeDetailsParams(
   }
   const hintYear = hints?.year?.trim();
   if (hintYear) params.set('year', hintYear);
+  const releaseEpisode = hints?.releaseEpisode;
+  if (typeof releaseEpisode === 'number' && Number.isFinite(releaseEpisode) && releaseEpisode > 0) {
+    params.set('episode', String(Math.trunc(releaseEpisode)));
+  }
   return params;
 }
 
@@ -691,21 +787,36 @@ export async function fetchAnimeDetailsMetadata(
 
 export async function fetchAnimeDetailsFull(
   url: string,
-  options: { forceRefresh?: boolean; hints?: AnimeDetailsLookupHints } = {}
+  options: {
+    forceRefresh?: boolean;
+    /** Has the sites asked again too, even if they answered a moment ago. */
+    refresh?: boolean;
+    hints?: AnimeDetailsLookupHints;
+  } = {}
 ): Promise<AnimeDetails> {
-  const key = normalizeMediaCacheKey(url);
+  // A release card's lookup may get another work of the same name, so it is kept apart.
+  const key = normalizeMediaCacheKey(url) + (options.hints?.releaseEpisode ? '#release' : '');
   return animeDetailsFullCache.getOrLoad(
     key,
     async () => {
-      const params = buildAnimeDetailsParams(url, options.hints);
+      const params = buildAnimeDetailsParams(url, options.hints, options.refresh ? { refresh: '1' } : undefined);
       const res = await apiFetch(`/api/media?${params.toString()}`);
-      const data = (await res.json()) as AnimeDetails & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Erro ao carregar detalhes do título');
+      if (!res.ok) {
+        // The status says whether the sources do not know the title (404) or the lookup failed.
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        const err = new Error(body?.error || 'Erro ao carregar detalhes do título') as Error & {
+          status?: number;
+        };
+        err.status = res.status;
+        throw err;
+      }
+      const data = (await res.json()) as AnimeDetails;
       indexAnimeDetailsFullAliases(key, data, computeAdaptiveMediaCacheTtlMs(data));
+      receivedAt.set(data, Date.now());
       return data;
     },
     {
-      forceRefresh: options.forceRefresh,
+      forceRefresh: options.forceRefresh || options.refresh,
       getTtlMs: (details) => computeAdaptiveMediaCacheTtlMs(details),
     }
   );
@@ -761,6 +872,27 @@ export async function fetchEpisodeDetailsFast(
   );
 }
 
+/** A film whose video came before what the catalogs have about it, now with that too. */
+export async function fetchRestOfFilm(film: EpisodeDetails): Promise<EpisodeDetails> {
+  if (!film.isFilmPagePending) return film;
+  const page = await fetchAnimeDetailsFull(film.url).catch(() => null);
+  return page ? withFilmPage(film, page) : { ...film, isFilmPagePending: undefined };
+}
+
+/** Until then it keeps what the card had, which is in the order that the user chose, unlike the site's. */
+export function filmShownWhilePending(film: EpisodeDetails, seed?: MediaNavigationSeed | null): EpisodeDetails {
+  if (!film.isFilmPagePending || !seed) return film;
+  const title = seed.title || film.title;
+  return {
+    ...film,
+    title,
+    seriesTitle: title,
+    poster: seed.poster || film.poster,
+    backdrop: seed.backdrop || film.backdrop,
+    externalIds: seed.externalIds ?? film.externalIds,
+  };
+}
+
 export function getCachedEmbed(embedUrl: string): ResolvedEmbed | undefined {
   const hit = embedCache.get(embedUrl);
   if (isEmbedCacheEntryValid(hit)) return hit.data;
@@ -774,7 +906,8 @@ export function deleteCachedEmbed(embedUrl: string): void {
 
 export function clearCachedEmbeds(): void {
   embedCache.clear();
-  embedInFlight.clear();
+  embedRuns.clear();
+  videosInPreparation.clear();
 }
 
 export type YtDlpEmbedFallbackResolver = (
@@ -790,7 +923,11 @@ export function registerYtDlpEmbedFallbackResolver(
   ytDlpEmbedFallbackResolver = resolver;
 }
 
-export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<ResolvedEmbed> {
+/** Whoever passes a `signal` may give up on the video; it stops when nobody else is waiting for it. */
+export async function resolveEmbedCachedGlobal(
+  opt: PlayerOption,
+  options: { signal?: AbortSignal } = {}
+): Promise<ResolvedEmbed> {
   if (opt.directStreamUrl && isSafeExternalHttpUrl(opt.directStreamUrl)) {
     const format =
       opt.directFormat ||
@@ -826,13 +963,13 @@ export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<Resol
     embedCache.delete(cacheKey);
   }
 
-  const pending = embedInFlight.get(cacheKey);
-  if (pending) return pending;
-
-  const req = (async (): Promise<ResolvedEmbed> => {
+  return embedRuns.run(cacheKey, async (signal): Promise<ResolvedEmbed> => {
     try {
-      const res = await apiFetch(`/api/resolve-embed?url=${encodeURIComponent(opt.embedUrl)}`);
+      const res = await apiFetch(`/api/resolve-embed?url=${encodeURIComponent(opt.embedUrl)}`, {
+        signal,
+      });
       let data = (await res.json()) as ResolvedEmbed;
+      if (signal.aborted) throw new Error('Preparação do vídeo cancelada.');
 
       // When the fast custom scraper fails or returns embed-only, try the registered yt-dlp
       // extractor fallback (on Android this bridges to the embedded yt-dlp runtime; on Web the
@@ -866,7 +1003,8 @@ export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<Resol
         embedCache.delete(cacheKey);
       }
       return data;
-    } catch {
+    } catch (err) {
+      if (signal.aborted) throw err;
       if (ytDlpEmbedFallbackResolver && isSafeExternalHttpUrl(opt.embedUrl)) {
         try {
           const ytData = await ytDlpEmbedFallbackResolver(
@@ -894,38 +1032,64 @@ export async function resolveEmbedCachedGlobal(opt: PlayerOption): Promise<Resol
         errorMessage: 'Não foi possível contactar o servidor de extração.',
       };
     }
-  })();
+  }, options.signal);
+}
 
-  embedInFlight.set(cacheKey, req);
+/** The video on screen and the one just left. */
+const VIDEOS_PREPARED_AT_ONCE = 2;
+const videosInPreparation = new Map<string, AbortController>();
+
+/**
+ * Prepares the video of the episode on screen. The one just left goes on, for who comes right back,
+ * and an older one stops: jumping between episodes never leaves a pile of them running.
+ */
+export async function prepareEpisodeVideo(opt: PlayerOption): Promise<ResolvedEmbed> {
+  const key = opt.embedUrl;
+  if (opt.directStreamUrl || getCachedEmbed(key)) return resolveEmbedCachedGlobal(opt);
+  const wanted = videosInPreparation.get(key) ?? new AbortController();
+  // The last of the list is the one asked for most recently
+  videosInPreparation.delete(key);
+  videosInPreparation.set(key, wanted);
+  for (const [olderKey, older] of videosInPreparation) {
+    if (videosInPreparation.size <= VIDEOS_PREPARED_AT_ONCE) break;
+    videosInPreparation.delete(olderKey);
+    older.abort();
+  }
   try {
-    return await req;
+    return await resolveEmbedCachedGlobal(opt, { signal: wanted.signal });
   } finally {
-    if (embedInFlight.get(cacheKey) === req) {
-      embedInFlight.delete(cacheKey);
-    }
+    if (videosInPreparation.get(key) === wanted) videosInPreparation.delete(key);
   }
 }
 
 export function getCachedAnimeSynopsis(url: string): { hit: boolean; value: AnimeSynopsisResult | null } {
   const key = normalizeMediaCacheKey(url);
-  if (!animeSynopsisCache.has(key)) return { hit: false, value: null };
-  return { hit: true, value: animeSynopsisCache.get(key) ?? null };
+  if (!key) return { hit: false, value: null };
+  const qk = queryKeys.animeSynopsis(key);
+  if (!hasFreshQueryData<AnimeSynopsisResult | null>(qk, SYNOPSIS_TTL_MS)) {
+    return { hit: false, value: null };
+  }
+  return { hit: true, value: anisyncQueryClient.getQueryData<AnimeSynopsisResult | null>(qk) ?? null };
 }
 
 export function setCachedAnimeSynopsis(url: string, value: AnimeSynopsisResult | null): void {
   const key = normalizeMediaCacheKey(url);
-  if (key) animeSynopsisCache.set(key, value);
+  if (key) anisyncQueryClient.setQueryData(queryKeys.animeSynopsis(key), value);
 }
 
 export function getCachedEpisodeSynopsis(url: string): { hit: boolean; value: EpisodeSynopsisResult | null } {
   const key = normalizeMediaCacheKey(url);
-  if (!episodeSynopsisCache.has(key)) return { hit: false, value: null };
-  return { hit: true, value: episodeSynopsisCache.get(key) ?? null };
+  if (!key) return { hit: false, value: null };
+  const qk = queryKeys.episodeSynopsis(key);
+  if (!hasFreshQueryData<EpisodeSynopsisResult | null>(qk, SYNOPSIS_TTL_MS)) {
+    return { hit: false, value: null };
+  }
+  return { hit: true, value: anisyncQueryClient.getQueryData<EpisodeSynopsisResult | null>(qk) ?? null };
 }
 
 export function setCachedEpisodeSynopsis(url: string, value: EpisodeSynopsisResult | null): void {
   const key = normalizeMediaCacheKey(url);
-  if (key) episodeSynopsisCache.set(key, value);
+  if (key) anisyncQueryClient.setQueryData(queryKeys.episodeSynopsis(key), value);
 }
 
 export function readCachedEpisodeTitles(ids: readonly number[]): {
@@ -984,10 +1148,9 @@ export async function fetchCalendarCached(
   options: { refresh?: boolean; dubLanguage?: CalendarDubLanguage } = {}
 ): Promise<WeeklyCalendarResponse> {
   const dubLanguage = options.dubLanguage ?? 'pt-br';
-  const key = `${mode}:${tzOffsetMinutes}:${dubLanguage}`;
-  return calendarCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<WeeklyCalendarResponse>({
+    queryKey: queryKeys.calendar(mode, tzOffsetMinutes, dubLanguage),
+    queryFn: async () => {
       const params = new URLSearchParams({
         mode,
         tz: String(tzOffsetMinutes),
@@ -1002,11 +1165,9 @@ export async function fetchCalendarCached(
       }
       return data;
     },
-    {
-      forceRefresh: options.refresh,
-      getTtlMs: (cal) => (cal.dubCheckIncomplete ? INCOMPLETE_CALENDAR_TTL_MS : CALENDAR_TTL_MS),
-    }
-  );
+    forceRefresh: options.refresh,
+    staleTime: (cal) => (cal.dubCheckIncomplete ? INCOMPLETE_CALENDAR_TTL_MS : CALENDAR_TTL_MS),
+  });
 }
 
 export async function fetchArchivePageCached(
@@ -1014,10 +1175,9 @@ export async function fetchArchivePageCached(
   page: number,
   options: { forceRefresh?: boolean } = {}
 ): Promise<PaginatedCatalogResponse> {
-  const key = `${category}:p${page}`;
-  return archivePageCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<PaginatedCatalogResponse>({
+    queryKey: queryKeys.archive(category, page),
+    queryFn: async () => {
       const params = new URLSearchParams({
         category,
         page: String(page),
@@ -1030,8 +1190,10 @@ export async function fetchArchivePageCached(
       }
       return data;
     },
-    { forceRefresh: options.forceRefresh, shouldCache: (val) => val.items.length > 0 }
-  );
+    staleTime: ARCHIVE_TTL_MS,
+    forceRefresh: options.forceRefresh,
+    shouldCache: (val) => val.items.length > 0,
+  });
 }
 
 export async function fetchFilteredCatalogCached(params: {
@@ -1040,10 +1202,14 @@ export async function fetchFilteredCatalogCached(params: {
   year?: string;
   page: number;
 }): Promise<PaginatedCatalogResponse> {
-  const key = `${params.category}|g:${(params.genre || '').toLowerCase()}|y:${params.year || ''}|p:${params.page}`;
-  return filteredCatalogCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<PaginatedCatalogResponse>({
+    queryKey: queryKeys.filteredCatalog(
+      params.category,
+      params.genre || '',
+      params.year || '',
+      params.page
+    ),
+    queryFn: async () => {
       const qs = new URLSearchParams({
         category: params.category,
         page: String(params.page),
@@ -1055,13 +1221,14 @@ export async function fetchFilteredCatalogCached(params: {
       if (!res.ok) throw new Error(data.error || 'Erro ao aplicar filtro');
       return data;
     },
-    { shouldCache: (val) => val.items.length > 0 }
-  );
+    staleTime: ARCHIVE_TTL_MS,
+    shouldCache: (val) => val.items.length > 0,
+  });
 }
 
 export async function fetchDiscoverCatalogCached(
   filters: AniListDiscoverFilters,
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; signal?: AbortSignal } = {}
 ): Promise<DiscoverCatalogResponse> {
   const qs = new URLSearchParams();
   if (filters.sort) qs.set('sort', filters.sort);
@@ -1134,19 +1301,40 @@ export async function fetchDiscoverCatalogCached(
   const key = qs.toString();
   if (options.forceRefresh) qs.set('refresh', '1');
   const requestQuery = qs.toString();
-  return discoverCatalogCache.getOrLoad(
-    key,
-    async () => {
-      const res = await apiFetch(`/api/discover?${requestQuery}`);
-      const data = (await res.json()) as DiscoverCatalogResponse & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Erro ao carregar descoberta no AniList');
-      return data;
-    },
-    {
-      forceRefresh: options.forceRefresh,
-      shouldCache: (val) => val.items.length > 0 || val.indexedTitlesCount > 0,
+  const shouldCache = (val: DiscoverCatalogResponse) =>
+    val.items.length > 0 || val.indexedTitlesCount > 0;
+
+  const loadFromNetwork = async (): Promise<DiscoverCatalogResponse> => {
+    const res = await apiFetch(
+      `/api/discover?${requestQuery}`,
+      options.signal ? { signal: options.signal } : undefined
+    );
+    const data = (await res.json()) as DiscoverCatalogResponse & {
+      error?: string;
+      retryAfterSeconds?: number;
+    };
+    if (!res.ok) {
+      const err = new Error(data.error || 'Erro ao carregar descoberta no AniList') as Error & {
+        status?: number;
+        retryAfterSeconds?: number;
+      };
+      err.status = res.status;
+      if (typeof data.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds)) {
+        err.retryAfterSeconds = data.retryAfterSeconds;
+      }
+      throw err;
     }
-  );
+    return data;
+  };
+
+  return fetchWithAnisyncQuery<DiscoverCatalogResponse>({
+    queryKey: queryKeys.discover(key),
+    queryFn: loadFromNetwork,
+    staleTime: DISCOVER_TTL_MS,
+    forceRefresh: options.forceRefresh,
+    shouldCache,
+    signal: options.signal,
+  });
 }
 
 /**
@@ -1154,7 +1342,7 @@ export async function fetchDiscoverCatalogCached(
  * conhece (card "Verificando…"). Devolve `null` se não deu para conferir agora.
  */
 export async function verifyDiscoverItemAvailability(
-  item: { aniListId: number; titles: readonly string[]; kind: MediaKind; year?: number },
+  item: { aniListId: number; titles: readonly string[]; kind: MediaKind; mediaFormat?: string; year?: number },
   options: { audio?: DiscoverAudioFilter; forceRefresh?: boolean } = {}
 ): Promise<ProviderAvailabilityInfo | null> {
   const res = await apiFetch('/api/discover/verify', {
@@ -1168,6 +1356,7 @@ export async function verifyDiscoverItemAvailability(
           id: item.aniListId,
           titles: item.titles,
           kind: item.kind === 'movie' ? 'movie' : 'anime',
+          format: item.mediaFormat,
           ...(item.year ? { year: item.year } : {}),
         },
       ],
@@ -1181,47 +1370,47 @@ export async function verifyDiscoverItemAvailability(
 }
 
 export async function fetchDiscoverTaxonomyCached(): Promise<DiscoverTaxonomyResponse> {
-  return discoverTaxonomyCache.getOrLoad(
-    'meta',
-    async () => {
+  return fetchWithAnisyncQuery<DiscoverTaxonomyResponse>({
+    queryKey: queryKeys.discoverTaxonomy,
+    queryFn: async () => {
       const res = await apiFetch('/api/discover/meta');
       const data = (await res.json()) as DiscoverTaxonomyResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar gêneros e tags do AniList');
       return data;
     },
-    {
-      shouldCache: (val) => val.sourceMode === 'live' && val.tags.length > 0,
-    }
-  );
+    staleTime: DISCOVER_TAXONOMY_TTL_MS,
+    gcTime: DISCOVER_TAXONOMY_TTL_MS,
+    shouldCache: (val) => val.sourceMode === 'live' && val.tags.length > 0,
+  });
 }
 
 export async function fetchGlossaryCached(
   term: string,
-  type: 'movies' | 'tvshows' | 'all'
+  type: 'movies' | 'tvshows' | 'all',
+  page = 1
 ): Promise<GlossaryResponse> {
-  const key = `${term.toUpperCase()}|${type}`;
-  return glossaryCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<GlossaryResponse>({
+    queryKey: queryKeys.glossary(term, type, page),
+    queryFn: async () => {
       const res = await apiFetch(
-        `/api/glossary?term=${encodeURIComponent(term)}&type=${encodeURIComponent(type)}`
+        `/api/glossary?term=${encodeURIComponent(term)}&type=${encodeURIComponent(type)}&page=${page}`
       );
       const data = (await res.json()) as GlossaryResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao consultar índice alfabético');
       return data;
     },
-    { shouldCache: (val) => val.sourceMode === 'live' && val.items.length > 0 }
-  );
+    staleTime: GLOSSARY_TTL_MS,
+    shouldCache: (val) => val.sourceMode === 'live' && val.items.length > 0,
+  });
 }
 
 export async function fetchReleasesPageCached(
   page: number,
   options: { forceRefresh?: boolean } = {}
 ): Promise<PaginatedCatalogResponse> {
-  const key = `p${page}`;
-  return releasesPageCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<PaginatedCatalogResponse>({
+    queryKey: queryKeys.releases(page),
+    queryFn: async () => {
       const res = await apiFetch(`/api/episodes?page=${page}`);
       const data = (await res.json()) as PaginatedCatalogResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || 'Erro ao carregar mais episódios');
@@ -1230,23 +1419,25 @@ export async function fetchReleasesPageCached(
       }
       return data;
     },
-    { forceRefresh: options.forceRefresh, shouldCache: (val) => val.items.length > 0 }
-  );
+    staleTime: RELEASES_TTL_MS,
+    forceRefresh: options.forceRefresh,
+    shouldCache: (val) => val.items.length > 0,
+  });
 }
 
 export async function fetchSearchSuggestCached(query: string): Promise<SearchSuggestResponse> {
   const trimmed = query.trim();
-  const key = trimmed.toLowerCase();
-  return searchSuggestCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<SearchSuggestResponse>({
+    queryKey: queryKeys.searchSuggest(trimmed),
+    queryFn: async () => {
       const res = await apiFetch(`/api/search-suggest?q=${encodeURIComponent(trimmed)}`);
       const data = (await res.json()) as SearchSuggestResponse;
       if (!res.ok) return { query: trimmed, results: [], sourceMode: 'fallback' };
       return data;
     },
-    { shouldCache: (val) => val.sourceMode === 'live' }
-  );
+    staleTime: SEARCH_TTL_MS,
+    shouldCache: (val) => val.sourceMode === 'live',
+  });
 }
 
 export async function fetchSearchPageCached(
@@ -1256,10 +1447,9 @@ export async function fetchSearchPageCached(
 ): Promise<PaginatedSearchResponse> {
   const trimmed = query.trim();
   const onlyAvailable = options.onlyAvailable !== false;
-  const key = `${trimmed.toLowerCase()}|p:${page}|avail:${onlyAvailable ? '1' : '0'}`;
-  return searchPageCache.getOrLoad(
-    key,
-    async () => {
+  return fetchWithAnisyncQuery<PaginatedSearchResponse>({
+    queryKey: queryKeys.search(trimmed, page, onlyAvailable),
+    queryFn: async () => {
       const res = await apiFetch(
         `/api/search?q=${encodeURIComponent(trimmed)}&page=${page}&onlyAvailable=${onlyAvailable ? '1' : '0'}`
       );
@@ -1267,34 +1457,25 @@ export async function fetchSearchPageCached(
       if (!res.ok) throw new Error(data.error || 'Erro na busca');
       return data;
     },
-    { shouldCache: (val) => val.sourceMode === 'live' }
-  );
+    staleTime: SEARCH_TTL_MS,
+    shouldCache: (val) => val.sourceMode === 'live',
+  });
 }
 
 export function clearPrefetchCaches(scope: 'all' | 'episodes' | 'catalog' = 'all'): void {
+  clearAnisyncQueryScope(scope);
   if (scope === 'episodes' || scope === 'all') {
     episodeDetailsCache.clear();
-    embedCache.clear();
-    embedInFlight.clear();
+    clearCachedEmbeds();
   }
   if (scope === 'catalog' || scope === 'all') {
     animeDetailsFullCache.clear();
+    clearSavedAnimePages();
     animeDetailsQuickCache.clear();
     animeDetailsMetadataCache.clear();
-    archivePageCache.clear();
-    filteredCatalogCache.clear();
-    discoverCatalogCache.clear();
-    discoverTaxonomyCache.clear();
-    glossaryCache.clear();
-    releasesPageCache.clear();
-    searchPageCache.clear();
-    searchSuggestCache.clear();
     clearPersistedSwrSnapshot();
   }
   if (scope === 'all') {
-    calendarCache.clear();
-    animeSynopsisCache.clear();
-    episodeSynopsisCache.clear();
     episodeTitlesCache.clear();
   }
   if (scope === 'episodes' || scope === 'catalog' || scope === 'all') {
@@ -1510,6 +1691,42 @@ export function buildOptimisticEpisodeDetails(
   };
 }
 
+/**
+ * What the episode page shows while `url` loads. The page is already about the new episode, so
+ * Anterior/Próximo count from it; it only stays on the `shown` one when that is the same episode
+ * being fetched again, or when nothing is known about the new one yet.
+ */
+export function episodeShownWhileLoading({
+  url,
+  seed,
+  parentAnime,
+  shown,
+}: {
+  url: string;
+  seed?: MediaNavigationSeed | null;
+  parentAnime?: AnimeDetails | null;
+  /** The episode on screen, when its page stays open (the player may be in fullscreen) */
+  shown?: EpisodeDetails | null;
+}): EpisodeDetails | null {
+  if (shown && isMatchingEpisodeUrlKey(shown.url, url)) return shown;
+  const next = buildOptimisticEpisodeDetails(url, seed, parentAnime);
+  if (!next) return shown ?? null;
+  if (!shown || !isNavigatingWithinSameSeries(shown, url, seed)) return next;
+  return {
+    ...next,
+    mediaType: shown.mediaType ?? next.mediaType,
+    originalTitle: next.originalTitle ?? shown.originalTitle,
+    alternativeTitles: next.alternativeTitles ?? shown.alternativeTitles,
+    year: next.year ?? shown.year,
+    catalogSource: next.catalogSource ?? shown.catalogSource,
+    externalIds: next.externalIds ?? shown.externalIds,
+    ...(next.genres.length > 0
+      ? {}
+      : { genres: shown.genres, genresSource: shown.genresSource }),
+    ...(shown.mediaTags ? { mediaTags: shown.mediaTags } : {}),
+  };
+}
+
 export function pickPrimaryEmbedOption(options: readonly PlayerOption[]): PlayerOption | null {
   const playable = options;
   return (
@@ -1623,8 +1840,15 @@ export function prefetchCalendarTarget(
   options: { intentTriggered?: boolean } = {}
 ): void {
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
+  const qk = queryKeys.calendar(mode, tzOffsetMinutes, dubLanguage);
+  if (
+    hasFreshQueryData<WeeklyCalendarResponse>(qk, (cal) =>
+      cal.dubCheckIncomplete ? INCOMPLETE_CALENDAR_TTL_MS : CALENDAR_TTL_MS
+    )
+  ) {
+    return;
+  }
   const key = `${mode}:${tzOffsetMinutes}:${dubLanguage}`;
-  if (calendarCache.has(key)) return;
   scheduleBackgroundPrefetch(
     `calendar:${key}`,
     () => fetchCalendarCached(mode, tzOffsetMinutes, { dubLanguage }),
@@ -1637,8 +1861,8 @@ export function prefetchArchiveCategoryTarget(
   page = 1,
   options: { intentTriggered?: boolean } = {}
 ): void {
+  if (hasFreshQueryData(queryKeys.archive(category, page), ARCHIVE_TTL_MS)) return;
   const key = `${category}:p${page}`;
-  if (archivePageCache.has(key)) return;
   scheduleBackgroundPrefetch(
     `archive:${key}`,
     () => fetchArchivePageCached(category, page),
@@ -1650,8 +1874,8 @@ export function prefetchReleasesPageTarget(
   page: number,
   options: { intentTriggered?: boolean } = {}
 ): void {
+  if (hasFreshQueryData(queryKeys.releases(page), RELEASES_TTL_MS)) return;
   const key = `p${page}`;
-  if (releasesPageCache.has(key)) return;
   scheduleBackgroundPrefetch(
     `releases:${key}`,
     () => fetchReleasesPageCached(page),

@@ -562,7 +562,7 @@ export function pickRecentAnimeEpisodes(
       const formattedLabel =
         num !== null
           ? seasonNum === 0
-            ? `ESP ${num}`
+            ? `${/\bova\b/i.test(ep.numberLabel) ? 'OVA' : 'ESP'} ${num}`
             : seasonNum > 1
               ? `T${seasonNum} · EP ${num}`
               : `EP ${num}`

@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -9,9 +10,12 @@ import { createServer as createViteServer } from 'vite';
 import type { SnapshotAssetReader } from './src/lib/catalog/serverCatalog.ts';
 import type { HttpFetcher } from './src/lib/httpTypes.ts';
 import { dispatchAnisyncApiRequest } from './src/lib/anisyncApiRouter.ts';
+import { formatProbedTrackLabel } from './src/lib/episodeServers.ts';
 import { isDeeplHost, mergeForwardedHeaders } from './src/lib/forwardedHeaders.ts';
 import { readBoundedResponseText } from './src/lib/httpBodyGuard.ts';
 import { createResilientHttpFetcher } from './src/lib/hostResilience.ts';
+import { keepLastAnswers } from './src/lib/lastAnswers.ts';
+import { fileAnswers } from './src/lib/serverLastAnswers.ts';
 import { fetchDeeplHttps } from './src/lib/serverDeeplTransport.ts';
 import { isMetilinkHostUrl, isProtectorStageUrl } from './src/lib/topanimesProtector.ts';
 import {
@@ -44,13 +48,37 @@ import {
   getServerDownloadEnginesStatus,
   resolveEmbedWithServerYtDlp,
 } from './src/lib/serverDownloadEngines.ts';
+import type { ServerDownloadProgress } from './src/lib/serverDownloadProgress.ts';
+import { mapExternalDatabaseSnapshot } from './src/lib/releases/releaseBackupImporter.ts';
+import { inspectReleaseBackupBuffer } from './src/lib/serverBackupReader.ts';
+import {
+  convertSubtitleTextWithFfmpeg,
+  decideBrowserPlaybackStrategy,
+  ensureFaststartMp4CacheForOfflineFile,
+  extractSubtitleWithFfmpeg,
+  findPlaybackStart,
+  getDesktopFfmpegStatus,
+  looksLikeAssSubtitle,
+  probeMediaWithFfprobe,
+  spawnFfmpegPlaybackStream,
+} from './src/lib/serverFfmpeg.ts';
+import { sendVideoFile } from './src/lib/sendVideoFile.ts';
+import { FASTSTART_CACHE_DIR } from './src/lib/serverTorrentLibrary.ts';
+import {
+  desktopTorrentEngine,
+  TorrentEngineError,
+  getDesktopPermanentDownloadsRoot,
+  sweepOrphanEphemeralStreamDirs,
+} from './src/lib/serverTorrentEngine.ts';
 import {
   controlServerTvCast,
+  convertAssToVtt,
   convertSrtToVtt,
   convertVttToSrt,
   discoverLanTvDevices,
   getCachedLanTvDevices,
   getServerCastSessionByToken,
+  getLanIpv4Interfaces,
   getServerCastState,
   handleServerDlnaRenderingControlNotify,
   prepareServerLanLink,
@@ -404,11 +432,22 @@ const rawNodeHttpFetcher: HttpFetcher = async (url, options = {}) => {
     contentType: options.contentType,
     body: options.body,
     headers: options.headers,
+    range: options.range,
     timeoutMs: options.timeoutMs,
     redirect: options.redirect,
   });
-  const body = await readBoundedResponseText(res);
+  const maxBodyBytes = options.range ? 64 * 1024 : undefined;
+  const body = await readBoundedResponseText(res, maxBodyBytes);
   const retryAfter = res.headers.get('retry-after') || undefined;
+  const parseHeaderInt = (name: string): number | undefined => {
+    const raw = res.headers.get(name);
+    if (!raw || !/^\d+$/.test(raw.trim())) return undefined;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  const rateLimitLimit = parseHeaderInt('x-ratelimit-limit');
+  const rateLimitRemaining = parseHeaderInt('x-ratelimit-remaining');
+  const rateLimitReset = parseHeaderInt('x-ratelimit-reset');
   const location = res.headers.get('location') || undefined;
   const setCookies = readSetCookiesFromHeaders(res.headers);
   return {
@@ -417,12 +456,18 @@ const rawNodeHttpFetcher: HttpFetcher = async (url, options = {}) => {
     finalUrl: res.url || url,
     body,
     ...(retryAfter ? { retryAfter } : {}),
+    ...(rateLimitLimit !== undefined ? { rateLimitLimit } : {}),
+    ...(rateLimitRemaining !== undefined ? { rateLimitRemaining } : {}),
+    ...(rateLimitReset !== undefined ? { rateLimitReset } : {}),
     ...(location ? { location } : {}),
     ...(setCookies.length > 0 ? { setCookies } : {}),
   };
 };
 
-const nodeHttpFetcher: HttpFetcher = createResilientHttpFetcher(rawNodeHttpFetcher);
+const nodeHttpFetcher: HttpFetcher = keepLastAnswers(
+  createResilientHttpFetcher(rawNodeHttpFetcher),
+  fileAnswers(path.join(os.tmpdir(), 'anisync-last-answers'))
+);
 
 function decodeCatalogPrefsHeader(req: Request): CatalogPreferences | undefined {
   const raw = req.header('x-anisync-catalog-config');
@@ -544,24 +589,74 @@ async function createAppServer(): Promise<void> {
     res.sendFile(found.filePath);
   });
 
+  // Dedicated fetcher for user-configured torrent indexers (permits explicit loopback/LAN Torznab URLs
+  // without relaxing SSRF protections on /api/stream-proxy).
+  const nodeIndexerHttpFetcher: HttpFetcher = async (targetUrl, options = {}) => {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Protocolo de indexador não suportado.');
+    }
+    const headers: Record<string, string> = {
+      'User-Agent': DEFAULT_BROWSER_UA,
+      Accept: options.accept || 'application/rss+xml,application/xml,text/xml,*/*;q=0.9',
+      ...(options.headers || {}),
+    };
+    if (options.contentType && !headers['Content-Type'] && !headers['content-type']) {
+      headers['Content-Type'] = options.contentType;
+    }
+    const res = await fetch(parsed.href, {
+      method: options.method || 'GET',
+      headers,
+      ...(options.body !== undefined ? { body: options.body } : {}),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(options.timeoutMs ?? 12_000),
+    });
+    const maxBodyBytes = options.range ? 64 * 1024 : undefined;
+    const body = await readBoundedResponseText(res, maxBodyBytes);
+    return {
+      status: res.status,
+      ok: res.ok,
+      finalUrl: res.url || parsed.href,
+      body,
+    };
+  };
+
+  // Sweep any orphan ephemeral torrent stream directories left over from a prior crash
+  void sweepOrphanEphemeralStreamDirs();
+
   // Unified Anisync Aggregator API routes
   const handleAggregatedRoute = async (req: Request, res: Response) => {
     const catalogPrefs = decodeCatalogPrefsHeader(req);
-    const result = await dispatchAnisyncApiRequest(
-      req.originalUrl,
-      {
-        method: req.method,
-        jsonBody: req.method === 'POST' ? req.body : undefined,
-      },
-      {
-        fetchHttp: nodeHttpFetcher,
-        serviceName: 'anisync',
-        catalogPrefs,
-        snapshotReader: nodeSnapshotReader,
-        useCache: true,
+    const requestAbort = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        requestAbort.abort();
       }
-    );
-    res.status(result.status).json(result.body);
+    };
+    res.once('close', onClose);
+    try {
+      const result = await dispatchAnisyncApiRequest(
+        req.originalUrl,
+        {
+          method: req.method,
+          jsonBody: req.method === 'POST' ? req.body : undefined,
+        },
+        {
+          fetchHttp: nodeHttpFetcher,
+          indexerFetchHttp: nodeIndexerHttpFetcher,
+          serviceName: 'anisync',
+          catalogPrefs,
+          snapshotReader: nodeSnapshotReader,
+          useCache: true,
+          signal: requestAbort.signal,
+        }
+      );
+      if (!res.writableEnded) {
+        res.status(result.status).json(result.body);
+      }
+    } finally {
+      res.off('close', onClose);
+    }
   };
 
   app.get('/api/health', handleAggregatedRoute);
@@ -589,8 +684,41 @@ async function createAppServer(): Promise<void> {
   app.post('/api/sources/resolve', handleAggregatedRoute);
   app.post('/api/sources/test', handleAggregatedRoute);
   app.post('/api/catalog/test', handleAggregatedRoute);
+  app.post('/api/torrents/search', handleAggregatedRoute);
+  app.post('/api/torrents/anime-availability', handleAggregatedRoute);
+  app.post('/api/torrents/indexers/test', handleAggregatedRoute);
+  app.post('/api/torrents/rss/sync', handleAggregatedRoute);
+  app.post('/api/torrents/rules/preview', handleAggregatedRoute);
+  app.post(
+    '/api/torrents/backup/inspect',
+    express.raw({ type: '*/*', limit: '64mb' }),
+    (req: Request, res: Response) => {
+      try {
+        const rawBuf = Buffer.isBuffer(req.body)
+          ? req.body
+          : typeof req.body === 'string'
+            ? Buffer.from(req.body, 'utf8')
+            : Buffer.alloc(0);
+        if (rawBuf.length === 0) {
+          res.status(400).json({ error: 'Arquivo de backup vazio.' });
+          return;
+        }
+        const snapshot = inspectReleaseBackupBuffer(rawBuf);
+        const preview = mapExternalDatabaseSnapshot(snapshot);
+        res.status(200).json({ ok: true, snapshot, preview });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Falha ao ler arquivo de backup.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
   const handleResolveEmbedWithYtDlpFallback = async (req: Request, res: Response) => {
     const catalogPrefs = decodeCatalogPrefsHeader(req);
+    const requestAbort = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) requestAbort.abort();
+    });
     const result = await dispatchAnisyncApiRequest(
       req.originalUrl,
       {
@@ -603,8 +731,10 @@ async function createAppServer(): Promise<void> {
         catalogPrefs,
         snapshotReader: nodeSnapshotReader,
         useCache: true,
+        signal: requestAbort.signal,
       }
     );
+    if (requestAbort.signal.aborted) return;
 
     const payload = result.body as
       | {
@@ -671,14 +801,853 @@ async function createAppServer(): Promise<void> {
 
   app.get('/api/download-engines/status', async (_req: Request, res: Response) => {
     try {
-      const info = await getServerDownloadEnginesStatus();
-      res.json(info);
+      const [info, torrentStatus, ffmpegStatus] = await Promise.all([
+        getServerDownloadEnginesStatus(),
+        desktopTorrentEngine.getStatus(),
+        getDesktopFfmpegStatus(),
+      ]);
+      res.json({
+        ...info,
+        libtorrentAvailable: torrentStatus.available,
+        libtorrentVersion: torrentStatus.libtorrentVersion,
+        ffmpegAvailable: ffmpegStatus.ffmpegAvailable,
+        ffmpegVersion: ffmpegStatus.ffmpegVersion,
+        ffmpegHwAccel: ffmpegStatus.hwAccel,
+      });
     } catch (err) {
       res.status(500).json({
         aria2Available: false,
         ytdlpAvailable: false,
+        libtorrentAvailable: false,
+        ffmpegAvailable: false,
+        ffmpegHwAccel: 'none',
         error: err instanceof Error ? err.message : 'Falha ao consultar motores de download.',
       });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Desktop BitTorrent Engine (libtorrent-rasterbar 2.1 sidecar + FFmpeg remux)
+  // ---------------------------------------------------------------------------
+
+  const sendTorrentError = (res: Response, err: unknown, fallback: string) => {
+    const status = err instanceof TorrentEngineError && err.status === 404 ? 404 : 500;
+    if (!res.headersSent) res.status(status).json({ error: err instanceof Error ? err.message : fallback });
+  };
+
+  const parseBurnSubQueryParam = (raw: unknown): number | null => {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const n = Number.parseInt(String(raw), 10);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  };
+
+  /**
+   * Streams an ffmpeg fMP4 playback child process to Express `res`, automatically
+   * falling back to CPU `libx264` if a detected GPU encoder fails before emitting any bytes.
+   */
+  const pipeFfmpegPlaybackToResponse = async (
+    req: Request,
+    res: Response,
+    options: {
+      inputUrl: string;
+      probe: import('./src/lib/serverFfmpeg.ts').ProbedMediaInfo;
+      audioOrdinal: number;
+      seekSeconds: number;
+      authToken?: string;
+      burnSubtitleOrdinal?: number | null;
+      logTag: string;
+      /** The download whose file is being read, which has to be let go before it is deleted. */
+      downloadId?: string;
+    }
+  ): Promise<void> => {
+    let clientAborted = false;
+    let activeChild: import('node:child_process').ChildProcess | null = null;
+
+    const killActive = () => {
+      if (!activeChild) return;
+      try {
+        activeChild.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      activeChild = null;
+    };
+
+    const stop = () => {
+      clientAborted = true;
+      killActive();
+    };
+    req.on('close', stop);
+    if (options.downloadId) {
+      res.on(
+        'close',
+        desktopTorrentEngine.registerPlayer(options.downloadId, () => {
+          stop();
+          res.destroy();
+        })
+      );
+    }
+
+    const startAttempt = async (forceCpu: boolean): Promise<void> => {
+      const { child, usedHwAccel } = await spawnFfmpegPlaybackStream({
+        inputUrl: options.inputUrl,
+        probe: options.probe,
+        audioOrdinal: options.audioOrdinal,
+        seekSeconds: options.seekSeconds,
+        authToken: options.authToken,
+        burnSubtitleOrdinal: options.burnSubtitleOrdinal,
+        ...(forceCpu ? { hwAccel: 'none' as const } : {}),
+      });
+      activeChild = child;
+      let emittedBytes = false;
+      let ffStderr = '';
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (ffStderr.length < 1024) ffStderr += chunk.toString('utf8');
+      });
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (clientAborted || res.writableEnded) return;
+        if (!emittedBytes) {
+          emittedBytes = true;
+          if (!res.headersSent) {
+            res.setHeader('Content-Type', 'video/mp4');
+            res.setHeader('Cache-Control', 'no-store');
+          }
+        }
+        if (!res.write(chunk)) {
+          child.stdout?.pause();
+          res.once('drain', () => {
+            if (!clientAborted) child.stdout?.resume();
+          });
+        }
+      });
+
+      const handleFailure = (reason: string) => {
+        if (clientAborted) return;
+        if (!emittedBytes && !forceCpu && usedHwAccel !== 'none') {
+          console.warn(
+            `[${options.logTag}] GPU ${usedHwAccel} falhou antes do 1º frame (${reason}); alternando para CPU libx264.`
+          );
+          void startAttempt(true).catch((cpuErr) => {
+            if (!res.headersSent) {
+              res.status(500).json({
+                error: cpuErr instanceof Error ? cpuErr.message : 'Falha ao iniciar FFmpeg.',
+              });
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+          });
+          return;
+        }
+        if (reason) {
+          console.warn(`[${options.logTag}] ${reason}`);
+        }
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: 'Falha ao iniciar reprodução via FFmpeg.',
+            ...(reason ? { detail: reason } : {}),
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      };
+
+      child.once('error', (err) => {
+        handleFailure(err.message);
+      });
+
+      child.once('close', (code) => {
+        if (activeChild === child) activeChild = null;
+        if (clientAborted) return;
+        if (code && code !== 0) {
+          handleFailure(`exit=${code}: ${ffStderr.trim().slice(0, 400)}`);
+          return;
+        }
+        if (!res.writableEnded) res.end();
+      });
+    };
+
+    await startAttempt(false);
+  };
+
+  app.get('/api/torrent/status', async (_req: Request, res: Response) => {
+    try {
+      const status = await desktopTorrentEngine.getStatus();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        available: false,
+        error: err instanceof Error ? err.message : 'Falha ao consultar motor torrent.',
+      });
+    }
+  });
+
+  /** Where a playback asked for at some moment really begins: see findPlaybackStart. */
+  const sendPlaybackStart = async (
+    req: Request,
+    res: Response,
+    source: { inputUrl: string; probe: import('./src/lib/serverFfmpeg.ts').ProbedMediaInfo | null; authToken?: string }
+  ) => {
+    const t = Math.max(0, Number.parseFloat(String(req.query.t || '0')) || 0);
+    const audioOrdinal = Math.max(0, Number.parseInt(String(req.query.audio || '0'), 10) || 0);
+    const start =
+      source.probe &&
+      (await findPlaybackStart({
+        inputUrl: source.inputUrl,
+        authToken: source.authToken,
+        probe: source.probe,
+        seekSeconds: t,
+        fromSeconds: req.query.from === undefined ? undefined : Number.parseFloat(String(req.query.from)) || 0,
+        audioOrdinal,
+        burnSubtitleOrdinal: parseBurnSubQueryParam(req.query.burnSub),
+      }).catch(() => null));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(start || { t, startSec: t });
+  };
+
+  const formatTorrentProbedTracks = (
+    /** The address of the video's subtitles, up to the number of each one. */
+    subtitlesUrl: string,
+    probe: import('./src/lib/serverFfmpeg.ts').ProbedMediaInfo | null | undefined
+  ) => {
+    const audioTracks = (probe?.audioTracks || []).map((t) => ({
+      id: String(t.audioOrdinal),
+      label: formatProbedTrackLabel(t.language, t.title),
+      language: t.language,
+      codec: t.codec,
+      channels: t.channels >= 6 ? '5.1' : '2.0',
+      title: t.title,
+      isDefault: t.isDefault,
+    }));
+    const subtitles = (probe?.subtitleTracks || []).map((s) => ({
+      label: formatProbedTrackLabel(s.language, s.title, { isForced: s.isForced }),
+      url: `${subtitlesUrl}/${s.subtitleOrdinal}?format=${s.format}`,
+      isDefault: s.isDefault,
+      language: s.language,
+      format: s.format,
+      title: s.title,
+    }));
+    return {
+      durationSec: probe?.durationSec || 0,
+      audioTracks,
+      subtitles,
+      videoCodec: probe?.videoCodec || '',
+      pixFmt: probe?.pixFmt || '',
+    };
+  };
+
+  /** The torrent's file as the engine gives it, piece by piece as it arrives. */
+  const pipeEngineFile = async (req: Request, res: Response, inputUrl: string, token: string) => {
+    const upstream = await fetch(inputUrl, {
+      headers: { 'X-Anisync-Token': token, Range: req.headers.range || 'bytes=0-' },
+    });
+    res.status(upstream.status);
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    const reader = upstream.body.getReader();
+    req.on('close', () => {
+      void reader.cancel().catch(() => {});
+    });
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          if (!res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))) {
+            await new Promise<void>((r) => {
+              res.once('drain', r);
+              res.once('close', r);
+            });
+          }
+        }
+      }
+    } catch {
+      // client aborted
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+  };
+
+  app.post('/api/torrent/stream/start', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        magnetUri?: string;
+        torrentUrl?: string;
+        infoHash?: string;
+        seasonNumber?: number;
+        episodeNumber?: number;
+        absoluteNumber?: number;
+        fileIndexHint?: number;
+      };
+      if (!body.magnetUri && !body.torrentUrl) {
+        res.status(400).json({ error: 'Informe magnetUri ou torrentUrl para iniciar o streaming.' });
+        return;
+      }
+      const started = await desktopTorrentEngine.startStream(body);
+      const probed = formatTorrentProbedTracks(
+        `/api/torrent/stream/${encodeURIComponent(started.sessionId)}/subtitle`,
+        started.probe
+      );
+      res.json({
+        ...(started.rawStatus || {}),
+        sessionId: started.sessionId,
+        selectedFileIndex: started.selectedFileIndex,
+        selectedFileName: started.selectedFileName,
+        selectedFileSizeBytes: started.selectedFileSizeBytes,
+        ...probed,
+        playbackUrl: `/api/torrent/stream/${encodeURIComponent(started.sessionId)}/playback`,
+        fileUrl: `/api/torrent/stream/${encodeURIComponent(started.sessionId)}/file`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao iniciar streaming torrent.',
+      });
+    }
+  });
+
+  app.get('/api/torrent/stream/:sessionId/status', async (req: Request, res: Response) => {
+    try {
+      const sessionId = String(req.params.sessionId || '').trim();
+      const status = await desktopTorrentEngine.getStreamStatus(sessionId);
+      const probe =
+        (status.probe as import('./src/lib/serverFfmpeg.ts').ProbedMediaInfo | null | undefined) ??
+        desktopTorrentEngine.getActiveStreamSession()?.probe ??
+        null;
+      const probed = formatTorrentProbedTracks(
+        `/api/torrent/stream/${encodeURIComponent(sessionId)}/subtitle`,
+        probe
+      );
+      res.json({
+        ...status,
+        ...probed,
+        playbackUrl: `/api/torrent/stream/${encodeURIComponent(sessionId)}/playback`,
+        fileUrl: `/api/torrent/stream/${encodeURIComponent(sessionId)}/file`,
+      });
+    } catch (err) {
+      sendTorrentError(res, err, 'Sessão torrent não encontrada.');
+    }
+  });
+
+  app.post('/api/torrent/stream/:sessionId/heartbeat', async (req: Request, res: Response) => {
+    try {
+      await desktopTorrentEngine.heartbeatStream(String(req.params.sessionId || '').trim());
+      res.json({ ok: true });
+    } catch {
+      res.status(404).json({ ok: false });
+    }
+  });
+
+  app.post('/api/torrent/stream/:sessionId/stop', async (req: Request, res: Response) => {
+    const result = await desktopTorrentEngine.stopStream(String(req.params.sessionId || '').trim());
+    res.json(result);
+  });
+
+  // The video as it is, for the browsers that can play it: they seek in it by themselves.
+  app.get('/api/torrent/stream/:sessionId/file', async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const conn = desktopTorrentEngine.getSidecarConnectionInfo();
+    if (!conn || desktopTorrentEngine.getActiveStreamSession()?.sessionId !== sessionId) {
+      res.status(404).json({ error: 'Sessão de streaming torrent não encontrada.' });
+      return;
+    }
+    void desktopTorrentEngine.heartbeatStream(sessionId).catch(() => {});
+    try {
+      await pipeEngineFile(
+        req,
+        res,
+        `http://127.0.0.1:${conn.port}/stream/${encodeURIComponent(sessionId)}/data`,
+        conn.token
+      );
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível ler o vídeo do torrent.');
+    }
+  });
+
+  app.options('/api/torrent/stream/:sessionId/playback', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Origin, Content-Type, Accept');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.status(204).end();
+  });
+
+  app.get('/api/torrent/stream/:sessionId/playback', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Origin, Content-Type, Accept');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.setHeader('transferMode.dlna.org', 'Streaming');
+    const sessionId = String(req.params.sessionId || '').trim();
+    const conn = desktopTorrentEngine.getSidecarConnectionInfo();
+    const active = desktopTorrentEngine.getActiveStreamSession();
+    if (!conn || !active || active.sessionId !== sessionId) {
+      res.status(404).json({ error: 'Sessão de streaming torrent não encontrada.' });
+      return;
+    }
+    void desktopTorrentEngine.heartbeatStream(sessionId).catch(() => {});
+
+    const inputUrl = `http://127.0.0.1:${conn.port}/stream/${encodeURIComponent(sessionId)}/data`;
+    const audioOrdinal = Math.max(0, Number.parseInt(String(req.query.audio || '0'), 10) || 0);
+    const seekSec = Math.max(0, Number.parseFloat(String(req.query.t || '0')) || 0);
+    const burnSubtitleOrdinal = parseBurnSubQueryParam(req.query.burnSub);
+    let probe = active.probe;
+    if (!probe) {
+      probe = await probeMediaWithFfprobe(inputUrl, {
+        authToken: conn.token,
+        timeoutMs: 6_000,
+      }).catch(() => null);
+      if (probe && desktopTorrentEngine.getActiveStreamSession()?.sessionId === sessionId) {
+        active.probe = probe;
+      }
+    }
+
+    const isDirectPassthrough = Boolean(
+      probe &&
+        seekSec <= 0.1 &&
+        burnSubtitleOrdinal === null &&
+        decideBrowserPlaybackStrategy(probe, audioOrdinal).mode === 'direct-passthrough'
+    );
+
+    if (req.method === 'HEAD') {
+      if (isDirectPassthrough) {
+        res.setHeader(
+          'contentFeatures.dlna.org',
+          'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+        );
+        try {
+          const headRes = await fetch(inputUrl, {
+            method: 'HEAD',
+            headers: { 'X-Anisync-Token': conn.token },
+          });
+          res.status(headRes.ok ? 200 : headRes.status);
+          res.setHeader('Content-Type', headRes.headers.get('content-type') || 'video/mp4');
+          res.setHeader('Accept-Ranges', 'bytes');
+          const cl = headRes.headers.get('content-length');
+          if (cl) res.setHeader('Content-Length', cl);
+        } catch {
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+        res.end();
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Accept-Ranges', 'none');
+      res.setHeader(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+      );
+      res.end();
+      return;
+    }
+
+    if (isDirectPassthrough) {
+      res.setHeader(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+      );
+      await pipeEngineFile(req, res, inputUrl, conn.token);
+      return;
+    }
+
+    try {
+      // Never blindly copy unknown codecs/bit-depths (e.g. 10-bit HEVC MKV) when ffprobe hasn't succeeded yet.
+      const effectiveProbe = probe || {
+        formatName: 'matroska',
+        durationSec: 0,
+        videoCodec: 'unknown',
+        pixFmt: '',
+        width: 1920,
+        height: 1080,
+        audioTracks: [],
+        subtitleTracks: [],
+      };
+      await pipeFfmpegPlaybackToResponse(req, res, {
+        inputUrl,
+        probe: effectiveProbe,
+        audioOrdinal,
+        seekSeconds: seekSec,
+        authToken: conn.token,
+        burnSubtitleOrdinal,
+        logTag: 'torrent-ffmpeg',
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha ao iniciar reprodução via FFmpeg.',
+        });
+      }
+    }
+  });
+
+  app.get('/api/torrent/stream/:sessionId/seek-point', async (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const conn = desktopTorrentEngine.getSidecarConnectionInfo();
+    const active = desktopTorrentEngine.getActiveStreamSession();
+    if (!conn || active?.sessionId !== sessionId) {
+      res.status(404).json({ error: 'Sessão de streaming torrent não encontrada.' });
+      return;
+    }
+    await sendPlaybackStart(req, res, {
+      inputUrl: `http://127.0.0.1:${conn.port}/stream/${encodeURIComponent(sessionId)}/data`,
+      probe: active.probe,
+      authToken: conn.token,
+    });
+  });
+
+  app.get('/api/torrent/stream/:sessionId/subtitle/:idx', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const sessionId = String(req.params.sessionId || '').trim();
+    const conn = desktopTorrentEngine.getSidecarConnectionInfo();
+    const isActiveSession = () =>
+      desktopTorrentEngine.getActiveStreamSession()?.sessionId === sessionId;
+    if (!conn || !isActiveSession()) {
+      res.status(404).end();
+      return;
+    }
+    const idx = Math.max(0, Number.parseInt(String(req.params.idx || '0'), 10) || 0);
+    const rawFmt = String(req.query.format || 'ass').toLowerCase();
+    const probedTrack = desktopTorrentEngine.getActiveStreamSession()?.probe?.subtitleTracks?.[idx];
+    if (rawFmt === 'bitmap' || probedTrack?.format === 'bitmap') {
+      res
+        .status(400)
+        .send('Legenda bitmap (PGS/VobSub) não pode ser extraída como texto; use ?burnSub=<idx> no playback.');
+      return;
+    }
+    const format: 'ass' | 'srt' | 'vtt' =
+      rawFmt === 'vtt' ? 'vtt' : rawFmt === 'srt' ? 'srt' : 'ass';
+    const seekSec = Math.max(0, Number.parseFloat(String(req.query.t || '0')) || 0);
+    const rawDur = Number.parseFloat(String(req.query.dur || '120'));
+    const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.min(600, Math.max(15, rawDur)) : 120;
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    try {
+      const text = await extractSubtitleWithFfmpeg({
+        inputUrl: `http://127.0.0.1:${conn.port}/stream/${encodeURIComponent(sessionId)}/data`,
+        subtitleOrdinal: idx,
+        format,
+        authToken: conn.token,
+        seekSeconds: seekSec,
+        durationSeconds: durationSec,
+        timeoutMs: 30_000,
+        signal: ac.signal,
+      });
+      if (res.writableEnded || ac.signal.aborted) return;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(text);
+    } catch (err) {
+      if (res.writableEnded || ac.signal.aborted) return;
+      if (!isActiveSession()) {
+        res.status(404).end();
+        return;
+      }
+      const stderr = String((err as { stderr?: string } | null)?.stderr || '').trim();
+      const msg = stderr || (err instanceof Error ? err.message : 'Falha ao extrair legenda.');
+      console.warn(`[torrent-sub] sid=${sessionId} idx=${idx} t=${seekSec} dur=${durationSec}: ${msg.slice(0, 300)}`);
+      res.status(500).send(msg);
+    }
+  });
+
+  app.post('/api/torrent/download/start', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        id: string;
+        magnetUri?: string;
+        torrentUrl?: string;
+        infoHash?: string;
+        seasonNumber?: number;
+        episodeNumber?: number;
+        absoluteNumber?: number;
+        fileIndexHint?: number;
+        seeding?: import('./src/lib/torrents/indexerTypes.ts').TorrentIndexerSeedingConfig;
+        blockedExtensions?: string[];
+        info?: import('./src/lib/torrents/torrentLibrary.ts').TorrentDownloadInfo;
+      };
+      if (!body.id || (!body.magnetUri && !body.torrentUrl)) {
+        res.status(400).json({ error: 'Informe id e magnetUri/torrentUrl para baixar.' });
+        return;
+      }
+      const started = await desktopTorrentEngine.startPermanentDownload(body);
+      res.json(started);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao iniciar download permanente.',
+      });
+    }
+  });
+
+  app.get('/api/torrent/download/:id/status', async (req: Request, res: Response) => {
+    try {
+      const status = await desktopTorrentEngine.getPermanentDownloadStatus(
+        String(req.params.id || '').trim()
+      );
+      res.json(status);
+    } catch (err) {
+      sendTorrentError(res, err, 'Download torrent não encontrado.');
+    }
+  });
+
+  app.post('/api/torrent/download/:id/cancel', async (req: Request, res: Response) => {
+    const deleteFiles = (req.body as { deleteFiles?: boolean } | undefined)?.deleteFiles !== false;
+    try {
+      res.json(await desktopTorrentEngine.cancelPermanentDownload(String(req.params.id || '').trim(), deleteFiles));
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível apagar o download.');
+    }
+  });
+
+  for (const action of ['pause', 'resume', 'stop-seeding'] as const) {
+    app.post(`/api/torrent/download/:id/${action}`, async (req: Request, res: Response) => {
+      try {
+        res.json(await desktopTorrentEngine.controlTransfer(String(req.params.id || '').trim(), action));
+      } catch (err) {
+        sendTorrentError(res, err, 'O motor de torrent não respondeu.');
+      }
+    });
+  }
+
+  // Every torrent download there is: on disk, downloading, seeding or stopped.
+  app.get('/api/torrent/library', async (_req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(await desktopTorrentEngine.getLibrary());
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível listar os downloads por torrent.');
+    }
+  });
+
+  app.get('/api/torrent/settings', async (_req: Request, res: Response) => {
+    try {
+      const [limits, cacheBytes] = await Promise.all([
+        desktopTorrentEngine.getLimits(),
+        desktopTorrentEngine.getCacheBytes(),
+      ]);
+      res.json({ limits, cacheBytes });
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível ler as configurações de torrent.');
+    }
+  });
+
+  app.post('/api/torrent/settings', async (req: Request, res: Response) => {
+    try {
+      res.json({ limits: await desktopTorrentEngine.setLimits((req.body as { limits?: unknown } | undefined)?.limits) });
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível salvar as configurações de torrent.');
+    }
+  });
+
+  app.post('/api/torrent/cache/clear', async (_req: Request, res: Response) => {
+    try {
+      await desktopTorrentEngine.clearCache();
+      res.json({ cacheBytes: await desktopTorrentEngine.getCacheBytes() });
+    } catch (err) {
+      sendTorrentError(res, err, 'Não foi possível limpar o cache de torrent.');
+    }
+  });
+
+  // What the player needs to know about a downloaded video before playing it.
+  app.get('/api/torrent/offline/:id/info', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    const disk = await desktopTorrentEngine.resolveServerDiskVideoFile(id);
+    if (!disk) {
+      res.status(404).json({ error: 'O arquivo deste download não está mais no disco.' });
+      return;
+    }
+    const base = `/api/torrent/offline/${encodeURIComponent(id)}`;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...formatTorrentProbedTracks(`${base}/subtitle`, disk.probe),
+      fileName: disk.fileName,
+      sizeBytes: disk.sizeBytes,
+      fileUrl: `${base}/file`,
+      playbackUrl: `${base}/playback`,
+    });
+  });
+
+  // The video as it is, for the browsers that can play it: it begins right away, and seeks by itself.
+  app.get('/api/torrent/offline/:id/file', async (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    const disk = await desktopTorrentEngine.resolveServerDiskVideoFile(id);
+    if (!disk) {
+      res.status(404).json({ error: 'O arquivo deste download não está mais no disco.' });
+      return;
+    }
+    res.on('close', desktopTorrentEngine.registerPlayer(id, () => res.destroy()));
+    res.type(disk.contentType);
+    sendVideoFile(res, disk.filePath);
+  });
+
+  app.get('/api/torrent/offline/:id/seek-point', async (req: Request, res: Response) => {
+    const disk = await desktopTorrentEngine.resolveServerDiskVideoFile(String(req.params.id || '').trim());
+    if (!disk) {
+      res.status(404).json({ error: 'O arquivo deste download não está mais no disco.' });
+      return;
+    }
+    await sendPlaybackStart(req, res, { inputUrl: disk.filePath, probe: disk.probe ?? null });
+  });
+
+  app.options('/api/torrent/offline/:id/playback', (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Origin, Content-Type, Accept');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.status(204).end();
+  });
+
+  app.get('/api/torrent/offline/:id/playback', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Origin, Content-Type, Accept');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    res.setHeader('transferMode.dlna.org', 'Streaming');
+
+    const id = String(req.params.id || '').trim();
+    const disk = await desktopTorrentEngine.resolveServerDiskVideoFile(id);
+    if (!disk) {
+      res.status(404).json({ error: 'Arquivo offline não encontrado em disco.' });
+      return;
+    }
+    const audioOrdinal = Math.max(0, Number.parseInt(String(req.query.audio || '0'), 10) || 0);
+    const seekSec = Math.max(0, Number.parseFloat(String(req.query.t || '0')) || 0);
+    const burnSubtitleOrdinal = parseBurnSubQueryParam(req.query.burnSub);
+
+    const strategy = disk.probe
+      ? decideBrowserPlaybackStrategy(disk.probe, audioOrdinal, { burnSubtitleOrdinal })
+      : null;
+
+    let seekableMp4Path: string | null = null;
+    // A TV cannot ask for another moment of a video being converted, so it gets a whole copy. The
+    // player of the app can: it does not have to wait for a copy as big as the video.
+    const forTv = req.query.web !== '1';
+    if (burnSubtitleOrdinal === null && seekSec <= 0.1 && disk.probe && strategy) {
+      if (strategy.mode === 'direct-passthrough') {
+        seekableMp4Path = disk.filePath;
+      } else if (forTv && strategy.copyVideo) {
+        seekableMp4Path = await ensureFaststartMp4CacheForOfflineFile({
+          sourcePath: disk.filePath,
+          cacheDir: path.join(getDesktopPermanentDownloadsRoot(), FASTSTART_CACHE_DIR),
+          probe: disk.probe,
+          audioOrdinal,
+        });
+      }
+    }
+
+    if (req.method === 'HEAD') {
+      if (seekableMp4Path) {
+        res.setHeader(
+          'contentFeatures.dlna.org',
+          'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+        );
+        try {
+          const st = fs.statSync(seekableMp4Path);
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Length', String(st.size));
+        } catch {
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+        res.end();
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Accept-Ranges', 'none');
+      res.setHeader(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+      );
+      res.end();
+      return;
+    }
+
+    if (seekableMp4Path) {
+      res.setHeader(
+        'contentFeatures.dlna.org',
+        'DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+      );
+      res.on('close', desktopTorrentEngine.registerPlayer(id, () => res.destroy()));
+      sendVideoFile(res, seekableMp4Path);
+      return;
+    }
+
+    try {
+      await pipeFfmpegPlaybackToResponse(req, res, {
+        downloadId: id,
+        inputUrl: disk.filePath,
+        probe: disk.probe || {
+          formatName: 'matroska',
+          durationSec: 0,
+          videoCodec: 'unknown',
+          pixFmt: '',
+          width: 1920,
+          height: 1080,
+          audioTracks: [],
+          subtitleTracks: [],
+        },
+        audioOrdinal,
+        seekSeconds: seekSec,
+        burnSubtitleOrdinal,
+        logTag: 'torrent-offline-ffmpeg',
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Falha ao reproduzir arquivo offline.',
+        });
+      }
+    }
+  });
+
+  app.get('/api/torrent/offline/:id/subtitle/:idx', async (req: Request, res: Response) => {
+    const disk = await desktopTorrentEngine.resolveServerDiskVideoFile(
+      String(req.params.id || '').trim()
+    );
+    if (!disk) {
+      res.status(404).end();
+      return;
+    }
+    const idx = Math.max(0, Number.parseInt(String(req.params.idx || '0'), 10) || 0);
+    const rawFmt = String(req.query.format || 'ass').toLowerCase();
+    const probedTrack = disk.probe?.subtitleTracks?.[idx];
+    if (rawFmt === 'bitmap' || probedTrack?.format === 'bitmap') {
+      res
+        .status(400)
+        .send('Legenda bitmap (PGS/VobSub) não pode ser extraída como texto; use ?burnSub=<idx> no playback.');
+      return;
+    }
+    const format: 'ass' | 'srt' | 'vtt' =
+      rawFmt === 'vtt' ? 'vtt' : rawFmt === 'srt' ? 'srt' : 'ass';
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    try {
+      const text = await extractSubtitleWithFfmpeg({
+        inputUrl: disk.filePath,
+        subtitleOrdinal: idx,
+        format,
+        signal: ac.signal,
+      });
+      if (res.writableEnded || ac.signal.aborted) return;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(text);
+    } catch (err) {
+      if (res.writableEnded || ac.signal.aborted) return;
+      res.status(500).send(err instanceof Error ? err.message : 'Falha ao extrair legenda offline.');
     }
   });
 
@@ -701,10 +1670,20 @@ async function createAppServer(): Promise<void> {
     }
   });
 
+  /** How each download that a browser waits for goes, by the id it gave. */
+  const downloadsInProgress = new Map<string, ServerDownloadProgress>();
+
+  app.get('/api/download-engines/progress/:id', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ progress: downloadsInProgress.get(String(req.params.id)) ?? null });
+  });
+
   app.get('/api/download-engines/fast-download', async (req: Request, res: Response) => {
     const targetUrl = String(req.query.url || '').trim();
     const refererParam = String(req.query.referer || DEFAULT_STREAM_REFERER).trim();
     const referer = isSafeExternalHttpUrl(refererParam) ? refererParam : DEFAULT_STREAM_REFERER;
+
+    const progressId = /^[\w-]{4,120}$/.test(String(req.query.progressId)) ? String(req.query.progressId) : '';
 
     const dlAbort = new AbortController();
     req.on('close', () => {
@@ -716,7 +1695,11 @@ async function createAppServer(): Promise<void> {
       const result = await downloadWithServerAria2OrParallel({
         url: targetUrl,
         referer,
+        localProxyBaseUrl: `http://127.0.0.1:${PORT}`,
         signal: dlAbort.signal,
+        onProgress: (progress) => {
+          if (progressId && !dlAbort.signal.aborted) downloadsInProgress.set(progressId, progress);
+        },
       });
 
       res.status(200);
@@ -751,6 +1734,8 @@ async function createAppServer(): Promise<void> {
       if (!res.headersSent && !dlAbort.signal.aborted) {
         res.status(502).send(err instanceof Error ? err.message : 'Falha no download acelerado.');
       }
+    } finally {
+      downloadsInProgress.delete(progressId);
     }
   });
 
@@ -949,6 +1934,15 @@ async function createAppServer(): Promise<void> {
         const stagedSub = resolveServerOfflineAsset(targetSubUrl);
         if (stagedSub) {
           rawSubText = fs.readFileSync(stagedSub.filePath, 'utf8');
+        } else if (/^\/api\/torrent\/(?:stream|offline)\/[^/?#]+\/subtitle\/\d+(?:\?.*)?$/i.test(targetSubUrl)) {
+          const localSubUrl = new URL(targetSubUrl, `http://127.0.0.1:${PORT}`);
+          localSubUrl.searchParams.set('format', asSrt ? 'srt' : 'vtt');
+          const subRes = await fetch(localSubUrl.toString(), { signal: streamAbort.signal });
+          if (!subRes.ok) {
+            res.status(404).send('Legenda indisponível');
+            return;
+          }
+          rawSubText = await subRes.text();
         } else if (isSafeExternalHttpUrl(targetSubUrl)) {
           const subRes = await safeFetch(targetSubUrl, {
             referer: session.referer,
@@ -965,7 +1959,21 @@ async function createAppServer(): Promise<void> {
           res.status(404).send('Legenda indisponível');
           return;
         }
-        const body = asSrt ? convertVttToSrt(rawSubText) : convertSrtToVtt(rawSubText);
+        let body: string;
+        if (looksLikeAssSubtitle(rawSubText)) {
+          const ffConverted = await convertSubtitleTextWithFfmpeg(
+            rawSubText,
+            asSrt ? 'srt' : 'vtt'
+          );
+          if (ffConverted) {
+            body = ffConverted;
+          } else {
+            const vttFallback = convertAssToVtt(rawSubText);
+            body = asSrt ? convertVttToSrt(vttFallback) : vttFallback;
+          }
+        } else {
+          body = asSrt ? convertVttToSrt(rawSubText) : convertSrtToVtt(rawSubText);
+        }
         res.status(200);
         res.setHeader('Content-Type', asSrt ? 'text/srt; charset=utf-8' : 'text/vtt; charset=utf-8');
         res.send(body);
@@ -1501,7 +2509,12 @@ async function createAppServer(): Promise<void> {
 
   if (process.env.NODE_ENV !== 'production') {
     const disableHmr = process.env.DISABLE_HMR === 'true';
+    // A server started by the tests gets a Vite cache of its own: sharing the project's would let it
+    // wipe the libraries pre-bundled by the `npm run dev` running beside it, whose pages would then
+    // reload instead of opening the parts they load later (see serverDevReload.test.ts).
+    const viteCacheDir = process.env.ANISYNC_VITE_CACHE_DIR?.trim();
     const vite = await createViteServer({
+      ...(viteCacheDir ? { cacheDir: viteCacheDir } : {}),
       server: {
         middlewareMode: true,
         host: true,
@@ -1607,13 +2620,31 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Anisync server running on http://0.0.0.0:${PUBLIC_PORT}`);
+    void desktopTorrentEngine.resumeSavedTransfers().catch((err) => {
+      console.warn(`[torrent] ${err instanceof Error ? err.message : String(err)}`);
+    });
+    // 0.0.0.0 is where the server listens, not an address to open: only Firefox turns it into one.
+    // Other devices reach it on this machine's network address. Adapters of WSL, Docker, VMs and
+    // VPNs are left out unless there is nothing else.
+    const lanInterfaces = getLanIpv4Interfaces();
+    const physical = lanInterfaces.filter((iface) => !iface.isVirtual);
+    const lanAddresses = [
+      ...new Set((physical.length ? physical : lanInterfaces).map((i) => i.address)),
+    ];
+    console.log(
+      [
+        'Anisync server running:',
+        `  Local:   http://localhost:${PUBLIC_PORT}/`,
+        ...lanAddresses.map((address) => `  Network: http://${address}:${PUBLIC_PORT}/`),
+      ].join('\n'),
+    );
   });
 
   let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    void desktopTorrentEngine.shutdown();
     try {
       await viteServer?.close();
     } catch {

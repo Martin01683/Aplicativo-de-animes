@@ -318,9 +318,21 @@ export function levenshteinDistance(a: string, b: string): number {
   return prev[sLen];
 }
 
+/**
+ * Only these names can be compared: of "進撃の巨人 Season 2" just "season 2" would be left, which many
+ * others have.
+ */
+export const isInLatinLetters = (name?: string): name is string =>
+  Boolean(name) && !/[^\p{Script=Latin}\P{L}]/u.test(name ?? '');
+
 export function normalizeTitleForMatch(raw: string): string {
   return (raw || '')
     .replace(TRAILING_COUNTRY_YEAR_RE, '')
+    .replace(/½/g, ' 1/2 ')
+    .replace(/¼/g, ' 1/4 ')
+    .replace(/¾/g, ' 3/4 ')
+    .replace(/⅓/g, ' 1/3 ')
+    .replace(/⅔/g, ' 2/3 ')
     .replace(/%/g, ' percent ')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')

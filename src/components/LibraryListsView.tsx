@@ -11,14 +11,10 @@ import {
   ExternalLink,
   HardDrive,
   Heart,
-  Languages,
-  Loader2,
-  Mic,
   Play,
   RefreshCw,
   Search,
   SlidersHorizontal,
-  Subtitles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -40,14 +36,8 @@ import {
   type LibraryTabId,
   type PendingFilterId,
 } from '../lib/libraryLists';
-import {
-  resolveOfflineDownloadMeta,
-  type OfflineAudioBucket,
-} from '../lib/offlineDownloadMeta';
-import {
-  formatDownloadSpeed,
-  type OfflineDownloadRecord,
-} from '../lib/offlineDownloads';
+import { resolveOfflineDownloadMeta } from '../lib/offlineDownloadMeta';
+import { formatDownloadSpeed, watchTorrentTransfers, type OfflineDownloadRecord } from '../lib/offlineDownloads';
 import {
   formatHistoryWatchedDate,
   formatPlaybackTimestamp,
@@ -62,7 +52,11 @@ import type {
   WatchHistoryEntry,
 } from '../lib/types';
 import type { NavSection } from './Header';
+import { ActiveDownloadRow } from './ActiveDownloadRow';
 import { MediaPoster } from './MediaPoster';
+import { OfflineAudioBadgePill } from './OfflineAudioBadgePill';
+import { PosterThumb } from './PosterThumb';
+import { SeedingPanel } from './SeedingPanel';
 
 interface LibraryListsViewProps {
   activeTab: LibraryTabId;
@@ -77,6 +71,7 @@ interface LibraryListsViewProps {
   offlineDownloads: OfflineDownloadRecord[];
   onRefreshOfflineDownloads?: () => void | Promise<unknown>;
   onOpenDownloadSettings: () => void;
+  onOpenSeedingSettings: () => void;
   onOpenItem: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onPrefetchItem?: (url: string, kind: MediaKind, seed?: MediaNavigationSeed) => void;
   onClearHistory: () => void;
@@ -105,6 +100,7 @@ export function LibraryListsView({
   offlineDownloads,
   onRefreshOfflineDownloads,
   onOpenDownloadSettings,
+  onOpenSeedingSettings,
   onOpenItem,
   onPrefetchItem,
   onClearHistory,
@@ -199,6 +195,9 @@ export function LibraryListsView({
     };
   }, [activeTab, onRefreshOfflineDownloads]);
 
+  // While they are on screen, the torrents that are only being shared are followed too
+  useEffect(() => (activeTab === 'downloads' ? watchTorrentTransfers() : undefined), [activeTab]);
+
   const handleManualStorageRefresh = () => {
     if (!onRefreshOfflineDownloads || reconcilingStorage) return;
     setReconcilingStorage(true);
@@ -276,6 +275,10 @@ export function LibraryListsView({
       ),
     };
   }, [downloadsModel, downloadsSearch, downloadsSort.field, downloadsSort.direction]);
+  const downloadSpeed = filteredDownloadsModel.activeQueue.reduce(
+    (sum, item) => sum + (item.status === 'downloading' && !item.transfer?.paused ? (item.speedBytesPerSec ?? 0) : 0),
+    0
+  );
 
   const renderTabSortButton = (tab: LibraryTabId) => {
     const current = tabSorts[tab];
@@ -1066,16 +1069,24 @@ export function LibraryListsView({
 
           {/* Active queue / Downloading now */}
           {filteredDownloadsModel.activeQueue.length > 0 && (
-            <div className="space-y-3 rounded-xl border border-white/10 bg-[#151921] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
-                <div className="flex items-center gap-2">
-                  <Download className="h-4 w-4 text-[#f97316]" />
-                  <h2 className="text-sm font-semibold text-white">
-                    Em andamento e na fila
+            <section
+              aria-labelledby="active-downloads-title"
+              className="overflow-hidden rounded-xl border border-white/10 bg-[#151921]"
+            >
+              <div className="flex min-h-[52px] flex-wrap items-center justify-between gap-2 border-b border-white/8 px-4 py-2.5">
+                <div className="min-w-0">
+                  <h2 id="active-downloads-title" className="flex items-center gap-2 text-sm font-semibold text-white">
+                    <Download className="h-4 w-4 text-[#f97316]" />
+                    Em andamento
+                    <span className="text-xs font-normal tabular-nums text-slate-400">
+                      {filteredDownloadsModel.activeQueue.length}
+                    </span>
                   </h2>
-                  <span className="font-mono text-xs tabular-nums text-slate-400">
-                    · {filteredDownloadsModel.activeQueue.length}
-                  </span>
+                  {downloadSpeed > 0 && (
+                    <p className="mt-0.5 text-xs tabular-nums text-slate-400">
+                      Baixando a {formatDownloadSpeed(downloadSpeed)}
+                    </p>
+                  )}
                 </div>
                 {downloadsModel.queuedCount > 0 && (
                   <button
@@ -1089,93 +1100,23 @@ export function LibraryListsView({
                 )}
               </div>
 
-              <div className="space-y-2">
-                {filteredDownloadsModel.activeQueue.map((item) => {
-                  const isBusy =
-                    item.status === 'downloading' || item.status === 'resolving';
-                  const isQueued = item.status === 'queued';
-                  const isError = item.status === 'error';
-                  const itemMeta = resolveOfflineDownloadMeta(item);
-                  const activeOrigin = [itemMeta.qualityLabel, itemMeta.originLabel]
-                    .filter(Boolean)
-                    .join(' · ');
-                  return (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 bg-[#0d0f12]/80 px-3.5 py-2.5"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="truncate text-xs font-semibold text-white">
-                            {item.seriesTitle || item.title}
-                          </p>
-                          {itemMeta.audioBucket && (
-                            <OfflineAudioBadgePill bucket={itemMeta.audioBucket} />
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
-                          <span className="truncate">
-                            {item.episodeLabel ? `${item.episodeLabel} · ` : ''}
-                            {item.title}
-                          </span>
-                          {activeOrigin && (
-                            <span className="truncate text-slate-500">· {activeOrigin}</span>
-                          )}
-                          {isQueued && (
-                            <span className="font-mono tabular-nums text-amber-300">
-                              · {item.queuePosition ? `Na fila (#${item.queuePosition})` : 'Na fila'}
-                            </span>
-                          )}
-                          {isBusy && (
-                            <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[#fb923c]">
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                              {item.status === 'resolving'
-                                ? 'Preparando...'
-                                : `${item.progress}%${
-                                    item.speedBytesPerSec
-                                      ? ` · ${formatDownloadSpeed(item.speedBytesPerSec)}`
-                                      : ''
-                                  }`}
-                            </span>
-                          )}
-                          {isError && (
-                            <span className="text-rose-300">
-                              · {item.errorMessage || 'Falha no download'}
-                            </span>
-                          )}
-                        </div>
-                        {isBusy && (
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                            <div
-                              className="h-full rounded-full bg-[#f97316] transition-all"
-                              style={{ width: `${Math.max(4, Math.min(100, item.progress || 0))}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          isError
-                            ? onDeleteOfflineDownload(item.id)
-                            : onCancelOfflineDownload(item.id)
-                        }
-                        aria-label={
-                          isError
-                            ? `Remover download com erro de ${item.title}`
-                            : `Cancelar download de ${item.title}`
-                        }
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#151921] text-slate-300 transition-colors hover:border-rose-500/45 hover:text-rose-300"
-                      >
-                        {isError ? <Trash2 className="h-4 w-4" /> : <X className="h-4 w-4" />}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              <ul className="divide-y divide-white/8">
+                {filteredDownloadsModel.activeQueue.map((item) => (
+                  <ActiveDownloadRow
+                    key={item.id}
+                    item={item}
+                    onRemove={() =>
+                      item.status === 'error'
+                        ? onDeleteOfflineDownload(item.id)
+                        : onCancelOfflineDownload(item.id)
+                    }
+                  />
+                ))}
+              </ul>
+            </section>
           )}
+
+          <SeedingPanel items={offlineDownloads} onOpenSeedingSettings={onOpenSeedingSettings} />
 
           {/* Grouped completed downloads by Anime -> Season -> Episodes */}
           {downloadsModel.completedGroups.length === 0 &&
@@ -1211,6 +1152,11 @@ export function LibraryListsView({
             <div className="space-y-4">
               {filteredDownloadsModel.completedGroups.length > 0 && (
                 <div className="space-y-3">
+                  {/* Only when there is something above to tell it apart from */}
+                  {(filteredDownloadsModel.activeQueue.length > 0 ||
+                    offlineDownloads.some((item) => item.transfer?.complete)) && (
+                    <h2 className="px-1 pt-1 text-sm font-semibold text-white">Episódios salvos</h2>
+                  )}
               {filteredDownloadsModel.completedGroups.map((group) => {
                 const isExpanded =
                   Boolean(downloadsSearch.trim()) || Boolean(expandedAnimeKeys[group.seriesKey]);
@@ -1245,12 +1191,7 @@ export function LibraryListsView({
                       onClick={() => toggleAnimeExpanded(group.seriesKey)}
                       className="flex min-h-[76px] w-full items-center gap-3.5 px-4 py-3 text-left transition-colors hover:bg-white/[0.03]"
                     >
-                      <MediaPoster
-                        src={group.poster || ''}
-                        alt={group.seriesTitle}
-                        aspect="portrait"
-                        className="h-16 w-11 shrink-0 rounded-lg border border-white/10"
-                      />
+                      <PosterThumb src={group.poster} />
                       <div className="min-w-0 flex-1">
                         <h2 className="truncate text-sm font-semibold text-white">
                           {group.seriesTitle}
@@ -1527,12 +1468,7 @@ export function LibraryListsView({
                           ? `${item.seriesTitle} · ${item.title}`
                           : item.title || item.id;
                       const showRawId = displayName !== item.id;
-                      const formatLabel =
-                        item.format === 'hls'
-                          ? 'HLS'
-                          : item.format === 'mp4'
-                            ? 'MP4'
-                            : null;
+                      const formatLabel = resolveOfflineDownloadMeta(item).formatLabel;
                       const detailParts = [
                         item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : 'Tamanho desconhecido',
                         formatLabel,
@@ -1633,32 +1569,6 @@ export function StableConfirmLabel({
       >
         {confirm}
       </span>
-    </span>
-  );
-}
-
-function OfflineAudioBadgePill({ bucket }: { bucket: Exclude<OfflineAudioBucket, null> }) {
-  const isDub = bucket === 'DUB';
-  const isLeg = bucket === 'LEG';
-  const label = isDub ? 'Dublado' : isLeg ? 'Legendado' : 'Multi-áudio';
-  const classes = isDub
-    ? 'bg-[#f97316]/15 text-[#fb923c] ring-[#f97316]/30'
-    : isLeg
-      ? 'bg-sky-500/15 text-sky-300 ring-sky-400/25'
-      : 'bg-violet-500/15 text-violet-300 ring-violet-400/30';
-  return (
-    <span
-      data-download-audio-badge={bucket}
-      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ring-1 ring-inset ${classes}`}
-    >
-      {isDub ? (
-        <Mic className="h-2.5 w-2.5 shrink-0" />
-      ) : isLeg ? (
-        <Subtitles className="h-2.5 w-2.5 shrink-0" />
-      ) : (
-        <Languages className="h-2.5 w-2.5 shrink-0" />
-      )}
-      <span>{label}</span>
     </span>
   );
 }

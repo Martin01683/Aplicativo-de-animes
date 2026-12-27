@@ -6,13 +6,19 @@ import { fileURLToPath } from 'node:url';
 import {
   buildOptimisticAnimeDetails,
   buildOptimisticEpisodeDetails,
+  episodeShownWhileLoading,
   buildSeedFromAnimeEpisode,
   canBackgroundPrefetch,
   clearPersistedSwrSnapshot,
   clearPrefetchCaches,
   doesParentAnimeMatchEpisode,
+  fetchAnimeDetailsFull,
+  fetchAnimeDetailsQuick,
   fetchCalendarCached,
+  fetchRestOfFilm,
   fetchSearchPageCached,
+  filmShownWhilePending,
+  getCachedAnimeDetailsFull,
   getCachedAnimeSynopsis,
   getCachedEpisodeSynopsis,
   isNavigatingWithinSameSeries,
@@ -30,6 +36,7 @@ import {
   verifyDiscoverItemAvailability,
   writeCachedEpisodeTitles,
 } from './prefetchCache';
+import type { MediaNavigationSeed } from './prefetchCache';
 import type { AnimeDetails, AnimeEpisodeLink, EpisodeDetails, HomeCatalog } from './types';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -429,6 +436,97 @@ describe('prefetchCache SWR persistence, queue, optimistic shells & shared cache
     );
   });
 
+  describe('the episode on screen while another one of the same series loads', () => {
+    const SERIES = 'https://topanimes.net/animes/cheat-granting-mage/';
+    const url = (n: number) => `https://topanimes.net/episodio/cheat-granting-mage-episodio-${n}/`;
+    const shown: EpisodeDetails = {
+      title: 'Episódio 12',
+      seriesTitle: 'The Laid-Off Cheat-Granting Mage',
+      originalTitle: 'Tsuihou sareta Tensou Mahoutsukai',
+      alternativeTitles: ['Cheat Granting Mage'],
+      seriesUrl: SERIES,
+      url: url(12),
+      prevUrl: url(11),
+      nextUrl: url(13),
+      episodeLabel: 'EP 12',
+      seasonNumber: 1,
+      episodeNumber: 12,
+      mediaType: 'anime',
+      externalIds: { tvdbId: 459831 },
+      mediaTags: [{ name: 'Magic', rank: 90 }] as EpisodeDetails['mediaTags'],
+      poster: '',
+      backdrop: '',
+      synopsis: 'Sinopse do episódio 12',
+      genres: ['Fantasia'],
+      options: [
+        {
+          nume: 'leg-1',
+          label: 'TopAnimes [LEG]',
+          embedUrl: 'https://topanimes.net/e/ep12',
+          providerKind: 'kojima',
+          sourceId: 'topanimes',
+          sourceName: 'TopAnimes',
+          audioType: 'LEG',
+        },
+      ],
+      isMovie: false,
+      sourceMode: 'live',
+    };
+    const seedOf11: MediaNavigationSeed = {
+      title: 'Episódio 11',
+      seriesTitle: shown.seriesTitle,
+      seriesUrl: SERIES,
+      episodeLabel: 'EP 11',
+      seasonNumber: 1,
+      episodeNumber: 11,
+      nextUrl: url(12),
+    };
+
+    it('is already the new one, so a second "Anterior" goes one episode further', () => {
+      const next = episodeShownWhileLoading({ url: url(11), seed: seedOf11, shown });
+      assert.equal(next?.url, url(11));
+      assert.equal(next?.episodeLabel, 'EP 11');
+      assert.equal(next?.nextUrl, url(12));
+      assert.notEqual(next?.prevUrl, url(11), 'the previous of 11 can never be 11 itself');
+      assert.deepEqual(next?.options, [], 'the servers of the episode left behind do not serve');
+      assert.equal(next?.synopsis, '', 'nor does its synopsis');
+    });
+
+    it('keeps what belongs to the series', () => {
+      const next = episodeShownWhileLoading({ url: url(11), seed: seedOf11, shown });
+      assert.equal(next?.originalTitle, shown.originalTitle);
+      assert.deepEqual(next?.alternativeTitles, shown.alternativeTitles);
+      assert.deepEqual(next?.externalIds, shown.externalIds);
+      assert.deepEqual(next?.mediaTags, shown.mediaTags);
+      assert.deepEqual(next?.genres, shown.genres);
+      assert.equal(next?.mediaType, 'anime');
+    });
+
+    it('does not change when the same episode is fetched again', () => {
+      assert.equal(episodeShownWhileLoading({ url: url(12), shown }), shown);
+    });
+
+    it('stays on the current one when nothing is known about the new one', () => {
+      assert.equal(episodeShownWhileLoading({ url: url(11), shown }), shown);
+    });
+
+    it('takes nothing from the episode of another series', () => {
+      const next = episodeShownWhileLoading({
+        url: 'https://topanimes.net/episodio/demons-crest-episodio-5/',
+        seed: {
+          title: "Demons' Crest — EP 5",
+          seriesTitle: "Demons' Crest",
+          seriesUrl: 'https://topanimes.net/animes/demons-crest/',
+        },
+        shown,
+      });
+      assert.equal(next?.seriesTitle, "Demons' Crest");
+      assert.equal(next?.externalIds, undefined);
+      assert.equal(next?.mediaTags, undefined);
+      assert.deepEqual(next?.genres, []);
+    });
+  });
+
   it('keeps EpisodeWorkspace decoupled from cheerio/topanimesParser for small web bundles', () => {
     const workspaceTsx = readFileSync(resolve(ROOT, 'src/components/EpisodeWorkspace.tsx'), 'utf8');
     assert.match(workspaceTsx, /from '\.\.\/lib\/serverLabel'/);
@@ -530,7 +628,7 @@ describe('catalog provider check', () => {
 
     try {
       const found = await verifyDiscoverItemAvailability(
-        { aniListId: 4224, titles: ['Toradora!'], kind: 'anime', year: 2008 },
+        { aniListId: 4224, titles: ['Toradora!'], kind: 'anime', mediaFormat: 'TV', year: 2008 },
         { audio: 'ALL', forceRefresh: true }
       );
       assert.equal(found?.available, true);
@@ -541,7 +639,7 @@ describe('catalog provider check', () => {
         body: {
           audio: 'ALL',
           refresh: true,
-          items: [{ id: 4224, titles: ['Toradora!'], kind: 'anime', year: 2008 }],
+          items: [{ id: 4224, titles: ['Toradora!'], kind: 'anime', format: 'TV', year: 2008 }],
         },
       });
 
@@ -692,6 +790,365 @@ describe('calendar per dub language', () => {
       }
       clearPrefetchCaches('all');
       clearPersistedSwrSnapshot();
+    }
+  });
+});
+
+describe('title details lookup', () => {
+  it('tells a title the sources do not know apart from a lookup that failed', async () => {
+    clearPrefetchCaches('all');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('unknown')) {
+        return new Response(JSON.stringify({ error: 'Not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('gateway')) {
+        return new Response('<html>Bad gateway</html>', { status: 502 });
+      }
+      return new Response(JSON.stringify({ error: 'Upstream failed' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    const statusOf = async (uri: string) => {
+      try {
+        await fetchAnimeDetailsFull(uri);
+        return 'loaded';
+      } catch (err) {
+        return { status: (err as { status?: number }).status, message: (err as Error).message };
+      }
+    };
+
+    try {
+      assert.deepEqual(await statusOf('anime:thetvdb:unknown'), { status: 404, message: 'Not found' });
+      assert.deepEqual(await statusOf('anime:thetvdb:broken'), { status: 502, message: 'Upstream failed' });
+      const gateway = await statusOf('anime:thetvdb:gateway');
+      assert.equal((gateway as { status?: number }).status, 502, 'a non-JSON error page keeps its status');
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+    }
+  });
+});
+
+describe('title details lookup for a release card', () => {
+  it('sends the episode that just came out and keeps that answer apart from the plain lookup', async () => {
+    clearPrefetchCaches('all');
+    const requested: string[] = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requested.push(url);
+      const episode = new URL(url, 'http://localhost').searchParams.get('episode');
+      return new Response(
+        JSON.stringify({ title: episode ? 'Airing anime' : 'Old drama', url: 'x', episodes: [] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      const uri = 'anisync://anime/thetvdb/Ojisan%20wa%20Kawaii%20Mono%20ga%20Osuki';
+      const plain = await fetchAnimeDetailsFull(uri, { hints: { title: 'Ojisan wa Kawaii Mono ga Osuki' } });
+      const release = await fetchAnimeDetailsFull(uri, {
+        hints: { title: 'Ojisan wa Kawaii Mono ga Osuki', releaseEpisode: 11 },
+      });
+      const releaseAgain = await fetchAnimeDetailsFull(uri, {
+        hints: { title: 'Ojisan wa Kawaii Mono ga Osuki', releaseEpisode: 11 },
+      });
+
+      assert.equal(plain.title, 'Old drama');
+      assert.equal(release.title, 'Airing anime');
+      assert.equal(releaseAgain.title, 'Airing anime');
+      assert.equal(requested.length, 2, 'the second release lookup comes from the cache');
+      assert.equal(new URL(requested[1], 'http://localhost').searchParams.get('episode'), '11');
+      assert.equal(new URL(requested[0], 'http://localhost').searchParams.get('episode'), null);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+    }
+  });
+});
+
+describe('a film that opened before the catalogs answered', () => {
+  const film = {
+    title: 'As Pessoas que Conhecem o Azul do Céu Dublado',
+    seriesTitle: 'As Pessoas que Conhecem o Azul do Céu Dublado',
+    url: 'https://topanimes.org/filmes/as-pessoas-que-conhecem-o-azul-do-ceu-dublado/',
+    poster: 'https://image.tmdb.org/site.jpg',
+    backdrop: '',
+    synopsis: 'Sinopse do site.',
+    synopsisSource: 'provider',
+    genres: ['Drama'],
+    options: [{ nume: '1', label: 'Player', embedUrl: 'https://example.com/1', providerKind: 'other' }],
+    isMovie: true,
+    isFilmPagePending: true,
+  } as unknown as EpisodeDetails;
+  const page = {
+    title: 'Her Blue Sky',
+    url: film.url,
+    kind: 'movie',
+    originalTitle: '空の青さを知る人よ',
+    alternativeTitles: ['Sora no Aosa wo Shiru Hito yo'],
+    poster: 'https://artworks.thetvdb.com/131667.jpg',
+    backdrop: 'https://artworks.thetvdb.com/131667-wide.jpg',
+    synopsis: 'Aoi quer ser musicista em Tóquio.',
+    synopsisSource: 'thetvdb-pt-br',
+    genres: [],
+    episodes: [],
+  } as unknown as AnimeDetails;
+  const answering = async (response: () => Response, run: (asked: string[]) => Promise<void>) => {
+    const asked: string[] = [];
+    vi.stubGlobal('window', {
+      fetch: async (url: string) => {
+        asked.push(String(url));
+        return response();
+      },
+    });
+    clearPrefetchCaches('all');
+    try {
+      await run(asked);
+    } finally {
+      vi.unstubAllGlobals();
+      clearPrefetchCaches('all');
+    }
+  };
+
+  it('gets the rest from its page, and keeps its servers', () =>
+    answering(
+      () => new Response(JSON.stringify(page), { status: 200 }),
+      async () => {
+        const whole = await fetchRestOfFilm(film);
+        assert.equal(whole.title, 'Her Blue Sky');
+        assert.equal(whole.synopsis, page.synopsis);
+        assert.equal(whole.poster, page.poster);
+        assert.equal(whole.options, film.options);
+        assert.equal(whole.isFilmPagePending, undefined);
+        // What the other site may call it, and what this one does
+        assert.deepEqual(whole.alternativeTitles, ['Sora no Aosa wo Shiru Hito yo', film.title]);
+        // The page has none
+        assert.deepEqual(whole.genres, ['Drama']);
+      }
+    ));
+
+  it('stays as it is when its page can not be had, and there is nothing more to wait for', () =>
+    answering(
+      () => new Response(JSON.stringify({ error: 'x' }), { status: 502 }),
+      async () => assert.deepEqual(await fetchRestOfFilm(film), { ...film, isFilmPagePending: undefined })
+    ));
+
+  it('keeps the name and the images of the card that was clicked until then', () => {
+    const seed: MediaNavigationSeed = { title: 'Her Blue Sky', poster: page.poster, externalIds: { tvdbId: 131667 } };
+    const shown = filmShownWhilePending(film, seed);
+    assert.equal(shown.title, 'Her Blue Sky');
+    assert.equal(shown.seriesTitle, 'Her Blue Sky');
+    assert.equal(shown.poster, page.poster);
+    assert.equal(shown.options, film.options);
+    assert.equal(filmShownWhilePending(film, undefined).title, film.title);
+
+    const whole = { ...film, isFilmPagePending: undefined };
+    assert.equal(filmShownWhilePending(whole, seed), whole);
+  });
+
+  it('is not asked for again when it has everything', () =>
+    answering(
+      () => new Response(JSON.stringify(page), { status: 200 }),
+      async (asked) => {
+        const whole = { ...film, isFilmPagePending: undefined };
+        assert.equal(await fetchRestOfFilm(whole), whole);
+        assert.deepEqual(asked, []);
+      }
+    ));
+});
+
+describe('fetchAnimeDetailsQuick cache isolation for multi-season provider URLs', () => {
+  const SEASON2_URL = 'https://topanimes.net/animes/sousou-no-frieren-2-dublado/';
+
+  it('never promotes a raw providers-only stage=quick response into animeDetailsFullCache', async () => {
+    clearPrefetchCaches('all');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const requestedUrls: string[] = [];
+
+    const rawSeason2Only: AnimeDetails = {
+      title: 'Sousou no Frieren 2 Dublado',
+      url: SEASON2_URL,
+      kind: 'anime',
+      poster: '',
+      backdrop: '',
+      synopsis: 'Segunda temporada de Sousou no Frieren',
+      synopsisSource: 'provider',
+      genres: ['Aventura'],
+      audioType: 'DUB',
+      seasonsCount: '1',
+      enrichmentSources: ['providers'],
+      sourceServerName: 'TopAnimes',
+      episodes: [
+        {
+          title: 'Episódio 1',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-2-dublado-episodio-1/',
+          numberLabel: 'T2 · EP 1',
+          seasonNumber: 2,
+          episodeNumber: 1,
+          availableOnServer: true,
+        },
+      ],
+    };
+
+    const fullUnifiedMultiSeason: AnimeDetails = {
+      title: 'Frieren e a Jornada para o Além',
+      url: 'https://topanimes.net/animes/sousou-no-frieren-dublado/',
+      kind: 'anime',
+      catalogSource: 'thetvdb',
+      poster: '',
+      backdrop: '',
+      synopsis: 'Sinopse completa do TheTVDB',
+      synopsisSource: 'thetvdb-pt-br',
+      genres: ['Aventura', 'Fantasia'],
+      audioType: 'DUB',
+      seasonsCount: '2',
+      enrichmentSources: ['providers', 'thetvdb', 'anilist'],
+      episodes: [
+        {
+          title: 'O Fim da Jornada',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-dublado-episodio-1/',
+          numberLabel: 'T1 · EP 1',
+          seasonNumber: 1,
+          episodeNumber: 1,
+          availableOnServer: true,
+        },
+        {
+          title: 'Episódio 1',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-2-dublado-episodio-1/',
+          numberLabel: 'T2 · EP 1',
+          seasonNumber: 2,
+          episodeNumber: 1,
+          availableOnServer: true,
+        },
+      ],
+    };
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const isQuick = url.includes('stage=quick');
+      return new Response(JSON.stringify(isQuick ? rawSeason2Only : fullUnifiedMultiSeason), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    (globalThis as { window?: unknown }).window = { fetch: mockFetch };
+
+    try {
+      const quick = await fetchAnimeDetailsQuick(SEASON2_URL);
+      assert.equal(quick.title, 'Sousou no Frieren 2 Dublado');
+      assert.equal(
+        getCachedAnimeDetailsFull(SEASON2_URL),
+        undefined,
+        'a raw providers-only stage=quick scrape must never poison animeDetailsFullCache'
+      );
+
+      // Opening the anime page afterwards must fetch the unified multi-season details instead of serving the raw single-season scrape
+      const full = await fetchAnimeDetailsFull(SEASON2_URL);
+      assert.equal(full.title, 'Frieren e a Jornada para o Além');
+      assert.equal(full.episodes.length, 2);
+      assert.deepEqual(
+        full.episodes.map((ep) => ep.seasonNumber),
+        [1, 2]
+      );
+      assert.equal(getCachedAnimeDetailsFull(SEASON2_URL)?.episodes.length, 2);
+      assert.equal(requestedUrls.length, 2);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
+    }
+  });
+
+  it('still promotes a genuinely enriched full router hit returned on stage=quick when complete', async () => {
+    clearPrefetchCaches('all');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const enrichedHit: AnimeDetails = {
+      title: 'Frieren e a Jornada para o Além',
+      url: SEASON2_URL,
+      kind: 'anime',
+      catalogSource: 'thetvdb',
+      poster: '',
+      backdrop: '',
+      synopsis: 'Sinopse',
+      genres: ['Aventura'],
+      audioType: 'DUB',
+      enrichmentSources: ['providers', 'thetvdb'],
+      episodes: [
+        {
+          title: 'Ep 1',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-dublado-episodio-1/',
+          numberLabel: 'T1 · EP 1',
+          seasonNumber: 1,
+          episodeNumber: 1,
+          availableOnServer: true,
+        },
+        {
+          title: 'Ep 1',
+          url: 'https://topanimes.net/episodio/sousou-no-frieren-2-dublado-episodio-1/',
+          numberLabel: 'T2 · EP 1',
+          seasonNumber: 2,
+          episodeNumber: 1,
+          availableOnServer: true,
+        },
+      ],
+    };
+
+    const incompleteHit: AnimeDetails = {
+      ...enrichedHit,
+      url: 'https://topanimes.net/animes/tougen-anki-nikko-kegon-no-taki-hen-dublado/',
+      officialEpisodesFailed: true,
+    };
+
+    (globalThis as { window?: unknown }).window = {
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body = url.includes('tougen-anki') ? incompleteHit : enrichedHit;
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    };
+
+    try {
+      await fetchAnimeDetailsQuick(SEASON2_URL);
+      assert.equal(getCachedAnimeDetailsFull(SEASON2_URL)?.title, 'Frieren e a Jornada para o Além');
+
+      await fetchAnimeDetailsQuick(incompleteHit.url);
+      assert.equal(
+        getCachedAnimeDetailsFull(incompleteHit.url),
+        undefined,
+        'incomplete officialEpisodesFailed responses must not enter animeDetailsFullCache'
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      clearPrefetchCaches('all');
     }
   });
 });

@@ -6,6 +6,13 @@ on:
 permissions:
   contents: write
 
+# Serializa publicações para que correções de emergência disparadas com segundos de
+# diferença nunca colidam no cálculo do MICRO mensal (vYYYY.M.MICRO) e sempre leiam
+# a tag recém-criada do lançamento anterior.
+concurrency:
+  group: anisync-publish-release
+  cancel-in-progress: false
+
 jobs:
   ci:
     name: Run CI and Publish APK

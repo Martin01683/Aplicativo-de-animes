@@ -4,6 +4,7 @@ import {
   loadSavedDownloadQualityPreset,
   resolveOfflineDownloadMeta,
   saveDownloadQualityPreset,
+  streamFormatLabel,
   summarizeOfflineGroupAudio,
 } from './offlineDownloadMeta';
 import type { PlayerOption } from './types';
@@ -51,6 +52,28 @@ describe('offlineDownloadMeta', () => {
     });
   });
 
+  it('diz o formato do arquivo que está no disco, e não o que o player recebe', () => {
+    const label = (record: Parameters<typeof resolveOfflineDownloadMeta>[0]) =>
+      resolveOfflineDownloadMeta(record).formatLabel;
+    expect(label({ format: 'mp4', engine: 'libtorrent', mediaFile: '[Erai-raws] Zombie - 11 [1080p].mkv' })).toBe('MKV');
+    // Still without the torrent's list of files: nobody knows yet.
+    expect(label({ format: 'mp4', engine: 'libtorrent', mediaFile: '[Judas] Frieren (Season 1)' })).toBeNull();
+    expect(label({ format: 'mp4', mediaFile: 'video.mp4' })).toBe('MP4');
+    expect(label({ format: 'mp4' })).toBe('MP4');
+    expect(label({ format: 'hls', mediaFile: 'playlist.m3u8' })).toBe('HLS');
+    expect(resolveOfflineDownloadMeta({ format: 'mp4', mediaFile: 'a.mkv', sizeBytes: 1024 }).detailParts).toEqual([
+      '1,0 KB',
+      'MKV',
+    ]);
+  });
+
+  it('diz o formato do arquivo do torrent que está tocando', () => {
+    expect(streamFormatLabel({ format: 'mp4', container: 'MKV' })).toBe('MKV');
+    expect(streamFormatLabel({ format: 'mp4' })).toBe('MP4');
+    expect(streamFormatLabel({ format: 'hls' })).toBe('HLS');
+    expect(streamFormatLabel({ format: 'unknown' })).toBeNull();
+  });
+
   it('resolves explicit DUB metadata, deduplicates provider/server, and formats details cleanly', () => {
     const now = Date.UTC(2026, 11, 6, 18, 0, 0);
     const meta = resolveOfflineDownloadMeta(
@@ -77,14 +100,15 @@ describe('offlineDownloadMeta', () => {
     expect(meta.providerName).toBe('TopAnimes');
     expect(meta.serverName).toBe('KojimaCDN');
     expect(meta.originLabel).toBe('TopAnimes · KojimaCDN');
-    expect(meta.qualityLabel).toBe('1080p (Full HD)');
+    expect(meta.qualityLabel).toBe('1080p');
     expect(meta.formatLabel).toBe('MP4');
-    expect(meta.sizeLabel).toBe('183.4 MB');
+    expect(meta.sizeLabel).toBe('183,4 MB');
     expect(meta.subtitleSummary).toBeNull();
     expect(meta.savedDateLabel).toBe('Hoje');
-    expect(meta.detailParts).toEqual(['183.4 MB', 'TopAnimes · KojimaCDN', 'MP4']);
+    expect(meta.detailParts).toEqual(['183,4 MB', 'TopAnimes · KojimaCDN', 'MP4']);
     expect(meta.tooltipText).toContain('Dublado');
-    expect(meta.tooltipText).toContain('1080p (Full HD)');
+    expect(meta.tooltipText).toContain('1080p');
+    expect(meta.tooltipText).not.toContain('1080p (Full HD)');
     expect(meta.tooltipText).toContain('TopAnimes · KojimaCDN');
     expect(meta.searchText).toContain('dublado');
     expect(meta.searchText).toContain('kojimacdn');
@@ -161,7 +185,7 @@ describe('offlineDownloadMeta', () => {
     expect(ambiguousUnified.audioBucket).toBeNull();
     expect(ambiguousUnified.audioLabel).toBeNull();
     expect(ambiguousUnified.audioShortLabel).toBeNull();
-    expect(ambiguousUnified.detailParts).toEqual(['183.4 MB', 'MP4']);
+    expect(ambiguousUnified.detailParts).toEqual(['183,4 MB', 'MP4']);
   });
 
   it('extracts structured metadata from a PlayerOption', () => {

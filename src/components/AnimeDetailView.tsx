@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
+  AlertTriangle,
   ArrowDownNarrowWide,
   ArrowLeft,
   ArrowUpWideNarrow,
@@ -40,14 +40,17 @@ import {
 } from 'lucide-react';
 import { apiFetch, isNativeAndroidApp, openExternalOrVlcUrl } from '../lib/apiClient';
 import { formatBytes } from '../lib/appUpdater';
+import { ScheduleNoticeLine, scheduleNoticeCredit } from './ScheduleNoticeLine';
+import { StyledSelect } from './StyledSelect';
 import {
   buildAnimeInfoMetaItems,
   isSynopsisTextOverflowing,
   resolveAnimeHeroAudioBadges,
   resolveVisibleGenres,
 } from '../lib/animeInfoMeta';
+import type { SavedPageState } from '../lib/animePageLoader';
 import { isAnisyncUri } from '../lib/catalog/idCodec';
-import { formatScheduleNoticeDisplay } from '../lib/catalog/providers/livechartProvider';
+import { episodeOfScheduleNotice } from '../lib/catalog/providers/livechartProvider';
 import {
   formatEpisodeCardBadge,
   formatEpisodeCardTitle,
@@ -58,10 +61,16 @@ import {
   formatSeasonProgressBadge,
   isEpisodeAvailableOnServer,
   isEpisodeMarkableAsWatched,
+  isEpisodePlayable,
+  isEpisodeTorrentOnlyAvailable,
   isEpisodeUncensored,
+  isEpisodeVerifiedInTorrentAvailability,
   pickImageWithFallback,
+  type AnimeTorrentAvailabilityResult,
 } from '../lib/episodeAvailability';
 import { pickLatestAnimeEpisode } from '../lib/favoriteAlerts';
+import type { MediaReleaseConfig } from '../lib/releases/types';
+import type { TorrentIndexersSettings } from '../lib/torrents/indexerTypes';
 import { formatSynopsisSourceCaption } from '../lib/translation';
 import { resolveOfflineDownloadMeta } from '../lib/offlineDownloadMeta';
 import {
@@ -69,6 +78,7 @@ import {
   type OfflineDownloadInput,
   type OfflineDownloadRecord,
 } from '../lib/offlineDownloads';
+import { describeDownload } from '../lib/torrents/torrentStatusText';
 import {
   findEpisodeProgressInMap,
   formatPlaybackTimestamp,
@@ -85,6 +95,7 @@ import {
   writeCachedEpisodeTitles,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
+import { formatSavedAt } from '../lib/savedAnimePages';
 import type {
   AnimeDetails,
   AnimeEpisodeLink,
@@ -112,6 +123,9 @@ interface AnimeDetailViewProps {
   loadingStage?: AnimeDetailLoadingStage;
   detailError?: string;
   onRetryDetail?: () => void;
+  /** The page is one saved on the device, which may lack the newest episode. */
+  savedPage?: SavedPageState | null;
+  onCheckAgain?: () => void;
   onToggleFavorite: (item: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => void;
   onToggleMuteFavorite?: (animeUrl: string) => void;
   onToggleEpisodesWatched: (
@@ -133,8 +147,16 @@ interface AnimeDetailViewProps {
   onDeleteOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onLoadingStateChange?: (loading: boolean) => void;
   metadataPriorityKey?: string;
+  torrentsEnabled?: boolean;
+  releaseConfig?: MediaReleaseConfig;
+  torrentIndexersSettings?: TorrentIndexersSettings;
   onBack: () => void;
 }
+
+const ANIME_TORRENT_AVAILABILITY_CLIENT_CACHE = new Map<
+  string,
+  { expiresAt: number; result: AnimeTorrentAvailabilityResult }
+>();
 
 export function AnimeDetailView({
   anime,
@@ -145,6 +167,8 @@ export function AnimeDetailView({
   loadingStage = 'ready',
   detailError = '',
   onRetryDetail,
+  savedPage = null,
+  onCheckAgain,
   onToggleFavorite,
   onToggleMuteFavorite,
   onToggleEpisodesWatched,
@@ -157,6 +181,9 @@ export function AnimeDetailView({
   onDeleteOfflineDownload,
   onLoadingStateChange,
   metadataPriorityKey,
+  torrentsEnabled = false,
+  releaseConfig,
+  torrentIndexersSettings,
   onBack,
 }: AnimeDetailViewProps) {
   const [episodeFilter, setEpisodeFilter] = useState('');
@@ -461,16 +488,250 @@ export function AnimeDetailView({
   const isMovie = anime.kind === 'movie';
   const isSeries = anime.kind === 'series';
 
+  const [torrentAvailabilityState, setTorrentAvailabilityState] = useState<{
+    key: string;
+    result: AnimeTorrentAvailabilityResult | null;
+    loading: boolean;
+  }>({ key: '', result: null, loading: false });
+
+  const allTrackEpisodes = useMemo(() => {
+    const combined: AnimeEpisodeLink[] = [...anime.episodes];
+    if (anime.audioTracks?.DUB?.episodes) combined.push(...anime.audioTracks.DUB.episodes);
+    if (anime.audioTracks?.LEG?.episodes) combined.push(...anime.audioTracks.LEG.episodes);
+    return combined;
+  }, [anime.audioTracks, anime.episodes]);
+
+  const hasUnavailableEpisodes = useMemo(
+    () => allTrackEpisodes.some((ep) => !isEpisodeAvailableOnServer(ep)),
+    [allTrackEpisodes]
+  );
+
+  const animeSeasonsSummary = useMemo(() => {
+    const seasonSet = new Set<number>();
+    let hasSpecials = false;
+    for (const ep of allTrackEpisodes) {
+      const s = typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber)
+        ? Math.floor(ep.seasonNumber)
+        : 1;
+      if (s === 0) hasSpecials = true;
+      else if (s > 0) seasonSet.add(s);
+    }
+    return {
+      seasons: Array.from(seasonSet).sort((a, b) => a - b),
+      hasSpecials,
+    };
+  }, [allTrackEpisodes]);
+
+  const torrentAvailabilityRequestKey = useMemo(() => {
+    if (!torrentsEnabled || !releaseConfig || !torrentIndexersSettings || !hasUnavailableEpisodes) {
+      return '';
+    }
+    const activeProfilesKey = releaseConfig.qualityProfiles
+      .filter((p) => p.enabled !== false)
+      .map((p) => `${p.id}:${p.minFormatScore}:${p.audioCategory ?? 'AUTO'}`)
+      .join(',');
+    const activeIndexersKey = torrentIndexersSettings.indexers
+      .filter((i) => i.enabled && (i.enableAutomaticSearch || i.enableInteractiveSearch))
+      .map((i) => `${i.id}:${i.minimumSeeders}`)
+      .join(',');
+    return `${anime.url}::${animeSeasonsSummary.seasons.join(',')}::${animeSeasonsSummary.hasSpecials ? '1' : '0'}::${activeProfilesKey}::${activeIndexersKey}`;
+  }, [
+    anime.url,
+    animeSeasonsSummary.hasSpecials,
+    animeSeasonsSummary.seasons,
+    hasUnavailableEpisodes,
+    releaseConfig,
+    torrentIndexersSettings,
+    torrentsEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!torrentAvailabilityRequestKey || !releaseConfig || !torrentIndexersSettings) {
+      setTorrentAvailabilityState({ key: '', result: null, loading: false });
+      return;
+    }
+    if (loadingStage === 'seed' || loadingStage === 'quick') {
+      return;
+    }
+    const cached = ANIME_TORRENT_AVAILABILITY_CLIENT_CACHE.get(torrentAvailabilityRequestKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      setTorrentAvailabilityState({
+        key: torrentAvailabilityRequestKey,
+        result: cached.result,
+        loading: false,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    setTorrentAvailabilityState((prev) => ({
+      key: torrentAvailabilityRequestKey,
+      result: prev.key === torrentAvailabilityRequestKey ? prev.result : null,
+      loading: true,
+    }));
+
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/torrents/anime-availability', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: {
+              title: anime.title,
+              originalTitle: anime.originalTitle,
+              alternativeTitles: anime.alternativeTitles,
+              animeKey: anime.url,
+              mediaType: isMovie ? 'movie' : isSeries ? 'series' : 'anime',
+              seasons: animeSeasonsSummary.seasons,
+              hasSpecials: animeSeasonsSummary.hasSpecials,
+              externalIds: anime.externalIds,
+            },
+            releaseConfig,
+            indexersSettings: torrentIndexersSettings,
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as AnimeTorrentAvailabilityResult;
+        if (cancelled) return;
+        ANIME_TORRENT_AVAILABILITY_CLIENT_CACHE.set(torrentAvailabilityRequestKey, {
+          expiresAt: Date.now() + 5 * 60 * 1000,
+          result: data,
+        });
+        setTorrentAvailabilityState({
+          key: torrentAvailabilityRequestKey,
+          result: data,
+          loading: false,
+        });
+      } catch {
+        if (!cancelled) {
+          setTorrentAvailabilityState({
+            key: torrentAvailabilityRequestKey,
+            result: null,
+            loading: false,
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    anime.alternativeTitles,
+    anime.externalIds,
+    anime.originalTitle,
+    anime.title,
+    anime.url,
+    animeSeasonsSummary.hasSpecials,
+    animeSeasonsSummary.seasons,
+    isMovie,
+    isSeries,
+    loadingStage,
+    releaseConfig,
+    torrentAvailabilityRequestKey,
+    torrentIndexersSettings,
+  ]);
+
+  const currentTorrentAvailability =
+    torrentAvailabilityState.key === torrentAvailabilityRequestKey
+      ? torrentAvailabilityState.result
+      : null;
+  const isCheckingTorrentAvailability =
+    torrentAvailabilityState.key === torrentAvailabilityRequestKey &&
+    torrentAvailabilityState.loading;
+
+  const computeSeasonBaseOffsets = useCallback((episodes: readonly AnimeEpisodeLink[]) => {
+    const countsBySeason = new Map<number, number>();
+    for (const ep of episodes) {
+      const s =
+        typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber)
+          ? Math.floor(ep.seasonNumber)
+          : 1;
+      if (s <= 0) continue;
+      const epNum =
+        typeof ep.episodeNumber === 'number' && Number.isFinite(ep.episodeNumber)
+          ? Math.floor(ep.episodeNumber)
+          : 0;
+      const prev = countsBySeason.get(s) || 0;
+      if (epNum > prev) countsBySeason.set(s, epNum);
+    }
+    const sortedSeasons = Array.from(countsBySeason.keys()).sort((a, b) => a - b);
+    const offsets = new Map<number, number>();
+    let acc = 0;
+    for (const s of sortedSeasons) {
+      offsets.set(s, acc);
+      acc += countsBySeason.get(s) || 0;
+    }
+    return offsets;
+  }, []);
+
+  const isEpVerifiedTorrentForAudio = useCallback(
+    (
+      ep: AnimeEpisodeLink,
+      audioFilter: 'ALL' | 'DUB' | 'LEG',
+      seasonOffsets: Map<number, number>
+    ): boolean => {
+      if (!torrentsEnabled || !currentTorrentAvailability) return false;
+      const seasonNum =
+        typeof ep.seasonNumber === 'number' && Number.isFinite(ep.seasonNumber)
+          ? Math.floor(ep.seasonNumber)
+          : 1;
+      const offset = seasonNum > 1 ? seasonOffsets.get(seasonNum) || 0 : 0;
+      const absoluteEpisodeNumber =
+        seasonNum > 1 && typeof ep.episodeNumber === 'number' && ep.episodeNumber > 0 && offset > 0
+          ? offset + Math.floor(ep.episodeNumber)
+          : undefined;
+      return isEpisodeVerifiedInTorrentAvailability(ep, currentTorrentAvailability, audioFilter, {
+        isMovie,
+        absoluteEpisodeNumber,
+      });
+    },
+    [currentTorrentAvailability, isMovie, torrentsEnabled]
+  );
+
   const defaultAudioTrack: 'DUB' | 'LEG' = anime.audioType === 'DUB' ? 'DUB' : 'LEG';
   const dubTrack = anime.audioTracks?.DUB;
   const legTrack = anime.audioTracks?.LEG;
+
+  const dubSeasonOffsets = useMemo(
+    () => (dubTrack ? computeSeasonBaseOffsets(dubTrack.episodes) : new Map<number, number>()),
+    [computeSeasonBaseOffsets, dubTrack]
+  );
+  const legSeasonOffsets = useMemo(
+    () => (legTrack ? computeSeasonBaseOffsets(legTrack.episodes) : new Map<number, number>()),
+    [computeSeasonBaseOffsets, legTrack]
+  );
+
+  const effectiveDubPlayableCount = useMemo(() => {
+    if (!dubTrack) return 0;
+    return dubTrack.episodes.filter((ep) =>
+      isEpisodePlayable(ep, {
+        verifiedTorrentAvailable: isEpVerifiedTorrentForAudio(ep, 'DUB', dubSeasonOffsets),
+        nowMs,
+      })
+    ).length;
+  }, [dubSeasonOffsets, dubTrack, isEpVerifiedTorrentForAudio, nowMs]);
+
+  const effectiveLegPlayableCount = useMemo(() => {
+    if (!legTrack) return 0;
+    return legTrack.episodes.filter((ep) =>
+      isEpisodePlayable(ep, {
+        verifiedTorrentAvailable: isEpVerifiedTorrentForAudio(ep, 'LEG', legSeasonOffsets),
+        nowMs,
+      })
+    ).length;
+  }, [isEpVerifiedTorrentForAudio, legSeasonOffsets, legTrack, nowMs]);
+
   const hasBothAudioTracks = Boolean(
     !isMovie &&
       dubTrack &&
       legTrack &&
       dubTrack.episodes.length > 0 &&
       legTrack.episodes.length > 0 &&
-      (dubTrack.playableCount > 0 || legTrack.playableCount > 0)
+      (effectiveDubPlayableCount > 0 ||
+        effectiveLegPlayableCount > 0 ||
+        dubTrack.playableCount > 0 ||
+        legTrack.playableCount > 0)
   );
   const activeAudioTab: 'DUB' | 'LEG' =
     hasBothAudioTracks && selectedAudioState.animeUrl === anime.url
@@ -487,6 +748,19 @@ export function AnimeDetailView({
     [activeAudioTab, anime.episodes, dubTrack, hasBothAudioTracks, legTrack]
   );
 
+  const activeSeasonOffsets = useMemo(
+    () => computeSeasonBaseOffsets(activeEpisodes),
+    [activeEpisodes, computeSeasonBaseOffsets]
+  );
+
+  const activeTorrentAudioFilter: 'ALL' | 'DUB' | 'LEG' = hasBothAudioTracks
+    ? activeAudioTab
+    : anime.audioType === 'DUB'
+      ? 'DUB'
+      : anime.audioType === 'LEG'
+        ? 'LEG'
+        : 'ALL';
+
   const displayTitle = useMemo(() => {
     if (!hasBothAudioTracks) return anime.title;
     const stripped = anime.title
@@ -499,13 +773,19 @@ export function AnimeDetailView({
     const keys = new Set<string>();
     if (!legTrack) return keys;
     for (const ep of legTrack.episodes) {
-      if (isEpisodeAvailableOnServer(ep) && ep.episodeNumber !== null) {
+      if (
+        isEpisodePlayable(ep, {
+          verifiedTorrentAvailable: isEpVerifiedTorrentForAudio(ep, 'LEG', legSeasonOffsets),
+          nowMs,
+        }) &&
+        ep.episodeNumber !== null
+      ) {
         const sNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1;
         keys.add(`${sNum}:${ep.episodeNumber}`);
       }
     }
     return keys;
-  }, [legTrack]);
+  }, [isEpVerifiedTorrentForAudio, legSeasonOffsets, legTrack, nowMs]);
 
   const hasScheduledEpisodes = useMemo(
     () => activeEpisodes.some((ep) => !isEpisodeAvailableOnServer(ep)),
@@ -518,11 +798,37 @@ export function AnimeDetailView({
     return () => window.clearInterval(id);
   }, [hasScheduledEpisodes]);
 
+  const isEpPlayable = useCallback(
+    (ep: AnimeEpisodeLink): boolean =>
+      isEpisodePlayable(ep, {
+        verifiedTorrentAvailable: isEpVerifiedTorrentForAudio(
+          ep,
+          activeTorrentAudioFilter,
+          activeSeasonOffsets
+        ),
+        nowMs,
+      }),
+    [activeSeasonOffsets, activeTorrentAudioFilter, isEpVerifiedTorrentForAudio, nowMs]
+  );
+
   const playableEpisodes = useMemo(
-    () => activeEpisodes.filter(isEpisodeAvailableOnServer),
-    [activeEpisodes]
+    () => activeEpisodes.filter(isEpPlayable),
+    [activeEpisodes, isEpPlayable]
   );
   const unavailableCount = activeEpisodes.length - playableEpisodes.length;
+
+  let checkWarning = '';
+  if (savedPage?.failed) {
+    const savedAt = formatSavedAt(savedPage.savedAt);
+    checkWarning = isMovie
+      ? `Não foi possível verificar os servidores. Esta página foi salva ${savedAt}.`
+      : `Não foi possível procurar episódios novos. Esta lista foi salva ${savedAt} e pode não ter o mais recente.`;
+  } else if (anime.officialEpisodesFailed && loadingStage !== 'quick') {
+    checkWarning =
+      'A lista oficial de episódios não respondeu agora. As temporadas e os números podem estar errados.';
+  } else if (anime.officialEpisodesSavedAt && loadingStage !== 'quick') {
+    checkWarning = `O TheTVDB não respondeu agora. Os nomes e as datas oficiais dos episódios foram salvos ${formatSavedAt(anime.officialEpisodesSavedAt)}.`;
+  }
 
   const isMarkableEpisode = useCallback(
     (ep: AnimeEpisodeLink): boolean => {
@@ -1737,6 +2043,15 @@ export function AnimeDetailView({
                 <span>Verificando servidores e episódios disponíveis...</span>
               </span>
             )}
+            {loadingStage !== 'quick' && isCheckingTorrentAvailability && (
+              <span
+                data-torrents-syncing="true"
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400"
+              >
+                <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
+                <span>Verificando disponibilidade em torrents...</span>
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1851,7 +2166,8 @@ export function AnimeDetailView({
               className="inline-flex w-full items-center gap-1.5 rounded-lg bg-[#0d0f12] p-1 sm:w-auto"
             >
               {(['DUB', 'LEG'] as const).map((audioKey) => {
-                const track = audioKey === 'DUB' ? dubTrack : legTrack;
+                const trackCount =
+                  audioKey === 'DUB' ? effectiveDubPlayableCount : effectiveLegPlayableCount;
                 const isSelected = activeAudioTab === audioKey;
                 const label = audioKey === 'DUB' ? 'Dublado' : 'Legendado';
                 const activeStyle =
@@ -1884,7 +2200,7 @@ export function AnimeDetailView({
                     <span
                       className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${countStyle}`}
                     >
-                      {track.playableCount}
+                      {trackCount}
                     </span>
                   </button>
                 );
@@ -1893,9 +2209,29 @@ export function AnimeDetailView({
 
             <p className="px-1.5 text-[11px] text-slate-400">
               {activeAudioTab === 'DUB'
-                ? `${dubTrack.playableCount} ${dubTrack.playableCount === 1 ? 'episódio dublado disponível' : 'episódios dublados disponíveis'}`
-                : `${legTrack.playableCount} ${legTrack.playableCount === 1 ? 'episódio legendado disponível' : 'episódios legendados disponíveis'}`}
+                ? `${effectiveDubPlayableCount} ${effectiveDubPlayableCount === 1 ? 'episódio dublado disponível' : 'episódios dublados disponíveis'}`
+                : `${effectiveLegPlayableCount} ${effectiveLegPlayableCount === 1 ? 'episódio legendado disponível' : 'episódios legendados disponíveis'}`}
             </p>
+          </div>
+        )}
+
+        {checkWarning && (
+          <div
+            role="alert"
+            className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-[#f97316]/40 bg-[#f97316]/10 px-3.5 py-2.5 text-xs leading-relaxed text-slate-200"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#fb923c]" />
+            <p className="min-w-0 flex-1 basis-60">{checkWarning}</p>
+            {onCheckAgain && (
+              <button
+                type="button"
+                onClick={onCheckAgain}
+                className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#f97316] px-3 py-1.5 font-semibold text-[#0d0f12] hover:bg-[#fb923c]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Procurar de novo</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -1917,12 +2253,8 @@ export function AnimeDetailView({
         {!isMovie && baseSeasonGroups.length > 1 && (
           <div className="mb-4">
             {/* Mobile Dropdown (< 640px) */}
-            <div className="relative sm:hidden">
-              <Layers
-                aria-hidden="true"
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#f97316]"
-              />
-              <select
+            <div className="sm:hidden">
+              <StyledSelect
                 data-testid="anime-season-select"
                 aria-label="Selecionar temporada do anime"
                 value={activeSeasonTab === 'all' ? 'all' : String(activeSeasonTab)}
@@ -1933,32 +2265,26 @@ export function AnimeDetailView({
                     season: val === 'all' ? 'all' : Number(val),
                   });
                 }}
-                className="min-h-[42px] w-full appearance-none truncate rounded-xl border border-white/12 bg-[#151921] py-2 pl-9 pr-9 text-xs font-semibold text-white transition-colors focus:border-[#f97316] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#f97316]"
-              >
-                <option value="all" className="bg-[#11151d] text-slate-100">
-                  Todas as temporadas ({baseSeasonGroups.length}) · {activeEpisodes.length} eps
-                </option>
-                {baseSeasonGroups.map((group) => {
-                  const groupMarkable = group.episodes.filter(isMarkableEpisode);
-                  const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
-                  const groupAllWatched =
-                    groupMarkable.length > 0 && groupWatched === groupMarkable.length;
-                  return (
-                    <option
-                      key={group.seasonNumber}
-                      value={String(group.seasonNumber)}
-                      className="bg-[#11151d] text-slate-100"
-                    >
-                      {group.label} ({group.episodes.length}{' '}
-                      {group.episodes.length === 1 ? 'ep' : 'eps'})
-                      {groupAllWatched ? ' · Visto' : ''}
-                    </option>
-                  );
-                })}
-              </select>
-              <ChevronDown
-                aria-hidden="true"
-                className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                surfaceClassName="min-h-[42px] rounded-xl bg-[#151921] px-3 font-semibold"
+                leadingIcon={<Layers className="h-4 w-4 shrink-0 text-[#f97316]" />}
+                options={[
+                  {
+                    value: 'all',
+                    label: `Todas as temporadas (${baseSeasonGroups.length}) · ${activeEpisodes.length} eps`,
+                  },
+                  ...baseSeasonGroups.map((group) => {
+                    const groupMarkable = group.episodes.filter(isMarkableEpisode);
+                    const groupWatched = groupMarkable.filter(isWatchedEpisode).length;
+                    const groupAllWatched =
+                      groupMarkable.length > 0 && groupWatched === groupMarkable.length;
+                    return {
+                      value: String(group.seasonNumber),
+                      label: `${group.label} (${group.episodes.length} ${
+                        group.episodes.length === 1 ? 'ep' : 'eps'
+                      })${groupAllWatched ? ' · Visto' : ''}`,
+                    };
+                  }),
+                ]}
               />
             </div>
 
@@ -2034,36 +2360,18 @@ export function AnimeDetailView({
             className="mb-4 space-y-2 rounded-xl border border-rose-500/30 bg-rose-500/[0.08] px-3.5 py-2.5 text-xs leading-relaxed text-slate-200"
           >
             {effectiveScheduleNotices.map((notice, idx) => {
-              const formatted = formatScheduleNoticeDisplay(notice, nowMs);
-              const isNegative = notice.sentiment !== 'positive';
-              const translationCredit =
-                notice.translationSource === 'deepl'
-                  ? 'LiveChart · Traduzido via DeepL'
-                  : notice.translationSource === 'google'
-                    ? 'LiveChart · Traduzido via Google Tradutor'
-                    : 'LiveChart';
+              const episode = episodeOfScheduleNotice(notice, anime.episodes);
               return (
                 <div
                   key={`${notice.timestampSec || 0}-${notice.originalMessage || notice.message}-${idx}`}
                   data-schedule-notice-item="true"
-                  className="flex items-start gap-2.5"
                 >
-                  <AlertCircle
-                    className={`mt-0.5 h-4 w-4 shrink-0 ${
-                      isNegative ? 'text-rose-400' : 'text-emerald-400'
-                    }`}
+                  <ScheduleNoticeLine
+                    notice={notice}
+                    nowMs={nowMs}
+                    episodeLabel={episode ? formatEpisodeCardBadge(episode) : notice.episodeLabel}
+                    credit={[notice.serviceName, scheduleNoticeCredit([notice])].filter(Boolean).join(' · ')}
                   />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="font-medium text-white">{formatted.text}</span>
-                      {formatted.dateLabel && (
-                        <span className="rounded border border-white/12 bg-[#0d0f12]/70 px-1.5 py-[1px] font-mono text-[10px] font-medium tabular-nums text-slate-300">
-                          {formatted.dateLabel}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-[10.5px] text-slate-400">{translationCredit}</p>
-                  </div>
                 </div>
               );
             })}
@@ -2125,7 +2433,7 @@ export function AnimeDetailView({
             {visibleSeasonGroups.map((group) => {
               const fullGroup =
                 baseSeasonGroups.find((g) => g.seasonNumber === group.seasonNumber) || group;
-              const seasonPlayableEpisodes = fullGroup.episodes.filter(isEpisodeAvailableOnServer);
+              const seasonPlayableEpisodes = fullGroup.episodes.filter(isEpPlayable);
               const seasonMarkableEpisodes = fullGroup.episodes.filter(isMarkableEpisode);
               const seasonUnavailableCount =
                 fullGroup.episodes.length - seasonPlayableEpisodes.length;
@@ -2222,7 +2530,7 @@ export function AnimeDetailView({
                 >
                   <div
                     data-season-header={group.seasonNumber}
-                    className={`flex items-center justify-between gap-2 bg-[#0d0f12]/55 px-4 py-2.5 transition-colors ${
+                    className={`flex items-center justify-between gap-2 bg-[#0d0f12]/55 px-4 py-2.5 transition-colors sm:flex-wrap ${
                       seasonExpanded ? 'border-b border-white/10' : ''
                     } ${canCollapseSeason ? 'hover:bg-white/[0.04]' : ''}`}
                   >
@@ -2234,7 +2542,7 @@ export function AnimeDetailView({
                         aria-controls={seasonPanelId}
                         onClick={() => toggleSeasonExpanded(group.seasonNumber)}
                         title={group.label}
-                        className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left"
+                        className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left sm:min-w-fit"
                       >
                         <span className="shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-white sm:text-sm sm:normal-case sm:tracking-normal">
                           {group.label}
@@ -2246,7 +2554,7 @@ export function AnimeDetailView({
                         >
                           {seasonBadgeLabel}
                         </span>
-                        {seasonUnavailableCount > 0 && (
+                        {loadingStage !== 'quick' && seasonUnavailableCount > 0 && (
                           <span className="truncate font-mono text-[11px] tabular-nums text-[#fb923c]">
                             · {seasonUnavailableCount}{' '}
                             {seasonUnavailableCount === 1 ? 'indisponível' : 'indisponíveis'}
@@ -2256,7 +2564,7 @@ export function AnimeDetailView({
                     ) : (
                       <div
                         title={group.label}
-                        className="flex min-w-0 flex-1 items-center gap-2"
+                        className="flex min-w-0 flex-1 items-center gap-2 sm:min-w-fit"
                       >
                         <span className="shrink-0 whitespace-nowrap text-xs font-semibold uppercase tracking-wide text-white sm:text-sm sm:normal-case sm:tracking-normal">
                           {group.label}
@@ -2268,7 +2576,7 @@ export function AnimeDetailView({
                         >
                           {seasonBadgeLabel}
                         </span>
-                        {seasonUnavailableCount > 0 && (
+                        {loadingStage !== 'quick' && seasonUnavailableCount > 0 && (
                           <span className="truncate font-mono text-[11px] tabular-nums text-[#fb923c]">
                             · {seasonUnavailableCount}{' '}
                             {seasonUnavailableCount === 1 ? 'indisponível' : 'indisponíveis'}
@@ -2277,7 +2585,7 @@ export function AnimeDetailView({
                       </div>
                     )}
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="ml-auto flex shrink-0 items-center gap-2">
                       {canDownloadSeason && (
                         <button
                           type="button"
@@ -2448,7 +2756,16 @@ export function AnimeDetailView({
                       </div>
                     )}
                     {group.episodes.map((ep) => {
-                      const available = isEpisodeAvailableOnServer(ep);
+                      const epVerifiedTorrent = isEpVerifiedTorrentForAudio(
+                        ep,
+                        activeTorrentAudioFilter,
+                        activeSeasonOffsets
+                      );
+                      const available = isEpPlayable(ep);
+                      const torrentOnly = isEpisodeTorrentOnlyAvailable(ep, {
+                        verifiedTorrentAvailable: epVerifiedTorrent,
+                        nowMs,
+                      });
                       const formattedDate = formatEpisodeReleaseDate(
                         ep.date,
                         ep.airingAt,
@@ -2741,6 +3058,14 @@ export function AnimeDetailView({
                                   <span className="font-mono text-[11px] font-semibold tabular-nums text-[#fb923c] sm:text-xs">
                                     {epBadge}
                                   </span>
+                                  {torrentOnly && (
+                                    <span
+                                      data-episode-torrent-only="true"
+                                      className="inline-flex shrink-0 items-center rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-[1px] text-[10px] font-semibold leading-tight text-sky-300"
+                                    >
+                                      Torrent
+                                    </span>
+                                  )}
                                   {uncensored && (
                                     <span
                                       data-episode-uncensored="true"
@@ -2872,21 +3197,22 @@ export function AnimeDetailView({
                                     }
 
                                     if (isBusy && epOffline) {
+                                      const doing = describeDownload(epOffline);
                                       return (
                                         <button
                                           type="button"
                                           data-episode-download-btn="true"
                                           onClick={() => void onCancelOfflineDownload?.(epOffline.id)}
                                           aria-label={`Cancelar download de ${epBadge}`}
-                                          title="Toque para cancelar o download"
+                                          title={`${doing.label} · Toque para cancelar o download`}
                                           className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#f97316]/50 bg-[#f97316]/15 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[#fb923c] transition-colors hover:bg-[#f97316]/25 sm:px-2.5 sm:py-1 sm:text-xs"
                                         >
-                                          <Loader2 className="h-3 w-3 shrink-0 animate-spin sm:h-3.5 sm:w-3.5" />
-                                          <span>
-                                            {dlStatus === 'resolving'
-                                              ? '...'
-                                              : `${epOffline.progress}%`}
-                                          </span>
+                                          {doing.working ? (
+                                            <Loader2 className="h-3 w-3 shrink-0 animate-spin sm:h-3.5 sm:w-3.5" />
+                                          ) : (
+                                            <Clock className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                                          )}
+                                          <span>{doing.short}</span>
                                           <X className="h-3 w-3 shrink-0 opacity-80" />
                                         </button>
                                       );

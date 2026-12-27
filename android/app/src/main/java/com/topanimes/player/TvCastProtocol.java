@@ -58,6 +58,8 @@ public final class TvCastProtocol {
     );
     private static final Pattern OFFLINE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{4,64}$");
     private static final Pattern OFFLINE_FILE_PATTERN = Pattern.compile("^[a-zA-Z0-9._-]{1,80}$");
+    private static final Pattern TORRENT_TOKEN_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{8,96}$");
+    private static final Pattern TORRENT_SESSION_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{4,96}$");
     private static final Pattern UPNP_SERVICE_BLOCK = Pattern.compile(
         "<(?:[\\w-]+:)?service\\b[^>]*>([\\s\\S]*?)</(?:[\\w-]+:)?service>",
         Pattern.CASE_INSENSITIVE
@@ -73,6 +75,20 @@ public final class TvCastProtocol {
         public LocalOfflineAsset(String downloadId, String fileName) {
             this.downloadId = safeStr(downloadId);
             this.fileName = safeStr(fileName);
+        }
+    }
+
+    public static final class LocalTorrentStream {
+        public final int port;
+        public final String token;
+        public final String sessionId;
+        public final String rawUrl;
+
+        public LocalTorrentStream(int port, String token, String sessionId, String rawUrl) {
+            this.port = port;
+            this.token = safeStr(token);
+            this.sessionId = safeStr(sessionId);
+            this.rawUrl = safeStr(rawUrl);
         }
     }
 
@@ -1535,8 +1551,64 @@ public final class TvCastProtocol {
             && !fileName.startsWith(".");
     }
 
+    /**
+     * Parses a local loopback torrent range-server URL served by TorrentEnginePlugin (e.g.
+     * http://127.0.0.1:<port>/stream/<sessionToken>/<sessionId>) with strict path validation
+     * so TvCastService can proxy live torrent streams to TVs over the LAN proxy.
+     */
+    public static LocalTorrentStream parseLocalTorrentStream(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
+        String trimmed = rawUrl.trim();
+        try {
+            URI uri = URI.create(trimmed);
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+            if (!"http".equals(scheme)) return null;
+            String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+            if (!"127.0.0.1".equals(host) && !"localhost".equals(host)) return null;
+            int port = uri.getPort();
+            if (port <= 0 || port > 65535) return null;
+            String path = uri.getPath();
+            if (path == null || !path.startsWith("/stream/")) return null;
+            String rel = path.substring("/stream/".length());
+            int slash = rel.indexOf('/');
+            if (slash <= 0 || slash >= rel.length() - 1) return null;
+            String token = rel.substring(0, slash);
+            String sessionId = rel.substring(slash + 1);
+            if (sessionId.contains("/") || sessionId.contains("..")) return null;
+            if (!TORRENT_TOKEN_PATTERN.matcher(token).matches()
+                || !TORRENT_SESSION_PATTERN.matcher(sessionId).matches()) {
+                return null;
+            }
+            return new LocalTorrentStream(port, token, sessionId, trimmed);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean isLocalOnlyCastSourceUrl(String rawUrl) {
+        return parseLocalOfflineAsset(rawUrl) != null || parseLocalTorrentStream(rawUrl) != null;
+    }
+
     public static boolean isSupportedCastSourceUrl(String rawUrl) {
-        return isSafeExternalHttpUrl(rawUrl) || parseLocalOfflineAsset(rawUrl) != null;
+        return isSafeExternalHttpUrl(rawUrl)
+            || parseLocalOfflineAsset(rawUrl) != null
+            || parseLocalTorrentStream(rawUrl) != null;
+    }
+
+    public static String buildLanTorrentStreamUrl(
+        String lanBaseUrl,
+        String castToken,
+        String sessionId,
+        String fileExtension
+    ) {
+        String cleanBase = safeStr(lanBaseUrl).replaceAll("/+$", "");
+        String cleanSid = safeStr(sessionId);
+        if (cleanBase.isEmpty() || safeStr(castToken).isEmpty() || !TORRENT_SESSION_PATTERN.matcher(cleanSid).matches()) {
+            return "";
+        }
+        String lowerExt = safeStr(fileExtension).toLowerCase(Locale.ROOT);
+        String ext = ".mkv".equals(lowerExt) ? ".mkv" : ".mp4";
+        return cleanBase + "/cast/" + castToken + "/torrent/" + cleanSid + "/video" + ext;
     }
 
     public static String buildLanOfflineAssetUrl(
@@ -1599,6 +1671,7 @@ public final class TvCastProtocol {
     public static String guessOfflineMimeType(String fileName) {
         String lower = safeStr(fileName).toLowerCase(Locale.ROOT);
         if (lower.endsWith(".m3u8")) return "application/vnd.apple.mpegurl; charset=utf-8";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
         if (lower.endsWith(".ts")) return "video/mp2t";
         if (lower.endsWith(".m4s")) return "video/iso.segment";
         if (lower.endsWith(".vtt")) return "text/vtt; charset=utf-8";

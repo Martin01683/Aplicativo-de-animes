@@ -7,10 +7,15 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -75,6 +80,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -82,7 +88,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionService;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -90,12 +99,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class VlcPlayerActivity extends AppCompatActivity {
+public class VlcPlayerActivity extends AppCompatActivity implements PlayerMenuActions {
     private static final String TAG = "TopAnimesLibVLC";
     private static volatile WeakReference<VlcPlayerActivity> activeInstance = new WeakReference<>(null);
     private static final String DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-    private static final float[] SPEED_OPTIONS = new float[] { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
     private static final MediaPlayer.ScaleType[] SCALE_OPTIONS = new MediaPlayer.ScaleType[] {
         MediaPlayer.ScaleType.SURFACE_BEST_FIT,
         MediaPlayer.ScaleType.SURFACE_FIT_SCREEN,
@@ -152,6 +160,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private static final String STATE_NEXT_URL = "state_next_url";
     private static final String STATE_HAS_PREV = "state_has_prev";
     private static final String STATE_HAS_NEXT = "state_has_next";
+    private static final String STATE_NOTICE_EPISODE_URL = "state_notice_episode_url";
+    private static final String STATE_UPCOMING_NOTICE_TITLE = "state_upcoming_notice_title";
+    private static final String STATE_UPCOMING_NOTICE_BODY = "state_upcoming_notice_body";
+    private static final String STATE_ALT_AUDIO_NEXT_JSON = "state_alt_audio_next_json";
     private static final String STATE_STREAMS_JSON = "state_streams_json";
     private static final String STATE_SUBTITLES_JSON = "state_subtitles_json";
     private static final String STATE_EPISODES_JSON = "state_episodes_json";
@@ -183,8 +195,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
     public static final String EXTRA_HAS_NEXT = "hasNext";
     public static final String EXTRA_PREV_URL = "prevUrl";
     public static final String EXTRA_NEXT_URL = "nextUrl";
+    public static final String EXTRA_UPCOMING_NOTICE_TITLE = "upcomingNextNoticeTitle";
+    public static final String EXTRA_UPCOMING_NOTICE_BODY = "upcomingNextNoticeBody";
+    public static final String EXTRA_ALT_AUDIO_NEXT_JSON = "alternateAudioNextJson";
     public static final String EXTRA_SKIP_INTRO_SECONDS = "skipIntroSeconds";
     public static final String EXTRA_AUTO_PLAY_NEXT = "autoPlayNextEpisode";
+    public static final String EXTRA_ALLOW_TORRENT_FAILOVER = "allowTorrentFailover";
     public static final String EXTRA_PROXY_BASE_URL = "proxyBaseUrl";
 
     public static final String RESULT_ACTION = "action";
@@ -245,8 +261,36 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private View btnEpisodes;
     private TextView btnEpisodesLabel;
     private ImageButton btnNextEp;
-    private TextView btnQuality;
-    private ImageButton btnTracks;
+    private View nextNoticeCard;
+    private TextView nextNoticeTitleView;
+    private TextView nextNoticeBodyView;
+    private TextView nextNoticeActionBtn;
+    private ImageButton nextNoticeCloseBtn;
+    private LinearLayout btnQuality;
+    private TextView btnQualityLabel;
+    private TextView btnQualityBadge;
+    private ImageView btnQualityIcon;
+    private LinearLayout btnSubtitles;
+    private ImageView btnSubtitlesIcon;
+    private TextView btnSubtitlesLabel;
+    private LinearLayout btnAudio;
+    private ImageView btnAudioIcon;
+    private TextView btnAudioLabel;
+    /** The borderless ripples from the layout, for the buttons while their menu is closed. */
+    private Drawable btnQualityBackground;
+    private Drawable btnSubtitlesBackground;
+    private Drawable btnAudioBackground;
+    private Drawable btnSettingsBackground;
+    private Drawable btnEpisodesBackground;
+    /** The highlight state last drawn on the bar's buttons, so a new state is the only redraw. */
+    private String barHighlightState = "";
+    /** How the bar fits (PlayerBarButtons.Tier); null before it is laid out. */
+    private PlayerBarButtons.Tier barTier;
+    /** The compact Qualidade button's badge (4K, 2K, HD, SD), or null for the generic icon. */
+    private String qualityBadge;
+    private boolean fittingBar;
+    private int fittedBarWidth = -1;
+    private String fittedBarContent = "";
     private ImageButton btnSettings;
     private ImageButton btnFullscreen;
     private ImageButton btnCast;
@@ -257,7 +301,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private FrameLayout settingsOverlay;
     private LinearLayout settingsHeader;
     private TextView settingsHeaderTitle;
-    private View settingsHeaderDivider;
     private LinearLayout settingsItems;
 
     private FrameLayout episodesOverlay;
@@ -269,6 +312,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService bgExecutor = Executors.newCachedThreadPool();
+    private final EpisodeSwitchPace switchPace = new EpisodeSwitchPace(SystemClock::elapsedRealtime);
+    private final EpisodeLoads<TopAnimesEpisodeResolver.ResolvedEpisodeData> episodeLoads =
+        new EpisodeLoads<>(bgExecutor);
     private final ExecutorService vlcControlExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "VlcPlayerControl");
         t.setDaemon(true);
@@ -333,6 +379,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private String nextUrl = "";
     private boolean hasPrevFlag = false;
     private boolean hasNextFlag = false;
+    private String noticeEpisodeUrl = "";
+    private String upcomingNoticeTitle = "";
+    private String upcomingNoticeBody = "";
+    private String altAudioNextRawJson = "";
+    private String altAudioNextAudio = "";
+    private String altAudioNextUrl = "";
+    private String altAudioNextTag = "";
+    private String altAudioNextTitle = "";
     private String referer = "https://topanimes.net/";
     private String proxyBaseUrl = "";
     private boolean preferDirect = false;
@@ -352,9 +406,34 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private long lastProgressSavedWallMs = 0L;
     private int skipIntroSeconds = 85;
     private boolean autoPlayNextEpisode = false;
+    /** The "Permitir troca de HTTP para Torrent" option, for ServerFailoverRule. */
+    private boolean allowTorrentFailover = false;
+    /**
+     * What the web worked out about each server for the app's failover rule (withFailoverFacts in
+     * nativeVlcPlayer.ts): its audio, the resolution measured earlier, whether it has its own direct
+     * link and whether it failed a short while ago. Servers found here alone have none.
+     */
+    private final Map<String, FailoverFacts> failoverFactsByNume = new ConcurrentHashMap<>();
+
+    private static final class FailoverFacts {
+        final String audio;
+        final int height;
+        final boolean directLink;
+        final boolean unavailable;
+
+        FailoverFacts(String audio, int height, boolean directLink, boolean unavailable) {
+            this.audio = audio;
+            this.height = height;
+            this.directLink = directLink;
+            this.unavailable = unavailable;
+        }
+    }
 
     private static final int MAX_RETRIES_PER_SERVER = 1;
+    /** A server picked in the menu whose page fails is tried once more after this. */
+    private static final long MANUAL_SWITCH_RETRY_MS = 500L;
     private static final long LOAD_WATCHDOG_TIMEOUT_MS = 12000L;
+    private static final long TORRENT_LOAD_WATCHDOG_TIMEOUT_MS = 35000L;
     private static final long INTERACTIVE_SEEK_COALESCE_MS = 280L;
     static final long ACTIVE_SEEK_MIN_SETTLE_MS = 220L;
     static final long ACTIVE_SEEK_TIMEOUT_MS = 5000L;
@@ -392,15 +471,50 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private long pendingBufferedTotalBytes = -1L;
     private boolean hasProxyBufferTelemetry = false;
     private boolean currentStreamIsLocalOffline = false;
+    // Magnet, .torrent address and resolution of each torrent server (from the options JavaScript
+    // sends): a torrent is not resolved like a site's embed, the torrent engine streams it.
+    private final Map<String, String[]> torrentSourcesByNume = new HashMap<>();
+    // Address of the torrent stream being played (the torrent engine's local server), or null.
+    private String activeTorrentPlaybackUrl = null;
+    private static final long TORRENT_BUFFER_POLL_MS = 1000L;
+    private final Runnable torrentBufferPollRunnable = this::pollTorrentBuffer;
     private boolean playbackEnded = false;
     private boolean loadingEpisode = false;
+    // An episode left before it played leaves no trace: no progress, no entry in the history.
+    private boolean episodeHasPlayed = false;
+    private boolean visitCreatedByLoad = false;
     private boolean subtitlesAttached = false;
+    private boolean autoSelectedEmbeddedSubtitle = false;
     // LibVLC exposes external subtitle slaves as "Track N" (no language/description). We keep the
     // scraper/user label of every slave we attach (FIFO, same order as addSlave) and bind it to the
     // SPU ES id reported by the next MediaPlayer.Event.ESAdded of type Text.
     private final java.util.ArrayDeque<String> pendingSlaveSubtitleLabels = new java.util.ArrayDeque<>();
     private final Map<Integer, String> slaveSubtitleLabelsById = new HashMap<>();
+    /** Label of a subtitle the person loads from a file; the menus also read it as "local". */
+    private static final String LOCAL_SUBTITLE_LABEL = "Legenda local";
+    // Menus built by JavaScript with the web rules (src/lib/nativePlayerMenu.ts): Java publishes
+    // what it has (requestMenuStatePublish) and keeps the newest model for this episode.
+    private static final long MENU_STATE_PUBLISH_DELAY_MS = 150L;
+    private PlayerMenuModel menuModel = null;
+    /**
+     * Test builds only (a long press on the gear): the menus draw the simple version, as if
+     * JavaScript had sent no model, to compare both on the phone.
+     */
+    private boolean ignoreMenuModelForDebug = false;
+    private long menuModelRevision = 0L;
+    private long menuStateRevision = 0L;
+    private String lastPublishedMenuState = "";
+    private boolean menuStatePublishScheduled = false;
+    /** Audio asked for when switching server from an audio chip; only for that server. */
+    private PlayerMenuSnapshot.Pending menuPendingSelection = null;
+    private final Runnable publishMenuStateRunnable = this::publishMenuStateNow;
+    /** The open menu screen; "tracks" is the "Áudio e Legendas" panel (its tab is in menuUiState). */
     private String settingsTab = "main";
+    /** The open screen was reached from the gear menu, so it has a back arrow. */
+    private boolean settingsFromGear = false;
+    private PlayerMenuRenderer menuRenderer;
+    /** Tab, filters, sort and expanded cards of the panel; reset when the panel closes, as on the web. */
+    private final PlayerMenuUiState menuUiState = new PlayerMenuUiState();
 
     private boolean isActivityStarted = false;
     private boolean isActivityResumed = false;
@@ -438,6 +552,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private int lastTapSide = 0;
     private int seekStreakCount = 0;
     private int seekStreakSide = 0;
+    private int buttonSeekStreakDir = 0;
+    private long buttonSeekStreakTotalMs = 0L;
 
     private static final long MEDIA_SESSION_ACTIONS =
         PlaybackState.ACTION_PLAY
@@ -491,11 +607,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     };
     private final Runnable hideSeekBadgeRunnable = () -> {
+        buttonSeekStreakDir = 0;
+        buttonSeekStreakTotalMs = 0L;
         if (seekBadge != null) seekBadge.setVisibility(View.GONE);
     };
     private final Runnable hideGestureBadgeRunnable = () -> {
         if (gestureBadge != null) gestureBadge.setVisibility(View.GONE);
     };
+    private final Runnable hideNextNoticeRunnable = this::hideNextEpisodeNotice;
     private final Runnable resetSeekStreakRunnable = () -> {
         seekStreakCount = 0;
         seekStreakSide = 0;
@@ -578,7 +697,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 localSubtitleUri = uri;
                 userDisabledSubtitles = false;
                 if (mediaPlayer != null && isActivityStarted && subtitlesAttached) {
-                    attachSubtitleSlave(uri, true, "Legenda local");
+                    attachSubtitleSlave(uri, true, LOCAL_SUBTITLE_LABEL);
                 }
                 Toast.makeText(this, "Legenda local carregada no LibVLC.", Toast.LENGTH_SHORT).show();
             }
@@ -602,16 +721,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     return;
                 }
                 if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                    if ("cast_quality".equals(settingsTab)
-                        || "cast_subs".equals(settingsTab)
-                        || "cast_audio".equals(settingsTab)
-                        || "cast_scale".equals(settingsTab)) {
-                        renderSettingsTab("cast");
-                    } else if (!"main".equals(settingsTab)) {
-                        renderSettingsTab("main");
-                    } else {
-                        closeSettingsMenu();
-                    }
+                    menuRenderer.goBack();
                     return;
                 }
                 finishWithAction("closed");
@@ -663,8 +773,24 @@ public class VlcPlayerActivity extends AppCompatActivity {
         btnEpisodes = findViewById(R.id.vlc_btn_episodes);
         btnEpisodesLabel = findViewById(R.id.vlc_btn_episodes_label);
         btnNextEp = findViewById(R.id.vlc_btn_next_ep);
+        nextNoticeCard = findViewById(R.id.vlc_next_notice_card);
+        nextNoticeTitleView = findViewById(R.id.vlc_next_notice_title);
+        nextNoticeBodyView = findViewById(R.id.vlc_next_notice_body);
+        nextNoticeActionBtn = findViewById(R.id.vlc_next_notice_action);
+        nextNoticeCloseBtn = findViewById(R.id.vlc_next_notice_close);
         btnQuality = findViewById(R.id.vlc_btn_quality);
-        btnTracks = findViewById(R.id.vlc_btn_tracks);
+        btnQualityLabel = findViewById(R.id.vlc_btn_quality_label);
+        btnQualityBadge = findViewById(R.id.vlc_btn_quality_badge);
+        btnQualityIcon = findViewById(R.id.vlc_btn_quality_icon);
+        btnSubtitles = findViewById(R.id.vlc_btn_subtitles);
+        btnSubtitlesIcon = findViewById(R.id.vlc_btn_subtitles_icon);
+        btnSubtitlesLabel = findViewById(R.id.vlc_btn_subtitles_label);
+        btnAudio = findViewById(R.id.vlc_btn_audio);
+        btnAudioIcon = findViewById(R.id.vlc_btn_audio_icon);
+        btnAudioLabel = findViewById(R.id.vlc_btn_audio_label);
+        btnQualityBackground = btnQuality.getBackground();
+        btnSubtitlesBackground = btnSubtitles.getBackground();
+        btnAudioBackground = btnAudio.getBackground();
         btnSettings = findViewById(R.id.vlc_btn_settings);
         btnFullscreen = findViewById(R.id.vlc_btn_fullscreen);
         btnCast = findViewById(R.id.vlc_btn_cast);
@@ -675,8 +801,19 @@ public class VlcPlayerActivity extends AppCompatActivity {
         settingsOverlay = findViewById(R.id.vlc_settings_overlay);
         settingsHeader = findViewById(R.id.vlc_settings_header);
         settingsHeaderTitle = findViewById(R.id.vlc_settings_header_title);
-        settingsHeaderDivider = findViewById(R.id.vlc_settings_header_divider);
         settingsItems = findViewById(R.id.vlc_settings_items);
+        menuRenderer = new PlayerMenuRenderer(
+            this,
+            findViewById(R.id.vlc_settings_card),
+            settingsHeader,
+            findViewById(R.id.vlc_settings_back),
+            settingsHeaderTitle,
+            findViewById(R.id.vlc_settings_header_tabs),
+            findViewById(R.id.vlc_settings_close),
+            findViewById(R.id.vlc_settings_scroll),
+            settingsItems,
+            this
+        );
 
         episodesOverlay = findViewById(R.id.vlc_episodes_overlay);
         episodesDrawer = findViewById(R.id.vlc_episodes_drawer);
@@ -702,9 +839,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
         nextUrl = safeStr(intent.getStringExtra(EXTRA_NEXT_URL));
         hasPrevFlag = intent.getBooleanExtra(EXTRA_HAS_PREV, false);
         hasNextFlag = intent.getBooleanExtra(EXTRA_HAS_NEXT, false);
+        noticeEpisodeUrl = episodeUrl;
+        upcomingNoticeTitle = safeStr(intent.getStringExtra(EXTRA_UPCOMING_NOTICE_TITLE));
+        upcomingNoticeBody = safeStr(intent.getStringExtra(EXTRA_UPCOMING_NOTICE_BODY));
+        parseAlternateAudioNextJson(intent.getStringExtra(EXTRA_ALT_AUDIO_NEXT_JSON));
 
         skipIntroSeconds = Math.max(5, Math.min(300, intent.getIntExtra(EXTRA_SKIP_INTRO_SECONDS, 85)));
         autoPlayNextEpisode = intent.getBooleanExtra(EXTRA_AUTO_PLAY_NEXT, false);
+        allowTorrentFailover = intent.getBooleanExtra(EXTRA_ALLOW_TORRENT_FAILOVER, false);
         btnSkipIntro.setText("+" + skipIntroSeconds + "s");
 
         updateHeaderTitles();
@@ -801,6 +943,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (state.containsKey(STATE_NEXT_URL)) nextUrl = safeStr(state.getString(STATE_NEXT_URL));
         if (state.containsKey(STATE_HAS_PREV)) hasPrevFlag = state.getBoolean(STATE_HAS_PREV, hasPrevFlag);
         if (state.containsKey(STATE_HAS_NEXT)) hasNextFlag = state.getBoolean(STATE_HAS_NEXT, hasNextFlag);
+        if (state.containsKey(STATE_NOTICE_EPISODE_URL)) {
+            noticeEpisodeUrl = safeStr(state.getString(STATE_NOTICE_EPISODE_URL));
+        }
+        if (state.containsKey(STATE_UPCOMING_NOTICE_TITLE)) {
+            upcomingNoticeTitle = safeStr(state.getString(STATE_UPCOMING_NOTICE_TITLE));
+        }
+        if (state.containsKey(STATE_UPCOMING_NOTICE_BODY)) {
+            upcomingNoticeBody = safeStr(state.getString(STATE_UPCOMING_NOTICE_BODY));
+        }
+        if (state.containsKey(STATE_ALT_AUDIO_NEXT_JSON)) {
+            parseAlternateAudioNextJson(state.getString(STATE_ALT_AUDIO_NEXT_JSON));
+        }
 
         String savedStreams = state.getString(STATE_STREAMS_JSON);
         if (savedStreams != null && !savedStreams.isEmpty()) {
@@ -946,6 +1100,21 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 String label = obj.optString("label", "Servidor " + nume).trim();
                 String embedUrl = obj.optString("embedUrl", "").trim();
                 String kind = obj.optString("providerKind", "other").trim();
+                if (!nume.isEmpty() && obj.has("failoverAudio")) {
+                    failoverFactsByNume.put(nume, new FailoverFacts(
+                        ServerFailoverRule.normalizeAudio(obj.optString("failoverAudio", "")),
+                        Math.max(0, obj.optInt("failoverHeight", 0)),
+                        obj.optBoolean("failoverDirectLink", false),
+                        obj.optBoolean("failoverUnavailable", false)
+                    ));
+                }
+                JSONObject torrentMeta = obj.optJSONObject("torrentMeta");
+                if (!nume.isEmpty() && ("torrent".equalsIgnoreCase(kind) || torrentMeta != null)) {
+                    String magnet = torrentMeta != null ? torrentMeta.optString("magnetUri", "").trim() : "";
+                    String dotTorrent = torrentMeta != null ? torrentMeta.optString("torrentUrl", "").trim() : "";
+                    String resolution = torrentMeta != null ? torrentMeta.optString("resolution", "").trim() : "";
+                    torrentSourcesByNume.put(nume, new String[] { magnet, dotTorrent, resolution });
+                }
                 if (!nume.isEmpty() && !embedUrl.isEmpty()) {
                     if (addServerOptionIfMissing(new TopAnimesEpisodeResolver.ServerOption(nume, label, embedUrl, kind))) {
                         addedAny = true;
@@ -977,10 +1146,9 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void onServerOptionsUpdated() {
-        if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE
-            && ("main".equals(settingsTab) || "servers".equals(settingsTab)
-                || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab))) {
-            renderSettingsTab(settingsTab);
+        if ("main".equals(settingsTab) || "tracks".equals(settingsTab)
+            || "cast".equals(settingsTab) || "cast_audio".equals(settingsTab)) {
+            refreshOpenSettingsMenu();
         }
         if (playbackFailed && !loadingEpisode) {
             List<TopAnimesEpisodeResolver.ServerOption> untried = new ArrayList<>();
@@ -993,6 +1161,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 triggerBestServerFailover(untried, Math.max(pendingSeekMs, lastKnownPositionMs));
             }
         }
+        requestMenuStatePublish();
     }
 
     private void hydrateMissingServerOptionsInBackground() {
@@ -1052,6 +1221,176 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (mergeServerOptionsFromJson(optionsJson)) {
             onServerOptionsUpdated();
         }
+        // JavaScript may know more about servers it had already sent (audio, multi-audio, torrent
+        // data): a new state, even an unchanged one, makes it build the menus again with that.
+        lastPublishedMenuState = "";
+        requestMenuStatePublish();
+    }
+
+    // --- Menus built by JavaScript (src/lib/nativePlayerMenu.ts) ---
+
+    /** Publishes the menu state soon; requests within 150 ms go out as one. */
+    private void requestMenuStatePublish() {
+        if (menuStatePublishScheduled) return;
+        menuStatePublishScheduled = true;
+        uiHandler.postDelayed(publishMenuStateRunnable, MENU_STATE_PUBLISH_DELAY_MS);
+    }
+
+    /** Sends the state to JavaScript when it changed since the last one sent; each send is a new revision. */
+    private void publishMenuStateNow() {
+        menuStatePublishScheduled = false;
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            PlayerMenuSnapshot snapshot = buildMenuSnapshot();
+            updateBarButtons(snapshot);
+            JSONObject state = snapshot.toStateJson(0L);
+            state.remove("revision");
+            String key = state.toString();
+            if (key.equals(lastPublishedMenuState)) return;
+            lastPublishedMenuState = key;
+            menuStateRevision++;
+            state.put("revision", menuStateRevision);
+            NativeVlcPlayerPlugin.notifyMenuState(state);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed publishing menu state", e);
+        }
+    }
+
+    /** What the player has and plays now, for the menus. Tracks only once playback started. */
+    private PlayerMenuSnapshot buildMenuSnapshot() {
+        PlayerMenuSnapshot snapshot = new PlayerMenuSnapshot();
+        snapshot.episodeUrl = episodeUrl;
+        for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
+            snapshot.servers.add(new PlayerMenuSnapshot.Server(opt.nume, opt.label, opt.embedUrl, opt.providerKind));
+        }
+        snapshot.activeServerNume = selectedServerNume;
+        List<String> failed = new ArrayList<>(failedServerNumes);
+        Collections.sort(failed);
+        snapshot.failedServerNumes = failed;
+        for (StreamItem stream : streams) {
+            snapshot.streams.add(new PlayerMenuSnapshot.Stream(stream.label, stream.url));
+        }
+        snapshot.activeStreamIndex = currentStreamIdx;
+        // While an async stop runs, LibVLC holds its input lock: a track read here would wait for it.
+        boolean tracksReadable = hasPlaybackStartedForStream && mediaPlayer != null && !isStoppingOrDetaching;
+        snapshot.tracksReady = tracksReadable;
+        if (tracksReadable) {
+            try {
+                snapshot.detectedHeight = readDetectedVideoHeight();
+                Map<Integer, IMedia.Track> mediaTracks = readMediaTracks();
+                MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
+                Map<Integer, String> audioLabels = buildTrackLabels(audioTracks, true, mediaTracks);
+                for (MediaPlayer.TrackDescription t : audioTracks == null ? new MediaPlayer.TrackDescription[0] : audioTracks) {
+                    if (t == null) continue;
+                    snapshot.audioTracks.add(new PlayerMenuSnapshot.Track(
+                        t.id, audioLabels.get(t.id), trackLanguage(mediaTracks.get(t.id)), "", false
+                    ));
+                }
+                snapshot.activeAudioTrackId = mediaPlayer.getAudioTrack();
+                MediaPlayer.TrackDescription[] spuTracks = mediaPlayer.getSpuTracks();
+                Map<Integer, String> spuLabels = buildTrackLabels(spuTracks, false, mediaTracks);
+                for (MediaPlayer.TrackDescription t : spuTracks == null ? new MediaPlayer.TrackDescription[0] : spuTracks) {
+                    if (t == null) continue;
+                    String sourceLabel = slaveSubtitleLabelsById.get(t.id);
+                    snapshot.subtitleTracks.add(new PlayerMenuSnapshot.Track(
+                        t.id,
+                        spuLabels.get(t.id),
+                        trackLanguage(mediaTracks.get(t.id)),
+                        sourceLabel,
+                        LOCAL_SUBTITLE_LABEL.equals(sourceLabel)
+                    ));
+                }
+                snapshot.activeSubtitleTrackId = mediaPlayer.getSpuTrack();
+            } catch (Exception e) {
+                Log.w(TAG, "Failed reading tracks for the menus", e);
+            }
+        }
+        snapshot.pendingSelection = menuPendingSelection;
+        snapshot.speed = currentSpeed;
+        snapshot.scaleIndex = currentScaleIdx;
+        snapshot.scaleLabel = currentScaleIdx >= 0 && currentScaleIdx < SCALE_LABELS.length ? SCALE_LABELS[currentScaleIdx] : "";
+        snapshot.positionMs = lastKnownPositionMs;
+        snapshot.audioOutputMode = audioOutputMode;
+        Configuration config = getResources().getConfiguration();
+        snapshot.landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        snapshot.screenWidthDp = config.screenWidthDp;
+        snapshot.barTier = barTier;
+        return snapshot;
+    }
+
+    private static String trackLanguage(IMedia.Track track) {
+        return track != null && track.language != null ? track.language.trim() : "";
+    }
+
+    private int readDetectedVideoHeight() {
+        if (mediaPlayer == null) return 0;
+        try {
+            IMedia.VideoTrack track = mediaPlayer.getCurrentVideoTrack();
+            return track != null ? Math.max(0, track.height) : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Receives the menu model JavaScript built for a published state. Like
+     * mergeExternalServerOptions: false when no player is open. The JSON is read off the UI thread.
+     */
+    public static boolean applyExternalMenuModel(String targetEpisodeUrl, long revision, String modelJson) {
+        VlcPlayerActivity active = activeInstance.get();
+        if (active == null || active.isFinishing() || active.isDestroyed()) {
+            return false;
+        }
+        if (modelJson == null || modelJson.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            active.bgExecutor.execute(() -> {
+                PlayerMenuModel model = PlayerMenuModel.parse(targetEpisodeUrl, revision, modelJson);
+                if (model == null) return;
+                active.uiHandler.post(() -> active.applyExternalMenuModelOnUi(model));
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return false;
+        }
+        return true;
+    }
+
+    private void applyExternalMenuModelOnUi(PlayerMenuModel model) {
+        if (isFinishing() || isDestroyed() || model == null) return;
+        boolean sameEpisode = isSameEpisodeUrl(episodeUrl, model.episodeUrl);
+        if (!PlayerMenuComposer.acceptsModel(sameEpisode, menuModelRevision, model.revision)) return;
+        menuModel = model;
+        menuModelRevision = model.revision;
+        applyMenuPendingSelection(model);
+        refreshOpenSettingsMenu();
+        updateBarButtons();
+    }
+
+    /** Selects the audio asked for with a server switch once the model for that server knows the track. */
+    private void applyMenuPendingSelection(PlayerMenuModel model) {
+        PlayerMenuSnapshot.Pending pending = menuPendingSelection;
+        if (pending == null || model.applySelection == null) return;
+        // Not while an async stop holds LibVLC; the choice waits for the model after it.
+        if (isStoppingOrDetaching) return;
+        if (!pending.serverNume.equals(selectedServerNume) || !model.builtFor.serverNume.equals(selectedServerNume)) return;
+        Integer trackId = model.applySelection.audioTrackId;
+        if (trackId != null && mediaPlayer != null) {
+            preferredAudioTrackId = trackId;
+            try {
+                if (mediaPlayer.getAudioTrack() != trackId) {
+                    mediaPlayer.setAudioTrack(trackId);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed selecting the audio track asked for in the menu", e);
+            }
+        }
+        clearMenuPendingSelection();
+        requestMenuStatePublish();
+    }
+
+    private void clearMenuPendingSelection() {
+        menuPendingSelection = null;
     }
 
     private void updateHeaderTitles() {
@@ -1092,8 +1431,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         }
 
-        int prevIdx = ascending ? currentIdx - 1 : currentIdx + 1;
-        int nextIdx = ascending ? currentIdx + 1 : currentIdx - 1;
+        int prevIdx = indexOfAnotherVideo(currentIdx, ascending ? -1 : 1);
+        int nextIdx = indexOfAnotherVideo(currentIdx, ascending ? 1 : -1);
 
         if (prevUrl.isEmpty() && prevIdx >= 0 && prevIdx < seriesEpisodes.size()) {
             prevUrl = seriesEpisodes.get(prevIdx).url;
@@ -1103,17 +1442,176 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     }
 
+    /** Two episodes may be in one video, which would otherwise play again. */
+    private int indexOfAnotherVideo(int fromIdx, int step) {
+        int idx = fromIdx + step;
+        while (idx >= 0 && idx < seriesEpisodes.size() && isSameEpisodeUrl(seriesEpisodes.get(idx).url, episodeUrl)) {
+            idx += step;
+        }
+        return idx;
+    }
+
+    enum NextButtonMode {
+        AVAILABLE,
+        ALTERNATE_AUDIO,
+        UPCOMING,
+        NONE
+    }
+
+    static NextButtonMode resolveNextButtonMode(
+        boolean canNext,
+        boolean hasAltAudioForCurrentEpisode,
+        boolean hasUpcomingForCurrentEpisode
+    ) {
+        if (canNext) return NextButtonMode.AVAILABLE;
+        if (hasAltAudioForCurrentEpisode) return NextButtonMode.ALTERNATE_AUDIO;
+        if (hasUpcomingForCurrentEpisode) return NextButtonMode.UPCOMING;
+        return NextButtonMode.NONE;
+    }
+
+    static String buildAlternateAudioNoticeTitle(String episodeTag, String targetAudio) {
+        String altLabel = "LEG".equalsIgnoreCase(targetAudio) ? "Legendado" : "Dublado";
+        String tag = (episodeTag == null || episodeTag.trim().isEmpty()) ? "Próximo episódio" : episodeTag.trim();
+        return tag + " disponível apenas em " + altLabel;
+    }
+
+    static String buildAlternateAudioNoticeBody(String episodeTag, String episodeTitle, String targetAudio) {
+        String altLabel = "LEG".equalsIgnoreCase(targetAudio) ? "Legendado" : "Dublado";
+        String currentWord = "LEG".equalsIgnoreCase(targetAudio) ? "dublado" : "legendado";
+        String tag = (episodeTag == null || episodeTag.trim().isEmpty()) ? "O próximo episódio" : episodeTag.trim();
+        String cleanTitle = episodeTitle == null ? "" : episodeTitle.trim();
+        boolean distinct = !cleanTitle.isEmpty() && !cleanTitle.equalsIgnoreCase(tag);
+        return tag
+            + (distinct ? " · " + cleanTitle : "")
+            + " ainda não está disponível "
+            + currentWord
+            + " — apenas em "
+            + altLabel
+            + ".";
+    }
+
+    private void parseAlternateAudioNextJson(String raw) {
+        altAudioNextRawJson = safeStr(raw);
+        altAudioNextAudio = "";
+        altAudioNextUrl = "";
+        altAudioNextTag = "";
+        altAudioNextTitle = "";
+        if (altAudioNextRawJson.isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(altAudioNextRawJson);
+            String url = safeStr(obj.optString("episodeUrl", ""));
+            String audio = safeStr(obj.optString("audio", ""));
+            if (!url.isEmpty() && ("LEG".equalsIgnoreCase(audio) || "DUB".equalsIgnoreCase(audio))) {
+                altAudioNextUrl = url;
+                altAudioNextAudio = audio.toUpperCase(Locale.ROOT);
+                altAudioNextTag = safeStr(obj.optString("episodeTag", ""));
+                altAudioNextTitle = safeStr(obj.optString("episodeTitle", ""));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isNoticeContextForCurrentEpisode() {
+        return !noticeEpisodeUrl.isEmpty() && isSameEpisodeUrl(episodeUrl, noticeEpisodeUrl);
+    }
+
+    private boolean hasAlternateAudioNextForCurrentEpisode() {
+        return isNoticeContextForCurrentEpisode() && !altAudioNextUrl.isEmpty() && !altAudioNextAudio.isEmpty();
+    }
+
+    private boolean hasUpcomingNextForCurrentEpisode() {
+        return isNoticeContextForCurrentEpisode() && !upcomingNoticeTitle.isEmpty();
+    }
+
+    private void hideNextEpisodeNotice() {
+        uiHandler.removeCallbacks(hideNextNoticeRunnable);
+        if (nextNoticeCard != null) {
+            nextNoticeCard.setVisibility(View.GONE);
+        }
+    }
+
+    private void showNextEpisodeNotice(NextButtonMode mode) {
+        if (nextNoticeCard == null || nextNoticeTitleView == null || nextNoticeBodyView == null) return;
+        closeSettingsMenu();
+        closeEpisodesDrawer();
+        uiHandler.removeCallbacks(hideNextNoticeRunnable);
+
+        if (mode == NextButtonMode.ALTERNATE_AUDIO && hasAlternateAudioNextForCurrentEpisode()) {
+            String altLabel = "LEG".equalsIgnoreCase(altAudioNextAudio) ? "Legendado" : "Dublado";
+            nextNoticeTitleView.setText(buildAlternateAudioNoticeTitle(altAudioNextTag, altAudioNextAudio));
+            nextNoticeBodyView.setText(buildAlternateAudioNoticeBody(altAudioNextTag, altAudioNextTitle, altAudioNextAudio));
+            if (nextNoticeActionBtn != null) {
+                nextNoticeActionBtn.setText("Continuar em " + altLabel);
+                nextNoticeActionBtn.setVisibility(View.VISIBLE);
+            }
+            nextNoticeCard.setBackground(nextNoticeCardBackground(0x6638BDF8));
+        } else if (mode == NextButtonMode.UPCOMING && hasUpcomingNextForCurrentEpisode()) {
+            nextNoticeTitleView.setText(upcomingNoticeTitle);
+            nextNoticeBodyView.setText(
+                upcomingNoticeBody.isEmpty()
+                    ? "Este episódio ainda não foi disponibilizado nos servidores."
+                    : upcomingNoticeBody
+            );
+            if (nextNoticeActionBtn != null) nextNoticeActionBtn.setVisibility(View.GONE);
+            nextNoticeCard.setBackground(nextNoticeCardBackground(0x73F97316));
+        } else {
+            nextNoticeTitleView.setText("Não há próximo episódio");
+            nextNoticeBodyView.setText("Este é o último episódio disponível no momento.");
+            if (nextNoticeActionBtn != null) nextNoticeActionBtn.setVisibility(View.GONE);
+            nextNoticeCard.setBackground(nextNoticeCardBackground(0x2BFFFFFF));
+        }
+
+        nextNoticeCard.setVisibility(View.VISIBLE);
+        setControlsVisible(true);
+        uiHandler.removeCallbacks(hideControlsRunnable);
+        uiHandler.postDelayed(hideNextNoticeRunnable, 7000L);
+    }
+
+    private GradientDrawable nextNoticeCardBackground(int strokeColor) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(12));
+        bg.setColor(0xF20F131B);
+        bg.setStroke(dp(1), strokeColor);
+        return bg;
+    }
+
+    /** Never waits for the current episode: leaving it drops its load (see episodeLoadGen). */
     private void updateEpisodeNavButtons() {
         boolean canPrev = !prevUrl.isEmpty() || hasPrevFlag;
         boolean canNext = !nextUrl.isEmpty() || hasNextFlag;
+        NextButtonMode nextMode = resolveNextButtonMode(
+            canNext,
+            hasAlternateAudioNextForCurrentEpisode(),
+            hasUpcomingNextForCurrentEpisode()
+        );
 
         btnPrevEp.setVisibility(canPrev || !seriesEpisodes.isEmpty() ? View.VISIBLE : View.GONE);
-        btnPrevEp.setEnabled(canPrev && !loadingEpisode);
-        btnPrevEp.setAlpha(canPrev && !loadingEpisode ? 1.0f : 0.35f);
+        btnPrevEp.setEnabled(canPrev);
+        btnPrevEp.setAlpha(canPrev ? 1.0f : 0.35f);
 
-        btnNextEp.setVisibility(canNext || !seriesEpisodes.isEmpty() ? View.VISIBLE : View.GONE);
-        btnNextEp.setEnabled(canNext && !loadingEpisode);
-        btnNextEp.setAlpha(canNext && !loadingEpisode ? 1.0f : 0.35f);
+        boolean showNext = canNext || !seriesEpisodes.isEmpty() || nextMode != NextButtonMode.NONE;
+        btnNextEp.setVisibility(showNext ? View.VISIBLE : View.GONE);
+        // Always clickable when shown so tapping without a next episode explains why instead of doing nothing.
+        btnNextEp.setEnabled(true);
+        if (nextMode == NextButtonMode.AVAILABLE) {
+            btnNextEp.setImageTintList(ColorStateList.valueOf(0xFFFFFFFF));
+            btnNextEp.setAlpha(1.0f);
+            btnNextEp.setContentDescription("Próximo episódio");
+        } else if (nextMode == NextButtonMode.ALTERNATE_AUDIO) {
+            String altLabel = "LEG".equalsIgnoreCase(altAudioNextAudio) ? "Legendado" : "Dublado";
+            btnNextEp.setImageTintList(ColorStateList.valueOf(0xFF7DD3FC));
+            btnNextEp.setAlpha(1.0f);
+            btnNextEp.setContentDescription("Próximo episódio disponível apenas em " + altLabel);
+        } else if (nextMode == NextButtonMode.UPCOMING) {
+            btnNextEp.setImageTintList(ColorStateList.valueOf(0xFF94A3B8));
+            btnNextEp.setAlpha(0.85f);
+            btnNextEp.setContentDescription(upcomingNoticeTitle);
+        } else {
+            btnNextEp.setImageTintList(ColorStateList.valueOf(0xFFFFFFFF));
+            btnNextEp.setAlpha(0.35f);
+            btnNextEp.setContentDescription("Não há próximo episódio");
+        }
 
         boolean hasEpisodes = !seriesEpisodes.isEmpty();
         btnEpisodes.setVisibility(hasEpisodes ? View.VISIBLE : View.GONE);
@@ -1175,6 +1673,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         applyTargetVolumeIfNeeded();
         if (userDisabledSubtitles && mediaPlayer.getSpuTrack() != -1) {
             mediaPlayer.setSpuTrack(-1);
+        } else if (!autoSelectedEmbeddedSubtitle && !userDisabledSubtitles) {
+            maybeAutoSelectPortugueseSubtitle();
         }
         if (preferredAudioTrackId >= 0 && mediaPlayer.getAudioTrack() != preferredAudioTrackId) {
             MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
@@ -1186,6 +1686,83 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Automatically selects the best embedded Portuguese subtitle track (e.g. PT-BR full for
+     * Japanese/English audio, or PT-BR Forced/Signs for Portuguese dubbed audio) once LibVLC
+     * exposes embedded MKV text tracks, without ever overriding a manual user choice.
+     */
+    private void maybeAutoSelectPortugueseSubtitle() {
+        if (autoSelectedEmbeddedSubtitle
+            || userDisabledSubtitles
+            || localSubtitleUri != null
+            || !subtitles.isEmpty()
+            || mediaPlayer == null
+            || isStoppingOrDetaching) {
+            return;
+        }
+        MediaPlayer.TrackDescription[] spuTracks;
+        try {
+            spuTracks = mediaPlayer.getSpuTracks();
+        } catch (Exception e) {
+            return;
+        }
+        if (spuTracks == null) return;
+
+        int realSubCount = 0;
+        for (MediaPlayer.TrackDescription t : spuTracks) {
+            if (t != null && t.id != -1) realSubCount++;
+        }
+        if (realSubCount == 0) return;
+
+        Map<Integer, IMedia.Track> mediaTracks = readMediaTracks();
+        Map<Integer, String> spuLabels = buildTrackLabels(spuTracks, false, mediaTracks);
+        List<SubtitleAutoSelector.Candidate> candidates = new ArrayList<>(realSubCount);
+        for (MediaPlayer.TrackDescription t : spuTracks) {
+            if (t == null || t.id == -1) continue;
+            IMedia.Track mt = mediaTracks.get(t.id);
+            String label = spuLabels.get(t.id);
+            String lang = mt != null && mt.language != null ? mt.language.trim() : "";
+            String desc = mt != null && mt.description != null ? mt.description.trim() : "";
+            if (desc.isEmpty() && t.name != null) desc = t.name.trim();
+            candidates.add(new SubtitleAutoSelector.Candidate(t.id, label, lang, desc));
+        }
+
+        String activeAudioLabel = "";
+        String activeAudioLang = "";
+        try {
+            int activeAudioId = mediaPlayer.getAudioTrack();
+            if (activeAudioId != -1) {
+                MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
+                Map<Integer, String> audioLabels = buildTrackLabels(audioTracks, true, mediaTracks);
+                String lbl = audioLabels.get(activeAudioId);
+                if (lbl != null) activeAudioLabel = lbl;
+                IMedia.Track audioMt = mediaTracks.get(activeAudioId);
+                if (audioMt != null && audioMt.language != null) {
+                    activeAudioLang = audioMt.language.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        int preferredId = SubtitleAutoSelector.choosePreferredPortugueseTrackId(
+            candidates,
+            activeAudioLabel,
+            activeAudioLang
+        );
+        autoSelectedEmbeddedSubtitle = true;
+        if (preferredId != SubtitleAutoSelector.NO_MATCH && mediaPlayer.getSpuTrack() != preferredId) {
+            mediaPlayer.setSpuTrack(preferredId);
+            requestMenuStatePublish();
+            refreshOpenSettingsMenu();
+        } else if (preferredId == SubtitleAutoSelector.NO_MATCH
+            && SubtitleAutoSelector.isPortugueseAudio(activeAudioLabel, activeAudioLang)
+            && mediaPlayer.getSpuTrack() != -1) {
+            mediaPlayer.setSpuTrack(-1);
+            requestMenuStatePublish();
+            refreshOpenSettingsMenu();
         }
     }
 
@@ -1256,6 +1833,28 @@ public class VlcPlayerActivity extends AppCompatActivity {
         onSeekCommitted(prevPos, target);
     }
 
+    static long resolveNextSeekOriginMs(
+        long activeOriginMs,
+        long activeTargetMs,
+        long currentBaseMs,
+        long nextTargetMs
+    ) {
+        long safeBase = Math.max(0L, currentBaseMs);
+        if (activeOriginMs < 0L || activeTargetMs < 0L) return safeBase;
+        long prevDelta = activeTargetMs - activeOriginMs;
+        long stepDelta = nextTargetMs - safeBase;
+        if (prevDelta == 0L || stepDelta == 0L) return safeBase;
+        if ((prevDelta > 0L) != (stepDelta > 0L)) {
+            return safeBase;
+        }
+        return Math.max(0L, activeOriginMs);
+    }
+
+    static String formatAccumulatedSeekBadge(int dir, long totalMs) {
+        long sec = Math.max(1L, Math.round(Math.abs(totalMs) / 1000.0));
+        return (dir < 0 ? "-" : "+") + sec + "s";
+    }
+
     static boolean hasActiveSeekArrived(long timeMs, long originMs, long targetMs, long elapsedMs) {
         return hasActiveSeekArrived(timeMs, originMs, targetMs, elapsedMs, false, false);
     }
@@ -1287,14 +1886,16 @@ public class VlcPlayerActivity extends AppCompatActivity {
         long relaxedTolMs = Math.min(1500L, Math.max(tightTolMs, seekDist / 3L));
         long targetDisplayFloorMs = (targetMs / 1000L) * 1000L;
         if (seekDelta > 0L) {
+            long maxForwardOvershootMs = Math.max(2500L, (Math.max(0L, elapsedMs) * 5L) / 2L + 1500L);
+            long maxAcceptable = targetMs + maxForwardOvershootMs;
             if (seekDist < 1500L) {
-                return timeMs >= Math.max(0L, targetMs - tightTolMs);
+                return timeMs >= Math.max(0L, targetMs - tightTolMs) && timeMs <= maxAcceptable;
             }
             long phaseLowerBound = elapsedMs >= 1800L
                 ? (targetMs - relaxedTolMs)
                 : Math.max(targetMs - tightTolMs, targetDisplayFloorMs);
             long minAcceptable = Math.max(originMs + Math.min(seekDist / 2L, 1000L), phaseLowerBound);
-            return timeMs >= minAcceptable;
+            return timeMs >= minAcceptable && timeMs <= maxAcceptable;
         }
         if (seekDelta < 0L) {
             if (seekDist < 1500L) {
@@ -1339,12 +1940,23 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     final int esId = event.getEsChangedID();
                     uiHandler.post(() -> {
                         if (eventSession != activePlaybackSessionGen) return;
-                        if (esType != IMedia.Track.Type.Text) return;
-                        if (slaveSubtitleLabelsById.containsKey(esId)) return;
-                        String label = pendingSlaveSubtitleLabels.pollFirst();
-                        if (label != null) {
-                            slaveSubtitleLabelsById.put(esId, label);
+                        if (esType == IMedia.Track.Type.Text && !slaveSubtitleLabelsById.containsKey(esId)) {
+                            String label = pendingSlaveSubtitleLabels.pollFirst();
+                            if (label != null) {
+                                slaveSubtitleLabelsById.put(esId, label);
+                            }
                         }
+                        if (esType == IMedia.Track.Type.Text || esType == IMedia.Track.Type.Audio) {
+                            maybeAutoSelectPortugueseSubtitle();
+                        }
+                        requestMenuStatePublish();
+                    });
+                    break;
+                case MediaPlayer.Event.ESDeleted:
+                case MediaPlayer.Event.ESSelected:
+                    uiHandler.post(() -> {
+                        if (eventSession != activePlaybackSessionGen) return;
+                        requestMenuStatePublish();
                     });
                     break;
                 case MediaPlayer.Event.Opening:
@@ -1400,6 +2012,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
                                 && (lastKnownPositionMs - firstTimeChangedMs) >= 500L) {
                                 markPlaybackStartedForStream();
                             }
+                            updateBarButtons();
+                            requestMenuStatePublish();
                             maybeSchedulePauseAfterRestoreFrame();
                         }
                     });
@@ -1432,11 +2046,13 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         syncPlayerPlaybackParametersIfNeeded();
                         if (!subtitlesAttached) {
                             subtitlesAttached = true;
+                            requestMenuStatePublish();
                             uiHandler.postDelayed(() -> {
                                 if (!isFinishing() && !isDestroyed()
                                     && isActivityStarted && !isStoppingOrDetaching
                                     && eventSession == activePlaybackSessionGen) {
                                     downloadAndAttachSubtitles(eventSession);
+                                    maybeAutoSelectPortugueseSubtitle();
                                 }
                             }, 280L);
                         }
@@ -1869,6 +2485,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
     private void markPlaybackStartedForStream() {
         if (hasPlaybackStartedForStream) return;
         hasPlaybackStartedForStream = true;
+        episodeHasPlayed = true;
+        requestMenuStatePublish();
         retriedFreshServerEmbeds = false;
         playbackFailed = false;
         loadingEpisode = false;
@@ -1882,12 +2500,35 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     }
 
-    private static boolean isLocalOfflineUrl(String rawUrl) {
+    private static boolean isLocalTorrentStreamUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isEmpty()) return false;
         String lower = rawUrl.trim().toLowerCase(Locale.ROOT);
-        return lower.startsWith("file://")
-            || lower.startsWith("http://127.0.0.1:")
-            || lower.startsWith("http://localhost:");
+        return (lower.startsWith("http://127.0.0.1:") || lower.startsWith("http://localhost:"))
+            && lower.contains("/stream/");
+    }
+
+    private long effectiveLoadWatchdogMs() {
+        if (!streams.isEmpty() && currentStreamIdx >= 0 && currentStreamIdx < streams.size()) {
+            if (isLocalTorrentStreamUrl(streams.get(currentStreamIdx).url)) {
+                return TORRENT_LOAD_WATCHDOG_TIMEOUT_MS;
+            }
+        }
+        return LOAD_WATCHDOG_TIMEOUT_MS;
+    }
+
+    static boolean isLocalOfflineUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return false;
+        String lower = rawUrl.trim().toLowerCase(Locale.ROOT);
+        if (lower.startsWith("file://")) return true;
+        if (lower.startsWith("http://127.0.0.1:") || lower.startsWith("http://localhost:")) {
+            if (isLocalTorrentStreamUrl(lower)) return false;
+            return lower.contains("/offline/") || lower.contains("/api/torrent/offline/");
+        }
+        return false;
+    }
+
+    static boolean isLoopbackDirectUrl(String rawUrl) {
+        return isLocalOfflineUrl(rawUrl) || isLocalTorrentStreamUrl(rawUrl);
     }
 
     static boolean shouldSkipDirectFallbackForUrl(String rawUrl) {
@@ -1903,7 +2544,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
             || lower.contains("booonceivu.shop")
             || lower.contains("sssrr.org")
             || lower.contains("/sora/")
-            || lower.contains("iamcdn.net");
+            || lower.contains("iamcdn.net")
+            || lower.contains("alibabacdn.net");
     }
 
     private void prepareAndPlayCurrentStream() {
@@ -1928,6 +2570,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             activePlaybackSessionGen = -1L;
             ++pendingPrepareGen;
             cancelActiveProxySession();
+            trackTorrentStream(null);
             hasProxyBufferTelemetry = false;
             resetBufferProgress(0L);
             pauseAfterRestoreFrame = false;
@@ -1971,14 +2614,16 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
         StreamItem item = streams.get(currentStreamIdx);
         updateQualityLabel();
+        trackTorrentStream(isLocalTorrentStreamUrl(item.url) ? item.url : null);
 
         final long nextBufferSession = ++bufferSessionCounter;
         activeBufferSessionId = nextBufferSession;
         hasProxyBufferTelemetry = false;
 
         boolean isLocalOffline = isLocalOfflineUrl(item.url);
+        boolean isLoopbackDirect = isLoopbackDirectUrl(item.url);
         currentStreamIsLocalOffline = isLocalOffline;
-        if (isLocalOffline) {
+        if (isLoopbackDirect) {
             useProxyForAttempt = false;
         }
         resetBufferProgress(pendingSeekMs);
@@ -2017,10 +2662,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
         playbackFailed = false;
         loadingEpisode = false;
         subtitlesAttached = false;
+        autoSelectedEmbeddedSubtitle = false;
         pendingSlaveSubtitleLabels.clear();
         slaveSubtitleLabelsById.clear();
         updateEpisodeNavButtons();
         updateMediaSessionMetadata();
+        requestMenuStatePublish();
         updateMediaSessionPlaybackState(
             pauseAfterFirstFrame ? PlaybackState.STATE_PAUSED : PlaybackState.STATE_BUFFERING
         );
@@ -2070,7 +2717,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             activePlaybackSessionGen = ++sessionCounter;
             streamPreparedWallMs = SystemClock.elapsedRealtime();
             mediaPlayer.play();
-            uiHandler.postDelayed(loadWatchdogRunnable, LOAD_WATCHDOG_TIMEOUT_MS);
+            uiHandler.postDelayed(loadWatchdogRunnable, effectiveLoadWatchdogMs());
         });
     }
 
@@ -2089,7 +2736,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             ? streams.get(currentStreamIdx).url
             : "";
 
-        if (!triedAlternateTransport && !isLocalOfflineUrl(currentUrl)) {
+        if (!triedAlternateTransport && !isLoopbackDirectUrl(currentUrl)) {
             if (!useProxyForAttempt && !proxyBaseUrl.isEmpty()) {
                 triedAlternateTransport = true;
                 useProxyForAttempt = true;
@@ -2174,6 +2821,30 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * A checked server as the failover rule sees it, with what the web knows about it; null when
+     * the check found no video. A torrent is never checked: it comes with its known resolution.
+     */
+    private ServerFailoverRule.Candidate<ProbeOutcome> failoverCandidate(ProbeOutcome outcome) {
+        if (outcome == null || outcome.option == null) return null;
+        TopAnimesEpisodeResolver.ServerOption opt = outcome.option;
+        FailoverFacts facts = failoverFactsByNume.get(opt.nume);
+        int measured = facts != null ? facts.height : 0;
+        boolean directLink = facts != null && facts.directLink;
+        String audio = inferServerOptionAudioTag(opt);
+        if (isTorrentServerOption(opt)) {
+            return new ServerFailoverRule.Candidate<>(
+                opt.nume, opt.providerKind, directLink, true, audio, measured,
+                facts != null && facts.unavailable, outcome
+            );
+        }
+        if (outcome.resolved == null || !outcome.resolved.ok || outcome.resolved.streams.isEmpty()) return null;
+        int checked = TopAnimesEpisodeResolver.scoreEmbedQuality(outcome.resolved);
+        return new ServerFailoverRule.Candidate<>(
+            opt.nume, opt.providerKind, directLink, false, audio, Math.max(checked, measured), false, outcome
+        );
+    }
+
     private String inferServerAudioTag(String serverNume) {
         if (serverNume == null || serverNume.isEmpty()) return "";
         for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
@@ -2184,8 +2855,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
         return "";
     }
 
-    private static String inferServerOptionAudioTag(TopAnimesEpisodeResolver.ServerOption opt) {
-        if (opt == null || opt.label == null) return "";
+    /** The server's audio for the failover rule: the web's (failoverAudio), else guessed from its name. */
+    private String inferServerOptionAudioTag(TopAnimesEpisodeResolver.ServerOption opt) {
+        if (opt == null) return "";
+        FailoverFacts facts = failoverFactsByNume.get(opt.nume);
+        if (facts != null) return facts.audio;
+        if (opt.label == null) return "";
         String lower = opt.label.toLowerCase(Locale.ROOT);
         if (lower.contains("dub") || lower.contains("pt-br") || lower.contains("portugu")) {
             return "DUB";
@@ -2200,6 +2875,26 @@ public class VlcPlayerActivity extends AppCompatActivity {
         List<TopAnimesEpisodeResolver.ServerOption> candidates,
         long resumePositionMs
     ) {
+        triggerBestServerFailover(candidates, resumePositionMs, inferServerAudioTag(selectedServerNume));
+    }
+
+    /**
+     * Probes the candidates and plays the best by the app's single failover rule
+     * (ServerFailoverRule, the web's failoverRule.ts): preferredAudioTag's audio first (DUB, LEG; a
+     * multi-audio server keeps either), then resolution, provider and the list's order; a torrent
+     * only with the option on, after every HTTP server. The checks run at once for up to
+     * ServerFailoverRule.PROBE_DEADLINE_MS (then the best that answered, or the first that works).
+     * When none is left, one new round with fresh links before the error.
+     */
+    private void triggerBestServerFailover(
+        List<TopAnimesEpisodeResolver.ServerOption> candidates,
+        long resumePositionMs,
+        String preferredAudioTag
+    ) {
+        final String currentAudioTag = preferredAudioTag == null ? "" : preferredAudioTag;
+        final Set<String> failedAtStart = new HashSet<>(failedServerNumes);
+        final boolean allowTorrent = allowTorrentFailover;
+        clearMenuPendingSelection();
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
         ++pendingPrepareGen;
@@ -2228,13 +2923,17 @@ public class VlcPlayerActivity extends AppCompatActivity {
         stopMediaPlayerAsync(true, null);
 
         bgExecutor.execute(() -> {
-            String currentAudioTag = inferServerAudioTag(selectedServerNume);
             CompletionService<ProbeOutcome> ecs = new ExecutorCompletionService<>(bgExecutor);
             List<Future<ProbeOutcome>> futures = new ArrayList<>();
             for (int i = 0; i < candidates.size(); i++) {
                 final int idx = i;
                 final TopAnimesEpisodeResolver.ServerOption opt = candidates.get(i);
                 futures.add(ecs.submit(() -> {
+                    if (isTorrentServerOption(opt)) {
+                        // A torrent is not checked (an embed resolver cannot open a magnet): P2P
+                        // traffic starts only once it is chosen, and only with the option on.
+                        return new ProbeOutcome(opt, idx, null);
+                    }
                     TopAnimesEpisodeResolver.ResolvedEmbedData cached;
                     synchronized (embedProbeCache) {
                         cached = embedProbeCache.get(opt.embedUrl);
@@ -2255,50 +2954,63 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 }));
             }
 
-            ProbeOutcome best = null;
-            int bestSameAudio = -1;
-            int bestQ = -1;
-            int bestP = -1;
-            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(16);
-
-            for (int received = 0; received < futures.size(); received++) {
-                long remainingMs = Math.max(100L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
-                if (System.nanoTime() >= deadlineNs) break;
+            List<ServerFailoverRule.Candidate<ProbeOutcome>> usable = new ArrayList<>();
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ServerFailoverRule.PROBE_DEADLINE_MS);
+            boolean anyWorking = false;
+            int received = 0;
+            while (received < futures.size() && gen == episodeLoadGen.get()) {
+                long remainingNs = deadlineNs - System.nanoTime();
+                // After the deadline: the best that already works, or the first one that does.
+                if (remainingNs <= 0L && anyWorking) break;
+                Future<ProbeOutcome> done;
                 try {
-                    Future<ProbeOutcome> done = ecs.poll(remainingMs, TimeUnit.MILLISECONDS);
-                    if (done == null) break;
-                    ProbeOutcome outcome = done.get();
-                    if (outcome != null && outcome.resolved != null
-                        && outcome.resolved.ok && !outcome.resolved.streams.isEmpty()) {
-                        int sameAudio = (!currentAudioTag.isEmpty()
-                            && currentAudioTag.equals(inferServerOptionAudioTag(outcome.option))) ? 1 : 0;
-                        int q = TopAnimesEpisodeResolver.scoreEmbedQuality(outcome.resolved);
-                        int p = TopAnimesEpisodeResolver.providerPriority(outcome.option.providerKind);
-                        if (best == null
-                            || sameAudio > bestSameAudio
-                            || (sameAudio == bestSameAudio && q > bestQ)
-                            || (sameAudio == bestSameAudio && q == bestQ && p > bestP)
-                            || (sameAudio == bestSameAudio && q == bestQ && p == bestP && outcome.orderIndex < best.orderIndex)) {
-                            best = outcome;
-                            bestSameAudio = sameAudio;
-                            bestQ = q;
-                            bestP = p;
-                        }
-                    }
-                } catch (Exception ignored) {
+                    // In short waits, to stop as soon as this episode is left
+                    long halfSecondNs = TimeUnit.MILLISECONDS.toNanos(500L);
+                    done = ecs.poll(
+                        remainingNs > 0L ? Math.min(remainingNs, halfSecondNs) : halfSecondNs,
+                        TimeUnit.NANOSECONDS
+                    );
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
+                if (done == null) continue;
+                received++;
+                ServerFailoverRule.Candidate<ProbeOutcome> candidate;
+                try {
+                    candidate = failoverCandidate(done.get());
+                } catch (Exception ignored) {
+                    continue;
+                }
+                if (candidate == null) continue;
+                usable.add(candidate);
+                if (!candidate.torrent) anyWorking = true;
             }
 
             for (Future<ProbeOutcome> f : futures) {
                 if (!f.isDone()) f.cancel(true);
             }
 
-            final ProbeOutcome winner = best;
+            // The rule's last tie-break is the server list's order, not the order the answers came in.
+            Collections.sort(usable, (a, b) -> Integer.compare(a.value.orderIndex, b.value.orderIndex));
+            final ServerFailoverRule.Candidate<ProbeOutcome> best =
+                ServerFailoverRule.best(usable, failedAtStart, currentAudioTag, allowTorrent, 0);
+            final ProbeOutcome winner = best == null ? null : best.value;
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
                 if (winner == null) {
                     for (TopAnimesEpisodeResolver.ServerOption failedOpt : candidates) {
                         failedServerNumes.add(failedOpt.nume);
+                    }
+                    if (!retriedFreshServerEmbeds && !serverOptions.isEmpty()) {
+                        // Like the web: one new round with fresh links before giving up.
+                        retriedFreshServerEmbeds = true;
+                        failedServerNumes.clear();
+                        synchronized (embedProbeCache) {
+                            embedProbeCache.clear();
+                        }
+                        triggerBestServerFailover(new ArrayList<>(serverOptions), resumePositionMs, currentAudioTag);
+                        return;
                     }
                     loadingEpisode = false;
                     playbackFailed = true;
@@ -2307,6 +3019,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     errorOverlay.setVisibility(View.VISIBLE);
                     updateEpisodeNavButtons();
                     setControlsVisible(true);
+                    return;
+                }
+
+                if (best.torrent) {
+                    // An allowed torrent: started now, as when it is picked in the menu.
+                    showLoading("Trocando para " + winner.option.label + "...");
+                    Toast.makeText(
+                        VlcPlayerActivity.this,
+                        ServerFailoverRule.notice(winner.option.label, best.height > 0 ? best.height + "p" : ""),
+                        Toast.LENGTH_SHORT
+                    ).show();
+                    bgExecutor.execute(() -> resolveTorrentSwitch(winner.option, gen, resumePositionMs));
                     return;
                 }
 
@@ -2333,11 +3057,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 updateQualityLabel();
                 updateEpisodeNavButtons();
 
-                String qLabel = TopAnimesEpisodeResolver.getBestQualityLabel(winner.resolved);
                 Toast.makeText(
                     VlcPlayerActivity.this,
-                    "Falha no servidor — trocado para " + winner.option.label
-                        + (qLabel.isEmpty() ? "" : " (" + qLabel + ")"),
+                    ServerFailoverRule.notice(
+                        winner.option.label,
+                        TopAnimesEpisodeResolver.getBestQualityLabel(winner.resolved)
+                    ),
                     Toast.LENGTH_SHORT
                 ).show();
 
@@ -2375,7 +3100,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
 
     private void downloadAndAttachSubtitles(final long expectedSession) {
         if (localSubtitleUri != null && mediaPlayer != null && isActivityStarted) {
-            attachSubtitleSlave(localSubtitleUri, !userDisabledSubtitles, "Legenda local");
+            autoSelectedEmbeddedSubtitle = true;
+            attachSubtitleSlave(localSubtitleUri, !userDisabledSubtitles, LOCAL_SUBTITLE_LABEL);
         }
         if (subtitles.isEmpty()) return;
 
@@ -2536,13 +3262,15 @@ public class VlcPlayerActivity extends AppCompatActivity {
         btnPlayBottom.setOnClickListener(v -> togglePlayPause());
         btnMute.setOnClickListener(v -> toggleMute());
 
-        btnRew5.setOnClickListener(v -> seekByMs(-5000L, "-5s"));
-        btnFwd5.setOnClickListener(v -> seekByMs(5000L, "+5s"));
+        btnRew5.setOnClickListener(v -> seekByMs(-5000L, null));
+        btnFwd5.setOnClickListener(v -> seekByMs(5000L, null));
         btnSkipIntro.setOnClickListener(v ->
             seekByMs(skipIntroSeconds * 1000L, "+" + skipIntroSeconds + "s Abertura")
         );
 
         btnPrevEp.setOnClickListener(v -> {
+            closeSettingsMenu();
+            closeEpisodesDrawer();
             if (!prevUrl.isEmpty()) {
                 loadEpisodeInFullscreen(prevUrl);
             } else if (hasPrevFlag) {
@@ -2550,12 +3278,45 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         });
         btnNextEp.setOnClickListener(v -> {
+            closeSettingsMenu();
+            closeEpisodesDrawer();
             if (!nextUrl.isEmpty()) {
+                hideNextEpisodeNotice();
                 loadEpisodeInFullscreen(nextUrl);
             } else if (hasNextFlag) {
+                hideNextEpisodeNotice();
                 finishWithAction("next");
+            } else {
+                NextButtonMode mode = resolveNextButtonMode(
+                    false,
+                    hasAlternateAudioNextForCurrentEpisode(),
+                    hasUpcomingNextForCurrentEpisode()
+                );
+                showNextEpisodeNotice(mode);
             }
         });
+        if (nextNoticeCloseBtn != null) {
+            nextNoticeCloseBtn.setOnClickListener(v -> {
+                hideNextEpisodeNotice();
+                scheduleControlsAutoHide();
+            });
+        }
+        if (nextNoticeCard != null) {
+            nextNoticeCard.setOnClickListener(v -> {
+                // Consume clicks inside notice card
+            });
+        }
+        if (nextNoticeActionBtn != null) {
+            nextNoticeActionBtn.setOnClickListener(v -> {
+                String targetUrl = altAudioNextUrl;
+                hideNextEpisodeNotice();
+                if (!targetUrl.isEmpty()) {
+                    leaveCurrentEpisode(true);
+                    episodeUrl = targetUrl;
+                    finishWithAction("select", false);
+                }
+            });
+        }
 
         btnEpisodes.setOnClickListener(v -> openEpisodesDrawer());
         findViewById(R.id.vlc_btn_close_episodes).setOnClickListener(v -> closeEpisodesDrawer());
@@ -2564,27 +3325,36 @@ public class VlcPlayerActivity extends AppCompatActivity {
             // Consume clicks inside drawer
         });
 
-        btnQuality.setOnClickListener(v -> openSettingsMenu("quality"));
-        btnTracks.setOnClickListener(v -> openSettingsMenu("subs"));
-        btnSettings.setOnClickListener(v -> openSettingsMenu("main"));
+        btnQuality.setOnClickListener(v -> toggleSettingsMenu("quality"));
+        btnSubtitles.setOnClickListener(v -> toggleSettingsMenu("tracks:subs"));
+        btnAudio.setOnClickListener(v -> toggleSettingsMenu("tracks:audio"));
+        btnSettings.setOnClickListener(v -> toggleSettingsMenu("main"));
+        btnSettingsBackground = btnSettings.getBackground();
+        btnEpisodesBackground = btnEpisodes.getBackground();
+        // Like the web's ResizeObserver: a new width, or new texts on the bar, fit it again.
+        bottomControlsRow.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (fittingBar) return;
+            if (r - l != fittedBarWidth || !barContentKey().equals(fittedBarContent)) requestBarFit();
+        });
+        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            btnSettings.setOnLongClickListener(v -> {
+                ignoreMenuModelForDebug = !ignoreMenuModelForDebug;
+                Toast.makeText(
+                    this,
+                    "Menu simples (teste): " + (ignoreMenuModelForDebug ? "ligado" : "desligado"),
+                    Toast.LENGTH_SHORT
+                ).show();
+                refreshOpenSettingsMenu();
+                updateBarButtons();
+                return true;
+            });
+        }
         if (btnCast != null) {
             btnCast.setOnClickListener(v -> openCastMenu());
         }
         settingsOverlay.setOnClickListener(v -> closeSettingsMenu());
         findViewById(R.id.vlc_settings_card).setOnClickListener(v -> {
             // Consume clicks inside card
-        });
-        settingsHeader.setOnClickListener(v -> {
-            if ("cast_quality".equals(settingsTab)
-                || "cast_subs".equals(settingsTab)
-                || "cast_audio".equals(settingsTab)
-                || "cast_scale".equals(settingsTab)) {
-                renderSettingsTab("cast");
-            } else if ("quality".equals(settingsTab) || "subs".equals(settingsTab) || "cast".equals(settingsTab)) {
-                closeSettingsMenu();
-            } else {
-                renderSettingsTab("main");
-            }
         });
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -2618,7 +3388,12 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     if (!hasPlaybackStartedForStream) {
                         firstTimeChangedMs = target;
                     }
-                    long prevPos = lastKnownPositionMs;
+                    long prevPos = resolveNextSeekOriginMs(
+                        activeSeekOriginMs,
+                        activeSeekTargetMs,
+                        lastKnownPositionMs,
+                        target
+                    );
                     clearPendingInteractiveSeek();
                     commitPlayerSeek(prevPos, target);
                 }
@@ -2927,6 +3702,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             return;
         }
         userInitiatedPause = false;
+        flushPendingInteractiveSeekIfAny();
         if (activeSeekTargetMs >= 0L) {
             activeSeekIssuedElapsedMs = SystemClock.elapsedRealtime();
         }
@@ -2971,21 +3747,17 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     togglePlayPause();
                     break;
                 case KeyEvent.KEYCODE_MEDIA_NEXT:
-                    if (!loadingEpisode) {
-                        if (!nextUrl.isEmpty()) {
-                            loadEpisodeInFullscreen(nextUrl);
-                        } else if (hasNextFlag) {
-                            finishWithAction("next");
-                        }
+                    if (!nextUrl.isEmpty()) {
+                        loadEpisodeInFullscreen(nextUrl);
+                    } else if (hasNextFlag) {
+                        finishWithAction("next");
                     }
                     break;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                    if (!loadingEpisode) {
-                        if (!prevUrl.isEmpty()) {
-                            loadEpisodeInFullscreen(prevUrl);
-                        } else if (hasPrevFlag) {
-                            finishWithAction("prev");
-                        }
+                    if (!prevUrl.isEmpty()) {
+                        loadEpisodeInFullscreen(prevUrl);
+                    } else if (hasPrevFlag) {
+                        finishWithAction("prev");
                     }
                     break;
                 default:
@@ -3035,6 +3807,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         } else {
             pendingPauseFromNoisyAudio = false;
             userInitiatedPause = false;
+            flushPendingInteractiveSeekIfAny();
             if (activeSeekTargetMs >= 0L) {
                 activeSeekIssuedElapsedMs = SystemClock.elapsedRealtime();
             }
@@ -3091,34 +3864,74 @@ public class VlcPlayerActivity extends AppCompatActivity {
         long target = current + deltaMs;
         if (target < 0L) target = 0L;
         if (total > 0L && target > total) target = total;
-        userSeekedInCurrentStream = true;
-        if (!hasPlaybackStartedForStream) {
-            firstTimeChangedMs = target;
-        }
-        if (seekOnlyHud) {
-            if (pendingInteractiveSeekMs < 0L) {
-                pendingInteractiveSeekPrevPosMs =
-                    (hasRecentSeekAnchor && activeSeekOriginMs >= 0L) ? activeSeekOriginMs : current;
+        long movedMs = Math.abs(target - current);
+        boolean shouldCoalesce = seekOnlyHud || badgeText == null;
+        if (movedMs > 0L) {
+            userSeekedInCurrentStream = true;
+            if (!hasPlaybackStartedForStream) {
+                firstTimeChangedMs = target;
             }
-            pendingInteractiveSeekMs = target;
-            lastKnownPositionMs = target;
-            timeCurrentView.setText(formatMs(target));
-            seekBar.setProgress((int) Math.min(Integer.MAX_VALUE, target));
-            uiHandler.removeCallbacks(commitInteractiveSeekRunnable);
-            uiHandler.postDelayed(commitInteractiveSeekRunnable, INTERACTIVE_SEEK_COALESCE_MS);
+            if (shouldCoalesce) {
+                if (pendingInteractiveSeekMs < 0L) {
+                    pendingInteractiveSeekPrevPosMs = hasRecentSeekAnchor
+                        ? resolveNextSeekOriginMs(activeSeekOriginMs, activeSeekTargetMs, current, target)
+                        : current;
+                } else {
+                    pendingInteractiveSeekPrevPosMs = resolveNextSeekOriginMs(
+                        pendingInteractiveSeekPrevPosMs,
+                        pendingInteractiveSeekMs,
+                        current,
+                        target
+                    );
+                }
+                pendingInteractiveSeekMs = target;
+                lastKnownPositionMs = target;
+                timeCurrentView.setText(formatMs(target));
+                seekBar.setProgress((int) Math.min(Integer.MAX_VALUE, target));
+                uiHandler.removeCallbacks(commitInteractiveSeekRunnable);
+                uiHandler.postDelayed(commitInteractiveSeekRunnable, INTERACTIVE_SEEK_COALESCE_MS);
+            } else {
+                long prevPos;
+                if (pendingInteractiveSeekMs >= 0L) {
+                    prevPos = resolveNextSeekOriginMs(
+                        pendingInteractiveSeekPrevPosMs,
+                        pendingInteractiveSeekMs,
+                        current,
+                        target
+                    );
+                } else if (hasRecentSeekAnchor) {
+                    prevPos = resolveNextSeekOriginMs(activeSeekOriginMs, activeSeekTargetMs, current, target);
+                } else {
+                    prevPos = current;
+                }
+                clearPendingInteractiveSeek();
+                timeCurrentView.setText(formatMs(target));
+                seekBar.setProgress((int) Math.min(Integer.MAX_VALUE, target));
+                commitPlayerSeek(prevPos, target);
+            }
+        }
+
+        String displayBadge;
+        if (badgeText != null) {
+            buttonSeekStreakDir = 0;
+            buttonSeekStreakTotalMs = 0L;
+            displayBadge = badgeText;
         } else {
-            long prevPos = pendingInteractiveSeekMs >= 0L
-                ? pendingInteractiveSeekPrevPosMs
-                : (hasRecentSeekAnchor && activeSeekOriginMs >= 0L ? activeSeekOriginMs : current);
-            clearPendingInteractiveSeek();
-            timeCurrentView.setText(formatMs(target));
-            seekBar.setProgress((int) Math.min(Integer.MAX_VALUE, target));
-            commitPlayerSeek(prevPos, target);
+            int dir = deltaMs < 0L ? -1 : 1;
+            long stepForBadge = movedMs > 0L ? movedMs : Math.abs(deltaMs);
+            if (buttonSeekStreakDir == dir) {
+                buttonSeekStreakTotalMs += movedMs;
+            } else {
+                buttonSeekStreakDir = dir;
+                buttonSeekStreakTotalMs = movedMs;
+            }
+            long shownMs = buttonSeekStreakTotalMs > 0L ? buttonSeekStreakTotalMs : stepForBadge;
+            displayBadge = formatAccumulatedSeekBadge(dir, shownMs);
         }
 
         if (gestureBadge != null) gestureBadge.setVisibility(View.GONE);
         if (seekBadge != null) {
-            seekBadge.setText(badgeText);
+            seekBadge.setText(displayBadge);
             seekBadge.setVisibility(View.VISIBLE);
         }
         if (seekOnlyHud) {
@@ -3128,7 +3941,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         } else {
             if (seekBadge != null) {
                 uiHandler.removeCallbacks(hideSeekBadgeRunnable);
-                uiHandler.postDelayed(hideSeekBadgeRunnable, 700L);
+                uiHandler.postDelayed(hideSeekBadgeRunnable, 1200L);
             }
             if (refreshAutoHide || controlsVisible) {
                 scheduleControlsAutoHide();
@@ -3193,6 +4006,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (visible) {
             scheduleControlsAutoHide();
         } else {
+            hideNextEpisodeNotice();
             uiHandler.removeCallbacks(hideControlsRunnable);
         }
     }
@@ -3208,12 +4022,14 @@ public class VlcPlayerActivity extends AppCompatActivity {
     }
 
     private void updateQualityLabel() {
-        if (btnQuality == null) return;
+        if (btnQualityLabel == null) return;
         if (streams.isEmpty() || currentStreamIdx < 0 || currentStreamIdx >= streams.size()) {
-            btnQuality.setText("Auto");
-            return;
+            btnQualityLabel.setText("Auto");
+        } else {
+            String label = streams.get(currentStreamIdx).label;
+            btnQualityLabel.setText(label == null || label.trim().isEmpty() ? "Auto" : label);
         }
-        btnQuality.setText(streams.get(currentStreamIdx).label);
+        updateBarButtons();
     }
 
     // -------------------------------------------------------------------------
@@ -3221,15 +4037,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
     // -------------------------------------------------------------------------
 
     private void openEpisodesDrawer() {
+        hideNextEpisodeNotice();
         closeSettingsMenu();
-        uiHandler.removeCallbacks(hideControlsRunnable);
-        setControlsVisible(true);
         populateEpisodesDrawer();
         episodesOverlay.setVisibility(View.VISIBLE);
+        // Shown after the list is open, so the auto-hide sees it and leaves the bar on screen.
+        setControlsVisible(true);
+        updateBarButtons();
     }
 
     private void closeEpisodesDrawer() {
         episodesOverlay.setVisibility(View.GONE);
+        updateBarButtons();
         scheduleControlsAutoHide();
     }
 
@@ -3368,14 +4187,49 @@ public class VlcPlayerActivity extends AppCompatActivity {
         loadEpisodeInFullscreen(rawTargetUrl, true);
     }
 
-    private void loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress) {
-        OfflineDownloadsPlugin.OfflinePlaybackInfo offlineHit =
-            OfflineDownloadsPlugin.findCompletedDownloadForEpisodeUrl(this, rawTargetUrl);
-        if (offlineHit != null && offlineHit.playbackUrl != null && !offlineHit.playbackUrl.isEmpty()) {
+    /** Saves where the outgoing episode stopped; one that never played keeps what it had saved. */
+    private void leaveCurrentEpisode(boolean saveOutgoingProgress) {
+        if (episodeHasPlayed) {
             if (saveOutgoingProgress) {
                 captureCurrentPositionMs();
                 saveCurrentEpisodeProgress(playbackEnded);
             }
+        } else if (visitCreatedByLoad) {
+            visitedEpisodes.remove(canonicalProgressKey(episodeUrl));
+        }
+        episodeHasPlayed = false;
+        visitCreatedByLoad = false;
+    }
+
+    private void recordVisitOfLoadingEpisode(long positionMs) {
+        visitCreatedByLoad = !visitedEpisodes.containsKey(canonicalProgressKey(episodeUrl));
+        recordVisitedEpisode(episodeUrl, episodeTitle, positionMs, 0L, isEpisodeCompletedInPref(episodeUrl));
+    }
+
+    /** Runs {@code load} once the episode just opened stayed on screen for {@code waitMs}. */
+    private void whenEpisodeStays(int gen, long waitMs, Runnable load) {
+        Runnable start = () -> {
+            if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+            switchPace.loadStarted();
+            load.run();
+        };
+        if (waitMs > 0L) uiHandler.postDelayed(start, waitMs);
+        else start.run();
+    }
+
+    private void loadEpisodeInFullscreen(String rawTargetUrl, boolean saveOutgoingProgress) {
+        // The screen changes now; the sites are asked about this episode only if the viewer stays on
+        // it. Trying the same one again is not jumping.
+        final long waitMs = isSameEpisodeUrl(episodeUrl, rawTargetUrl) ? 0L : switchPace.waitToLoad();
+        clearMenuPendingSelection();
+        menuModel = null;
+        menuModelRevision = 0L;
+        lastPublishedMenuState = "";
+        updateBarButtons();
+        OfflineDownloadsPlugin.OfflinePlaybackInfo offlineHit =
+            OfflineDownloadsPlugin.findCompletedDownloadForEpisodeUrl(this, rawTargetUrl);
+        if (offlineHit != null && offlineHit.playbackUrl != null && !offlineHit.playbackUrl.isEmpty()) {
+            leaveCurrentEpisode(saveOutgoingProgress);
             episodeLoadGen.incrementAndGet();
             activePlaybackSessionGen = -1L;
             endReachedHandledSessionGen = -1L;
@@ -3465,16 +4319,19 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 "offline://" + offlineHit.id,
                 "direct"
             ));
-            hydrateMissingServerOptionsInBackground();
-            NativeVlcPlayerPlugin.notifyEpisodeChanged(
-                episodeUrl,
-                seriesTitle,
-                seriesUrl,
-                episodeTitle,
-                isMovieFlag
-            );
+            // The app looks for this episode's servers on the other sites when it is told about it
+            whenEpisodeStays(episodeLoadGen.get(), waitMs, () -> {
+                hydrateMissingServerOptionsInBackground();
+                NativeVlcPlayerPlugin.notifyEpisodeChanged(
+                    episodeUrl,
+                    seriesTitle,
+                    seriesUrl,
+                    episodeTitle,
+                    isMovieFlag
+                );
+            });
 
-            recordVisitedEpisode(episodeUrl, episodeTitle, pendingSeekMs, 0L, isEpisodeCompletedInPref(episodeUrl));
+            recordVisitOfLoadingEpisode(pendingSeekMs);
             persistPendingSessionPref("closed");
             prevUrl = "";
             nextUrl = "";
@@ -3490,10 +4347,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
 
         if (rawTargetUrl != null && rawTargetUrl.trim().toLowerCase(Locale.ROOT).startsWith("anisync://")) {
-            if (saveOutgoingProgress) {
-                captureCurrentPositionMs();
-                saveCurrentEpisodeProgress(playbackEnded);
-            }
+            leaveCurrentEpisode(saveOutgoingProgress);
             episodeUrl = rawTargetUrl.trim();
             for (TopAnimesEpisodeResolver.EpisodeLink ep : seriesEpisodes) {
                 if (isSameEpisodeUrl(ep.url, episodeUrl) && ep.title != null && !ep.title.isEmpty()) {
@@ -3507,13 +4361,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
 
         String normalizedTarget = TopAnimesEpisodeResolver.normalizeSupportedEpisodeUrl(rawTargetUrl);
-        if (normalizedTarget.isEmpty()) return;
+        if (normalizedTarget.isEmpty()) {
+            String fallbackTarget = rawTargetUrl != null ? rawTargetUrl.trim() : "";
+            if (!fallbackTarget.isEmpty()) {
+                leaveCurrentEpisode(saveOutgoingProgress);
+                episodeUrl = fallbackTarget;
+                finishWithAction("select", false);
+            }
+            return;
+        }
 
         // Flush progress of the outgoing episode before resetting state
-        if (saveOutgoingProgress) {
-            captureCurrentPositionMs();
-            saveCurrentEpisodeProgress(playbackEnded);
-        }
+        leaveCurrentEpisode(saveOutgoingProgress);
 
         final int gen = episodeLoadGen.incrementAndGet();
         activePlaybackSessionGen = -1L;
@@ -3575,7 +4434,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
         episodeTitle = formatEpisodeTitleWithSeries(seriesTitle, episodeTitle);
         episodeUrl = normalizedTarget;
-        recordVisitedEpisode(episodeUrl, episodeTitle, pendingSeekMs, 0L, isEpisodeCompletedInPref(episodeUrl));
+        recordVisitOfLoadingEpisode(pendingSeekMs);
         persistPendingSessionPref("closed");
         prevUrl = "";
         nextUrl = "";
@@ -3586,10 +4445,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
         updateEpisodeNavButtons();
 
         final String preferredNume = selectedServerNume;
+        whenEpisodeStays(gen, waitMs, () -> resolveEpisodeInBackground(normalizedTarget, preferredNume, gen));
+    }
+
+    private void resolveEpisodeInBackground(String normalizedTarget, String preferredNume, int gen) {
+        final Future<TopAnimesEpisodeResolver.ResolvedEpisodeData> load = episodeLoads.start(
+            normalizedTarget,
+            () -> TopAnimesEpisodeResolver.resolveEpisode(normalizedTarget, preferredNume)
+        );
         bgExecutor.execute(() -> {
             try {
-                TopAnimesEpisodeResolver.ResolvedEpisodeData resolved =
-                    TopAnimesEpisodeResolver.resolveEpisode(normalizedTarget, preferredNume);
+                TopAnimesEpisodeResolver.ResolvedEpisodeData resolved = load.get();
+                if (gen != episodeLoadGen.get()) return;
 
                 if (seriesEpisodes.isEmpty() && resolved.seriesUrl != null && !resolved.seriesUrl.isEmpty()) {
                     List<TopAnimesEpisodeResolver.EpisodeLink> fetchedEps =
@@ -3673,7 +4540,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
                     updateEpisodeNavButtons();
                     prepareAndPlayCurrentStream();
                 });
-            } catch (Exception e) {
+            } catch (CancellationException e) {
+                // Left behind: another episode is on screen
+            } catch (Exception failure) {
+                final Throwable e = failure instanceof ExecutionException ? failure.getCause() : failure;
                 Log.e(TAG, "Failed loading episode in fullscreen: " + normalizedTarget, e);
                 uiHandler.post(() -> {
                     if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
@@ -3700,18 +4570,256 @@ public class VlcPlayerActivity extends AppCompatActivity {
     // In-Overlay Dark Settings Menu (matches Web Settings Popover)
     // -------------------------------------------------------------------------
 
+    /** Opens the menu from the bar (gear, quality, subtitles, TV): its first screen has no back arrow. */
     private void openSettingsMenu(String tab) {
         closeEpisodesDrawer();
-        uiHandler.removeCallbacks(hideControlsRunnable);
-        setControlsVisible(true);
         settingsOverlay.setVisibility(View.VISIBLE);
-        renderSettingsTab(tab);
+        // Shown after the menu is open, so the auto-hide sees it and leaves the bar on screen, like
+        // the web: the bar used to vanish under the open menu 3 s later while the video played.
+        setControlsVisible(true);
+        settingsFromGear = false;
+        showSettingsScreen(tab);
+    }
+
+    /** A bar button, like the web's: it closes the menu when its own menu is open, otherwise opens it. */
+    private void toggleSettingsMenu(String tab) {
+        hideNextEpisodeNotice();
+        boolean open = settingsOverlay.getVisibility() == View.VISIBLE;
+        if (PlayerBarButtons.tapClosesMenu(tab, open, settingsTab, menuUiState.tab)) {
+            closeSettingsMenu();
+        } else {
+            openSettingsMenu(tab);
+        }
     }
 
     private void closeSettingsMenu() {
         stopCastDiscoveryIfRunning();
         settingsOverlay.setVisibility(View.GONE);
+        menuRenderer.onMenuClosed();
+        menuUiState.reset();
+        updateBarButtons();
         scheduleControlsAutoHide();
+    }
+
+    /**
+     * Places the menu for the current screen size and draws the screen asked for.
+     * "tracks:audio" and "tracks:subs" open the Áudio or the Legendas panel.
+     */
+    private void showSettingsScreen(String tab) {
+        String screen = tab == null || tab.isEmpty() ? "main" : tab;
+        if (screen.startsWith("tracks:")) {
+            String section = "tracks:subs".equals(screen) ? "subs" : "audio";
+            // Like the web: another section closes the filter or sort list left open.
+            if (!section.equals(menuUiState.tab)) menuUiState.openMenu = null;
+            menuUiState.tab = section;
+            screen = "tracks";
+        }
+        settingsTab = screen;
+        boolean tracksPanel = "tracks".equals(settingsTab);
+        Configuration config = getResources().getConfiguration();
+        int barRowHeightPx = (bottomControlsRow != null && bottomBar != null)
+            ? (bottomControlsRow.getHeight() + bottomBar.getPaddingBottom())
+            : 0;
+        menuRenderer.applyPlacement(
+            PlayerMenuPlacement.compute(config.screenWidthDp, config.screenHeightDp, tracksPanel),
+            barRowHeightPx
+        );
+        PlayerMenuSnapshot snapshot = buildMenuSnapshot();
+        switch (settingsTab) {
+            case "main":
+                menuRenderer.showMain(PlayerMenuComposer.main(menuModelToDraw(), snapshot));
+                break;
+            case "quality":
+                menuRenderer.showQuality(PlayerMenuComposer.quality(menuModelToDraw(), snapshot), settingsFromGear);
+                break;
+            case "speed":
+                menuRenderer.showSpeed(PlayerSpeeds.OPTIONS, currentSpeed, settingsFromGear);
+                break;
+            case "scale":
+                menuRenderer.showScale(menuScaleModes(), currentScaleIdx, settingsFromGear);
+                break;
+            case "tracks": {
+                PlayerMenuModel model = menuModelToDraw();
+                menuRenderer.showTracks(
+                    PlayerMenuComposer.audioTab(model, snapshot, menuUiState),
+                    PlayerMenuComposer.subtitleTab(model, snapshot, menuUiState),
+                    PlayerMenuComposer.strip(model, snapshot),
+                    menuUiState,
+                    settingsFromGear,
+                    AUDIO_OUTPUT_IDS,
+                    AUDIO_OUTPUT_LABELS,
+                    audioOutputMode
+                );
+                break;
+            }
+            default:
+                renderSettingsTab(settingsTab);
+                break;
+        }
+        updateBarButtons(snapshot);
+    }
+
+    /** The model the menus draw: null (the simple version) while the test switch is on. */
+    private PlayerMenuModel menuModelToDraw() {
+        return ignoreMenuModelForDebug ? null : menuModel;
+    }
+
+    /** Redraws the open menu: a new model, a rotation or a choice made in it. */
+    private void refreshOpenSettingsMenu() {
+        if (settingsOverlay == null || menuRenderer == null || settingsOverlay.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        showSettingsScreen(settingsTab);
+    }
+
+    /** The model's scale modes (with the web's descriptions), or SCALE_LABELS without one. */
+    private List<PlayerMenuModel.ScaleMode> menuScaleModes() {
+        List<PlayerMenuModel.ScaleMode> modes = new ArrayList<>();
+        PlayerMenuModel model = menuModelToDraw();
+        if (model != null) {
+            for (PlayerMenuModel.ScaleMode mode : model.scaleModes) {
+                if (mode.index >= 0 && mode.index < SCALE_OPTIONS.length) modes.add(mode);
+            }
+        }
+        if (modes.isEmpty()) {
+            for (int i = 0; i < SCALE_LABELS.length; i++) {
+                modes.add(new PlayerMenuModel.ScaleMode(SCALE_IDS[i], i, SCALE_LABELS[i], ""));
+            }
+        }
+        return modes;
+    }
+
+    private TopAnimesEpisodeResolver.ServerOption findServerOption(String nume) {
+        if (nume == null || nume.isEmpty()) return null;
+        for (TopAnimesEpisodeResolver.ServerOption option : serverOptions) {
+            if (option != null && nume.equals(option.nume)) return option;
+        }
+        return null;
+    }
+
+    // --- PlayerMenuActions: what a tap in the menus asks for ---
+
+    @Override
+    public void openScreen(String screen) {
+        if (screen == null || screen.isEmpty()) return;
+        if ("tracks".equals(settingsTab) && !screen.startsWith("tracks")) {
+            // Leaving the panel (back to the gear) closes it, as on the web.
+            menuUiState.reset();
+        }
+        settingsFromGear = !"main".equals(screen);
+        showSettingsScreen(screen);
+    }
+
+    @Override
+    public void closeMenu() {
+        closeSettingsMenu();
+    }
+
+    @Override
+    public void selectStream(int index) {
+        if (index < 0 || index >= streams.size()) return;
+        if (index != currentStreamIdx) {
+            currentStreamIdx = index;
+            pendingSeekMs = Math.max(0L, lastKnownPositionMs);
+            triedAlternateTransport = false;
+            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
+            prepareAndPlayCurrentStream();
+        }
+        // A choice keeps the menu open, with the choice checked: its X or a tap outside closes it.
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectSpeed(float speed) {
+        currentSpeed = speed;
+        if (mediaPlayer != null) {
+            mediaPlayer.setRate(currentSpeed);
+        }
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectScale(int index) {
+        if (index < 0 || index >= SCALE_OPTIONS.length) return;
+        currentScaleIdx = index;
+        saveVideoScalePreference(this, scaleIndexToId(index));
+        if (mediaPlayer != null) {
+            mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
+        }
+        Toast.makeText(this, SCALE_LABELS[currentScaleIdx], Toast.LENGTH_SHORT).show();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void restartFromBeginning() {
+        closeSettingsMenu();
+        seekByMs(-captureCurrentPositionMs(), "Início");
+    }
+
+    @Override
+    public void selectServer(String nume) {
+        TopAnimesEpisodeResolver.ServerOption option = findServerOption(nume);
+        if (option == null) return;
+        clearMenuPendingSelection();
+        if (!option.nume.equals(selectedServerNume)) {
+            // The panel stays open, like the web's: it shows the new server once it loads.
+            switchServerInFullscreen(option);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectServerWithAudio(String nume, String audioChipId, String audioLanguageKey) {
+        TopAnimesEpisodeResolver.ServerOption option = findServerOption(nume);
+        if (option == null) return;
+        menuPendingSelection = new PlayerMenuSnapshot.Pending(option.nume, audioChipId, audioLanguageKey);
+        if (!option.nume.equals(selectedServerNume)) {
+            switchServerInFullscreen(option);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectAudioTrack(int trackId) {
+        preferredAudioTrackId = trackId;
+        if (mediaPlayer != null && mediaPlayer.getAudioTrack() != trackId) {
+            mediaPlayer.setAudioTrack(trackId);
+        }
+        autoSelectedEmbeddedSubtitle = false;
+        userDisabledSubtitles = false;
+        maybeAutoSelectPortugueseSubtitle();
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void selectSubtitleTrack(int trackId) {
+        autoSelectedEmbeddedSubtitle = true;
+        userDisabledSubtitles = trackId == -1;
+        if (mediaPlayer != null) {
+            mediaPlayer.setSpuTrack(trackId);
+        }
+        requestMenuStatePublish();
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void pickLocalSubtitle() {
+        // The menu is still open on return, with the file's subtitle in the list, like the web's.
+        subtitleFilePicker.launch(new String[] { "*/*" });
+    }
+
+    @Override
+    public void selectAudioOutput(String modeId, String modeLabel) {
+        applyAudioOutputMode(modeId, modeLabel);
+        refreshOpenSettingsMenu();
+    }
+
+    @Override
+    public void onMenuUiChanged() {
+        refreshOpenSettingsMenu();
     }
 
     private void updateCastButtonVisual() {
@@ -3880,6 +4988,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         }
         lastCastTargetDevice = device;
         pausePlaybackForAudioRouteOrControl();
+        episodeHasPlayed = true;
         saveCurrentEpisodeProgress(false);
 
         Intent intent = new Intent(this, TvCastService.class);
@@ -3916,6 +5025,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
         String format = media.optString("streamFormat", "mp4");
         boolean preserveActiveController = TvCastService.hasActiveRemoteController();
         pausePlaybackForAudioRouteOrControl();
+        episodeHasPlayed = true;
         saveCurrentEpisodeProgress(false);
 
         TvCastService.clearPreparedLanStreamUrl();
@@ -3955,51 +5065,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
         });
     }
 
+    /**
+     * Screens PlayerMenuRenderer does not draw yet: Transmitir para TV and, until the "Áudio e
+     * Legendas" panel, the server and track lists.
+     */
     private void renderSettingsTab(String tab) {
         settingsTab = tab;
-        settingsItems.removeAllViews();
-
-        if ("main".equals(tab)) {
-            settingsHeader.setVisibility(View.GONE);
-            settingsHeaderDivider.setVisibility(View.GONE);
-
-            if (!serverOptions.isEmpty()) {
-                String srvLabel = "Automático";
-                for (TopAnimesEpisodeResolver.ServerOption o : serverOptions) {
-                    if (o.nume.equals(selectedServerNume)) {
-                        srvLabel = o.label;
-                        break;
-                    }
-                }
-                addSettingsRow("Servidor", srvLabel, false, v -> renderSettingsTab("servers"));
-            }
-
-            String speedLabel = currentSpeed == 1.0f ? "Normal" : (currentSpeed + "×");
-            addSettingsRow("Velocidade", speedLabel, false, v -> renderSettingsTab("speed"));
-
-            addSettingsRow("Áudio", getActiveAudioSummary(), false, v -> renderSettingsTab("audio"));
-            addSettingsRow("Escala de Tela", SCALE_LABELS[currentScaleIdx], false, v -> renderSettingsTab("scale"));
-
-            View div = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
-            );
-            dlp.topMargin = dp(4);
-            dlp.bottomMargin = dp(4);
-            div.setLayoutParams(dlp);
-            div.setBackgroundColor(Color.parseColor("#1AFFFFFF"));
-            settingsItems.addView(div);
-
-            addSettingsRow("Girar Tela", isLandscape() ? "Paisagem" : "Retrato", false, v -> {
-                toggleOrientation();
-                renderSettingsTab("main");
-            });
-            return;
-        }
-
-        settingsHeader.setVisibility(View.VISIBLE);
-        settingsHeaderDivider.setVisibility(View.VISIBLE);
+        boolean castSubTab = "cast_quality".equals(tab)
+            || "cast_subs".equals(tab)
+            || "cast_audio".equals(tab)
+            || "cast_scale".equals(tab);
+        String backTarget = castSubTab ? "cast" : ("cast".equals(tab) || !settingsFromGear ? null : "main");
+        menuRenderer.showLegacy(tab, backTarget);
 
         if ("cast".equals(tab)) {
             settingsHeaderTitle.setText("Transmitir para TV");
@@ -4400,167 +5477,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
             return;
         }
-
-        if ("quality".equals(tab)) {
-            settingsHeaderTitle.setText("Qualidade");
-            for (int i = 0; i < streams.size(); i++) {
-                final int idx = i;
-                addSettingsRow(
-                    streams.get(i).label,
-                    idx == currentStreamIdx ? "✓" : "",
-                    idx == currentStreamIdx,
-                    v -> {
-                        if (idx != currentStreamIdx) {
-                            currentStreamIdx = idx;
-                            pendingSeekMs = Math.max(0L, lastKnownPositionMs);
-                            triedAlternateTransport = false;
-                            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
-                            prepareAndPlayCurrentStream();
-                        }
-                        renderSettingsTab("quality");
-                    }
-                );
-            }
-            return;
-        }
-
-        if ("servers".equals(tab)) {
-            settingsHeaderTitle.setText("Servidores");
-            for (TopAnimesEpisodeResolver.ServerOption opt : serverOptions) {
-                boolean active = opt.nume.equals(selectedServerNume);
-                addSettingsRow(opt.label, active ? "✓" : "", active, v -> {
-                    if (!active) {
-                        switchServerInFullscreen(opt);
-                    }
-                    renderSettingsTab("servers");
-                });
-            }
-            return;
-        }
-
-        if ("speed".equals(tab)) {
-            settingsHeaderTitle.setText("Velocidade");
-            for (float sp : SPEED_OPTIONS) {
-                boolean active = Math.abs(sp - currentSpeed) < 0.01f;
-                String lbl = sp == 1.0f ? "Normal (1×)" : (sp + "×");
-                addSettingsRow(lbl, active ? "✓" : "", active, v -> {
-                    currentSpeed = sp;
-                    if (mediaPlayer != null) {
-                        mediaPlayer.setRate(currentSpeed);
-                    }
-                    renderSettingsTab("speed");
-                });
-            }
-            return;
-        }
-
-        if ("scale".equals(tab)) {
-            settingsHeaderTitle.setText("Escala de Tela");
-            for (int i = 0; i < SCALE_OPTIONS.length; i++) {
-                final int idx = i;
-                boolean active = idx == currentScaleIdx;
-                addSettingsRow(SCALE_LABELS[i], active ? "✓" : "", active, v -> {
-                    currentScaleIdx = idx;
-                    saveVideoScalePreference(this, scaleIndexToId(idx));
-                    if (mediaPlayer != null) {
-                        mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
-                    }
-                    Toast.makeText(this, SCALE_LABELS[currentScaleIdx], Toast.LENGTH_SHORT).show();
-                    renderSettingsTab("scale");
-                });
-            }
-            return;
-        }
-
-        if ("subs".equals(tab)) {
-            settingsHeaderTitle.setText("Legendas");
-            if (mediaPlayer != null) {
-                MediaPlayer.TrackDescription[] spuTracks = mediaPlayer.getSpuTracks();
-                if (spuTracks != null && spuTracks.length > 0) {
-                    int activeSpu = mediaPlayer.getSpuTrack();
-                    Map<Integer, String> spuLabels = buildTrackLabels(spuTracks, false);
-                    for (MediaPlayer.TrackDescription t : spuTracks) {
-                        boolean active = t.id == activeSpu;
-                        String name = spuLabels.get(t.id);
-                        addSettingsRow(name, active ? "✓" : "", active, v -> {
-                            userDisabledSubtitles = (t.id == -1);
-                            if (mediaPlayer != null) mediaPlayer.setSpuTrack(t.id);
-                            renderSettingsTab("subs");
-                        });
-                    }
-                } else {
-                    addSettingsRow("Nenhuma faixa de legenda", "", false, v -> {});
-                }
-            } else {
-                addSettingsRow("Nenhuma faixa de legenda", "", false, v -> {});
-            }
-            addSettingsRow("Carregar legenda local (.srt / .vtt / .ass)", "", false, v -> {
-                closeSettingsMenu();
-                subtitleFilePicker.launch(new String[] { "*/*" });
-            });
-            return;
-        }
-
-        if ("audio".equals(tab)) {
-            settingsHeaderTitle.setText("Áudio");
-            if (mediaPlayer != null) {
-                MediaPlayer.TrackDescription[] audioTracks = mediaPlayer.getAudioTracks();
-                if (audioTracks != null && audioTracks.length > 0) {
-                    int activeAudio = mediaPlayer.getAudioTrack();
-                    Map<Integer, String> audioLabels = buildTrackLabels(audioTracks, true);
-                    for (MediaPlayer.TrackDescription t : audioTracks) {
-                        boolean active = t.id == activeAudio;
-                        String name = audioLabels.get(t.id);
-                        addSettingsRow(name, active ? "✓" : "", active, v -> {
-                            preferredAudioTrackId = t.id;
-                            if (mediaPlayer != null && mediaPlayer.getAudioTrack() != t.id) {
-                                mediaPlayer.setAudioTrack(t.id);
-                            }
-                            renderSettingsTab("audio");
-                        });
-                    }
-                } else {
-                    addSettingsRow("Faixa padrão", "✓", true, v -> renderSettingsTab("audio"));
-                }
-            } else {
-                addSettingsRow("Nenhuma faixa de áudio", "", false, v -> {});
-            }
-
-            View div = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(1)
-            );
-            dlp.topMargin = dp(6);
-            dlp.bottomMargin = dp(6);
-            div.setLayoutParams(dlp);
-            div.setBackgroundColor(Color.parseColor("#1AFFFFFF"));
-            settingsItems.addView(div);
-
-            TextView sectionHeader = new TextView(this);
-            sectionHeader.setText("SAÍDA DE ÁUDIO");
-            sectionHeader.setTextColor(Color.parseColor("#94A3B8"));
-            sectionHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-            sectionHeader.setTypeface(null, Typeface.BOLD);
-            LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            shlp.leftMargin = dp(4);
-            shlp.bottomMargin = dp(6);
-            sectionHeader.setLayoutParams(shlp);
-            settingsItems.addView(sectionHeader);
-
-            for (int i = 0; i < AUDIO_OUTPUT_IDS.length; i++) {
-                final String modeId = AUDIO_OUTPUT_IDS[i];
-                final String modeLabel = AUDIO_OUTPUT_LABELS[i];
-                boolean active = modeId.equals(audioOutputMode);
-                addSettingsRow(modeLabel, active ? "✓" : "", active, v -> {
-                    applyAudioOutputMode(modeId, modeLabel);
-                    renderSettingsTab("audio");
-                });
-            }
-        }
     }
 
     private void applyAudioOutputMode(String modeId, String modeLabel) {
@@ -4579,15 +5495,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
             }
         }
         Toast.makeText(this, "Saída de áudio: " + modeLabel, Toast.LENGTH_SHORT).show();
-    }
-
-    private String getActiveAudioSummary() {
-        if (mediaPlayer == null) return "Padrão";
-        int activeAudio = mediaPlayer.getAudioTrack();
-        if (activeAudio == -1) return "Mudo";
-        MediaPlayer.TrackDescription[] tracks = mediaPlayer.getAudioTracks();
-        String name = buildTrackLabels(tracks, true).get(activeAudio);
-        return name != null && !name.isEmpty() ? name : "Padrão";
     }
 
     private static final Locale PT_BR = Locale.forLanguageTag("pt-BR");
@@ -4674,12 +5581,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         return display.substring(0, 1).toUpperCase(PT_BR) + display.substring(1);
     }
 
-    /** Builds user-facing labels (keyed by ES id) for every track in the list. */
-    private Map<Integer, String> buildTrackLabels(MediaPlayer.TrackDescription[] tracks, boolean audio) {
-        Map<Integer, String> labels = new LinkedHashMap<>();
-        if (tracks == null) return labels;
-
-        // LibVLC media tracks carry the raw language code/description for embedded streams.
+    /** LibVLC media tracks (keyed by ES id): raw language code and description of each stream. */
+    private Map<Integer, IMedia.Track> readMediaTracks() {
         Map<Integer, IMedia.Track> mediaTracks = new HashMap<>();
         IMedia media = mediaPlayer != null ? mediaPlayer.getMedia() : null;
         if (media != null) {
@@ -4695,6 +5598,18 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 media.release();
             }
         }
+        return mediaTracks;
+    }
+
+    /** Builds user-facing labels (keyed by ES id) for every track in the list. */
+    private Map<Integer, String> buildTrackLabels(
+        MediaPlayer.TrackDescription[] tracks,
+        boolean audio,
+        Map<Integer, IMedia.Track> mediaTracks
+    ) {
+        Map<Integer, String> labels = new LinkedHashMap<>();
+        if (tracks == null) return labels;
+        if (mediaTracks == null) mediaTracks = new HashMap<>();
 
         int position = 0;
         Map<String, Integer> seen = new HashMap<>();
@@ -4835,56 +5750,219 @@ public class VlcPlayerActivity extends AppCompatActivity {
                         subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
                     }
                     updateQualityLabel();
-                    if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                        renderSettingsTab(settingsTab);
-                    }
+                    refreshOpenSettingsMenu();
                     prepareAndPlayCurrentStream();
                 });
                 return;
             }
-            TopAnimesEpisodeResolver.ResolvedEmbedData resolved =
-                TopAnimesEpisodeResolver.resolveEmbedWithFallback(
-                    getApplicationContext(),
-                    opt.embedUrl,
-                    referer
-                );
-            uiHandler.post(() -> {
-                if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
-                if (!resolved.ok || resolved.streams.isEmpty()) {
-                    loadingEpisode = false;
-                    playbackFailed = true;
-                    hideLoading();
-                    errorText.setText(
-                        !resolved.errorMessage.isEmpty()
-                            ? resolved.errorMessage
-                            : "Servidor indisponível no momento."
-                    );
-                    errorOverlay.setVisibility(View.VISIBLE);
+            if (isTorrentServerOption(opt)) {
+                resolveTorrentSwitch(opt, gen, resumePos);
+                return;
+            }
+            resolveManualSwitch(opt, gen, resumePos, true);
+        });
+    }
+
+    /** A torrent release (magnet or .torrent), streamed by the torrent engine instead of resolved as an embed. */
+    private boolean isTorrentServerOption(TopAnimesEpisodeResolver.ServerOption opt) {
+        if (opt == null) return false;
+        if ("torrent".equalsIgnoreCase(opt.providerKind) || torrentSourcesByNume.containsKey(opt.nume)) {
+            return true;
+        }
+        String url = opt.embedUrl == null ? "" : opt.embedUrl.trim().toLowerCase(Locale.ROOT);
+        return url.startsWith("magnet:") || url.startsWith("torrent://");
+    }
+
+    /** Number of the episode being played, from the series' episode list; 0 when not listed. */
+    private int currentEpisodeNumber() {
+        for (TopAnimesEpisodeResolver.EpisodeLink ep : seriesEpisodes) {
+            if (ep != null && ep.episodeNumber > 0 && isSameEpisodeUrl(ep.url, episodeUrl)) {
+                return ep.episodeNumber;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Starts streaming the torrent picked in the menu, as the web page does for its torrents, and
+     * plays it. Runs off the UI thread: the engine waits for the torrent's metadata.
+     */
+    private void resolveTorrentSwitch(TopAnimesEpisodeResolver.ServerOption opt, int gen, long resumePos) {
+        String[] source = torrentSourcesByNume.get(opt.nume);
+        String magnet = source != null ? source[0] : "";
+        String dotTorrent = source != null ? source[1] : "";
+        String embed = opt.embedUrl == null ? "" : opt.embedUrl.trim();
+        if (magnet.isEmpty() && embed.toLowerCase(Locale.ROOT).startsWith("magnet:")) magnet = embed;
+        String embedLower = embed.toLowerCase(Locale.ROOT);
+        if (dotTorrent.isEmpty() && (embedLower.startsWith("https://") || embedLower.startsWith("http://"))) {
+            dotTorrent = embed;
+        }
+        final String resolution = source != null && source[2] != null ? source[2] : "";
+
+        final TorrentEnginePlugin.NativeStreamStart started =
+            TorrentEnginePlugin.startStreamForNativePlayer(magnet, dotTorrent, currentEpisodeNumber());
+        uiHandler.post(() -> {
+            if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) {
+                // Another server or episode was picked meanwhile: this torrent is not needed.
+                if (started.ok()) stopTorrentStreamInBackground(started.playbackUrl);
+                return;
+            }
+            if (!started.ok()) {
+                failManualSwitch(opt, resumePos, started.errorMessage);
+                return;
+            }
+            selectedServerNume = opt.nume;
+            referer = "";
+            preferDirect = true;
+            triedAlternateTransport = false;
+            useProxyForAttempt = false;
+            pendingSeekMs = resumePos;
+            castSubtitleSelectionIdx = -2;
+            streams.clear();
+            streams.add(new StreamItem(resolution.isEmpty() ? "Torrent" : resolution, started.playbackUrl));
+            currentStreamIdx = 0;
+            // The release's subtitles are inside the video file: LibVLC lists them as tracks.
+            subtitles.clear();
+            updateQualityLabel();
+            refreshOpenSettingsMenu();
+            prepareAndPlayCurrentStream();
+        });
+    }
+
+    private void stopTorrentStreamInBackground(String playbackUrl) {
+        if (playbackUrl == null || playbackUrl.isEmpty()) return;
+        // Not bgExecutor: it is shut down when the player closes, and this also runs then.
+        Thread stopper = new Thread(() -> TorrentEnginePlugin.stopStreamAtPlaybackUrl(playbackUrl), "torrent-stream-stop");
+        stopper.setDaemon(true);
+        stopper.start();
+    }
+
+    /**
+     * The stream about to play replaces the torrent stream that was playing (or not): the torrent
+     * left behind stops downloading, and the seek bar's buffer follows the new torrent's pieces.
+     */
+    private void trackTorrentStream(String nextTorrentPlaybackUrl) {
+        String previous = activeTorrentPlaybackUrl;
+        activeTorrentPlaybackUrl = nextTorrentPlaybackUrl;
+        uiHandler.removeCallbacks(torrentBufferPollRunnable);
+        if (previous != null && !previous.equals(nextTorrentPlaybackUrl)) {
+            stopTorrentStreamInBackground(previous);
+        }
+        if (nextTorrentPlaybackUrl != null) {
+            uiHandler.post(torrentBufferPollRunnable);
+        }
+    }
+
+    /**
+     * Asks the torrent engine how much of the file is already downloaded ahead of playback, and
+     * keeps the session alive while the player has it open (paused included).
+     */
+    private void pollTorrentBuffer() {
+        final String url = activeTorrentPlaybackUrl;
+        if (url == null || isFinishing() || isDestroyed()) return;
+        final long total = lastKnownDurationMs;
+        // A little before the playing position: the byte offset estimated from the time is approximate.
+        final double fromFraction = total > 0L
+            ? Math.max(0.0, (Math.max(0L, lastKnownPositionMs) / (double) total) - 0.005)
+            : 0.0;
+        try {
+            bgExecutor.execute(() -> {
+                final double endFraction = TorrentEnginePlugin.touchStreamAndQueryBufferedFraction(url, fromFraction);
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || !url.equals(activeTorrentPlaybackUrl)) return;
+                    applyTorrentBufferFraction(endFraction);
+                    uiHandler.postDelayed(torrentBufferPollRunnable, TORRENT_BUFFER_POLL_MS);
+                });
+            });
+        } catch (Exception ignored) {
+            // The player is closing.
+        }
+    }
+
+    private void applyTorrentBufferFraction(double endFraction) {
+        if (endFraction < 0.0 || lastKnownDurationMs <= 0L) return;
+        // The torrent's pieces are the real buffer: VLC's cache estimates no longer apply.
+        hasProxyBufferTelemetry = true;
+        long candidateMs = Math.round(Math.min(1.0, endFraction) * lastKnownDurationMs);
+        bufferedPositionMs = Math.max(0L, Math.min(lastKnownDurationMs, candidateMs));
+        updateSeekBarBufferedProgress();
+    }
+
+    /**
+     * Resolves the server picked in the menu and plays it. The site's error is often passing (an
+     * HTTP 403 that the next request does not get), so a failure is tried once more after
+     * MANUAL_SWITCH_RETRY_MS before failManualSwitch looks for another server. Runs off the UI thread.
+     */
+    private void resolveManualSwitch(
+        TopAnimesEpisodeResolver.ServerOption opt,
+        int gen,
+        long resumePos,
+        boolean mayRetry
+    ) {
+        TopAnimesEpisodeResolver.ResolvedEmbedData resolved =
+            TopAnimesEpisodeResolver.resolveEmbedWithFallback(
+                getApplicationContext(),
+                opt.embedUrl,
+                referer
+            );
+        uiHandler.post(() -> {
+            if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+            if (!resolved.ok || resolved.streams.isEmpty()) {
+                if (mayRetry) {
+                    uiHandler.postDelayed(() -> {
+                        if (isFinishing() || isDestroyed() || gen != episodeLoadGen.get()) return;
+                        bgExecutor.execute(() -> resolveManualSwitch(opt, gen, resumePos, false));
+                    }, MANUAL_SWITCH_RETRY_MS);
                     return;
                 }
-                selectedServerNume = opt.nume;
-                referer = resolved.referer;
-                preferDirect = resolved.preferDirect;
-                triedAlternateTransport = false;
-                useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
-                pendingSeekMs = resumePos;
-                castSubtitleSelectionIdx = -2;
-                streams.clear();
-                for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
-                    streams.add(new StreamItem(sc.label, sc.url));
-                }
-                currentStreamIdx = 0;
-                subtitles.clear();
-                for (TopAnimesEpisodeResolver.SubtitleCandidate sub : resolved.subtitles) {
-                    subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
-                }
-                updateQualityLabel();
-                if (settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE) {
-                    renderSettingsTab(settingsTab);
-                }
-                prepareAndPlayCurrentStream();
-            });
+                failManualSwitch(opt, resumePos, resolved.errorMessage);
+                return;
+            }
+            selectedServerNume = opt.nume;
+            referer = resolved.referer;
+            preferDirect = resolved.preferDirect;
+            triedAlternateTransport = false;
+            useProxyForAttempt = !preferDirect && !proxyBaseUrl.isEmpty();
+            pendingSeekMs = resumePos;
+            castSubtitleSelectionIdx = -2;
+            streams.clear();
+            for (TopAnimesEpisodeResolver.StreamCandidate sc : resolved.streams) {
+                streams.add(new StreamItem(sc.label, sc.url));
+            }
+            currentStreamIdx = 0;
+            subtitles.clear();
+            for (TopAnimesEpisodeResolver.SubtitleCandidate sub : resolved.subtitles) {
+                subtitles.add(new SubtitleItem(sub.label, sub.url, sub.isDefault));
+            }
+            updateQualityLabel();
+            refreshOpenSettingsMenu();
+            prepareAndPlayCurrentStream();
         });
+    }
+
+    /**
+     * The server picked in the menu failed twice: it is marked as failed and the player looks for
+     * another, as when playback fails, preferring the picked server's audio (who asked for a
+     * subtitled one stays on subtitled). The error shows only when no server is left.
+     */
+    private void failManualSwitch(TopAnimesEpisodeResolver.ServerOption opt, long resumePos, String errorMessage) {
+        failedServerNumes.add(opt.nume);
+        List<TopAnimesEpisodeResolver.ServerOption> remaining = new ArrayList<>();
+        for (TopAnimesEpisodeResolver.ServerOption other : serverOptions) {
+            if (other != null && !failedServerNumes.contains(other.nume)) remaining.add(other);
+        }
+        if (!remaining.isEmpty()) {
+            Toast.makeText(this, opt.label + " indisponível agora. Procurando outro servidor.", Toast.LENGTH_SHORT).show();
+            triggerBestServerFailover(remaining, resumePos, inferServerOptionAudioTag(opt));
+            return;
+        }
+        clearMenuPendingSelection();
+        loadingEpisode = false;
+        playbackFailed = true;
+        hideLoading();
+        errorText.setText(errorMessage != null && !errorMessage.isEmpty() ? errorMessage : "Servidor indisponível no momento.");
+        errorOverlay.setVisibility(View.VISIBLE);
+        requestMenuStatePublish();
     }
 
     private void addSettingsRow(String title, String trailing, boolean active, View.OnClickListener listener) {
@@ -4937,15 +6015,222 @@ public class VlcPlayerActivity extends AppCompatActivity {
     // Responsive & Lifecycle Helpers
     // -------------------------------------------------------------------------
 
+    /** The bar after a new screen size: its texts, then the level that fits (PlayerBarButtons.Tier). */
     private void adjustResponsiveHud() {
-        Configuration cfg = getResources().getConfiguration();
-        boolean compact = cfg.screenWidthDp < 540;
-        boolean ultraNarrow = cfg.screenWidthDp < 430;
-        btnRew5.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnFwd5.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnQuality.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnEpisodesLabel.setVisibility(compact ? View.GONE : View.VISIBLE);
-        btnTracks.setVisibility(ultraNarrow ? View.GONE : View.VISIBLE);
+        updateBarButtons();
+        requestBarFit();
+    }
+
+    /** Fits the bar once it is laid out. */
+    private void requestBarFit() {
+        if (bottomControlsRow == null) return;
+        bottomControlsRow.removeCallbacks(fitPlayerBarRunnable);
+        bottomControlsRow.post(fitPlayerBarRunnable);
+    }
+
+    private final Runnable fitPlayerBarRunnable = this::fitPlayerBar;
+
+    /**
+     * Like the web's bar (AnimePlayer.tsx, playerBarLayout.ts): the widest level whose buttons fit
+     * the row, from the labels down to Qualidade, Legendas and Áudio in the gear. Each level is
+     * measured as it would be drawn, so it fits whatever the texts (1080p, PT-BR, the duration).
+     */
+    private void fitPlayerBar() {
+        if (fittingBar || !(bottomControlsRow instanceof ViewGroup)) return;
+        ViewGroup row = (ViewGroup) bottomControlsRow;
+        int available = row.getWidth() - row.getPaddingLeft() - row.getPaddingRight();
+        if (available <= 0 || row.getChildCount() < 2) return;
+        fittingBar = true;
+        try {
+            View left = row.getChildAt(0);
+            View right = row.getChildAt(1);
+            PlayerBarButtons.Tier tier = PlayerBarButtons.widestThatFits(candidate -> {
+                applyBarTier(candidate);
+                return desiredWidth(left) + desiredWidth(right) <= available;
+            });
+            applyBarTier(tier);
+            fittedBarWidth = row.getWidth();
+            fittedBarContent = barContentKey();
+            boolean changed = tier != barTier;
+            barTier = tier;
+            // The measures above were not the row's own: it lays its buttons out again.
+            row.requestLayout();
+            if (changed && settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE
+                && "main".equals(settingsTab)) {
+                // The gear lists the buttons that left the bar, or no longer the ones back on it.
+                refreshOpenSettingsMenu();
+            }
+        } finally {
+            fittingBar = false;
+        }
+    }
+
+    /** The width a view of the bar asks for, with nothing squeezing it. */
+    private static int desiredWidth(View view) {
+        if (view.getVisibility() == View.GONE) return 0;
+        int unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        view.measure(unspecified, unspecified);
+        int width = view.getMeasuredWidth();
+        ViewGroup.LayoutParams params = view.getLayoutParams();
+        if (params instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams margins = (ViewGroup.MarginLayoutParams) params;
+            width += margins.leftMargin + margins.rightMargin;
+        }
+        return width;
+    }
+
+    /** The bar's buttons at a level: text or icon, -5s/+5s, and which of the three stay on the bar. */
+    private void applyBarTier(PlayerBarButtons.Tier tier) {
+        boolean labels = tier.showsLabels();
+        setShown(btnRew5, tier.showsSeekButtons());
+        setShown(btnFwd5, tier.showsSeekButtons());
+        setShown(btnEpisodesLabel, labels);
+        setShown(btnQuality, tier.showsQuality());
+        setShown(btnQualityLabel, labels);
+        setShown(btnQualityBadge, !labels && qualityBadge != null);
+        setShown(btnQualityIcon, !labels && qualityBadge == null);
+        setShown(btnSubtitles, tier.showsSubtitles());
+        setShown(btnSubtitlesLabel, labels && btnSubtitlesLabel.getText().length() > 0);
+        setShown(btnAudio, tier.showsAudio());
+        setShown(btnAudioLabel, labels);
+    }
+
+    private static void setShown(View view, boolean shown) {
+        if (view == null) return;
+        int visibility = shown ? View.VISIBLE : View.GONE;
+        if (view.getVisibility() != visibility) view.setVisibility(visibility);
+    }
+
+    /** What the bar's width depends on besides the screen: its texts and the optional buttons. */
+    private String barContentKey() {
+        StringBuilder key = new StringBuilder();
+        if (timeCurrentView != null) key.append(timeCurrentView.getText().length()).append('|');
+        if (timeDurationView != null) key.append(timeDurationView.getText().length()).append('|');
+        for (View optional : new View[] { btnSkipIntro, btnPrevEp, btnEpisodes, btnNextEp, btnCast }) {
+            key.append(optional != null && optional.getVisibility() == View.VISIBLE ? '1' : '0');
+        }
+        key.append('|').append(btnSkipIntro != null ? btnSkipIntro.getText() : "");
+        key.append('|').append(btnQualityLabel != null ? btnQualityLabel.getText() : "");
+        key.append('|').append(qualityBadge);
+        key.append('|').append(btnSubtitlesLabel != null ? btnSubtitlesLabel.getText() : "");
+        key.append('|').append(btnAudioLabel != null ? btnAudioLabel.getText() : "");
+        return key.toString();
+    }
+
+    private void updateBarButtons() {
+        updateBarButtons(buildMenuSnapshot());
+    }
+
+    /**
+     * The texts and highlights of the bar's buttons, like the web's: the Qualidade badge (or the
+     * generic icon), the subtitle's language, the short audio label, and orange only on the button
+     * whose menu is open.
+     */
+    private void updateBarButtons(PlayerMenuSnapshot snapshot) {
+        if (btnQuality == null || btnSubtitles == null || btnAudio == null) return;
+        String qualityText = PlayerMenuComposer.qualityBarLabel(menuModelToDraw(), snapshot);
+        if (!qualityText.contentEquals(btnQualityLabel.getText())) {
+            btnQualityLabel.setText(qualityText);
+        }
+        qualityBadge = PlayerBarButtons.qualityBadge(qualityText, snapshot.detectedHeight);
+        if (qualityBadge != null && !qualityBadge.contentEquals(btnQualityBadge.getText())) {
+            btnQualityBadge.setText(qualityBadge);
+        }
+        btnQuality.setContentDescription("Qualidade de vídeo (" + qualityText + ")");
+        btnQuality.setTooltipText("Qualidade: " + qualityText);
+
+        String subtitleCode = PlayerMenuComposer.subtitleBarCode(snapshot);
+        if (!subtitleCode.contentEquals(btnSubtitlesLabel.getText())) btnSubtitlesLabel.setText(subtitleCode);
+        PlayerMenuSnapshot.Track subtitle = null;
+        for (PlayerMenuSnapshot.Track track : snapshot.subtitleTracks) {
+            if (track.id == snapshot.activeSubtitleTrackId) subtitle = track;
+        }
+        btnSubtitles.setTooltipText(subtitle != null ? "Legendas: " + subtitle.label : "Legendas (desativadas)");
+
+        String audioLabel = PlayerMenuComposer.barLabel(menuModelToDraw(), snapshot);
+        if (!audioLabel.contentEquals(btnAudioLabel.getText())) {
+            btnAudioLabel.setText(audioLabel);
+            // Like the web: the short audio label in monospace, the button's name in the normal font.
+            boolean name = PlayerMenuComposer.AUDIO_LABEL_FALLBACK.equals(audioLabel);
+            btnAudioLabel.setTypeface(name ? Typeface.DEFAULT : Typeface.MONOSPACE, Typeface.BOLD);
+        }
+        btnAudio.setTooltipText(PlayerMenuComposer.barTooltip(audioLabel));
+
+        if (barTier != null) applyBarTier(barTier);
+        paintBarHighlights();
+        if (!barContentKey().equals(fittedBarContent)) requestBarFit();
+    }
+
+    /** Orange, on a light background, only on the button whose menu is open (the web's rule). */
+    private void paintBarHighlights() {
+        boolean menuOpen = settingsOverlay != null && settingsOverlay.getVisibility() == View.VISIBLE;
+        boolean tracksOpen = menuOpen && "tracks".equals(settingsTab);
+        boolean subtitlesOpen = tracksOpen && "subs".equals(menuUiState.tab);
+        boolean audioOpen = tracksOpen && !subtitlesOpen;
+        boolean qualityOpen = menuOpen && "quality".equals(settingsTab);
+        boolean gearOpen = menuOpen && (settingsFromGear
+            || "main".equals(settingsTab) || "speed".equals(settingsTab) || "scale".equals(settingsTab));
+        boolean episodesOpen = episodesOverlay != null && episodesOverlay.getVisibility() == View.VISIBLE;
+        String state = "" + qualityOpen + subtitlesOpen + audioOpen + gearOpen + episodesOpen
+            + (qualityBadge == null ? "" : qualityBadge);
+        if (state.equals(barHighlightState)) return;
+        barHighlightState = state;
+
+        int qualityColor = barButtonColor(qualityOpen);
+        btnQualityLabel.setTextColor(qualityColor);
+        btnQualityBadge.setTextColor(qualityColor);
+        btnQualityBadge.setBackground(qualityBadgeOutline(qualityColor));
+        btnQualityIcon.setImageTintList(ColorStateList.valueOf(qualityColor));
+        btnQuality.setBackground(qualityOpen ? openBarButtonBackground(0x1AFFFFFF) : btnQualityBackground);
+
+        int subtitlesColor = barButtonColor(subtitlesOpen);
+        btnSubtitlesIcon.setImageTintList(ColorStateList.valueOf(subtitlesColor));
+        btnSubtitlesLabel.setTextColor(subtitlesColor);
+        btnSubtitles.setBackground(subtitlesOpen ? openBarButtonBackground(0x1AFFFFFF) : btnSubtitlesBackground);
+
+        int audioColor = barButtonColor(audioOpen);
+        btnAudioIcon.setImageTintList(ColorStateList.valueOf(audioColor));
+        btnAudioLabel.setTextColor(audioColor);
+        btnAudio.setBackground(audioOpen ? openBarButtonBackground(0x1AFFFFFF) : btnAudioBackground);
+
+        if (btnSettings != null) {
+            btnSettings.setImageTintList(ColorStateList.valueOf(barButtonColor(gearOpen)));
+            btnSettings.setBackground(gearOpen ? openBarButtonBackground(0x1AFFFFFF) : btnSettingsBackground);
+        }
+        if (btnEpisodes != null && btnEpisodesLabel != null) {
+            // The web's: the list icon stays orange, the name and a light orange background mark it open.
+            btnEpisodesLabel.setTextColor(barButtonColor(episodesOpen));
+            btnEpisodes.setBackground(episodesOpen ? openBarButtonBackground(0x33F97316) : btnEpisodesBackground);
+        }
+    }
+
+    private static int barButtonColor(boolean open) {
+        return open ? 0xFFFB923C : Color.WHITE;
+    }
+
+    /** The web's QualityBadgeIcon: a thin rounded outline around the 4K, 2K, HD or SD letters. */
+    private Drawable qualityBadgeOutline(int color) {
+        GradientDrawable outline = new GradientDrawable();
+        outline.setCornerRadius(3.5f * getResources().getDisplayMetrics().density);
+        outline.setColor(Color.TRANSPARENT);
+        outline.setStroke(Math.max(1, Math.round(1.5f * getResources().getDisplayMetrics().density)), color);
+        return outline;
+    }
+
+    /** An open button's background: rounded, 28 dp tall inside the 34 dp touch area. */
+    private Drawable openBarButtonBackground(int fill) {
+        GradientDrawable chip = new GradientDrawable();
+        chip.setCornerRadius(dp(8));
+        chip.setColor(fill);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setCornerRadius(dp(8));
+        mask.setColor(Color.WHITE);
+        int inset = dp(3);
+        return new RippleDrawable(
+            ColorStateList.valueOf(0x1FFFFFFF),
+            new InsetDrawable(chip, 0, inset, 0, inset),
+            new InsetDrawable(mask, 0, inset, 0, inset)
+        );
     }
 
     @Override
@@ -4957,6 +6242,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             mediaPlayer.setVideoScale(SCALE_OPTIONS[currentScaleIdx]);
             mediaPlayer.updateVideoSurfaces();
         }
+        refreshOpenSettingsMenu();
     }
 
     @Override
@@ -4971,7 +6257,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
     }
 
-    private void toggleOrientation() {
+    @Override
+    public void toggleOrientation() {
         if (isLandscape()) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         } else {
@@ -5084,7 +6371,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 @Override
                 public void onSkipToNext() {
                     uiHandler.post(() -> {
-                        if (loadingEpisode) return;
                         if (!nextUrl.isEmpty()) {
                             loadEpisodeInFullscreen(nextUrl);
                         } else if (hasNextFlag) {
@@ -5096,7 +6382,6 @@ public class VlcPlayerActivity extends AppCompatActivity {
                 @Override
                 public void onSkipToPrevious() {
                     uiHandler.post(() -> {
-                        if (loadingEpisode) return;
                         if (!prevUrl.isEmpty()) {
                             loadEpisodeInFullscreen(prevUrl);
                         } else if (hasPrevFlag) {
@@ -5239,6 +6524,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
         outState.putString(STATE_NEXT_URL, nextUrl);
         outState.putBoolean(STATE_HAS_PREV, hasPrevFlag);
         outState.putBoolean(STATE_HAS_NEXT, hasNextFlag);
+        outState.putString(STATE_NOTICE_EPISODE_URL, noticeEpisodeUrl);
+        outState.putString(STATE_UPCOMING_NOTICE_TITLE, upcomingNoticeTitle);
+        outState.putString(STATE_UPCOMING_NOTICE_BODY, upcomingNoticeBody);
+        outState.putString(STATE_ALT_AUDIO_NEXT_JSON, altAudioNextRawJson);
         outState.putString(STATE_STREAMS_JSON, serializeStreamsJson());
         outState.putString(STATE_SUBTITLES_JSON, serializeSubtitlesJson());
         outState.putString(STATE_EPISODES_JSON, serializeEpisodesJson());
@@ -5303,7 +6592,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             if (mediaPlayer != null) {
                 if (!hasPlaybackStartedForStream && activePlaybackSessionGen > 0L) {
                     uiHandler.removeCallbacks(loadWatchdogRunnable);
-                    uiHandler.postDelayed(loadWatchdogRunnable, LOAD_WATCHDOG_TIMEOUT_MS);
+                    uiHandler.postDelayed(loadWatchdogRunnable, effectiveLoadWatchdogMs());
                 }
                 if (!mediaPlayer.isPlaying() && mediaPlayer.hasMedia() && activePlaybackSessionGen > 0L) {
                     requestAudioFocus();
@@ -5315,7 +6604,7 @@ public class VlcPlayerActivity extends AppCompatActivity {
             && !loadingEpisode && !playbackFailed && !playbackEnded) {
             wasLoadingBeforePause = false;
             uiHandler.removeCallbacks(loadWatchdogRunnable);
-            uiHandler.postDelayed(loadWatchdogRunnable, LOAD_WATCHDOG_TIMEOUT_MS);
+            uiHandler.postDelayed(loadWatchdogRunnable, effectiveLoadWatchdogMs());
         }
     }
 
@@ -5439,6 +6728,11 @@ public class VlcPlayerActivity extends AppCompatActivity {
             castDiscovery = null;
         }
         cancelActiveProxySession();
+        // The torrent being streamed is only for this player: closing it stops the download and
+        // deletes its temporary files (the web page does the same for its own session).
+        uiHandler.removeCallbacks(torrentBufferPollRunnable);
+        stopTorrentStreamInBackground(activeTorrentPlaybackUrl);
+        activeTorrentPlaybackUrl = null;
         isActivityStarted = false;
         isActivityResumed = false;
         unregisterBecomingNoisyReceiver();
@@ -5562,6 +6856,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
         pendingBufferedRangeEnd = -1L;
         pendingBufferedTotalBytes = -1L;
         updateSeekBarBufferedProgress();
+        if (activeTorrentPlaybackUrl != null) {
+            uiHandler.removeCallbacks(torrentBufferPollRunnable);
+            uiHandler.post(torrentBufferPollRunnable);
+        }
     }
 
     private void onSeekCommitted(long previousPosMs, long targetMs) {
@@ -5577,6 +6875,10 @@ public class VlcPlayerActivity extends AppCompatActivity {
         pendingBufferedRangeEnd = -1L;
         pendingBufferedTotalBytes = -1L;
         updateSeekBarBufferedProgress();
+        if (activeTorrentPlaybackUrl != null) {
+            uiHandler.removeCallbacks(torrentBufferPollRunnable);
+            uiHandler.post(torrentBufferPollRunnable);
+        }
     }
 
     private void flushPendingByteRangeBufferSample() {
@@ -6365,6 +7667,8 @@ public class VlcPlayerActivity extends AppCompatActivity {
         if (n.isEmpty()) return "";
         return n
             .replaceFirst("(?i)^https?://(?:www\\.)?", "")
+            // The second episode of a video that has two
+            .replaceFirst("(?i)(hinatasoul\\.com/videos/\\d+)\\?ep=\\d+$", "$1")
             .replaceAll("/+$", "")
             .toLowerCase(Locale.ROOT);
     }

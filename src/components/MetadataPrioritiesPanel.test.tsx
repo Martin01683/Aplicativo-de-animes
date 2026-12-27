@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MetadataPrioritiesPanel } from './MetadataPrioritiesPanel';
 import { DEFAULT_APP_SETTINGS, type AppSettings } from '../lib/settings';
@@ -248,210 +248,46 @@ describe('MetadataPrioritiesPanel', () => {
     expect(screen.queryByText('Atenção: configurações avançadas')).not.toBeInTheDocument();
   });
 
-  it('allows dragging from anywhere on a priority pill, requires holding on touch so Android scroll does not accidentally reorder, and excludes × button', async () => {
-    vi.useFakeTimers();
-    try {
-      const { container } = render(<Harness initialSettings={{ metadataWarningAccepted: true }} />);
+  it('wires @dnd-kit/react sortable pills with touch-pan-y scroll protection, keyboard reordering, and × removal without activating drag', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<Harness initialSettings={{ metadataWarningAccepted: true }} />);
 
-      const getGeneralOrder = () =>
-        Array.from(
-          container.querySelectorAll('[data-priority-chain="generalInfo"] [data-priority-pill]')
-        ).map((el) => el.getAttribute('data-priority-source'));
-
-      const mockPillRects = () => {
-        const pills = Array.from(
-          container.querySelectorAll<HTMLElement>(
-            '[data-priority-chain="generalInfo"] [data-priority-pill]'
-          )
-        );
-        pills.forEach((pill, i) => {
-          vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue({
-            left: i * 120,
-            right: i * 120 + 110,
-            top: 100,
-            bottom: 136,
-            width: 110,
-            height: 36,
-            x: i * 120,
-            y: 100,
-            toJSON: () => ({}),
-          });
-        });
-      };
-
-      mockPillRects();
-      expect(getGeneralOrder()).toEqual(['thetvdb', 'anilist', 'myanimelist', 'providers']);
-
-      // 1. Quick touch swipe on pill body (simulating Android vertical scroll before 260ms hold) must NOT drag or reorder
-      const anilistPill = container.querySelector(
-        '[data-priority-pill="chain:generalInfo:anilist"]'
-      ) as HTMLElement;
-      fireEvent.pointerDown(anilistPill, {
-        pointerId: 1,
-        pointerType: 'touch',
-        button: 0,
-        clientX: 160,
-        clientY: 118,
-      });
-      // Immediately swipe vertically 30px (before hold timer completes)
-      fireEvent.pointerMove(window, {
-        pointerId: 1,
-        pointerType: 'touch',
-        clientX: 160,
-        clientY: 88,
-      });
-      act(() => {
-        vi.advanceTimersByTime(350);
-      });
-      expect(anilistPill.getAttribute('data-priority-dragging')).toBeNull();
-      // Dragging horizontally after scroll already cancelled the hold must NOT reorder
-      fireEvent.pointerMove(window, {
-        pointerId: 1,
-        pointerType: 'touch',
-        clientX: 40,
-        clientY: 118,
-      });
-      fireEvent.pointerUp(window, { pointerId: 1, pointerType: 'touch' });
-      expect(getGeneralOrder()).toEqual(['thetvdb', 'anilist', 'myanimelist', 'providers']);
-
-      // 2. Press & HOLD on pill body (anywhere, not just :: handle) for >= 260ms activates drag & reorders cleanly
-      mockPillRects();
-      fireEvent.pointerDown(anilistPill, {
-        pointerId: 2,
-        pointerType: 'touch',
-        button: 0,
-        clientX: 160,
-        clientY: 118,
-      });
-      expect(anilistPill.getAttribute('data-priority-dragging')).toBeNull();
-      act(() => {
-        vi.advanceTimersByTime(270);
-      });
-      expect(anilistPill.getAttribute('data-priority-dragging')).toBe('true');
-      expect(anilistPill.className).toContain('touch-none');
-
-      // Move over slot 0 (TheTVDB rect: left=0..110)
-      fireEvent.pointerMove(window, {
-        pointerId: 2,
-        pointerType: 'touch',
-        clientX: 50,
-        clientY: 118,
-      });
-      fireEvent.pointerUp(window, { pointerId: 2, pointerType: 'touch' });
-      expect(getGeneralOrder()).toEqual(['anilist', 'thetvdb', 'myanimelist', 'providers']);
-
-      // 3. Desktop mouse drag from anywhere on the pill reorders immediately without waiting 260ms
-      mockPillRects();
-      const malPill = container.querySelector(
-        '[data-priority-pill="chain:generalInfo:myanimelist"]'
-      ) as HTMLElement;
-      fireEvent.pointerDown(malPill, {
-        pointerId: 3,
-        pointerType: 'mouse',
-        button: 0,
-        clientX: 280,
-        clientY: 118,
-      });
-      fireEvent.pointerMove(window, {
-        pointerId: 3,
-        pointerType: 'mouse',
-        clientX: 50,
-        clientY: 118,
-      });
-      fireEvent.pointerUp(window, { pointerId: 3, pointerType: 'mouse' });
-      expect(getGeneralOrder()).toEqual(['myanimelist', 'anilist', 'thetvdb', 'providers']);
-
-      // 4. Touching the inline × button must NOT arm drag
-      const removeMalBtn = container.querySelector(
-        '[data-remove-from-line="chain:generalInfo:myanimelist"]'
-      ) as HTMLButtonElement;
-      fireEvent.pointerDown(removeMalBtn, {
-        pointerId: 4,
-        pointerType: 'touch',
-        button: 0,
-        clientX: 100,
-        clientY: 118,
-      });
-      act(() => {
-        vi.advanceTimersByTime(350);
-      });
-      expect(
-        container
-          .querySelector('[data-priority-pill="chain:generalInfo:myanimelist"]')
-          ?.getAttribute('data-priority-dragging')
-      ).toBeNull();
-      fireEvent.pointerUp(window, { pointerId: 4, pointerType: 'touch' });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('reorders once on Android, where every finger movement fires pointermove and touchmove before React redraws', () => {
-    vi.useFakeTimers();
-    try {
-      const { container } = render(<Harness initialSettings={{ metadataWarningAccepted: true }} />);
-      const getGeneralOrder = () =>
-        Array.from(
-          container.querySelectorAll('[data-priority-chain="generalInfo"] [data-priority-pill]')
-        ).map((el) => el.getAttribute('data-priority-source'));
-      // Cada pílula fica na sua posição da tela (as medidas ficam presas ao elemento)
+    const getGeneralOrder = () =>
       Array.from(
-        container.querySelectorAll<HTMLElement>(
-          '[data-priority-chain="generalInfo"] [data-priority-pill]'
-        )
-      ).forEach((pill, i) => {
-        vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue({
-          left: i * 120,
-          right: i * 120 + 110,
-          top: 100,
-          bottom: 136,
-          width: 110,
-          height: 36,
-          x: i * 120,
-          y: 100,
-          toJSON: () => ({}),
-        });
-      });
+        container.querySelectorAll('[data-priority-chain="generalInfo"] [data-priority-pill]')
+      ).map((el) => el.getAttribute('data-priority-source'));
 
-      const anilistPill = container.querySelector(
-        '[data-priority-pill="chain:generalInfo:anilist"]'
-      ) as HTMLElement;
-      fireEvent.pointerDown(anilistPill, {
-        pointerId: 7,
-        pointerType: 'touch',
-        button: 0,
-        clientX: 160,
-        clientY: 118,
-      });
-      act(() => {
-        vi.advanceTimersByTime(270);
-      });
-      expect(anilistPill.getAttribute('data-priority-dragging')).toBe('true');
+    expect(getGeneralOrder()).toEqual(['thetvdb', 'anilist', 'myanimelist', 'providers']);
 
-      const fingerMove = (clientX: number) => {
-        const pointer = new Event('pointermove', { bubbles: true, cancelable: true });
-        Object.assign(pointer, { pointerId: 7, pointerType: 'touch', clientX, clientY: 118 });
-        window.dispatchEvent(pointer);
-        const touch = new Event('touchmove', { bubbles: true, cancelable: true });
-        Object.defineProperty(touch, 'touches', { value: [{ clientX, clientY: 118 }] });
-        window.dispatchEvent(touch);
-        return touch;
-      };
+    // Idle pills keep touch-pan-y (never touch-none) so mobile vertical scroll is preserved
+    const anilistPill = container.querySelector(
+      '[data-priority-pill="chain:generalInfo:anilist"]'
+    ) as HTMLElement;
+    expect(anilistPill.className).toContain('touch-pan-y');
+    expect(anilistPill.className).not.toContain('touch-none');
+    expect(anilistPill.getAttribute('data-priority-dragging')).toBeNull();
 
-      // O dedo chega na TheTVDB: o Android dispara pointermove e touchmove do mesmo
-      // movimento, e mais um movimento no mesmo lugar, tudo antes do React redesenhar.
-      let touch: Event | null = null;
-      act(() => {
-        fingerMove(40);
-        touch = fingerMove(45);
-      });
-      // A rolagem da tela continua bloqueada durante o arrasto
-      expect(touch!.defaultPrevented).toBe(true);
-      fireEvent.pointerUp(window, { pointerId: 7, pointerType: 'touch' });
-      expect(getGeneralOrder()).toEqual(['anilist', 'thetvdb', 'myanimelist', 'providers']);
-    } finally {
-      vi.useRealTimers();
-    }
+    // Keyboard ArrowRight / ArrowLeft reorders cleanly across adjacent pills
+    const anilistHandle = container.querySelector(
+      '[data-drag-handle="chain:generalInfo:anilist"]'
+    ) as HTMLButtonElement;
+    anilistHandle.focus();
+    fireEvent.keyDown(anilistHandle, { key: 'ArrowRight' });
+    expect(getGeneralOrder()).toEqual(['thetvdb', 'myanimelist', 'anilist', 'providers']);
+
+    fireEvent.keyDown(anilistHandle, { key: 'ArrowLeft' });
+    fireEvent.keyDown(anilistHandle, { key: 'ArrowLeft' });
+    expect(getGeneralOrder()).toEqual(['anilist', 'thetvdb', 'myanimelist', 'providers']);
+
+    // Clicking the inline × button removes the source from that line without triggering drag
+    const removeMalBtn = container.querySelector(
+      '[data-remove-from-line="chain:generalInfo:myanimelist"]'
+    ) as HTMLButtonElement;
+    await user.click(removeMalBtn);
+    expect(getGeneralOrder()).toEqual(['anilist', 'thetvdb', 'providers']);
+    expect(
+      container.querySelector('[data-reenable-in-line="chain:generalInfo:myanimelist"]')
+    ).not.toBeNull();
   });
 });
 

@@ -45,6 +45,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeVlcPlayerPlugin.class);
         registerPlugin(TvCastPlugin.class);
         registerPlugin(OfflineDownloadsPlugin.class);
+        registerPlugin(TorrentEnginePlugin.class);
         super.onCreate(savedInstanceState);
 
         captureNotificationIntent(getIntent(), false);

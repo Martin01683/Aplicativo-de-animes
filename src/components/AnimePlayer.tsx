@@ -1,11 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type DragEvent,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import type Hls from 'hls.js';
@@ -27,6 +29,7 @@ import {
   Settings,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Upload,
   Volume2,
   VolumeX,
@@ -41,14 +44,29 @@ import type {
   SubtitleTrack,
 } from '../lib/types';
 import {
+  GENERIC_AUDIO_BAR_LABEL,
   formatCompactAudioBarLabel,
   formatLanguageShortCode,
   groupEpisodeServersByAudio,
+  matchPendingAudioTrack,
+  normalizeAudioFilterBucket,
+  pickPreferredWebSubtitleId,
   type AlternateAudioNextEpisode,
+  type PreferredAudioSetting,
 } from '../lib/episodeServers';
 import { PlayerSettingsMenu } from './PlayerSettingsMenu';
 import { PlayerTracksPanel } from './PlayerTracksPanel';
-import { buildPlayerQualityMenuModel } from '../lib/playerQualityMenu';
+import { QualityBadgeIcon, SubtitlesIcon } from './PlayerBarIcons';
+import {
+  nextPlayerBarTier,
+  playerBarTierFlags,
+  resolveQualityBadge,
+  subtitleBarLabel,
+  type PlayerBarButtonWidths,
+  type PlayerBarTier,
+} from '../lib/playerBarLayout';
+import { NativePlayerStartCard } from './NativePlayerStartCard';
+import { buildPlayerQualityMenuModel, resolveActiveQualityLabel } from '../lib/playerQualityMenu';
 import { formatPlayerHeaderTitle } from '../lib/libraryLists';
 import {
   formatEpisodeCardBadge,
@@ -60,11 +78,22 @@ import {
   isEpisodeAvailableOnServer,
 } from '../lib/episodeAvailability';
 import { resolveBufferedEndSec } from '../lib/playerBuffer';
+import { PLAYER_SPEED_OPTIONS } from '../lib/playerSpeeds';
+import {
+  accumulateSeekToast,
+  FRAME_STEP_SEC,
+  HOLD_SPEED,
+  pickCaptionToggle,
+  SHORTCUT_TOAST_MS,
+  type SeekToastSum,
+} from '../lib/playerShortcuts';
+import { useDesktopPlayerShortcuts, type DesktopShortcutHandlers } from './useDesktopPlayerShortcuts';
 import {
   parseResolutionHeightFromText,
   snapPixelHeightToStandard,
 } from '../lib/serverQuality';
 import {
+  resolveNextSeekOriginSec,
   resolveSeekBaseTimeSec,
   shouldAcceptWebTimeUpdate,
   type WebActiveSeekGuard,
@@ -107,6 +136,13 @@ import {
   subscribeEpisodeProgressCleared,
 } from '../lib/storage';
 import { SubtitleCanvasRenderer } from '../lib/subtitleCanvas';
+import {
+  buildTorrentServerUrl,
+  findTorrentSeekPoint,
+  isRawTorrentFileUrl,
+  isServerSeekedTorrentUrl,
+  type TorrentSeekPoint,
+} from '../lib/torrents/torrentPlayback';
 import { isGenuineEpisodeEnd, shouldAutoAdvanceEpisode } from '../lib/serverFailover';
 import {
   classifyTapSide,
@@ -139,6 +175,10 @@ interface AnimePlayerProps {
   playerOptions?: PlayerOption[];
   selectedServerNume?: string;
   fallbackAudio?: AudioType;
+  preferredAudio?: PreferredAudioSetting;
+  loadingAudioTracks?: boolean;
+  /** Series audio type, used by the native player menus for episodes opened from its drawer. */
+  seriesAudioType?: AudioType | null;
   streams: StreamQuality[];
   referer: string;
   preferDirect?: boolean;
@@ -147,8 +187,9 @@ interface AnimePlayerProps {
   seriesArtwork?: string;
   subtitles: SubtitleTrack[];
   audioTracks?: AudioTrackOption[];
+  externalDurationSec?: number;
   activeAudioTrackId?: string | null;
-  onSelectAudioTrack?: (trackId: string) => void;
+  onSelectAudioTrack?: (trackId: string, languageKey?: string) => void;
   hasPrev?: boolean;
   hasNext?: boolean;
   prevUrl?: string;
@@ -167,15 +208,25 @@ interface AnimePlayerProps {
   onNextEpisode?: () => void;
   onSelectAlternateAudioNext?: (alt: AlternateAudioNextEpisode) => void;
   onSelectEpisode?: (episodeUrl: string) => void;
-  onSelectServer?: (nume: string) => void;
+  onSelectServer?: (
+    nume: string,
+    requestedAudio?: { trackId?: string; languageKey?: string }
+  ) => void;
   onChangeVideoScale?: (scale: VideoScaleMode) => void;
   onPlaybackProgress?: (saved?: {
     map: import('../lib/playbackProgress').EpisodeProgressMap;
     history: import('../lib/types').WatchHistoryEntry[] | null;
   }) => void;
-  onServerPlaybackFailed?: (failedNume: string, resumeTimeSec: number) => void;
+  /** `askedToPlay`: the next server goes on with the video; otherwise it only gets ready. */
+  onServerPlaybackFailed?: (failedNume: string, resumeTimeSec: number, askedToPlay: boolean) => void;
+  /** The video plays again: a later failure may have its new round of servers (failoverRule.ts). */
+  onServerPlaybackStarted?: () => void;
+  /** The "Permitir troca de HTTP para Torrent" option, passed to the Android player's failover. */
+  allowTorrentFailover?: boolean;
   onDetectedServerQuality?: (serverNume: string, qualityLabel: string, height: number) => void;
   onRetryEpisodePlayback?: () => void;
+  autoLaunchNativeOnReady?: boolean;
+  onConsumeAutoLaunchNative?: () => void;
   onNativeSessionSync?: (result: NativeVlcPlayResult) => void;
   castState?: TvCastStateSnapshot;
   onOpenTvCast?: (
@@ -189,7 +240,6 @@ interface AnimePlayerProps {
     }
   ) => void;
   offlineDownload?: OfflineDownloadRecord;
-  onStartOfflineDownload?: () => void;
   onRegisterCastHelpers?: (
     helpers: {
       pauseLocal: () => void;
@@ -224,16 +274,48 @@ interface LoadedSubtitleEntry {
   language?: string;
   format?: string;
   kind?: 'full' | 'signs' | 'sdh';
+  title?: string;
+  isDefault?: boolean;
   script?: ParsedSubtitleScript;
   isLocal?: boolean;
 }
 
 type SettingsTab = 'main' | 'quality' | 'speed' | 'subs' | 'servers' | 'scale';
 
+type AdaptiveBarButton = 'episodes' | 'quality' | 'subtitles' | 'audio';
+
+const ADAPTIVE_BAR_BUTTONS: readonly AdaptiveBarButton[] = ['episodes', 'quality', 'subtitles', 'audio'];
+
+/**
+ * The two looks of a bar button that adapts to the bar's width: with its text and icon alone.
+ * Both stay in the button, the one not shown folded to no width, so the bar can measure how wide
+ * the other would be before switching to it.
+ */
+function BarButtonVariants({
+  showFull,
+  full,
+  compact,
+}: {
+  showFull: boolean;
+  full: ReactNode;
+  compact: ReactNode;
+}) {
+  const shown = 'inline-flex items-center gap-1 whitespace-nowrap';
+  const folded = 'inline-flex max-w-0 items-center gap-1 overflow-hidden whitespace-nowrap opacity-0';
+  return (
+    <>
+      <span data-bar-variant="full" aria-hidden="true" className={showFull ? shown : folded}>
+        {full}
+      </span>
+      <span data-bar-variant="compact" aria-hidden="true" className={showFull ? folded : shown}>
+        {compact}
+      </span>
+    </>
+  );
+}
+
 const PREFS_KEY = 'topanimes:player:v1';
-const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
 const COLOR_PRESETS = ['#ffff00', '#ffffff', '#00ffff', '#7cfc00', '#ff7ad9', '#ffa500'];
-const FRAME_STEP = 1 / 23.976;
 
 function loadPrefs(): PersistedPlayerPrefs {
   try {
@@ -288,6 +370,76 @@ function formatTime(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
 }
 
+function isLocalDirectMediaUrl(url?: string | null): boolean {
+  if (!url) return false;
+  if (isLocalOfflinePlaybackUrl(url)) return true;
+  return (
+    /^\/api\/(?:torrent|offline-downloads)\//i.test(url) ||
+    /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/(?:stream|api\/torrent\/stream)\//i.test(url)
+  );
+}
+
+function isWindowedTorrentSubtitleUrl(url?: string | null): boolean {
+  return Boolean(url && /^\/api\/torrent\/stream\/[^/]+\/subtitle\/\d+/i.test(url));
+}
+
+function mergeParsedSubtitleScripts(
+  base: ParsedSubtitleScript | null | undefined,
+  incoming: ParsedSubtitleScript
+): ParsedSubtitleScript {
+  if (!base) return incoming;
+  const seen = new Set<string>();
+  const combined = [...base.events, ...incoming.events].filter((ev) => {
+    const key = `${ev.start.toFixed(3)}|${ev.end.toFixed(3)}|${ev.layer}|${ev.text}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  combined.sort((a, b) => a.start - b.start || a.index - b.index);
+  const maxEnd: number[] = new Array(combined.length);
+  let runningMax = 0;
+  for (let i = 0; i < combined.length; i += 1) {
+    if (combined[i].end > runningMax) runningMax = combined[i].end;
+    maxEnd[i] = runningMax;
+  }
+  const styles = new Map(base.styles);
+  for (const [k, v] of incoming.styles.entries()) styles.set(k, v);
+  return {
+    ...incoming,
+    styles,
+    events: combined,
+    maxEnd,
+  };
+}
+
+/** A piece of a video that the server converts while it plays: from a moment of it to the end. */
+interface ServerPiece extends TorrentSeekPoint {
+  /** The stream that it is a piece of. */
+  source: string;
+  /** The picture subtitle (PGS/VobSub) drawn on it. */
+  burnSub: number | null;
+}
+
+/** The arrow keys and the progress bar ask for many moments in a row: only the last one is wanted. */
+const SERVER_SEEK_DELAY_MS = 220;
+
+function rangesContain(ranges: TimeRanges, second: number, margin = 0): boolean {
+  for (let i = 0; i < ranges.length; i += 1) {
+    if (second >= ranges.start(i) && second <= ranges.end(i) - margin) return true;
+  }
+  return false;
+}
+
+function extractBitmapBurnSubtitleOrdinal(
+  entry: { format?: string; url?: string } | null | undefined
+): number | null {
+  if (!entry || entry.format !== 'bitmap' || !entry.url) return null;
+  const m = entry.url.match(/^\/api\/torrent\/(?:stream|offline)\/[^/]+\/subtitle\/(\d+)(?:$|\?)/i);
+  if (!m?.[1]) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 export function AnimePlayer({
   title,
   episodeUrl,
@@ -301,6 +453,9 @@ export function AnimePlayer({
   playerOptions = [],
   selectedServerNume,
   fallbackAudio,
+  preferredAudio = 'ALL',
+  loadingAudioTracks = false,
+  seriesAudioType,
   streams,
   referer,
   preferDirect = false,
@@ -308,6 +463,7 @@ export function AnimePlayer({
   seriesArtwork,
   subtitles,
   audioTracks: externalAudioTracks,
+  externalDurationSec,
   activeAudioTrackId: externalActiveAudioTrackId,
   onSelectAudioTrack: onSelectExternalAudioTrack,
   hasPrev = false,
@@ -331,13 +487,16 @@ export function AnimePlayer({
   onChangeVideoScale,
   onPlaybackProgress,
   onServerPlaybackFailed,
+  onServerPlaybackStarted,
+  allowTorrentFailover = false,
   onDetectedServerQuality,
   onRetryEpisodePlayback,
+  autoLaunchNativeOnReady = false,
+  onConsumeAutoLaunchNative,
   onNativeSessionSync,
   castState,
   onOpenTvCast,
   offlineDownload,
-  onStartOfflineDownload,
   onRegisterCastHelpers,
   onToast,
 }: AnimePlayerProps) {
@@ -365,6 +524,20 @@ export function AnimePlayer({
   const isLocalOfflineActive = Boolean(
     activeStream && isLocalOfflinePlaybackUrl(activeStream.url)
   );
+  const isLocalDirectActive = Boolean(activeStream && isLocalDirectMediaUrl(activeStream.url));
+  const [lastServerPiece, setServerPiece] = useState<ServerPiece | null>(null);
+  const serverPiece = lastServerPiece?.source === activeStreamUrl ? lastServerPiece : null;
+  /** The file that this browser could not play as it is. */
+  const [fileToConvert, setFileToConvert] = useState('');
+  // The <video> counts from the start of the piece it has: this is the time of the episode before it
+  const serverSeekOffsetRef = useRef(0);
+  serverSeekOffsetRef.current = serverPiece?.startSec ?? 0;
+  const serverSeekDebounceRef = useRef<number | null>(null);
+  const serverSeekRequestRef = useRef(0);
+  /** The moment being asked of the server, while the <video> still has the piece before. */
+  const serverSeekTargetRef = useRef<number | null>(null);
+  /** Non-null between setServerPiece and the effect swapping video.src, blocking stale old-piece ticks. */
+  const pendingServerPieceUrlRef = useRef<string | null>(null);
 
   type PlaybackMode = 'direct-cors' | 'proxy' | 'direct-nocors';
   const isNoCorsDirectMp4Stream = useCallback(
@@ -372,6 +545,7 @@ export function AnimePlayer({
       if (!preferDirect || !stream?.url) return false;
       if (stream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(stream.url)) return false;
       if (/booonceivu\.shop/i.test(stream.url)) return false;
+      if (/alibabacdn\.net/i.test(stream.url)) return false;
       return /fsst\.online|csst\.online|incvideo|secvideo|\/sora\/\d+\/|[?&]X-Amz-(?:Signature|Algorithm)=/i.test(
         stream.url
       );
@@ -380,7 +554,7 @@ export function AnimePlayer({
   );
   const resolveInitialPlaybackMode = useCallback(
     (stream: { url: string; format?: string } | null | undefined, offline: boolean): PlaybackMode => {
-      if (offline) return 'direct-cors';
+      if (offline || isLocalDirectMediaUrl(stream?.url)) return 'direct-cors';
       if (isNoCorsDirectMp4Stream(stream)) return 'direct-nocors';
       return preferDirect ? 'direct-cors' : 'proxy';
     },
@@ -396,12 +570,6 @@ export function AnimePlayer({
     return getStreamProxyUrl(activeStream.url, referer || 'https://topanimes.net/');
   }, [activeStream, referer]);
 
-  const activeMediaUrl = useMemo(() => {
-    if (!activeStream) return '';
-    if (isLocalOfflinePlaybackUrl(activeStream.url)) return activeStream.url;
-    return playbackMode === 'proxy' ? proxiedStreamUrl : activeStream.url;
-  }, [activeStream, playbackMode, proxiedStreamUrl]);
-
   const useCorsAttr = playbackMode !== 'direct-nocors';
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -414,8 +582,10 @@ export function AnimePlayer({
   const hideTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
   const holdActiveRef = useRef(false);
-  const preHoldSpeedRef = useRef(1);
+  const gestureSurfaceRef = useRef<HTMLDivElement | null>(null);
   const autoStartNextRef = useRef(false);
+  /** The episode that should be playing, also while its video loads in another way or server. */
+  const episodeAskedToPlayRef = useRef<string | null>(null);
   const hasPlaybackStartedRef = useRef(false);
   const historyRecordedEpisodeUrlRef = useRef<string | null>(null);
   const loadedMediaEpisodeUrlRef = useRef<string | null>(null);
@@ -482,13 +652,14 @@ export function AnimePlayer({
   const [muted, setMuted] = useState(initialPrefs.muted);
   const [speed, setSpeed] = useState(1);
   const [holdSpeedActive, setHoldSpeedActive] = useState(false);
-  const [loop, setLoop] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [seekOnlyHudActive, setSeekOnlyHudActive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [seekBadge, setSeekBadge] = useState<{ label: string; key: number } | null>(null);
+  const seekBadgeSumRef = useRef<SeekToastSum | null>(null);
+  const seekBadgeKeyRef = useRef(0);
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; time: number } | null>(null);
 
   // Quality levels & embedded audio tracks inside HLS / multi-audio streams
@@ -502,6 +673,14 @@ export function AnimePlayer({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTab, setMenuTab] = useState<SettingsTab>('main');
   const [menuOpenedFromMain, setMenuOpenedFromMain] = useState(true);
+  // How much of the right side of the bar fits: labels, icons, then Qualidade, Legendas and Áudio
+  // into the gear one at a time (see playerBarLayout).
+  const [barTier, setBarTier] = useState<PlayerBarTier>('labels');
+  const controlsRowRef = useRef<HTMLDivElement | null>(null);
+  const controlsLeftRef = useRef<HTMLDivElement | null>(null);
+  const controlsRightRef = useRef<HTMLDivElement | null>(null);
+  const barButtonWidthsRef = useRef<Partial<Record<AdaptiveBarButton, PlayerBarButtonWidths>>>({});
+  const seekButtonsWidthRef = useRef<number | null>(null);
   const [isCompactViewport, setIsCompactViewport] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false
   );
@@ -551,15 +730,14 @@ export function AnimePlayer({
     if (
       upcomingBannerTrigger > 0 &&
       upcomingBannerTrigger !== lastUpcomingTriggerRef.current &&
-      !hasNext &&
-      (upcomingNextEpisode || alternateAudioNextEpisode)
+      !hasNext
     ) {
       lastUpcomingTriggerRef.current = upcomingBannerTrigger;
       showUpcomingBanner('click');
     } else {
       lastUpcomingTriggerRef.current = upcomingBannerTrigger;
     }
-  }, [alternateAudioNextEpisode, hasNext, showUpcomingBanner, upcomingBannerTrigger, upcomingNextEpisode]);
+  }, [hasNext, showUpcomingBanner, upcomingBannerTrigger]);
 
   useEffect(() => {
     dismissUpcomingBanner();
@@ -597,6 +775,131 @@ export function AnimePlayer({
   const [capScale, setCapScale] = useState(initialPrefs.capScale);
   const [capColor, setCapColor] = useState(initialPrefs.capColor);
   const subScriptCacheRef = useRef<Map<string, ParsedSubtitleScript>>(new Map());
+  const loadedTorrentSubBucketsRef = useRef<Map<string, Set<number>>>(new Map());
+  const torrentSubBucketRetriesRef = useRef<Map<string, number>>(new Map());
+  const [torrentSubRetryTick, setTorrentSubRetryTick] = useState(0);
+  const lastSubtitlesSigRef = useRef<string>('');
+  const manualSubtitleSelectionRef = useRef<{ sig: string; subId: string } | null>(null);
+  const torrentSubBucket = Math.floor(Math.max(0, currentTime) / 30) * 30;
+
+  // When a bitmap subtitle (PGS/VobSub) is chosen on a Desktop torrent stream,
+  // pass `burnSub=<ordinal>` so server-side ffmpeg burns it directly into the video stream.
+  const activeBurnSubOrdinal = useMemo(() => {
+    const url = activeStream?.url;
+    if (useNativeVlc || activeSubId === 'off' || !(isRawTorrentFileUrl(url) || isServerSeekedTorrentUrl(url))) {
+      return null;
+    }
+    const entry = subEntries.find((s) => s.id === activeSubId);
+    return extractBitmapBurnSubtitleOrdinal(entry);
+  }, [activeStream?.url, activeSubId, subEntries, useNativeVlc]);
+
+  const drawnSubOrdinal = serverPiece?.burnSub ?? null;
+  const needsConversion = isServerSeekedTorrentUrl(activeStreamUrl) || fileToConvert === activeStreamUrl;
+  const isServerSeekableActive = Boolean(activeStreamUrl) && (needsConversion || drawnSubOrdinal !== null);
+
+  const isServerSeekableRef = useRef(isServerSeekableActive);
+  isServerSeekableRef.current = isServerSeekableActive;
+
+  /** Where the video is in the episode, or where it is going to when the server was asked for it. */
+  const getEpisodeTime = useCallback((v?: HTMLVideoElement | null): number => {
+    if (serverSeekTargetRef.current !== null) return serverSeekTargetRef.current;
+    return serverSeekOffsetRef.current + (v && Number.isFinite(v.currentTime) ? v.currentTime : 0);
+  }, []);
+
+  const cancelServerSeek = useCallback(() => {
+    serverSeekRequestRef.current += 1;
+    serverSeekTargetRef.current = null;
+    pendingServerPieceUrlRef.current = null;
+    if (serverSeekDebounceRef.current !== null) {
+      window.clearTimeout(serverSeekDebounceRef.current);
+      serverSeekDebounceRef.current = null;
+    }
+  }, []);
+
+  /** Asks the server for the converted video from another moment on; the last one asked is the one. */
+  const seekOnServer = useCallback(
+    (target: number, options: { from?: number; delayMs?: number; burnSub?: number | null } = {}) => {
+      const burnSub = options.burnSub === undefined ? drawnSubOrdinal : options.burnSub;
+      cancelServerSeek();
+      const request = serverSeekRequestRef.current;
+      serverSeekTargetRef.current = target;
+      setWaiting(true);
+      const ask = async () => {
+        serverSeekDebounceRef.current = null;
+        const point = await findTorrentSeekPoint(activeStreamUrl, target, burnSub, options.from);
+        if (request !== serverSeekRequestRef.current) return;
+        serverSeekTargetRef.current = null;
+        const v = videoRef.current;
+        activeSeekGuardRef.current = {
+          originSec: options.from ?? serverSeekOffsetRef.current,
+          targetSec: point.startSec,
+          issuedAtMs: Date.now(),
+        };
+        firstTimeUpdateSecRef.current = point.startSec;
+        latestPlaybackRef.current.currentTime = point.startSec;
+        setCurrentTime(point.startSec);
+        if (v && !v.paused) autoStartNextRef.current = true;
+        const reusingSamePiece = Boolean(
+          v && serverPiece?.t === point.t && serverPiece.burnSub === burnSub
+        );
+        if (!reusingSamePiece) {
+          pendingServerPieceUrlRef.current = buildTorrentServerUrl(
+            activeStreamUrl,
+            point.t,
+            burnSub
+          );
+        }
+        setServerPiece({ ...point, source: activeStreamUrl, burnSub });
+        // The same piece: the <video> has it already, and only goes back to its start
+        if (reusingSamePiece && v) {
+          v.currentTime = 0;
+          setWaiting(false);
+        }
+      };
+      if (options.delayMs) serverSeekDebounceRef.current = window.setTimeout(() => void ask(), options.delayMs);
+      else void ask();
+    },
+    [activeStreamUrl, cancelServerSeek, drawnSubOrdinal, serverPiece?.burnSub, serverPiece?.t]
+  );
+
+  // Another stream or episode: what was asked of the one before is of no use
+  useEffect(
+    () => () => {
+      cancelServerSeek();
+      setServerPiece(null);
+    },
+    [activeStreamUrl, cancelServerSeek, episodeUrl]
+  );
+
+  useEffect(() => {
+    if (drawnSubOrdinal === activeBurnSubOrdinal) return;
+    const position = getEpisodeTime(videoRef.current);
+    if (activeBurnSubOrdinal !== null || needsConversion) {
+      seekOnServer(position, { burnSub: activeBurnSubOrdinal });
+      return;
+    }
+    // Without a subtitle to draw, the file plays as it is again
+    if (position > 1) pendingSeekSecRef.current = position;
+    if (videoRef.current && !videoRef.current.paused) autoStartNextRef.current = true;
+    cancelServerSeek();
+    setServerPiece(null);
+  }, [activeBurnSubOrdinal, cancelServerSeek, drawnSubOrdinal, getEpisodeTime, needsConversion, seekOnServer]);
+
+  const activeMediaUrl = useMemo(() => {
+    if (!activeStream) return '';
+    if (isServerSeekableActive) {
+      return buildTorrentServerUrl(activeStream.url, serverPiece?.t ?? 0, drawnSubOrdinal);
+    }
+    if (isLocalDirectMediaUrl(activeStream.url)) return activeStream.url;
+    return playbackMode === 'proxy' ? proxiedStreamUrl : activeStream.url;
+  }, [
+    activeStream,
+    drawnSubOrdinal,
+    isServerSeekableActive,
+    playbackMode,
+    proxiedStreamUrl,
+    serverPiece?.t,
+  ]);
 
   // Persist user prefs
   useEffect(() => {
@@ -679,12 +982,13 @@ export function AnimePlayer({
     const flush = () => {
       const v = videoRef.current;
       if (v) {
+        // A piece converted by the server says its own length, not the episode's
         const dur =
-          Number.isFinite(v.duration) && v.duration > 0
-            ? v.duration
-            : latestPlaybackRef.current.duration;
+          isServerSeekableRef.current || !(Number.isFinite(v.duration) && v.duration > 0)
+            ? latestPlaybackRef.current.duration
+            : v.duration;
         if (!latestPlaybackRef.current.ended && Number.isFinite(v.currentTime) && v.currentTime > 0) {
-          latestPlaybackRef.current.currentTime = v.currentTime;
+          latestPlaybackRef.current.currentTime = getEpisodeTime(v);
         }
         if (dur > 0) {
           latestPlaybackRef.current.duration = dur;
@@ -704,7 +1008,7 @@ export function AnimePlayer({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       flush();
     };
-  }, [persistEpisodeProgressNow, useNativeVlc]);
+  }, [getEpisodeTime, persistEpisodeProgressNow, useNativeVlc]);
 
   // Reset per-episode guards and load saved resume point when switching episodes
   useEffect(() => {
@@ -846,6 +1150,59 @@ export function AnimePlayer({
     );
   }, [activeStreamUrl, activeStreamFormat, isLocalOfflineActive, resolveInitialPlaybackMode]);
 
+  // Keep duration in sync when external ffprobe duration arrives for fragmented torrent streams
+  // (Chromium reports finite growing partial durations like 0:21 for fMP4; never let that override ffprobe duration)
+  const resolveEffectiveDurationSec = useCallback(
+    (v?: HTMLVideoElement | null): number => {
+      if (isServerSeekableActive) {
+        if (externalDurationSec && Number.isFinite(externalDurationSec) && externalDurationSec > 0) {
+          return externalDurationSec;
+        }
+        if (v && Number.isFinite(v.duration) && v.duration > 0) {
+          return Math.max(duration || 0, serverSeekOffsetRef.current + v.duration);
+        }
+        return duration || 0;
+      }
+      if (v && Number.isFinite(v.duration) && v.duration > 0) return v.duration;
+      return duration || externalDurationSec || 0;
+    },
+    [duration, externalDurationSec, isServerSeekableActive]
+  );
+
+  /** Takes the video to a moment of the episode: by itself, or asking the server for it. */
+  const moveVideo = useCallback(
+    (v: HTMLVideoElement, target: number, options: { from?: number; delayMs?: number } = {}) => {
+      const localTarget = target - serverSeekOffsetRef.current;
+      // The browser may have the moment and still not go to it: a video being converted has no index
+      const canGoByItself =
+        !isServerSeekableActive ||
+        (localTarget >= 0 && rangesContain(v.seekable, localTarget) && rangesContain(v.buffered, localTarget, 0.25));
+      if (canGoByItself) {
+        cancelServerSeek();
+        v.currentTime = Math.max(0, localTarget);
+      } else {
+        seekOnServer(target, options);
+      }
+    },
+    [cancelServerSeek, isServerSeekableActive, seekOnServer]
+  );
+
+  useEffect(() => {
+    if (externalDurationSec && Number.isFinite(externalDurationSec) && externalDurationSec > 0) {
+      const isTorrentTranscode = isServerSeekableActive;
+      setDuration((prev) =>
+        isTorrentTranscode || !Number.isFinite(prev) || prev <= 0 ? externalDurationSec : prev
+      );
+      if (
+        isTorrentTranscode ||
+        !Number.isFinite(latestPlaybackRef.current.duration) ||
+        latestPlaybackRef.current.duration <= 0
+      ) {
+        latestPlaybackRef.current.duration = externalDurationSec;
+      }
+    }
+  }, [externalDurationSec, isServerSeekableActive]);
+
   // Reset speed per video
   useEffect(() => {
     hasPlaybackStartedRef.current = false;
@@ -872,7 +1229,24 @@ export function AnimePlayer({
     }
   }, [episodesOpen, episodeUrl]);
 
-  // Sync incoming remote subtitle tracks
+  // Sync incoming remote subtitle tracks and reactively auto-select PT-BR Full (for Japanese/foreign
+  // audio) or PT-BR Forced/Signs (for Portuguese dubbed audio), including when switching audio tracks.
+  const selectedOptForSubHint =
+    playerOptions.find((o) => o.nume === selectedServerNume) || playerOptions[0] || null;
+  const activeAudioHintTrack =
+    hlsAudioTracks.length > 1 && activeHlsAudioIdx >= 0
+      ? hlsAudioTracks[activeHlsAudioIdx] || null
+      : externalAudioTracks && externalAudioTracks.length > 0
+        ? externalAudioTracks.find((t) => t.id === externalActiveAudioTrackId) ||
+          externalAudioTracks.find((t) => t.isDefault) ||
+          externalAudioTracks[0]
+        : null;
+  const isPortugueseAudio = activeAudioHintTrack
+    ? normalizeAudioFilterBucket(
+        `${activeAudioHintTrack.language || ''} ${activeAudioHintTrack.label || ''}`
+      ).key === 'PT'
+    : selectedOptForSubHint?.audioType === 'DUB' && !selectedOptForSubHint?.isMultiAudio;
+
   useEffect(() => {
     const entries: LoadedSubtitleEntry[] = subtitles.map((s, idx) => ({
       id: `remote-${idx}-${s.url}`,
@@ -881,17 +1255,50 @@ export function AnimePlayer({
       language: s.language,
       format: s.format,
       kind: s.kind,
+      title: s.title,
+      isDefault: Boolean(s.isDefault),
     }));
-    setSubEntries(entries);
-    const def = subtitles.findIndex((s) => s.isDefault);
-    if (entries.length > 0) {
-      const target = def >= 0 ? entries[def] : entries[0];
-      setActiveSubId(target.id);
-    } else {
+    const sig = entries.map((e) => e.id).join('|');
+    if (entries.length === 0) {
+      lastSubtitlesSigRef.current = '';
+      manualSubtitleSelectionRef.current = null;
+      setSubEntries([]);
       setActiveSubId('off');
       setActiveSubScript(null);
+      return;
     }
+    if (sig === lastSubtitlesSigRef.current) {
+      return;
+    }
+    lastSubtitlesSigRef.current = sig;
+    manualSubtitleSelectionRef.current = null;
+    const validIds = new Set(entries.map((e) => e.id));
+    for (const key of Array.from(subScriptCacheRef.current.keys())) {
+      if (!validIds.has(key)) subScriptCacheRef.current.delete(key);
+    }
+    for (const key of Array.from(loadedTorrentSubBucketsRef.current.keys())) {
+      if (!validIds.has(key)) loadedTorrentSubBucketsRef.current.delete(key);
+    }
+    setSubEntries(entries);
   }, [subtitles]);
+
+  useEffect(() => {
+    if (subEntries.length === 0) return;
+    const sig = lastSubtitlesSigRef.current;
+    const manual = manualSubtitleSelectionRef.current;
+    if (
+      manual &&
+      manual.sig === sig &&
+      (manual.subId === 'off' || subEntries.some((entry) => entry.id === manual.subId))
+    ) {
+      return;
+    }
+    const preferredId = pickPreferredWebSubtitleId(subEntries, { isPortugueseAudio });
+    if (preferredId === 'off') {
+      setActiveSubScript(null);
+    }
+    setActiveSubId(preferredId);
+  }, [isPortugueseAudio, subEntries]);
 
   // Fetch & parse active subtitle track (Web player only; Android LibVLC handles subtitles natively)
   useEffect(() => {
@@ -907,9 +1314,78 @@ export function AnimePlayer({
       return;
     }
 
+    // Bitmap subtitles (PGS/VobSub) are burned in server-side via ffmpeg `burnSub`
+    if (entry.format === 'bitmap') {
+      setActiveSubScript(null);
+      return;
+    }
+
     if (entry.script) {
       setActiveSubScript(entry.script);
       return;
+    }
+
+    if (!entry.url) {
+      setActiveSubScript(null);
+      return;
+    }
+
+    const isWindowedTorrentSub = isWindowedTorrentSubtitleUrl(entry.url);
+    if (isWindowedTorrentSub) {
+      const loadedSet = loadedTorrentSubBucketsRef.current.get(entry.id) ?? new Set<number>();
+      const cachedScript = subScriptCacheRef.current.get(entry.id) || null;
+      // Immediately clear stale cues from the previously selected track while this track loads
+      setActiveSubScript(cachedScript);
+      if (loadedSet.has(torrentSubBucket)) {
+        return;
+      }
+
+      let cancelled = false;
+      let retryTimer: number | null = null;
+      const controller = new AbortController();
+      const retryKey = `${entry.id}@${torrentSubBucket}`;
+      const sep = entry.url.includes('?') ? '&' : '?';
+      const windowedUrl = `${entry.url}${sep}t=${torrentSubBucket}&dur=40`;
+
+      fetch(windowedUrl, { signal: controller.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((buf) => {
+          if (cancelled) return;
+          torrentSubBucketRetriesRef.current.delete(retryKey);
+          const decoded = decodeSubtitleBuffer(buf);
+          const rgb = hexToRgb(capColor) || [255, 255, 0];
+          const parsed = parseSubtitleContent(decoded, rgb);
+          loadedSet.add(torrentSubBucket);
+          loadedTorrentSubBucketsRef.current.set(entry.id, loadedSet);
+          if (parsed) {
+            const merged = mergeParsedSubtitleScripts(subScriptCacheRef.current.get(entry.id), parsed);
+            subScriptCacheRef.current.set(entry.id, merged);
+            setActiveSubScript(merged);
+          } else {
+            setActiveSubScript(subScriptCacheRef.current.get(entry.id) || null);
+          }
+        })
+        .catch(() => {
+          if (cancelled || controller.signal.aborted) return;
+          // Retry briefly while the torrent buffers the current slice (up to 4 attempts)
+          const attempts = (torrentSubBucketRetriesRef.current.get(retryKey) ?? 0) + 1;
+          if (attempts <= 4) {
+            torrentSubBucketRetriesRef.current.set(retryKey, attempts);
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              setTorrentSubRetryTick((n) => n + 1);
+            }, 2500);
+          }
+        });
+
+      return () => {
+        cancelled = true;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        controller.abort();
+      };
     }
 
     const cached = subScriptCacheRef.current.get(entry.id);
@@ -918,12 +1394,14 @@ export function AnimePlayer({
       return;
     }
 
-    if (!entry.url) return;
-
+    setActiveSubScript(null);
     let cancelled = false;
-    const subProxyUrl = getStreamProxyUrl(entry.url, referer || 'https://topanimes.net/');
+    const controller = new AbortController();
+    const subFetchUrl = isLocalDirectMediaUrl(entry.url)
+      ? entry.url
+      : getStreamProxyUrl(entry.url, referer || 'https://topanimes.net/');
 
-    fetch(subProxyUrl)
+    fetch(subFetchUrl, { signal: controller.signal })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.arrayBuffer();
@@ -946,8 +1424,9 @@ export function AnimePlayer({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [activeSubId, subEntries, referer, capColor, onToast, useNativeVlc]);
+  }, [activeSubId, subEntries, referer, capColor, onToast, torrentSubBucket, torrentSubRetryTick, useNativeVlc]);
 
   const clearLoadWatchdog = useCallback(() => {
     if (loadWatchdogTimerRef.current !== null) {
@@ -959,22 +1438,47 @@ export function AnimePlayer({
   const advanceFallbackOrFail = useCallback(() => {
     clearLoadWatchdog();
     if (loadingEpisode || !activeStream) return;
+    const askedToPlay = autoStartNextRef.current || episodeAskedToPlayRef.current === (episodeUrl ?? '');
     const resumeTime = Math.max(
       pendingSeekSecRef.current,
-      videoRef.current?.currentTime || 0,
+      getEpisodeTime(videoRef.current),
       latestPlaybackRef.current.currentTime || 0
     );
     if (resumeTime > 1) {
       pendingSeekSecRef.current = resumeTime;
     }
+    if (isRawTorrentFileUrl(activeStream.url) && !isServerSeekableActive) {
+      // This browser does not play the file as it is: the server converts it
+      if (!isLocalOfflinePlaybackUrl(activeStream.url)) serverRetryCountRef.current += 1;
+      autoStartNextRef.current = askedToPlay;
+      setFileToConvert(activeStream.url);
+      return;
+    }
     if (isLocalOfflinePlaybackUrl(activeStream.url)) {
       setPlaying(false);
       setWaiting(false);
       if (onServerPlaybackFailed && selectedServerNume) {
-        onServerPlaybackFailed(selectedServerNume, resumeTime);
+        onServerPlaybackFailed(selectedServerNume, resumeTime, askedToPlay);
         return;
       }
       setErrorMsg('Não foi possível reproduzir o vídeo salvo offline. Tente baixar novamente.');
+      return;
+    }
+    if (isLocalDirectMediaUrl(activeStream.url)) {
+      if (serverRetryCountRef.current < 1) {
+        serverRetryCountRef.current += 1;
+        setRetryToken((n) => n + 1);
+        return;
+      }
+      setPlaying(false);
+      setWaiting(false);
+      if (onServerPlaybackFailed && selectedServerNume) {
+        onServerPlaybackFailed(selectedServerNume, resumeTime, askedToPlay);
+        return;
+      }
+      setErrorMsg(
+        'Não foi possível iniciar o streaming torrent. Verifique se há seeds ativos ou escolha outro lançamento.'
+      );
       return;
     }
     const startedNoCorsDirect = isNoCorsDirectMp4Stream(activeStream);
@@ -989,7 +1493,7 @@ export function AnimePlayer({
     const isHlsStream =
       activeStream.format === 'hls' || /\.m3u8(?:$|\?)/i.test(activeStream.url);
     const requiresProxyHeaders =
-      /googlevideo\.com|incvideo1\.|filevideo1\.|b-cdn\.net|sssrr\.org|iamcdn\.net|abyss|booonceivu\.shop/i.test(
+      /googlevideo\.com|incvideo1\.|filevideo1\.|b-cdn\.net|sssrr\.org|iamcdn\.net|abyss|booonceivu\.shop|alibabacdn\.net/i.test(
         activeStream.url
       );
     if (
@@ -1003,7 +1507,6 @@ export function AnimePlayer({
     }
     if (serverRetryCountRef.current < 1) {
       serverRetryCountRef.current += 1;
-      autoStartNextRef.current = true;
       setPlaybackMode(resolveInitialPlaybackMode(activeStream, false));
       setRetryToken((n) => n + 1);
       return;
@@ -1011,7 +1514,7 @@ export function AnimePlayer({
     setPlaying(false);
     setWaiting(false);
     if (onServerPlaybackFailed && selectedServerNume) {
-      onServerPlaybackFailed(selectedServerNume, resumeTime);
+      onServerPlaybackFailed(selectedServerNume, resumeTime, askedToPlay);
       return;
     }
     setErrorMsg(
@@ -1020,7 +1523,10 @@ export function AnimePlayer({
   }, [
     activeStream,
     clearLoadWatchdog,
+    episodeUrl,
+    getEpisodeTime,
     isNoCorsDirectMp4Stream,
+    isServerSeekableActive,
     loadingEpisode,
     onServerPlaybackFailed,
     playbackMode,
@@ -1031,13 +1537,14 @@ export function AnimePlayer({
   const armLoadWatchdog = useCallback(() => {
     if (useNativeVlc || hasPlaybackStartedRef.current || loadingEpisode) return;
     if (loadWatchdogTimerRef.current !== null) return;
+    const timeoutMs = isLocalDirectActive ? 35000 : 10000;
     loadWatchdogTimerRef.current = window.setTimeout(() => {
       loadWatchdogTimerRef.current = null;
       if (!disposedEffectRef.current && !hasPlaybackStartedRef.current && !loadingEpisode) {
         advanceFallbackOrFail();
       }
-    }, 10000);
-  }, [advanceFallbackOrFail, loadingEpisode, useNativeVlc]);
+    }, timeoutMs);
+  }, [advanceFallbackOrFail, isLocalDirectActive, loadingEpisode, useNativeVlc]);
 
   const disposedEffectRef = useRef(false);
   const advanceFallbackOrFailRef = useRef(advanceFallbackOrFail);
@@ -1048,10 +1555,11 @@ export function AnimePlayer({
   clearLoadWatchdogRef.current = clearLoadWatchdog;
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
-  const loopRef = useRef(loop);
   volumeRef.current = volume;
   mutedRef.current = muted;
-  loopRef.current = loop;
+  // The wheel can send many events before React renders again: the shortcuts read and write these.
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
 
   // Initialize Video + HLS (Web player only; Android APK delegates to embedded LibVLC).
   // Keep callback refs out of the dependency array so background server quality probes
@@ -1094,8 +1602,9 @@ export function AnimePlayer({
     setHlsAudioTracks([]);
     setActiveHlsAudioIdx(-1);
 
-    const shouldAutoPlay = autoStartNextRef.current;
+    const shouldAutoPlay = autoStartNextRef.current || episodeAskedToPlayRef.current === (episodeUrl ?? '');
     if (shouldAutoPlay) {
+      episodeAskedToPlayRef.current = episodeUrl ?? '';
       armLoadWatchdogRef.current();
     }
 
@@ -1104,7 +1613,6 @@ export function AnimePlayer({
 
     video.volume = volumeRef.current;
     video.muted = mutedRef.current;
-    video.loop = loopRef.current;
     video.playbackRate = 1;
     if (useCorsAttr) {
       video.crossOrigin = 'anonymous';
@@ -1127,6 +1635,7 @@ export function AnimePlayer({
           }
 
           let networkRetries = 0;
+          let mediaRecoveries = 0;
           const hls = new HlsLib({
             enableWorker: true,
             lowLatencyMode: false,
@@ -1207,8 +1716,13 @@ export function AnimePlayer({
               hls.startLoad();
               return;
             }
-            if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR) {
+            // Only once: a server that sends something else in place of the video fails again right
+            // away, and recovering without end would ask it for the same piece dozens of times a second
+            if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 1) {
+              mediaRecoveries += 1;
+              const wasPlaying = !video.paused;
               hls.recoverMediaError();
+              if (wasPlaying) video.play().catch(() => {});
               return;
             }
             hls.destroy();
@@ -1236,6 +1750,9 @@ export function AnimePlayer({
     }
 
     video.src = activeMediaUrl;
+    if (pendingServerPieceUrlRef.current === activeMediaUrl) {
+      pendingServerPieceUrlRef.current = null;
+    }
     if (shouldAutoPlay) {
       autoStartNextRef.current = false;
       video.play().catch(() => {});
@@ -1268,11 +1785,8 @@ export function AnimePlayer({
   }, [volume, muted]);
 
   useEffect(() => {
-    if (videoRef.current) videoRef.current.loop = loop;
-  }, [loop]);
-
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.playbackRate = speed;
+    // While a hold plays at 2×, the chosen speed waits for the hold to end.
+    if (videoRef.current && !holdActiveRef.current) videoRef.current.playbackRate = speed;
   }, [speed]);
 
   // Subtitle canvas render loop (rAF + ResizeObserver, Web only)
@@ -1296,7 +1810,7 @@ export function AnimePlayer({
       if (!rect.width || !rect.height) return;
       renderer.render(
         activeSubId === 'off' ? null : activeSubScript,
-        video.currentTime,
+        serverSeekOffsetRef.current + video.currentTime,
         rect.width,
         rect.height,
         video.videoWidth,
@@ -1415,30 +1929,49 @@ export function AnimePlayer({
       savePrefs({ volume, muted, capScale, capColor, videoScale: sanitized });
       onChangeVideoScale?.(sanitized);
       void setNativeVlcVideoScale(sanitized);
-      setMenuOpen(false);
       onToast(`Escala de tela: ${getVideoScaleLabel(sanitized)}`);
     },
     [capColor, capScale, muted, onChangeVideoScale, onToast, volume]
   );
 
-  const applyPendingSeek = useCallback((v: HTMLVideoElement) => {
-    if (pendingSeekSecRef.current <= 1) return;
-    if (!Number.isFinite(v.duration) || v.duration <= 0) return;
-    const cap = v.duration > 2 ? Math.max(0, v.duration - 1.5) : v.duration;
-    const target = Math.min(pendingSeekSecRef.current, cap);
-    pendingSeekSecRef.current = 0;
-    try {
-      applyingPendingSeekRef.current = true;
-      v.currentTime = target;
-      setCurrentTime(target);
-      firstTimeUpdateSecRef.current = target;
-      latestPlaybackRef.current.currentTime = target;
-      latestPlaybackRef.current.duration = v.duration;
-    } catch {
-      applyingPendingSeekRef.current = false;
-      pendingSeekSecRef.current = target;
-    }
-  }, []);
+  const applyPendingSeek = useCallback(
+    (v: HTMLVideoElement) => {
+      if (pendingSeekSecRef.current <= 1) return;
+      if (isServerSeekableActive) {
+        // Of a video being converted, the browser only knows the length of what it already has
+        const totalDur = externalDurationSec || 0;
+        const target =
+          totalDur > 2 ? Math.min(pendingSeekSecRef.current, totalDur - 2) : pendingSeekSecRef.current;
+        pendingSeekSecRef.current = 0;
+        if (Math.abs(target - getEpisodeTime(v)) <= 1) return;
+        applyingPendingSeekRef.current = true;
+        autoStartNextRef.current = !v.paused || autoStartNextRef.current;
+        latestPlaybackRef.current.currentTime = target;
+        setCurrentTime(target);
+        firstTimeUpdateSecRef.current = target;
+        moveVideo(v, target);
+        return;
+      }
+      if (!Number.isFinite(v.duration) || v.duration <= 0) {
+        return;
+      }
+      const cap = v.duration > 2 ? Math.max(0, v.duration - 1.5) : v.duration;
+      const target = Math.min(pendingSeekSecRef.current, cap);
+      pendingSeekSecRef.current = 0;
+      try {
+        applyingPendingSeekRef.current = true;
+        v.currentTime = target;
+        setCurrentTime(target);
+        firstTimeUpdateSecRef.current = target;
+        latestPlaybackRef.current.currentTime = target;
+        latestPlaybackRef.current.duration = v.duration;
+      } catch {
+        applyingPendingSeekRef.current = false;
+        pendingSeekSecRef.current = target;
+      }
+    },
+    [externalDurationSec, getEpisodeTime, isServerSeekableActive, moveVideo]
+  );
 
   const nativeVlcOpenRef = useRef(false);
   const lastPushedNativeOptionsSigRef = useRef('');
@@ -1535,32 +2068,72 @@ export function AnimePlayer({
             }
           }
         }
-        const nativeResult = await playWithNativeVlc({
-          title: effectiveDisplayTitle,
-          episodeUrl,
-          seriesUrl,
-          seriesTitle,
-          poster,
-          isMovie,
-          streams: sortedStreams,
-          subtitles,
-          episodes: playableSeriesEpisodes,
-          watchedUrls: Array.from(nativeWatchedUrlSet),
-          options: playerOptions,
-          selectedServerNume,
-          referer: referer || 'https://topanimes.net/',
-          preferDirect,
-          startPositionMs: targetStartMs,
-          forceStartPosition: explicitStart || targetStartMs < 2000,
-          streamIndex: selectedStreamIdx,
-          videoScale: effectiveVideoScale,
-          hasPrev,
-          hasNext,
-          prevUrl,
-          nextUrl,
-          skipIntroSeconds,
-          autoPlayNextEpisode,
-        });
+        const nativeUpcomingTitle =
+          !hasNext && !alternateAudioNextEpisode && upcomingNextEpisode
+            ? `${formatUpcomingEpisodeShortLabel(upcomingNextEpisode)} ainda não disponível`
+            : undefined;
+        const nativeUpcomingBody =
+          !hasNext && !alternateAudioNextEpisode && upcomingNextEpisode
+            ? (() => {
+                const nowSnap = Date.now();
+                const releaseDate = formatEpisodeReleaseDate(
+                  upcomingNextEpisode.date,
+                  upcomingNextEpisode.airingAt,
+                  upcomingNextEpisode.hasExactAiringTime
+                );
+                const countdown = formatEpisodeCountdown(
+                  upcomingNextEpisode.airingAt,
+                  nowSnap,
+                  upcomingNextEpisode.date
+                );
+                return [releaseDate ? `Previsão: ${releaseDate}` : '', countdown.label]
+                  .filter(Boolean)
+                  .join(' · ');
+              })()
+            : undefined;
+        const nativeAltAudioNext =
+          !hasNext && alternateAudioNextEpisode
+            ? {
+                audio: alternateAudioNextEpisode.audio,
+                episodeUrl: alternateAudioNextEpisode.episode.url,
+                episodeTag: formatUpcomingEpisodeShortLabel(alternateAudioNextEpisode.episode),
+                episodeTitle: alternateAudioNextEpisode.episode.title || '',
+              }
+            : undefined;
+
+        const nativeResult = await playWithNativeVlc(
+          {
+            title: effectiveDisplayTitle,
+            episodeUrl,
+            seriesUrl,
+            seriesTitle,
+            poster,
+            isMovie,
+            streams: sortedStreams,
+            subtitles,
+            episodes: playableSeriesEpisodes,
+            watchedUrls: Array.from(nativeWatchedUrlSet),
+            options: playerOptions,
+            selectedServerNume,
+            referer: referer || 'https://topanimes.net/',
+            preferDirect,
+            startPositionMs: targetStartMs,
+            forceStartPosition: explicitStart || targetStartMs < 2000,
+            streamIndex: selectedStreamIdx,
+            videoScale: effectiveVideoScale,
+            hasPrev,
+            hasNext,
+            prevUrl,
+            nextUrl,
+            upcomingNextNoticeTitle: nativeUpcomingTitle,
+            upcomingNextNoticeBody: nativeUpcomingBody,
+            alternateAudioNext: nativeAltAudioNext,
+            skipIntroSeconds,
+            autoPlayNextEpisode,
+            allowTorrentFailover,
+          },
+          { fallbackAudio, seriesAudioType }
+        );
         const res = nativeResult
           ? withVisitedEpisodeArtwork(nativeResult, {
               episodeUrl,
@@ -1611,7 +2184,12 @@ export function AnimePlayer({
                 }) * 1000
               )
             );
-            if (completedFlag && res?.action === 'closed' && !hasNext && upcomingNextEpisode) {
+            if (
+              completedFlag &&
+              res?.action === 'closed' &&
+              !hasNext &&
+              (upcomingNextEpisode || alternateAudioNextEpisode)
+            ) {
               showUpcomingBanner('ended');
             }
           }
@@ -1633,9 +2211,12 @@ export function AnimePlayer({
       }
     },
     [
+      allowTorrentFailover,
+      alternateAudioNextEpisode,
       autoPlayNextEpisode,
       effectiveDisplayTitle,
       effectiveVideoScale,
+      fallbackAudio,
       episodeNumber,
       episodeUrl,
       hasNext,
@@ -1660,6 +2241,7 @@ export function AnimePlayer({
       selectedStreamIdx,
       playableSeriesEpisodes,
       seriesArtwork,
+      seriesAudioType,
       seriesTitle,
       seriesUrl,
       showUpcomingBanner,
@@ -1671,6 +2253,32 @@ export function AnimePlayer({
     ]
   );
 
+  // Seamless in-player episode switching on Android (Prev / Next / Drawer) when the target
+  // episode had to be resolved through the app layer (e.g. canonical catalog or torrent episodes).
+  useEffect(() => {
+    if (
+      !useNativeVlc ||
+      !autoLaunchNativeOnReady ||
+      loadingEpisode ||
+      Boolean(externalErrorMessage || errorMsg) ||
+      sortedStreams.length === 0 ||
+      nativeLaunchingRef.current
+    ) {
+      return;
+    }
+    onConsumeAutoLaunchNative?.();
+    void launchNativeVlc();
+  }, [
+    autoLaunchNativeOnReady,
+    errorMsg,
+    externalErrorMessage,
+    launchNativeVlc,
+    loadingEpisode,
+    onConsumeAutoLaunchNative,
+    sortedStreams.length,
+    useNativeVlc,
+  ]);
+
   const togglePlay = useCallback(() => {
     if (useNativeVlc) {
       void launchNativeVlc();
@@ -1679,65 +2287,100 @@ export function AnimePlayer({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused || video.ended) {
-      video.play().catch(() => {
-        onToast('Toque novamente para iniciar a reprodução.');
+      episodeAskedToPlayRef.current = episodeUrl ?? '';
+      video.play().catch((err: unknown) => {
+        // Any other failure is of the loading, which goes on and then starts the video
+        if ((err as Error | undefined)?.name === 'NotAllowedError') {
+          onToast('Toque novamente para iniciar a reprodução.');
+        }
       });
     } else {
+      episodeAskedToPlayRef.current = null;
       video.pause();
     }
     showControlsTemporarily();
-  }, [launchNativeVlc, onToast, showControlsTemporarily, useNativeVlc]);
+  }, [episodeUrl, launchNativeVlc, onToast, showControlsTemporarily, useNativeVlc]);
 
+  /**
+   * Moves the video by `deltaSeconds` and returns how far it really moved (less at the start or the
+   * end). `quiet`: no badge and no controls, for the computer shortcuts, which show their own notice.
+   */
   const seekBy = useCallback(
-    (deltaSeconds: number, label?: string, options?: { seekOnlyHud?: boolean }) => {
+    (
+      deltaSeconds: number,
+      label?: string,
+      options?: { seekOnlyHud?: boolean; quiet?: boolean }
+    ): number => {
       if (useNativeVlc) {
         const nextMs = Math.max(0, nativeResumeMs + deltaSeconds * 1000);
         void launchNativeVlc(nextMs);
-        return;
+        return 0;
       }
       const video = videoRef.current;
-      if (!video) return;
+      if (!video) return 0;
+      const effectiveDur = resolveEffectiveDurationSec(video);
       const cap =
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
+        Number.isFinite(effectiveDur) && effectiveDur > 0
+          ? effectiveDur
           : Number.MAX_SAFE_INTEGER;
       const nowMs = Date.now();
+      const rawCurrent = getEpisodeTime(video);
       const baseTime = resolveSeekBaseTimeSec(
-        video.currentTime,
+        rawCurrent,
         activeSeekGuardRef.current,
         nowMs,
         video.seeking,
       );
       const next = Math.max(0, Math.min(cap, baseTime + deltaSeconds));
-      const originSec = activeSeekGuardRef.current?.originSec ?? baseTime;
-      activeSeekGuardRef.current = {
-        originSec,
-        targetSec: next,
-        issuedAtMs: nowMs,
-      };
-      pendingSeekSecRef.current = 0;
-      applyingPendingSeekRef.current = false;
-      userSeekedInStreamRef.current = true;
-      firstTimeUpdateSecRef.current = next;
-      video.currentTime = next;
-      setCurrentTime(next);
-      const dur = Number.isFinite(video.duration) ? video.duration : duration;
-      latestPlaybackRef.current.currentTime = next;
-      latestPlaybackRef.current.duration = dur;
-      if (next >= 2) {
-        hasPlaybackStartedRef.current = true;
-        latestPlaybackRef.current.hasStarted = true;
+      const moved = Math.abs(next - baseTime);
+      if (moved >= 0.001) {
+        const originSec = resolveNextSeekOriginSec(activeSeekGuardRef.current, baseTime, next);
+        activeSeekGuardRef.current = {
+          originSec,
+          targetSec: next,
+          issuedAtMs: nowMs,
+        };
+        pendingSeekSecRef.current = 0;
+        applyingPendingSeekRef.current = false;
+        userSeekedInStreamRef.current = true;
+        firstTimeUpdateSecRef.current = next;
+        moveVideo(video, next, { from: rawCurrent, delayMs: SERVER_SEEK_DELAY_MS });
+        setCurrentTime(next);
+        const dur = effectiveDur;
+        latestPlaybackRef.current.currentTime = next;
+        latestPlaybackRef.current.duration = dur;
+        if (next >= 2) {
+          hasPlaybackStartedRef.current = true;
+          latestPlaybackRef.current.hasStarted = true;
+        }
+        if (episodeUrl) {
+          persistEpisodeProgressNow({
+            url: episodeUrl,
+            positionSec: next,
+            durationSec: dur,
+            forceReset: next < 2 && hasPlaybackStartedRef.current,
+          });
+        }
       }
-      if (episodeUrl) {
-        persistEpisodeProgressNow({
-          url: episodeUrl,
-          positionSec: next,
-          durationSec: dur,
-          forceReset: next < 2 && hasPlaybackStartedRef.current,
-        });
+      if (options?.quiet) return moved;
+      seekBadgeKeyRef.current += 1;
+      let text: string;
+      if (label) {
+        seekBadgeSumRef.current = null;
+        text = label;
+      } else {
+        const dir: 1 | -1 = deltaSeconds > 0 ? 1 : -1;
+        const accumulated = accumulateSeekToast(
+          seekBadgeSumRef.current,
+          's',
+          dir,
+          moved,
+          Math.abs(deltaSeconds)
+        );
+        seekBadgeSumRef.current = accumulated.sum;
+        text = accumulated.label;
       }
-      const text = label || `${deltaSeconds > 0 ? '+' : ''}${Math.round(deltaSeconds)}s`;
-      setSeekBadge({ label: text, key: Date.now() });
+      setSeekBadge({ label: text, key: seekBadgeKeyRef.current });
       if (options?.seekOnlyHud) {
         if (hideTimerRef.current !== null) {
           window.clearTimeout(hideTimerRef.current);
@@ -1757,13 +2400,16 @@ export function AnimePlayer({
       } else {
         showControlsTemporarily();
       }
+      return moved;
     },
     [
-      duration,
       episodeUrl,
+      getEpisodeTime,
+      moveVideo,
       launchNativeVlc,
       nativeResumeMs,
       persistEpisodeProgressNow,
+      resolveEffectiveDurationSec,
       showControlsTemporarily,
       useNativeVlc,
     ]
@@ -1879,14 +2525,16 @@ export function AnimePlayer({
       getCurrentTimeMs: () => {
         const snap = castRuntimeRef.current;
         if (snap.useNativeVlc) return snap.nativeResumeMs;
-        const t = videoRef.current?.currentTime ?? snap.currentTime ?? 0;
+        // A torrent seeked on the server restarts its <video> at 0: the offset is the time before it.
+        const v = videoRef.current;
+        const t = v && Number.isFinite(v.currentTime) ? getEpisodeTime(v) : (snap.currentTime ?? 0);
         return Math.max(0, Math.round(t * 1000));
       },
       getDurationMs: () => {
         const snap = castRuntimeRef.current;
         if (snap.useNativeVlc) return snap.nativeDurationMs;
-        const vDur = videoRef.current?.duration;
-        const d = Number.isFinite(vDur) && vDur && vDur > 0 ? vDur : snap.duration || 0;
+        // The <video> of a torrent being converted only knows the length of what it already has.
+        const d = snap.duration || videoRef.current?.duration || 0;
         return Math.max(0, Math.round(d * 1000));
       },
       isLocallyPlaying: () =>
@@ -1896,7 +2544,7 @@ export function AnimePlayer({
     return () => {
       onRegisterCastHelpers(null);
     };
-  }, [onRegisterCastHelpers, onToast]);
+  }, [getEpisodeTime, onRegisterCastHelpers, onToast]);
 
   const isCastingCurrentEpisode = Boolean(
     castState?.active &&
@@ -1932,6 +2580,7 @@ export function AnimePlayer({
 
   const handleOpenTvCast = useCallback(() => {
     if (!onOpenTvCast) return;
+    exitFullscreenIfActive();
     setMenuOpen(false);
     setEpisodesOpen(false);
     const activeSubEntry =
@@ -2001,6 +2650,7 @@ export function AnimePlayer({
     effectiveDisplayTitle,
     effectiveVideoScale,
     episodeUrl,
+    exitFullscreenIfActive,
     isMovie,
     nativeDurationMs,
     nativeResumeMs,
@@ -2056,57 +2706,13 @@ export function AnimePlayer({
       const a = document.createElement('a');
       const cleanName = title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 48) || 'frame';
       a.href = dataUrl;
-      a.download = `${cleanName}_${Math.floor(video.currentTime)}s.png`;
+      a.download = `${cleanName}_${Math.floor(getEpisodeTime(video))}s.png`;
       a.click();
       onToast('Quadro salvo em PNG.');
     } catch {
       onToast('Não foi possível capturar o quadro neste servidor.');
     }
-  }, [onToast, title]);
-
-  const handleDownloadVideo = useCallback(async () => {
-    if (onStartOfflineDownload) {
-      if (offlineDownload?.status === 'completed') {
-        onToast('Este episódio já está salvo no dispositivo para assistir offline.');
-        return;
-      }
-      if (offlineDownload?.status === 'resolving' || offlineDownload?.status === 'downloading') {
-        onToast(`Download em andamento (${offlineDownload.progress}%).`);
-        return;
-      }
-      onStartOfflineDownload();
-      return;
-    }
-    if (!activeStream) return;
-    if (activeStream.format === 'hls') {
-      try {
-        await navigator.clipboard.writeText(activeStream.url);
-        onToast('Link HLS (.m3u8) copiado para a área de transferência.');
-      } catch {
-        onToast('Streams HLS usam o link direto para download externo.');
-      }
-      return;
-    }
-    const a = document.createElement('a');
-    a.href = preferDirect ? activeStream.url : `${proxiedStreamUrl}&download=1`;
-    if (preferDirect) {
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-    }
-    const cleanName = title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 48) || 'episodio';
-    a.download = `${cleanName}.mp4`;
-    a.click();
-    onToast('Iniciando download do vídeo MP4...');
-  }, [
-    activeStream,
-    offlineDownload?.progress,
-    offlineDownload?.status,
-    onStartOfflineDownload,
-    onToast,
-    preferDirect,
-    proxiedStreamUrl,
-    title,
-  ]);
+  }, [getEpisodeTime, onToast, title]);
 
   const loadLocalSubtitleFile = useCallback(
     async (file: File) => {
@@ -2128,6 +2734,7 @@ export function AnimePlayer({
           ...prev,
           { id, label: `Local: ${file.name}`, script: parsed, isLocal: true },
         ]);
+        manualSubtitleSelectionRef.current = { sig: lastSubtitlesSigRef.current, subId: id };
         setActiveSubId(id);
         setActiveSubScript(parsed);
         onToast(`Legenda carregada: ${file.name}`);
@@ -2151,30 +2758,31 @@ export function AnimePlayer({
     if (file) loadLocalSubtitleFile(file);
   };
 
-  // Hold-to-2x pointer handlers on the video stage
+  /** The 2× of a hold (finger, mouse button or Space). Letting go brings back the chosen speed. */
+  const applyHoldSpeed = useCallback((on: boolean) => {
+    if (holdActiveRef.current === on) return;
+    holdActiveRef.current = on;
+    setHoldSpeedActive(on);
+    if (videoRef.current) videoRef.current.playbackRate = on ? HOLD_SPEED : speedRef.current;
+  }, []);
+
+  // Hold-to-2x for touch on the video stage (the mouse and Space holds are in the computer shortcuts)
   const startHoldSpeed = useCallback(() => {
     if (useNativeVlc) return;
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
-    holdActiveRef.current = false;
     holdTimerRef.current = window.setTimeout(() => {
-      holdActiveRef.current = true;
-      preHoldSpeedRef.current = speed;
-      setHoldSpeedActive(true);
-      if (videoRef.current) videoRef.current.playbackRate = 2;
+      holdTimerRef.current = null;
+      applyHoldSpeed(true);
     }, 450);
-  }, [speed, useNativeVlc]);
+  }, [applyHoldSpeed, useNativeVlc]);
 
   const cancelHoldSpeed = useCallback(() => {
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
-    if (holdActiveRef.current) {
-      holdActiveRef.current = false;
-      setHoldSpeedActive(false);
-      if (videoRef.current) videoRef.current.playbackRate = preHoldSpeedRef.current;
-    }
-  }, []);
+    applyHoldSpeed(false);
+  }, [applyHoldSpeed]);
 
   const handleStageTap = (clientX: number, pointerType: string) => {
     if (useNativeVlc) {
@@ -2271,17 +2879,10 @@ export function AnimePlayer({
       onNextEpisode();
       return;
     }
-    if (!hasNext && (alternateAudioNextEpisode || upcomingNextEpisode)) {
+    if (!hasNext) {
       showUpcomingBanner('click');
     }
-  }, [
-    alternateAudioNextEpisode,
-    dismissUpcomingBanner,
-    hasNext,
-    onNextEpisode,
-    showUpcomingBanner,
-    upcomingNextEpisode,
-  ]);
+  }, [dismissUpcomingBanner, hasNext, onNextEpisode, showUpcomingBanner]);
 
   const triggerSelectEpisode = useCallback(
     (url: string) => {
@@ -2294,123 +2895,98 @@ export function AnimePlayer({
     [onSelectEpisode]
   );
 
-  // Desktop keyboard shortcuts (disabled on Android APK and Android browsers)
-  useEffect(() => {
-    if (!desktopShortcutsEnabled) return;
+  // The C shortcut turns back on the last subtitle used.
+  const lastSubIdRef = useRef<string | null>(null);
+  if (activeSubId !== 'off') lastSubIdRef.current = activeSubId;
 
-    const isTyping = (target: EventTarget | null) => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName;
-      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target)) return;
+  // Mouse and keyboard shortcuts of the web player on the computer (not on Android, where touch
+  // and the native player have their own gestures).
+  const shortcutHandlers: DesktopShortcutHandlers = {
+    isPlaying: () => {
       const video = videoRef.current;
-      if (!video) return;
-
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (!e.repeat) {
-          startHoldSpeed();
-        }
+      return Boolean(video && !video.paused && !video.ended);
+    },
+    isMenuOpen: () => menuOpen || episodesOpen,
+    closeMenu: () => {
+      setMenuOpen(false);
+      setEpisodesOpen(false);
+    },
+    togglePlay,
+    toggleFullscreen: () => {
+      void toggleFullscreen();
+    },
+    exitFullscreen: () => {
+      if (!document.fullscreenElement) return false;
+      exitFullscreenIfActive();
+      return true;
+    },
+    toggleMute,
+    nudgeVolume: (delta) => {
+      const nextVolume = Math.min(1, Math.max(0, Number((volumeRef.current + delta).toFixed(2))));
+      // Turning the volume up also turns off the mute.
+      const nextMuted = delta > 0 ? false : mutedRef.current;
+      volumeRef.current = nextVolume;
+      mutedRef.current = nextMuted;
+      setVolume(nextVolume);
+      setMuted(nextMuted);
+      return nextMuted ? 0 : nextVolume;
+    },
+    seekBy: (seconds) => seekBy(seconds, undefined, { quiet: true }),
+    stepFrame: (dir) => {
+      const video = videoRef.current;
+      if (!video) return false;
+      if (!video.paused) video.pause();
+      return seekBy(dir * FRAME_STEP_SEC, undefined, { quiet: true }) > 0;
+    },
+    getSpeed: () => speedRef.current,
+    setSpeed: (rate) => {
+      speedRef.current = rate;
+      setSpeed(rate);
+      if (videoRef.current && !holdActiveRef.current) videoRef.current.playbackRate = rate;
+    },
+    toggleCaptions: () => {
+      const next = pickCaptionToggle(activeSubId, lastSubIdRef.current, subEntries);
+      if (next.type === 'set') {
+        manualSubtitleSelectionRef.current = { sig: lastSubtitlesSigRef.current, subId: next.id };
+        setActiveSubId(next.id);
         return;
       }
-
-      switch (e.key.toLowerCase()) {
-        case 'k':
-          e.preventDefault();
-          togglePlay();
-          break;
-        case 'arrowleft':
-          e.preventDefault();
-          if (e.ctrlKey || e.metaKey) {
-            video.pause();
-            seekBy(-FRAME_STEP, '-1 quadro');
-          } else if (e.altKey) {
-            seekBy(-60, '-1m');
-          } else {
-            seekBy(-5);
-          }
-          break;
-        case 'arrowright':
-          e.preventDefault();
-          if (e.ctrlKey || e.metaKey) {
-            video.pause();
-            seekBy(FRAME_STEP, '+1 quadro');
-          } else if (e.altKey) {
-            seekBy(60, '+1m');
-          } else {
-            seekBy(5);
-          }
-          break;
-        case 'arrowup':
-          e.preventDefault();
-          setMuted(false);
-          setVolume((v) => Math.min(1, Number((v + 0.05).toFixed(2))));
-          showControlsTemporarily();
-          break;
-        case 'arrowdown':
-          e.preventDefault();
-          setVolume((v) => Math.max(0, Number((v - 0.05).toFixed(2))));
-          showControlsTemporarily();
-          break;
-        case 'f':
-          e.preventDefault();
-          toggleFullscreen();
-          break;
-        case 'm':
-          e.preventDefault();
-          toggleMute();
-          break;
-        case 'c':
-          e.preventDefault();
-          setActiveSubId((prev) => {
-            if (prev !== 'off') return 'off';
-            return subEntries[0]?.id || 'off';
-          });
-          showControlsTemporarily();
-          break;
-        default:
-          break;
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !isTyping(e.target)) {
-        e.preventDefault();
-        const wasHold = holdActiveRef.current;
-        cancelHoldSpeed();
-        if (!wasHold) {
-          togglePlay();
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [
-    cancelHoldSpeed,
-    desktopShortcutsEnabled,
-    seekBy,
-    showControlsTemporarily,
-    startHoldSpeed,
-    subEntries,
-    toggleFullscreen,
-    toggleMute,
-    togglePlay,
-  ]);
+      // No subtitles: the panel's Legendas tab, where a file can be loaded.
+      setEpisodesOpen(false);
+      setMenuOpenedFromMain(false);
+      setMenuTab('subs');
+      setMenuOpen(true);
+    },
+    setHoldActive: applyHoldSpeed,
+    wake: showControlsTemporarily,
+  };
+  const shortcutToast = useDesktopPlayerShortcuts({
+    enabled: desktopShortcutsEnabled && !useNativeVlc,
+    rootRef: stageRef,
+    surfaceRef: gestureSurfaceRef,
+    handlers: shortcutHandlers,
+  });
+  /** On the computer the mouse belongs to the shortcuts; touch keeps the gestures below. */
+  const isShortcutMouse = (e: { pointerType: string }) =>
+    desktopShortcutsEnabled && !useNativeVlc && e.pointerType === 'mouse';
 
   // Clear transient seek ripple badge (when not managed by seek-only double-tap timer)
   useEffect(() => {
     if (!seekBadge || seekOnlyHudActive) return;
-    const t = window.setTimeout(() => setSeekBadge(null), 650);
+    const t = window.setTimeout(() => {
+      seekBadgeSumRef.current = null;
+      setSeekBadge(null);
+    }, SHORTCUT_TOAST_MS);
     return () => window.clearTimeout(t);
   }, [seekBadge, seekOnlyHudActive]);
+
+  // Clear button seek badge when a newer keyboard/wheel centered seek toast arrives
+  useEffect(() => {
+    if (shortcutToast?.placement === 'center') {
+      seekBadgeSumRef.current = null;
+      setSeekBadge(null);
+    }
+  }, [shortcutToast]);
 
   const hasBlockingOverlayOpen = menuOpen || episodesOpen;
 
@@ -2459,26 +3035,16 @@ export function AnimePlayer({
     );
   }, [effectiveDetectedHeight, onDetectedServerQuality, selectedServerNume]);
 
-  const activeQualityLabel = useMemo(() => {
-    if (activeHlsLevel >= 0) {
-      const matched = hlsLevels.find((l) => l.index === activeHlsLevel);
-      if (matched) {
-        const snapped = snapPixelHeightToStandard(matched.height);
-        if (snapped > 0) return `${snapped}p`;
-        if (effectiveDetectedHeight > 0) return `${effectiveDetectedHeight}p`;
-        if (!/^n[ií]vel\s*\d+$/i.test(matched.label)) return matched.label;
-      }
-      return effectiveDetectedHeight > 0 ? `${effectiveDetectedHeight}p` : 'HLS';
-    }
-    const rawLabel = (activeStream?.label || '').trim();
-    if (
-      effectiveDetectedHeight > 0 &&
-      (!rawLabel || /^(?:auto(?:m[aá]tico)?|hls\s*auto|original|direto)$/i.test(rawLabel))
-    ) {
-      return `${effectiveDetectedHeight}p`;
-    }
-    return rawLabel || 'Auto';
-  }, [activeHlsLevel, activeStream, effectiveDetectedHeight, hlsLevels]);
+  const activeQualityLabel = useMemo(
+    () =>
+      resolveActiveQualityLabel({
+        activeHlsLevel,
+        hlsLevels,
+        activeStreamLabel: activeStream?.label,
+        effectiveDetectedHeight,
+      }),
+    [activeHlsLevel, activeStream?.label, effectiveDetectedHeight, hlsLevels]
+  );
 
   const qualityMenuModel = useMemo(
     () =>
@@ -2508,8 +3074,9 @@ export function AnimePlayer({
         fallbackAudio,
         activeOptionNume: selectedServerNume,
         leadAudio: fallbackAudio === 'DUB' ? 'DUB' : 'LEG',
+        preferredAudio,
       }),
-    [fallbackAudio, playerOptions, selectedServerNume]
+    [fallbackAudio, playerOptions, preferredAudio, selectedServerNume]
   );
 
   const selectedServerOption = useMemo(
@@ -2517,41 +3084,74 @@ export function AnimePlayer({
     [playerOptions, selectedServerNume]
   );
 
-  const embeddedAudioTracks = useMemo<AudioTrackOption[]>(() => {
+  // Real audio tracks reported by HLS manifest or backend ffprobe (never pre-probe title guesses).
+  const realEmbeddedAudioTracks = useMemo<AudioTrackOption[]>(() => {
     if (hlsAudioTracks.length > 1) return hlsAudioTracks;
-    if (externalAudioTracks && externalAudioTracks.length > 1) return externalAudioTracks;
+    if (externalAudioTracks && externalAudioTracks.length > 0) return externalAudioTracks;
+    return [];
+  }, [externalAudioTracks, hlsAudioTracks]);
+
+  const embeddedAudioTracks = useMemo<AudioTrackOption[]>(() => {
+    if (realEmbeddedAudioTracks.length > 0) return realEmbeddedAudioTracks;
     if (selectedServerOption?.audioTracks && selectedServerOption.audioTracks.length > 1) {
       return selectedServerOption.audioTracks;
     }
     return [];
-  }, [externalAudioTracks, hlsAudioTracks, selectedServerOption?.audioTracks]);
+  }, [realEmbeddedAudioTracks, selectedServerOption?.audioTracks]);
+
+  const [pendingEmbeddedAudio, setPendingEmbeddedAudio] = useState<{
+    serverNume: string;
+    trackId?: string;
+    languageKey?: string;
+  } | null>(null);
+  const pendingSubtitleKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setPendingEmbeddedAudio(null);
+    pendingSubtitleKeyRef.current = null;
+    manualSubtitleSelectionRef.current = null;
+  }, [episodeUrl]);
 
   const activeEmbeddedAudioId = useMemo<string | null>(() => {
     if (hlsAudioTracks.length > 1 && activeHlsAudioIdx >= 0) {
       return `hls-audio-${activeHlsAudioIdx}`;
     }
     if (externalActiveAudioTrackId) return externalActiveAudioTrackId;
+    if (
+      pendingEmbeddedAudio &&
+      pendingEmbeddedAudio.serverNume === selectedServerNume &&
+      embeddedAudioTracks.length > 0
+    ) {
+      const pendingMatch = matchPendingAudioTrack(embeddedAudioTracks, pendingEmbeddedAudio);
+      if (pendingMatch) return pendingMatch.id;
+    }
     if (embeddedAudioTracks.length > 0) {
       return (embeddedAudioTracks.find((t) => t.isDefault) || embeddedAudioTracks[0]).id;
     }
     return null;
-  }, [activeHlsAudioIdx, embeddedAudioTracks, externalActiveAudioTrackId, hlsAudioTracks.length]);
+  }, [
+    activeHlsAudioIdx,
+    embeddedAudioTracks,
+    externalActiveAudioTrackId,
+    hlsAudioTracks.length,
+    pendingEmbeddedAudio,
+    selectedServerNume,
+  ]);
 
   const activeEmbeddedAudioTrack = useMemo(
     () => embeddedAudioTracks.find((t) => t.id === activeEmbeddedAudioId) || null,
     [activeEmbeddedAudioId, embeddedAudioTracks]
   );
 
-  const pendingEmbeddedAudioRef = useRef<{ trackId?: string; languageKey?: string } | null>(null);
-  const pendingSubtitleKeyRef = useRef<string | null>(null);
-
   const handleSelectEmbeddedAudioTrack = useCallback(
-    (trackId: string) => {
+    (trackId: string, languageKey?: string) => {
+      manualSubtitleSelectionRef.current = null;
       if (trackId.startsWith('hls-audio-')) {
         const idx = Number(trackId.slice('hls-audio-'.length));
         if (hlsRef.current && Number.isInteger(idx) && idx >= 0) {
           hlsRef.current.audioTrack = idx;
           setActiveHlsAudioIdx(idx);
+          setPendingEmbeddedAudio(null);
           const picked = hlsAudioTracks[idx];
           if (picked) {
             onToast(`Áudio: ${picked.label}`);
@@ -2559,33 +3159,45 @@ export function AnimePlayer({
           return;
         }
       }
-      onSelectExternalAudioTrack?.(trackId);
+      if (realEmbeddedAudioTracks.length === 0 && selectedServerNume) {
+        setPendingEmbeddedAudio({ serverNume: selectedServerNume, trackId, languageKey });
+      } else {
+        setPendingEmbeddedAudio(null);
+      }
+      if (languageKey !== undefined) {
+        onSelectExternalAudioTrack?.(trackId, languageKey);
+      } else {
+        onSelectExternalAudioTrack?.(trackId);
+      }
     },
-    [hlsAudioTracks, onSelectExternalAudioTrack, onToast]
+    [hlsAudioTracks, onSelectExternalAudioTrack, onToast, realEmbeddedAudioTracks.length, selectedServerNume]
   );
 
-  // Auto-select queued embedded audio track once the target server loads its tracks
+  // Auto-select queued embedded audio track ONLY once real tracks load for the target server
+  // (never consume prematurely on title-guessed pre-probe placeholders).
   useEffect(() => {
-    const pending = pendingEmbeddedAudioRef.current;
-    if (!pending || embeddedAudioTracks.length === 0) return;
-    const match =
-      (pending.trackId ? embeddedAudioTracks.find((t) => t.id === pending.trackId) : undefined) ||
-      (pending.languageKey
-        ? embeddedAudioTracks.find((t) => {
-            const code = formatLanguageShortCode(t.language || t.label);
-            if (!code) return false;
-            return (
-              code === pending.languageKey ||
-              code.startsWith(`${pending.languageKey}-`) ||
-              pending.languageKey!.startsWith(`${code}-`)
-            );
-          })
-        : undefined);
-    if (match) {
-      pendingEmbeddedAudioRef.current = null;
-      handleSelectEmbeddedAudioTrack(match.id);
+    if (!pendingEmbeddedAudio) return;
+    if (pendingEmbeddedAudio.serverNume !== selectedServerNume) return;
+    if (realEmbeddedAudioTracks.length === 0) return;
+    const match = matchPendingAudioTrack(realEmbeddedAudioTracks, pendingEmbeddedAudio);
+    setPendingEmbeddedAudio(null);
+    if (!match) return;
+    const currentRealId =
+      hlsAudioTracks.length > 1 && activeHlsAudioIdx >= 0
+        ? `hls-audio-${activeHlsAudioIdx}`
+        : externalActiveAudioTrackId;
+    if (match.id !== currentRealId) {
+      handleSelectEmbeddedAudioTrack(match.id, pendingEmbeddedAudio.languageKey);
     }
-  }, [embeddedAudioTracks, handleSelectEmbeddedAudioTrack]);
+  }, [
+    activeHlsAudioIdx,
+    externalActiveAudioTrackId,
+    handleSelectEmbeddedAudioTrack,
+    hlsAudioTracks.length,
+    pendingEmbeddedAudio,
+    realEmbeddedAudioTracks,
+    selectedServerNume,
+  ]);
 
   // Auto-select queued subtitle language once the target server loads its subtitle tracks
   useEffect(() => {
@@ -2597,27 +3209,42 @@ export function AnimePlayer({
     });
     if (match) {
       pendingSubtitleKeyRef.current = null;
+      manualSubtitleSelectionRef.current = { sig: lastSubtitlesSigRef.current, subId: match.id };
       setActiveSubId(match.id);
     }
   }, [subEntries]);
 
   const handleSelectServerFromPlayer = useCallback(
-    (nume: string) => {
-      const pos = videoRef.current?.currentTime || latestPlaybackRef.current.currentTime || 0;
+    (nume: string, requestedAudio?: { trackId?: string; languageKey?: string }) => {
+      // Time in the episode, also for a torrent seeked on the server (its <video> restarts at 0).
+      const v = videoRef.current;
+      const pos = (v && v.currentTime > 0 ? getEpisodeTime(v) : 0) || latestPlaybackRef.current.currentTime || 0;
       if (pos > 1) {
         pendingSeekSecRef.current = pos;
       }
       autoStartNextRef.current = true;
-      onSelectServer?.(nume);
-      setMenuOpen(false);
+      manualSubtitleSelectionRef.current = null;
+      const normalizedAudio =
+        requestedAudio && (requestedAudio.trackId || requestedAudio.languageKey)
+          ? requestedAudio
+          : null;
+      setPendingEmbeddedAudio(normalizedAudio ? { serverNume: nume, ...normalizedAudio } : null);
+      // The panel stays open and shows the new server once it loads.
+      if (normalizedAudio) {
+        onSelectServer?.(nume, normalizedAudio);
+      } else {
+        onSelectServer?.(nume);
+      }
     },
-    [onSelectServer]
+    [getEpisodeTime, onSelectServer]
   );
 
   const handleSelectServerWithAudio = useCallback(
     (nume: string, trackId?: string, languageKey?: string) => {
-      pendingEmbeddedAudioRef.current = trackId || languageKey ? { trackId, languageKey } : null;
-      handleSelectServerFromPlayer(nume);
+      handleSelectServerFromPlayer(
+        nume,
+        trackId || languageKey ? { trackId, languageKey } : undefined
+      );
     },
     [handleSelectServerFromPlayer]
   );
@@ -2639,34 +3266,96 @@ export function AnimePlayer({
     [activeEmbeddedAudioTrack, groupedServers.activeAudio]
   );
 
-  const activeServerLabel = useMemo(() => {
-    if (groupedServers.activeServerName) {
-      return groupedServers.activeProviderName
-        ? `${groupedServers.activeProviderName} · ${groupedServers.activeServerName}`
-        : groupedServers.activeServerName;
-    }
-    return selectedServerOption?.label || 'Padrão';
-  }, [
-    groupedServers.activeProviderName,
-    groupedServers.activeServerName,
-    selectedServerOption?.label,
-  ]);
-
+  const isTorrentTranscodeActive = isServerSeekableActive;
   const displayCurrentSec = useNativeVlc ? nativeResumeMs / 1000 : currentTime;
-  const displayDurationSec = useNativeVlc ? nativeDurationMs / 1000 : duration;
+  const displayDurationSec = useNativeVlc
+    ? nativeDurationMs / 1000
+    : isTorrentTranscodeActive && externalDurationSec && externalDurationSec > 0
+      ? externalDurationSec
+      : duration > 0
+        ? duration
+        : externalDurationSec || 0;
   const progressPct =
     displayDurationSec > 0
       ? Math.min(100, (displayCurrentSec / displayDurationSec) * 100)
       : 0;
   const bufferedPct =
-    !useNativeVlc && duration > 0
+    !useNativeVlc && displayDurationSec > 0
       ? isLocalOfflineActive
         ? 100
-        : Math.min(100, (bufferedEnd / duration) * 100)
+        : Math.min(100, (bufferedEnd / displayDurationSec) * 100)
       : 0;
 
   const effectiveErrorMsg = externalErrorMessage || errorMsg;
   const showEpisodeNav = Boolean(onPrevEpisode || onNextEpisode || seriesEpisodes.length > 0);
+
+  const barFlags = playerBarTierFlags(barTier);
+  const qualityBadge = resolveQualityBadge(activeQualityLabel);
+  const activeSubtitleEntry =
+    activeSubId !== 'off' ? subEntries.find((s) => s.id === activeSubId) : undefined;
+  const activeSubtitleCode = activeSubtitleEntry
+    ? subtitleBarLabel(activeSubtitleEntry.language || activeSubtitleEntry.label)
+    : '';
+  const audioLabelKnown = activeAudioBarLabel !== GENERIC_AUDIO_BAR_LABEL;
+
+  /** Measures the controls row and moves the bar one level up or down when it does not fit. */
+  const fitPlayerBar = useCallback(() => {
+    const row = controlsRowRef.current;
+    const left = controlsLeftRef.current;
+    const right = controlsRightRef.current;
+    if (!row || !left || !right || row.clientWidth <= 0) return;
+    const rowGap = Number.parseFloat(window.getComputedStyle(row).columnGap) || 0;
+    const room = row.clientWidth - left.scrollWidth - right.scrollWidth - rowGap;
+    const cache = barButtonWidthsRef.current;
+    const seekButtons = left.querySelectorAll<HTMLElement>('[data-player-bar-seek]');
+    if (seekButtons.length > 0) {
+      // 0 where the bar hides them anyway (below sm): then they cost nothing to bring back.
+      const leftGap = Number.parseFloat(window.getComputedStyle(left).columnGap) || 0;
+      seekButtonsWidthRef.current = Array.from(seekButtons).reduce(
+        (sum, el) => sum + (el.offsetWidth > 0 ? el.offsetWidth + leftGap : 0),
+        0
+      );
+    }
+    const measured: Partial<Record<AdaptiveBarButton, PlayerBarButtonWidths | null>> = {};
+    for (const key of ADAPTIVE_BAR_BUTTONS) {
+      const button = right.querySelector<HTMLElement>(`[data-player-bar-adaptive="${key}"]`);
+      const full = button?.querySelector<HTMLElement>('[data-bar-variant="full"]');
+      const compact = button?.querySelector<HTMLElement>('[data-bar-variant="compact"]');
+      if (!button || !full || !compact) {
+        measured[key] = null;
+        continue;
+      }
+      const shown = button.dataset.barShown === 'full' ? full : compact;
+      const padding = button.offsetWidth - shown.offsetWidth;
+      const widths = { icon: padding + compact.scrollWidth, label: padding + full.scrollWidth };
+      cache[key] = widths;
+      measured[key] = widths;
+    }
+    setBarTier((tier) =>
+      nextPlayerBarTier(tier, room, {
+        gap: Number.parseFloat(window.getComputedStyle(right).columnGap) || 0,
+        seekButtons: seekButtonsWidthRef.current,
+        // The episode list button does not depend on the level: absent means there is none.
+        episodes: measured.episodes ?? null,
+        // The other three leave the bar for the gear: their last width brings them back.
+        quality: measured.quality ?? cache.quality ?? null,
+        subtitles: measured.subtitles ?? cache.subtitles ?? null,
+        audio: measured.audio ?? cache.audio ?? null,
+      })
+    );
+  }, []);
+
+  // After every render (labels change with the episode, audio and subtitle) and on every resize.
+  useLayoutEffect(() => {
+    fitPlayerBar();
+  });
+  useEffect(() => {
+    const row = controlsRowRef.current;
+    if (!row || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => fitPlayerBar());
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [fitPlayerBar, useNativeVlc]);
   const hudMode = resolvePlayerHudMode({
     controlsVisible,
     seekOnlyHudActive,
@@ -2734,24 +3423,29 @@ export function AnimePlayer({
                       : 'h-full w-full object-contain'
             }${hasBlockingOverlayOpen ? ' pointer-events-none' : ''}`}
             onPlay={() => {
+              episodeAskedToPlayRef.current = episodeUrl ?? '';
               setPlaying(true);
               if (!hasPlaybackStartedRef.current) {
                 armLoadWatchdog();
               }
               showControlsTemporarily();
             }}
+            // Loading another source stops the video, and the browser gives no "pause" for it
+            onEmptied={(e) => setPlaying(!e.currentTarget.paused)}
             onPause={() => {
+              episodeAskedToPlayRef.current = null;
               clearLoadWatchdog();
               setPlaying(false);
               setControlsVisible(true);
               const v = videoRef.current;
               if (v && episodeUrl) {
-                const dur = Number.isFinite(v.duration) ? v.duration : duration;
-                latestPlaybackRef.current.currentTime = v.currentTime;
+                const dur = resolveEffectiveDurationSec(v);
+                const position = getEpisodeTime(v);
+                latestPlaybackRef.current.currentTime = position;
                 latestPlaybackRef.current.duration = dur;
                 persistEpisodeProgressNow({
                   url: episodeUrl,
-                  positionSec: v.currentTime,
+                  positionSec: position,
                   durationSec: dur,
                 });
               }
@@ -2771,12 +3465,10 @@ export function AnimePlayer({
                 return;
               }
               const effectiveDuration =
-                v && Number.isFinite(v.duration) && v.duration > 0
-                  ? v.duration
-                  : latestPlaybackRef.current.duration || duration;
+                resolveEffectiveDurationSec(v) || latestPlaybackRef.current.duration;
               const effectiveCurrentTime =
                 v && Number.isFinite(v.currentTime) && v.currentTime > 0
-                  ? v.currentTime
+                  ? getEpisodeTime(v)
                   : latestPlaybackRef.current.currentTime;
               const wallElapsedMs =
                 streamPreparedWallRef.current > 0
@@ -2828,6 +3520,8 @@ export function AnimePlayer({
                   showUpcomingBanner('ended');
                 }
               } else if (!reachedGenuineEnd && !loadingEpisode && !effectiveErrorMsg) {
+                // The file was cut short: the "pause" the browser gives at its end is not the person's
+                episodeAskedToPlayRef.current = episodeUrl;
                 advanceFallbackOrFail();
               }
             }}
@@ -2838,19 +3532,23 @@ export function AnimePlayer({
               }
             }}
             onPlaying={() => {
+              setPlaying(true);
               setWaiting(false);
               setHasVideoFrame(true);
               setErrorMsg('');
+              onServerPlaybackStarted?.();
               if (upcomingBannerMode === 'ended') {
                 dismissUpcomingBanner();
               }
             }}
             onLoadedMetadata={() => {
+              pendingServerPieceUrlRef.current = null;
               const v = videoRef.current;
               if (!v) return;
-              if (Number.isFinite(v.duration) && v.duration > 0) {
-                setDuration(v.duration);
-                latestPlaybackRef.current.duration = v.duration;
+              const effDur = resolveEffectiveDurationSec(v);
+              if (effDur > 0) {
+                setDuration(effDur);
+                latestPlaybackRef.current.duration = effDur;
               }
               const snappedHeight = snapPixelHeightToStandard(v.videoHeight);
               if (snappedHeight > 0) {
@@ -2860,12 +3558,15 @@ export function AnimePlayer({
             }}
             onCanPlay={() => {
               const v = videoRef.current;
-              if (v) applyPendingSeek(v);
+              if (!v) return;
+              applyPendingSeek(v);
+              // Paused, no "playing" comes to say that it is ready
+              if (serverSeekTargetRef.current === null) setWaiting(false);
             }}
             onLoadedData={() => setHasVideoFrame(true)}
             onSeeked={() => {
               const v = videoRef.current;
-              if (!v) return;
+              if (!v || serverSeekTargetRef.current !== null || pendingServerPieceUrlRef.current !== null) return;
               if (
                 episodeUrl &&
                 loadedMediaEpisodeUrlRef.current &&
@@ -2873,11 +3574,12 @@ export function AnimePlayer({
               ) {
                 return;
               }
+              const absTime = serverSeekOffsetRef.current + v.currentTime;
               const wasAutoResumeSeek = applyingPendingSeekRef.current;
               applyingPendingSeekRef.current = false;
               if (activeSeekGuardRef.current) {
                 const seekDecision = shouldAcceptWebTimeUpdate(
-                  v.currentTime,
+                  absTime,
                   v.seeking,
                   activeSeekGuardRef.current,
                   Date.now(),
@@ -2889,27 +3591,27 @@ export function AnimePlayer({
                   activeSeekGuardRef.current = null;
                 }
               }
-              setCurrentTime(v.currentTime);
-              const dur = Number.isFinite(v.duration) ? v.duration : duration;
-              latestPlaybackRef.current.currentTime = v.currentTime;
-              latestPlaybackRef.current.duration = dur;
+              setCurrentTime(absTime);
+              const dur = resolveEffectiveDurationSec(v);
+              latestPlaybackRef.current.currentTime = absTime;
+              if (dur > 0) latestPlaybackRef.current.duration = dur;
               if (!episodeUrl) return;
               if (wasAutoResumeSeek) {
-                firstTimeUpdateSecRef.current = v.currentTime;
+                firstTimeUpdateSecRef.current = absTime;
                 return;
               }
               userSeekedInStreamRef.current = true;
-              firstTimeUpdateSecRef.current = v.currentTime;
-              if (v.currentTime >= 2) {
+              firstTimeUpdateSecRef.current = absTime;
+              if (absTime >= 2) {
                 hasPlaybackStartedRef.current = true;
                 latestPlaybackRef.current.hasStarted = true;
                 recordHistoryOnPlaybackStart(episodeUrl);
               }
               persistEpisodeProgressNow({
                 url: episodeUrl,
-                positionSec: v.currentTime,
+                positionSec: absTime,
                 durationSec: dur,
-                forceReset: v.currentTime < 2 && hasPlaybackStartedRef.current,
+                forceReset: absTime < 2 && hasPlaybackStartedRef.current,
               });
             }}
             onTimeUpdate={() => {
@@ -2926,8 +3628,11 @@ export function AnimePlayer({
                 applyPendingSeek(v);
                 if (pendingSeekSecRef.current > 1) return;
               }
+              // What still plays is the piece before the one asked of the server
+              if (serverSeekTargetRef.current !== null || pendingServerPieceUrlRef.current !== null) return;
+              const absTime = serverSeekOffsetRef.current + v.currentTime;
               const seekDecision = shouldAcceptWebTimeUpdate(
-                v.currentTime,
+                absTime,
                 v.seeking,
                 activeSeekGuardRef.current,
                 Date.now(),
@@ -2940,31 +3645,32 @@ export function AnimePlayer({
               }
               if (
                 firstTimeUpdateSecRef.current === null ||
-                v.currentTime < firstTimeUpdateSecRef.current
+                absTime < firstTimeUpdateSecRef.current
               ) {
-                firstTimeUpdateSecRef.current = v.currentTime;
+                firstTimeUpdateSecRef.current = absTime;
               }
-              const forwardDelta = v.currentTime - firstTimeUpdateSecRef.current;
-              if (forwardDelta >= 0.4 || (v.currentTime >= 1 && forwardDelta > 0)) {
+              const forwardDelta = absTime - firstTimeUpdateSecRef.current;
+              if (forwardDelta >= 0.4 || (absTime >= 1 && forwardDelta > 0)) {
                 clearLoadWatchdog();
                 hasPlaybackStartedRef.current = true;
                 latestPlaybackRef.current.hasStarted = true;
                 recordHistoryOnPlaybackStart(episodeUrl);
               }
-              setCurrentTime(v.currentTime);
-              const dur = Number.isFinite(v.duration) ? v.duration : duration;
+              setCurrentTime(absTime);
+              const dur = resolveEffectiveDurationSec(v);
               latestPlaybackRef.current.url = episodeUrl || '';
-              latestPlaybackRef.current.currentTime = v.currentTime;
+              latestPlaybackRef.current.currentTime = absTime;
               if (dur > 0) latestPlaybackRef.current.duration = dur;
 
               if (v.buffered.length > 0) {
-                setBufferedEnd(resolveBufferedEndSec(v.buffered, v.currentTime, dur));
+                const rawBuf = resolveBufferedEndSec(v.buffered, v.currentTime, dur);
+                setBufferedEnd(Math.min(dur || Number.MAX_SAFE_INTEGER, serverSeekOffsetRef.current + rawBuf));
               }
 
               if (episodeUrl && Date.now() - lastSavedProgressWallRef.current >= 3000) {
                 persistEpisodeProgressNow({
                   url: episodeUrl,
-                  positionSec: v.currentTime,
+                  positionSec: absTime,
                   durationSec: dur,
                 });
               }
@@ -2972,16 +3678,24 @@ export function AnimePlayer({
             onProgress={() => {
               const v = videoRef.current;
               if (!v || v.buffered.length === 0) return;
-              const dur = Number.isFinite(v.duration) ? v.duration : duration;
-              setBufferedEnd(resolveBufferedEndSec(v.buffered, v.currentTime, dur));
+              const dur = resolveEffectiveDurationSec(v);
+              const rawBuf = resolveBufferedEndSec(v.buffered, v.currentTime, dur);
+              setBufferedEnd(
+                Math.min(dur || Number.MAX_SAFE_INTEGER, serverSeekOffsetRef.current + rawBuf)
+              );
             }}
             onDurationChange={() => {
               const v = videoRef.current;
-              if (v && Number.isFinite(v.duration) && v.duration > 0) {
-                setDuration(v.duration);
-                latestPlaybackRef.current.duration = v.duration;
+              if (!v) return;
+              const effDur = resolveEffectiveDurationSec(v);
+              if (effDur > 0) {
+                setDuration(effDur);
+                latestPlaybackRef.current.duration = effDur;
                 if (v.buffered.length > 0) {
-                  setBufferedEnd(resolveBufferedEndSec(v.buffered, v.currentTime, v.duration));
+                  const rawBuf = resolveBufferedEndSec(v.buffered, v.currentTime, effDur);
+                  setBufferedEnd(
+                    Math.min(effDur || Number.MAX_SAFE_INTEGER, serverSeekOffsetRef.current + rawBuf)
+                  );
                 }
                 applyPendingSeek(v);
               }
@@ -3001,36 +3715,44 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x) */}
-      <div
-        data-testid="player-gesture-surface"
-        className="absolute inset-0 z-20 touch-manipulation"
-        onPointerDown={(e) => {
-          stagePointerDownRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
-          startHoldSpeed();
-        }}
-        onPointerUp={(e) => {
-          const down = stagePointerDownRef.current;
-          stagePointerDownRef.current = null;
-          if (
-            down &&
-            down.pointerId === e.pointerId &&
-            Math.hypot(e.clientX - down.x, e.clientY - down.y) > 20
-          ) {
+      {/* Interactive Gesture Surface (Tap, Double-Tap Seek, Hold 2x); the computer's mouse goes to the shortcuts.
+          Not in the Android app: there the cover only has the start buttons. */}
+      {!useNativeVlc && (
+        <div
+          ref={gestureSurfaceRef}
+          data-testid="player-gesture-surface"
+          className="absolute inset-0 z-20 touch-manipulation"
+          onPointerDown={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+            startHoldSpeed();
+          }}
+          onPointerUp={(e) => {
+            if (isShortcutMouse(e)) return;
+            const down = stagePointerDownRef.current;
+            stagePointerDownRef.current = null;
+            if (
+              down &&
+              down.pointerId === e.pointerId &&
+              Math.hypot(e.clientX - down.x, e.clientY - down.y) > 20
+            ) {
+              cancelHoldSpeed();
+              return;
+            }
+            handleStageTap(e.clientX, e.pointerType);
+          }}
+          onPointerCancel={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = null;
             cancelHoldSpeed();
-            return;
-          }
-          handleStageTap(e.clientX, e.pointerType);
-        }}
-        onPointerCancel={() => {
-          stagePointerDownRef.current = null;
-          cancelHoldSpeed();
-        }}
-        onPointerLeave={() => {
-          stagePointerDownRef.current = null;
-          cancelHoldSpeed();
-        }}
-      />
+          }}
+          onPointerLeave={(e) => {
+            if (isShortcutMouse(e)) return;
+            stagePointerDownRef.current = null;
+            cancelHoldSpeed();
+          }}
+        />
+      )}
 
       {/* Hidden local subtitle file picker */}
       <input
@@ -3046,6 +3768,8 @@ export function AnimePlayer({
         <div
           data-testid="player-top-bar"
           className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-4 pb-8 pt-3 transition-opacity duration-200 sm:px-5 ${
+            onOpenTvCast && !useNativeVlc ? 'pr-14 sm:pr-16' : ''
+          } ${
             hudMode === 'full' || loadingEpisode ? 'opacity-100' : 'opacity-0'
           }`}
         >
@@ -3063,24 +3787,44 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* Hold 2x Speed Indicator */}
-      {holdSpeedActive && (
-        <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-semibold text-white backdrop-blur-sm">
-          <FastForward className="h-3.5 w-3.5 text-[#f97316]" />
-          <span>2× Velocidade</span>
+      {/* Hold 2x Speed Indicator and, in the same place, non-seek computer shortcut notices (volume, speed) */}
+      {(holdSpeedActive || (shortcutToast && shortcutToast.placement !== 'center')) && (
+        <div className="pointer-events-none absolute left-1/2 top-4 z-30 flex -translate-x-1/2 flex-col items-center gap-1.5">
+          {holdSpeedActive && (
+            <div className="flex items-center gap-1.5 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-semibold text-white backdrop-blur-sm">
+              <FastForward className="h-3.5 w-3.5 text-[#f97316]" />
+              <span>2× Velocidade</span>
+            </div>
+          )}
+          {shortcutToast && shortcutToast.placement !== 'center' && (
+            <div
+              key={shortcutToast.key}
+              data-testid="player-shortcut-toast"
+              role="status"
+              className="whitespace-nowrap rounded-full bg-black/75 px-3.5 py-1.5 font-mono text-xs font-semibold tabular-nums text-white backdrop-blur-sm"
+            >
+              {shortcutToast.label}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Seek Ripple Feedback */}
-      {seekBadge && (
-        <div
-          key={seekBadge.key}
-          data-testid="player-seek-badge"
-          className="pointer-events-none absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/75 px-4 py-2 font-mono text-sm font-semibold tabular-nums text-white backdrop-blur-sm"
-        >
-          {seekBadge.label}
-        </div>
-      )}
+      {/* Seek Ripple Feedback (centered for buttons, touch double-tap, and keyboard/wheel seek) */}
+      {(() => {
+        const centeredSeek =
+          seekBadge ?? (shortcutToast?.placement === 'center' ? shortcutToast : null);
+        if (!centeredSeek) return null;
+        return (
+          <div
+            key={`${seekBadge ? 'btn' : 'key'}-${centeredSeek.key}`}
+            data-testid="player-seek-badge"
+            role="status"
+            className="pointer-events-none absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/75 px-4 py-2 font-mono text-sm font-semibold tabular-nums text-white backdrop-blur-sm"
+          >
+            {centeredSeek.label}
+          </div>
+        );
+      })()}
 
       {/* Drag & Drop Overlay */}
       {dragOver && (
@@ -3105,7 +3849,8 @@ export function AnimePlayer({
       )}
 
       {/* Center Play Button when Paused (hidden during seek-only double-tap feedback) */}
-      {!playing &&
+      {!useNativeVlc &&
+        !playing &&
         !effectiveErrorMsg &&
         !waiting &&
         !loadingEpisode &&
@@ -3123,6 +3868,17 @@ export function AnimePlayer({
             <Play className="ml-1 h-6 w-6 fill-current sm:h-8 sm:w-8" />
           </button>
         )}
+
+      {/* Android app: the cover with the start buttons; nothing opens the native player by itself */}
+      {useNativeVlc && !effectiveErrorMsg && !loadingEpisode && !nativeLaunching && (
+        <NativePlayerStartCard
+          resumeSec={nativeResumeMs / 1000}
+          durationSec={nativeDurationMs / 1000}
+          canPlay={sortedStreams.length > 0}
+          onPlay={() => void launchNativeVlc()}
+          onPlayFromStart={() => void launchNativeVlc(0)}
+        />
+      )}
 
       {/* Playback Error State */}
       {effectiveErrorMsg && !loadingEpisode && (
@@ -3147,16 +3903,17 @@ export function AnimePlayer({
         </div>
       )}
 
-      {/* In-Player End-of-Dub Continuation or Upcoming Next Episode Banner */}
+      {/* In-Player End-of-Dub Continuation, Upcoming Next Episode, or No Next Episode Notice */}
       {upcomingBannerMode !== 'hidden' &&
         !hasNext &&
-        (alternateAudioNextEpisode || upcomingNextEpisode) &&
         !episodesOpen &&
         (() => {
           if (alternateAudioNextEpisode) {
             const altEp = alternateAudioNextEpisode.episode;
             const altAudioLabel =
               alternateAudioNextEpisode.audio === 'LEG' ? 'Legendado' : 'Dublado';
+            const currentAudioSingular =
+              alternateAudioNextEpisode.audio === 'LEG' ? 'dublado' : 'legendado';
             const currentAudioLabel =
               alternateAudioNextEpisode.audio === 'LEG' ? 'dublados' : 'legendados';
             const epTag = formatUpcomingEpisodeShortLabel(altEp);
@@ -3177,11 +3934,12 @@ export function AnimePlayer({
                     <div className="text-xs font-semibold leading-snug text-white">
                       {upcomingBannerMode === 'ended'
                         ? `Fim dos episódios ${currentAudioLabel}`
-                        : `${epTag} disponível em ${altAudioLabel}`}
+                        : `${epTag} disponível apenas em ${altAudioLabel}`}
                     </div>
                     <p className="text-[11px] leading-relaxed text-slate-300">
                       {epTag}
-                      {hasDistinctTitle ? ` · ${altEp.title}` : ''} já está disponível em{' '}
+                      {hasDistinctTitle ? ` · ${altEp.title}` : ''} ainda não está disponível{' '}
+                      {currentAudioSingular} — apenas em{' '}
                       <span className="font-semibold text-sky-300">{altAudioLabel}</span>.
                     </p>
                     {onSelectAlternateAudioNext && (
@@ -3213,7 +3971,36 @@ export function AnimePlayer({
             );
           }
 
-          if (!upcomingNextEpisode) return null;
+          if (!upcomingNextEpisode) {
+            return (
+              <div
+                data-player-no-next-banner="true"
+                role="status"
+                aria-live="polite"
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute bottom-16 right-3 z-40 w-[min(340px,calc(100%-24px))] rounded-xl border border-white/15 bg-[#0f131b]/95 p-3.5 shadow-2xl backdrop-blur-md sm:bottom-20 sm:right-4"
+              >
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-xs font-semibold leading-snug text-white">
+                      Não há próximo episódio
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-slate-300">
+                      Este é o último episódio disponível no momento.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={dismissUpcomingBanner}
+                    aria-label="Fechar aviso"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          }
           const epTag = formatUpcomingEpisodeShortLabel(upcomingNextEpisode);
           const releaseDate = formatEpisodeReleaseDate(
             upcomingNextEpisode.date,
@@ -3304,7 +4091,37 @@ export function AnimePlayer({
           );
         })()}
 
-      {/* Bottom Controls HUD (outer gradient is pointer-events-none so it never blocks the center play button on mobile) */}
+      {/* TV cast, in the top right corner of the video (inline and in fullscreen), with the HUD */}
+      {!useNativeVlc && onOpenTvCast && (
+        <div
+          data-testid="player-top-actions"
+          className={`absolute right-2 top-2 z-30 transition-opacity duration-200 sm:right-3 sm:top-3 ${
+            hudMode === 'full' ? 'opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            data-player-cast-btn="true"
+            onClick={handleOpenTvCast}
+            aria-label="Transmitir para TV"
+            title={
+              castState?.active
+                ? `Transmitindo em ${castState.deviceName}`
+                : 'Transmitir para TV (sem precisar deixar o app aberto)'
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded-lg bg-black/35 backdrop-blur-sm transition-colors hover:bg-black/55 sm:h-9 sm:w-9 ${
+              castState?.active ? 'text-[#f97316]' : 'text-white'
+            }`}
+          >
+            <Cast className="h-4 w-4 drop-shadow" />
+          </button>
+        </div>
+      )}
+
+      {/* Bottom Controls HUD (outer gradient is pointer-events-none so it never blocks the center play button on mobile).
+          Not in the Android app, whose native player has its own controls and menus. */}
+      {!useNativeVlc && (
       <div
         className={`pointer-events-none absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/95 via-black/65 to-transparent px-3 pb-2 pt-8 transition-opacity duration-200 sm:px-4 sm:pb-3 sm:pt-10 ${
           hudMode !== 'hidden' ? 'opacity-100' : 'opacity-0'
@@ -3348,6 +4165,7 @@ export function AnimePlayer({
           <input
             type="range"
             aria-label="Progresso do vídeo"
+            data-player-progress-bar="true"
             min={0}
             max={displayDurationSec || 100}
             step={0.1}
@@ -3366,17 +4184,16 @@ export function AnimePlayer({
               userSeekedInStreamRef.current = true;
               firstTimeUpdateSecRef.current = target;
               const v = videoRef.current;
-              const originSec =
-                activeSeekGuardRef.current?.originSec ??
-                (v && Number.isFinite(v.currentTime) ? v.currentTime : currentTime);
+              const position = v && Number.isFinite(v.currentTime) ? getEpisodeTime(v) : currentTime;
+              const originSec = resolveNextSeekOriginSec(activeSeekGuardRef.current, position, target);
               activeSeekGuardRef.current = {
                 originSec,
                 targetSec: target,
                 issuedAtMs: Date.now(),
               };
-              if (v) v.currentTime = target;
+              if (v) moveVideo(v, target, { from: position, delayMs: SERVER_SEEK_DELAY_MS });
               setCurrentTime(target);
-              const dur = v && Number.isFinite(v.duration) ? v.duration : duration;
+              const dur = resolveEffectiveDurationSec(v);
               latestPlaybackRef.current.currentTime = target;
               latestPlaybackRef.current.duration = dur;
               if (target >= 2) {
@@ -3398,7 +4215,9 @@ export function AnimePlayer({
 
         {/* Control Buttons Row */}
         <div
+          ref={controlsRowRef}
           data-testid="player-controls-row"
+          data-bar-tier={barTier}
           className={
             hudMode === 'seek-only'
               ? 'hidden'
@@ -3406,7 +4225,7 @@ export function AnimePlayer({
           }
         >
           {/* Left Side: Play, Audio, Time, -5s, +5s, +85s */}
-          <div className="flex min-w-0 items-center gap-0.5 sm:gap-1.5">
+          <div ref={controlsLeftRef} className="flex min-w-0 items-center gap-0.5 sm:gap-1.5">
             <button
               type="button"
               onClick={togglePlay}
@@ -3458,25 +4277,33 @@ export function AnimePlayer({
               {formatTime(displayDurationSec)}
             </span>
 
-            <button
-              type="button"
-              onClick={() => seekBy(-5)}
-              title={desktopShortcutsEnabled ? 'Voltar 5 segundos (←)' : 'Voltar 5 segundos'}
-              className="hidden h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-200 hover:bg-white/10 sm:inline-flex"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span className="tabular-nums">-5s</span>
-            </button>
+            {/* -5s/+5s leave a narrow bar before Qualidade does (arrow keys and a double tap
+                do the same) */}
+            {barFlags.seekButtons && (
+              <button
+                type="button"
+                data-player-bar-seek="back"
+                onClick={() => seekBy(-5)}
+                title={desktopShortcutsEnabled ? 'Voltar 5 segundos (←)' : 'Voltar 5 segundos'}
+                className="hidden h-8 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-200 hover:bg-white/10 sm:inline-flex"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span className="tabular-nums">-5s</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => seekBy(5)}
-              title={desktopShortcutsEnabled ? 'Avançar 5 segundos (→)' : 'Avançar 5 segundos'}
-              className="hidden h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-200 hover:bg-white/10 sm:inline-flex"
-            >
-              <RotateCw className="h-3.5 w-3.5" />
-              <span className="tabular-nums">+5s</span>
-            </button>
+            {barFlags.seekButtons && (
+              <button
+                type="button"
+                data-player-bar-seek="forward"
+                onClick={() => seekBy(5)}
+                title={desktopShortcutsEnabled ? 'Avançar 5 segundos (→)' : 'Avançar 5 segundos'}
+                className="hidden h-8 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-200 hover:bg-white/10 sm:inline-flex"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span className="tabular-nums">+5s</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -3488,14 +4315,15 @@ export function AnimePlayer({
             </button>
           </div>
 
-          {/* Right Side: Prev/Episodes/Next, Quality, CC, Settings, PiP, Fullscreen */}
-          <div className="relative flex shrink-0 items-center gap-0.5 sm:gap-1">
+          {/* Right Side: Prev/Episodes/Next, Quality, Subtitles, Audio, Settings, PiP, Fullscreen.
+              Labels, then Qualidade, Legendas and Áudio give way as the bar narrows. */}
+          <div ref={controlsRightRef} className="relative flex shrink-0 items-center gap-0.5 sm:gap-1">
             {showEpisodeNav && (
               <div className="flex items-center gap-0.5 sm:mr-1">
                 {onPrevEpisode && (
                   <button
                     type="button"
-                    disabled={!hasPrev || loadingEpisode}
+                    disabled={!hasPrev}
                     onClick={triggerPrevEpisode}
                     aria-label="Episódio anterior"
                     title="Episódio anterior"
@@ -3518,27 +4346,35 @@ export function AnimePlayer({
                     aria-label="Selecionar episódio"
                     aria-expanded={episodesOpen}
                     title="Selecionar episódio"
-                    className={`inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-40 sm:h-9 sm:px-2 ${
+                    data-player-bar-adaptive="episodes"
+                    data-bar-shown={barFlags.showLabels ? 'full' : 'compact'}
+                    className={`inline-flex h-7 min-w-7 items-center justify-center rounded-lg px-1.5 text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-40 sm:h-9 sm:min-w-9 sm:px-2 ${
                       episodesOpen ? 'bg-[#f97316]/20 text-[#fb923c]' : 'text-white'
                     }`}
                   >
-                    <ListVideo className="h-3.5 w-3.5 text-[#f97316] sm:h-4 sm:w-4" />
-                    <span className="hidden md:inline">Episódios</span>
+                    <BarButtonVariants
+                      showFull={barFlags.showLabels}
+                      full={
+                        <>
+                          <ListVideo className="h-3.5 w-3.5 shrink-0 text-[#f97316] sm:h-4 sm:w-4" />
+                          <span>Episódios</span>
+                        </>
+                      }
+                      compact={
+                        <ListVideo className="h-3.5 w-3.5 shrink-0 text-[#f97316] sm:h-4 sm:w-4" />
+                      }
+                    />
                   </button>
                 )}
 
                 {onNextEpisode && (
                   <button
                     type="button"
-                    disabled={
-                      (!hasNext && !upcomingNextEpisode && !alternateAudioNextEpisode) ||
-                      loadingEpisode
-                    }
-                    aria-disabled={!hasNext || loadingEpisode}
+                    aria-disabled={!hasNext}
                     onClick={triggerNextEpisode}
                     aria-label={
                       !hasNext && alternateAudioNextEpisode
-                        ? `Próximo episódio disponível em ${
+                        ? `Próximo episódio disponível apenas em ${
                             alternateAudioNextEpisode.audio === 'LEG' ? 'Legendado' : 'Dublado'
                           }`
                         : !hasNext && upcomingNextEpisode
@@ -3547,21 +4383,25 @@ export function AnimePlayer({
                     }
                     title={
                       !hasNext && alternateAudioNextEpisode
-                        ? `Próximo episódio disponível em ${
+                        ? `Próximo episódio disponível apenas em ${
                             alternateAudioNextEpisode.audio === 'LEG' ? 'Legendado' : 'Dublado'
                           }`
                         : !hasNext && upcomingNextEpisode
                           ? formatUpcomingEpisodeNotice(upcomingNextEpisode, scheduleNowMs)
-                          : 'Próximo episódio'
+                          : !hasNext
+                            ? 'Não há próximo episódio disponível'
+                            : 'Próximo episódio'
                     }
                     className={`${
                       isFullscreen ? 'flex' : 'hidden sm:flex'
-                    } h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 sm:h-9 sm:w-9 ${
+                    } h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10 sm:h-9 sm:w-9 ${
                       !hasNext && alternateAudioNextEpisode
                         ? 'text-sky-300 hover:text-sky-200'
                         : !hasNext && upcomingNextEpisode
                           ? 'text-slate-400 hover:text-slate-200'
-                          : 'text-white'
+                          : !hasNext
+                            ? 'text-white opacity-35 hover:opacity-65'
+                            : 'text-white'
                     }`}
                   >
                     <SkipForward className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
@@ -3570,67 +4410,116 @@ export function AnimePlayer({
               </div>
             )}
 
-            <button
-              type="button"
-              aria-label={`Qualidade de vídeo (${activeQualityLabel})`}
-              aria-expanded={menuOpen && menuTab === 'quality'}
-              onClick={() => {
-                setEpisodesOpen(false);
-                setMenuOpenedFromMain(false);
-                setMenuTab('quality');
-                setMenuOpen((o) => (menuTab === 'quality' ? !o : true));
-              }}
-              className={`hidden h-8 items-center rounded-md border px-2 font-mono text-[11px] font-medium tabular-nums transition-colors sm:inline-flex ${
-                menuOpen && menuTab === 'quality'
-                  ? 'border-[#f97316]/60 bg-[#f97316]/15 text-[#fb923c]'
-                  : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/15'
-              }`}
-            >
-              {activeQualityLabel}
-            </button>
-
-            <button
-              type="button"
-              data-player-tracks-trigger="true"
-              onClick={() => {
-                setEpisodesOpen(false);
-                setMenuOpenedFromMain(false);
-                setMenuTab('subs');
-                setMenuOpen((o) => (menuTab === 'subs' || menuTab === 'servers' ? !o : true));
-              }}
-              aria-label="Áudio e legendas"
-              aria-expanded={menuOpen && (menuTab === 'subs' || menuTab === 'servers')}
-              title={`Áudio e legendas (${activeAudioBarLabel})`}
-              className={`relative inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11px] font-semibold transition-colors hover:bg-white/10 sm:h-8 sm:border sm:border-white/15 sm:bg-white/5 sm:px-2 sm:hover:bg-white/15 ${
-                menuOpen && (menuTab === 'subs' || menuTab === 'servers')
-                  ? 'text-[#fb923c] sm:border-[#f97316]/60 sm:bg-[#f97316]/15'
-                  : activeSubId !== 'off'
-                    ? 'text-[#f97316]'
-                    : 'text-slate-200'
-              }`}
-            >
-              <Languages className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
-              <span className="hidden whitespace-nowrap font-mono text-[11px] tracking-tight sm:inline">
-                {activeAudioBarLabel}
-              </span>
-            </button>
-
-            {onOpenTvCast && (
+            {barFlags.quality && (
               <button
                 type="button"
-                data-player-cast-btn="true"
-                onClick={handleOpenTvCast}
-                aria-label="Transmitir para TV"
-                title={
-                  castState?.active
-                    ? `Transmitindo em ${castState.deviceName}`
-                    : 'Transmitir para TV (sem precisar deixar o app aberto)'
-                }
-                className={`flex h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10 sm:h-9 sm:w-9 ${
-                  castState?.active ? 'text-[#f97316]' : 'text-white'
+                aria-label={`Qualidade de vídeo (${activeQualityLabel})`}
+                aria-expanded={menuOpen && menuTab === 'quality'}
+                title={`Qualidade: ${activeQualityLabel}`}
+                data-player-bar-adaptive="quality"
+                data-bar-shown={barFlags.showLabels ? 'full' : 'compact'}
+                onClick={() => {
+                  setEpisodesOpen(false);
+                  setMenuOpenedFromMain(false);
+                  setMenuTab('quality');
+                  setMenuOpen((o) => (menuTab === 'quality' ? !o : true));
+                }}
+                className={`inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-lg px-1.5 transition-colors hover:bg-white/10 sm:h-9 sm:min-w-9 sm:px-2 ${
+                  menuOpen && menuTab === 'quality' ? 'bg-white/10 text-[#fb923c]' : 'text-white'
                 }`}
               >
-                <Cast className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                <BarButtonVariants
+                  showFull={barFlags.showLabels}
+                  full={
+                    <span className="font-mono text-[11px] font-semibold tabular-nums">
+                      {activeQualityLabel}
+                    </span>
+                  }
+                  compact={
+                    qualityBadge ? (
+                      <QualityBadgeIcon
+                        badge={qualityBadge}
+                        className="h-[15px] w-[22px] shrink-0 sm:h-[17px] sm:w-[25px]"
+                      />
+                    ) : (
+                      <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+                    )
+                  }
+                />
+              </button>
+            )}
+
+            {barFlags.subtitles && (
+              <button
+                type="button"
+                data-player-subtitles-trigger="true"
+                aria-label="Legendas"
+                aria-expanded={menuOpen && menuTab === 'subs'}
+                title={
+                  activeSubtitleEntry ? `Legendas: ${activeSubtitleEntry.label}` : 'Legendas (desativadas)'
+                }
+                data-player-bar-adaptive="subtitles"
+                data-bar-shown={barFlags.showLabels ? 'full' : 'compact'}
+                onClick={() => {
+                  setEpisodesOpen(false);
+                  setMenuOpenedFromMain(false);
+                  setMenuTab('subs');
+                  setMenuOpen((o) => (menuTab === 'subs' ? !o : true));
+                }}
+                className={`inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-lg px-1.5 transition-colors hover:bg-white/10 sm:h-9 sm:min-w-9 sm:px-2 ${
+                  menuOpen && menuTab === 'subs' ? 'bg-white/10 text-[#fb923c]' : 'text-white'
+                }`}
+              >
+                <BarButtonVariants
+                  showFull={barFlags.showLabels}
+                  full={
+                    <>
+                      <SubtitlesIcon className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+                      {activeSubtitleCode && (
+                        <span className="font-mono text-[11px] font-semibold">{activeSubtitleCode}</span>
+                      )}
+                    </>
+                  }
+                  compact={<SubtitlesIcon className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />}
+                />
+              </button>
+            )}
+
+            {barFlags.audio && (
+              <button
+                type="button"
+                data-player-tracks-trigger="true"
+                aria-label="Áudio"
+                aria-expanded={menuOpen && menuTab === 'servers'}
+                title={audioLabelKnown ? `Áudio: ${activeAudioBarLabel}` : 'Áudio'}
+                data-player-bar-adaptive="audio"
+                data-bar-shown={barFlags.showLabels ? 'full' : 'compact'}
+                onClick={() => {
+                  setEpisodesOpen(false);
+                  setMenuOpenedFromMain(false);
+                  setMenuTab('servers');
+                  setMenuOpen((o) => (menuTab === 'servers' ? !o : true));
+                }}
+                className={`inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-lg px-1.5 transition-colors hover:bg-white/10 sm:h-9 sm:min-w-9 sm:px-2 ${
+                  menuOpen && menuTab === 'servers' ? 'bg-white/10 text-[#fb923c]' : 'text-white'
+                }`}
+              >
+                <BarButtonVariants
+                  showFull={barFlags.showLabels}
+                  full={
+                    <>
+                      <Languages className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />
+                      <span
+                        className={`text-[11px] font-semibold tracking-tight ${
+                          audioLabelKnown ? 'font-mono' : ''
+                        }`}
+                      >
+                        {activeAudioBarLabel}
+                      </span>
+                    </>
+                  }
+                  compact={<Languages className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" />}
+                />
               </button>
             )}
 
@@ -3644,10 +4533,18 @@ export function AnimePlayer({
               }}
               aria-label="Configurações do player"
               aria-expanded={
-                menuOpen && (menuTab === 'main' || menuTab === 'speed' || menuTab === 'scale')
+                menuOpen &&
+                (menuTab === 'main' ||
+                  menuTab === 'speed' ||
+                  menuTab === 'scale' ||
+                  menuOpenedFromMain)
               }
-              className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-white/10 sm:h-9 sm:w-9 ${
-                menuOpen && (menuTab === 'main' || menuTab === 'speed' || menuTab === 'scale')
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-white/10 sm:h-9 sm:w-9 ${
+                menuOpen &&
+                (menuTab === 'main' ||
+                  menuTab === 'speed' ||
+                  menuTab === 'scale' ||
+                  menuOpenedFromMain)
                   ? 'bg-white/10 text-[#fb923c]'
                   : 'text-white'
               }`}
@@ -3723,31 +4620,33 @@ export function AnimePlayer({
                             setMenuOpenedFromMain(true);
                             setMenuTab(next);
                           }}
+                          inGear={{
+                            quality: !barFlags.quality,
+                            subtitles: !barFlags.subtitles,
+                            audio: !barFlags.audio,
+                          }}
+                          activeSubtitleLabel={
+                            activeSubtitleEntry ? activeSubtitleCode || 'Ativada' : null
+                          }
+                          activeAudioLabel={audioLabelKnown ? activeAudioBarLabel : null}
                           qualityModel={qualityMenuModel}
                           activeQualityLabel={activeQualityLabel}
-                          activeAudioBarLabel={activeAudioBarLabel}
-                          activeServerSubtitle={
-                            playerOptions.length > 0 && onSelectServer
-                              ? activeServerLabel
-                              : undefined
-                          }
                           speed={speed}
-                          speedOptions={SPEED_OPTIONS}
+                          speedOptions={PLAYER_SPEED_OPTIONS}
                           videoScale={effectiveVideoScale}
                           useNativeVlc={useNativeVlc}
                           canRestart={
                             (useNativeVlc && nativeResumeMs > 3000) ||
                             (!useNativeVlc && currentTime > 3)
                           }
-                          loop={loop}
-                          isHlsStream={activeStream?.format === 'hls'}
+                          // A choice keeps the menu open, with the choice marked: its X or a
+                          // click on the video closes it, as on the Android player.
                           onSelectHlsLevel={(levelIndex) => {
                             if (hlsRef.current) hlsRef.current.currentLevel = levelIndex;
                             setActiveHlsLevel(levelIndex);
-                            setMenuOpen(false);
                           }}
                           onSelectStreamIndex={(idx) => {
-                            const pos = videoRef.current?.currentTime || 0;
+                            const pos = getEpisodeTime(videoRef.current);
                             if (pos > 1) {
                               pendingSeekSecRef.current = pos;
                               autoStartNextRef.current = Boolean(
@@ -3755,11 +4654,9 @@ export function AnimePlayer({
                               );
                             }
                             setSelectedStreamIdx(idx);
-                            setMenuOpen(false);
                           }}
                           onSelectSpeed={(nextSpeed) => {
                             setSpeed(nextSpeed);
-                            setMenuOpen(false);
                           }}
                           onSelectVideoScale={(nextScale) => {
                             selectVideoScale(nextScale);
@@ -3770,9 +4667,7 @@ export function AnimePlayer({
                               void launchNativeVlc(0);
                               return;
                             }
-                            if (videoRef.current) {
-                              videoRef.current.currentTime = 0;
-                            }
+                            if (videoRef.current) moveVideo(videoRef.current, 0);
                             setCurrentTime(0);
                             latestPlaybackRef.current.currentTime = 0;
                             persistEpisodeProgressNow({
@@ -3783,21 +4678,16 @@ export function AnimePlayer({
                             });
                             onToast('Reprodução reiniciada do início.');
                           }}
-                          onToggleLoop={() => setLoop((v) => !v)}
                           onCaptureFrame={() => {
                             setMenuOpen(false);
                             captureFramePng();
-                          }}
-                          onDownloadOrCopyStream={() => {
-                            setMenuOpen(false);
-                            void handleDownloadVideo();
                           }}
                         />
                       )}
 
                       {(menuTab === 'servers' || menuTab === 'subs') && (
                         <PlayerTracksPanel
-                          initialSection="audio"
+                          section={menuTab === 'subs' ? 'subs' : 'audio'}
                           canGoBack={menuOpenedFromMain}
                           onBackToMain={() => setMenuTab('main')}
                           onClose={() => setMenuOpen(false)}
@@ -3806,13 +4696,24 @@ export function AnimePlayer({
                           activeEmbeddedAudioId={activeEmbeddedAudioId}
                           activeAudioLabel={activeAudioBarLabel}
                           activeQualityLabel={activeQualityLabel}
+                          preferredAudio={preferredAudio}
+                          loadingAudioTracks={Boolean(
+                            loadingAudioTracks ||
+                              (loadingEpisode && realEmbeddedAudioTracks.length === 0)
+                          )}
                           onSelectEmbeddedAudio={handleSelectEmbeddedAudioTrack}
                           onSelectServer={handleSelectServerFromPlayer}
                           onSelectServerWithAudio={handleSelectServerWithAudio}
                           onSelectServerWithSubtitle={handleSelectServerWithSubtitle}
                           subEntries={subEntries}
                           activeSubId={activeSubId}
-                          onSelectSubtitle={(subId) => setActiveSubId(subId)}
+                          onSelectSubtitle={(subId) => {
+                            manualSubtitleSelectionRef.current = {
+                              sig: lastSubtitlesSigRef.current,
+                              subId,
+                            };
+                            setActiveSubId(subId);
+                          }}
                           useNativeVlc={useNativeVlc}
                           onUploadLocalSubtitle={() => fileInputRef.current?.click()}
                           capDelay={capDelay}
@@ -3835,6 +4736,7 @@ export function AnimePlayer({
         </div>
         </div>
       </div>
+      )}
 
       {/* In-Player Fullscreen Episode Selector Drawer (stays inside stageRef so fullscreen never exits) */}
       {episodesOpen && (

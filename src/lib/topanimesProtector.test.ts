@@ -396,6 +396,113 @@ describe('end-to-end TAP protector + antivirus2 CSRF + 0s template fast-path', (
     assert.equal(calls.length, 0);
   });
 
+  it('rejects predicted antivirus2 template stream when its HLS segment returns parked-domain HTML', async () => {
+    const deadFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      if (url.startsWith('https://topanimes.org/antivirus2/yes/?id=')) {
+        return makeOk(
+          `<script>const csrfToken = "2222222222222222"; fetch('animesfhdminhapika.php?id=' + encodeURIComponent(videoId) + '&csrf=' + csrfToken);</script>`,
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://topanimes.org/antivirus2/yes/animesfhdminhapika.php?')) {
+        return makeOk(
+          'https://doce-de-leite-vegano.b-cdn.net/series/7/cdn_stream.m3u8?token=sig7&expires=1999999999',
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://doce-de-leite-vegano.b-cdn.net/')) {
+        return makeOk('#EXTM3U\n#EXTINF:8.0,\nhttps://qooglecdn.com/?t=deadseg\n', { finalUrl: url });
+      }
+      if (url.startsWith('https://qooglecdn.com/')) {
+        return makeOk('<!doctype html><html><head><title>Parked</title></head></html>', { finalUrl: url });
+      }
+      if (url === 'https://topanimes.org/wp-admin/admin-ajax.php') {
+        return {
+          ok: false,
+          status: 422,
+          finalUrl: url,
+          body: JSON.stringify({ success: false, data: 'Tipo ainda nao mapeado: dead' }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const { saveAntivirusSeriesTemplate } = await import('./topanimesProtector.ts');
+    saveAntivirusSeriesTemplate('dead-frieren', '1', {
+      baseEmbedUrl: 'https://topanimes.org/antivirus2/yes/',
+      idPrefix: 'series/',
+      idSuffix: '/cdn_stream.m3u8',
+      padLength: 0,
+    });
+
+    const ep7Url = buildTapSecureEmbedUrl({
+      ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+      episode: '99907',
+      num: '1',
+      nonce: 'nonce77',
+      epPath: '/episodio/dead-frieren-episodio-7/',
+      serverName: 'OdaCDN',
+    });
+
+    const resolved = await resolveTopAnimesEmbed(deadFetch, ep7Url, 'https://topanimes.org/');
+    assert.equal(resolved.status, 'error');
+    assert.equal(resolved.streams.length, 0);
+  });
+
+  it('recovers unprotected embed URL when tap_secure_issue returns "Episodio nao protegido"', async () => {
+    const recoveredFetch: HttpFetcher = async (url, opts) => {
+      if (url === 'https://topanimes.org/wp-admin/admin-ajax.php' && opts?.method === 'POST') {
+        const body = String(opts.body || '');
+        if (body.includes('action=tap_secure_issue')) {
+          return {
+            ok: false,
+            status: 403,
+            finalUrl: url,
+            body: JSON.stringify({ success: false, data: 'Episodio nao protegido' }),
+          };
+        }
+        if (body.includes('action=doo_player_ajax')) {
+          return makeOk(
+            JSON.stringify({
+              embed_url: 'https://topanimes.org/aviso/?url=https%3A%2F%2Ffsst.online%2Fembed%2F977044',
+              type: 'ruplay',
+            }),
+            { finalUrl: url }
+          );
+        }
+      }
+      if (url.startsWith('https://topanimes.org/episodio/frieren-2-episodio-7/')) {
+        return makeOk(
+          `<div id="source-player-5"><iframe src="https://topanimes.org/aviso/?url=https%3A%2F%2Fabyssplayer.com%2FmLaC5foEd"></iframe></div>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const ep5Url = buildTapSecureEmbedUrl({
+      ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+      episode: '357649',
+      num: '5',
+      nonce: 'stale_nonce',
+      epPath: '/episodio/frieren-2-episodio-7/',
+      serverName: 'Aniplay',
+    });
+    const res5 = await resolveTapProtectorUrl(recoveredFetch, ep5Url, { sleepFn: async () => {} });
+    assert.equal(res5.embedUrl, 'https://abyssplayer.com/mLaC5foEd');
+
+    const ep4Url = buildTapSecureEmbedUrl({
+      ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+      episode: '357649',
+      num: '4',
+      nonce: 'stale_nonce',
+      epPath: '/episodio/frieren-2-episodio-7/',
+      serverName: 'Ruplay',
+    });
+    const res4 = await resolveTapProtectorUrl(recoveredFetch, ep4Url, { sleepFn: async () => {} });
+    assert.equal(res4.embedUrl, 'https://fsst.online/embed/977044');
+  });
+
   it('resolves fsst.online redirecting to incvideo1.online with proper PlayerJS referer', async () => {
     const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
       if (url === 'https://fsst.online/embed/999001') {
@@ -516,5 +623,77 @@ describe('the protector keeps working when it moves to another domain', () => {
     assert.equal(resolved.proplayerUrl, 'https://topanimes.org/player.php?id=ppNew');
     assert.match(protectorCookies[0] || '', /mr_jmg_timer24h=1/);
     assert.deepEqual(sleeps, [10_200]);
+  });
+
+  /** A server whose protector asks to wait once; `wait` resolves when the wait begins. */
+  function protectorThatMakesWait() {
+    const protectorUrl = 'https://formadeganhardinheiro.net/topanimeshd.php?token=mp1.tokenWait';
+    const calls: string[] = [];
+    let unlockAsked = 0;
+    const fetchHttp: HttpFetcher = async (url, opts) => {
+      calls.push(url);
+      if (opts?.method === 'POST') {
+        return makeOk(JSON.stringify({ success: true, data: { url: protectorUrl } }), { finalUrl: url });
+      }
+      if (url === protectorUrl) {
+        return makeOk(
+          `<script>const total = Math.max(0, parseInt('10', 10)); const u = new URL('/topanimeshd.php', location.origin); u.searchParams.set('token', "mp1.tokenWait");</script>`,
+          { finalUrl: url }
+        );
+      }
+      if (url.includes('&unlock=1')) {
+        unlockAsked += 1;
+        return unlockAsked === 1
+          ? { ok: false, status: 425, finalUrl: url, body: JSON.stringify({ ok: false, wait: 9 }) }
+          : makeOk(JSON.stringify({ ok: true, proplayer: 'https://topanimes.org/player.php?id=ppWait' }), { finalUrl: url });
+      }
+      return makeOk('<iframe id="ppFrame" src="https://ru-boyceta.booonceivu.shop/?id=video/a.mp4"></iframe>', { finalUrl: url });
+    };
+    let waitBegan!: () => void;
+    let endWait!: () => void;
+    const waiting = new Promise<void>((resolve) => { waitBegan = resolve; });
+    const waited = new Promise<void>((resolve) => { endWait = resolve; });
+    const sleepFn = async () => { waitBegan(); await waited; };
+    const embedUrl = buildTapSecureEmbedUrl({
+      ajaxUrl: 'https://topanimes.org/wp-admin/admin-ajax.php',
+      episode: '800001',
+      num: '2',
+      nonce: 'abc123',
+      epPath: '/episodio/cheat-granting-mage-episodio-12/',
+      serverName: 'Zuplay',
+    });
+    return { fetchHttp, calls, waiting, endWait, sleepFn, embedUrl };
+  }
+
+  it('asks the protector nothing else once the video is no longer wanted', { timeout: 3_000 }, async () => {
+    const site = protectorThatMakesWait();
+    const left = new AbortController();
+    const resolving = resolveTapProtectorUrl(site.fetchHttp, site.embedUrl, {
+      sleepFn: site.sleepFn,
+      signal: left.signal,
+    });
+    await site.waiting;
+    const askedSoFar = site.calls.length;
+    left.abort();
+    // It stops right away, without sitting out the protector's wait
+    await assert.rejects(resolving, /cancelad/i);
+    site.endWait();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(site.calls.length, askedSoFar);
+  });
+
+  it('still delivers the video to who also asked for it and did not leave', { timeout: 3_000 }, async () => {
+    const site = protectorThatMakesWait();
+    const left = new AbortController();
+    const abandoned = resolveTapProtectorUrl(site.fetchHttp, site.embedUrl, {
+      sleepFn: site.sleepFn,
+      signal: left.signal,
+    });
+    await site.waiting;
+    const download = resolveTapProtectorUrl(site.fetchHttp, site.embedUrl, { sleepFn: site.sleepFn });
+    left.abort();
+    site.endWait();
+    await assert.rejects(abandoned, /cancelad/i);
+    assert.equal((await download).embedUrl, 'https://ru-boyceta.booonceivu.shop/?id=video/a.mp4');
   });
 });

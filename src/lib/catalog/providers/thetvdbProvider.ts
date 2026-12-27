@@ -14,6 +14,8 @@ import {
 } from '../../episodeAvailability.ts';
 import { hasCjkOrJapaneseScript } from '../../googleTranslate.ts';
 import type { HttpFetcher } from '../../httpTypes.ts';
+import { lastAnswer, saveAnswer } from '../../lastAnswers.ts';
+import { SharedRuns } from '../../sharedRuns.ts';
 import type {
   AnimeAudioTrackData,
   AnimeDetails,
@@ -37,7 +39,9 @@ import {
   buildExternalDatabaseLinks,
   buildMediaUri,
   extractQueryYear,
+  isInLatinLetters,
   parseDirectTvdbIdQuery,
+  normalizeTitleForMatch,
   scoreTitleSimilarity,
   stripSeasonFromTitle,
   type CanonicalMediaType,
@@ -55,12 +59,19 @@ import {
 import {
   applyXemMappingsToEpisodes,
   fetchXemSceneAliasesForTvdbId,
+  XEM_NAMES_TIMEOUT_MS,
   fetchXemSceneMappingsForTvdbId,
   type XemSceneTvdbMapping,
 } from './xemProvider.ts';
+import { compareFilms, filmSearchTexts, type FilmLikeness } from '../filmNames.ts';
+import { relevanceOf } from '../nameRelevance.ts';
+import { kindOfPage, numbersOfPage } from '../pageOfSpecials.ts';
+import { nameAsSpecials, seriesNameOfSpecials, withNameOfPage, type KindOfPage } from '../specialPages.ts';
 import {
   extractSafeParentPrefixForTvdb,
   extractSeasonAndPartInfo,
+  hasEpisodesOfPage,
+  isNamedAfterSeries,
   unifyServerSeasonsWithCatalog,
   type UnifiedAudioTrackResult,
 } from '../seasonUnifier.ts';
@@ -144,6 +155,11 @@ function isValidArtworkUrl(raw: string | undefined): string {
   if (/\/images\/(?:missing|v2\/(?:logo|placeholder))/i.test(cleaned)) return '';
   if (/^https?:\/\/(?:www\.)?thetvdb\.com\/images\//i.test(cleaned)) return '';
   return isSafeExternalHttpUrl(cleaned) ? cleaned : '';
+}
+
+/** Empty when `backdrop` is only its poster again. */
+function wideImageOf(work: { poster: string; backdrop?: string } | null | undefined): string {
+  return work?.backdrop && work.backdrop !== work.poster ? work.backdrop : '';
 }
 
 function isValidEpisodeArtworkUrl(raw: string | undefined): string {
@@ -298,7 +314,6 @@ export interface TvdbWebSearchHit {
   poster?: string;
   image?: string;
   image_url?: string;
-  banner?: string;
   thumbnail?: string;
   overview?: string;
   translations?: Record<string, string>;
@@ -314,10 +329,16 @@ export interface TvdbRichMatch {
   originalTitle?: string;
   englishTitle?: string;
   alternativeTitles: string[];
+  /** Every name that its record has, when it came from the search. */
+  names?: readonly string[];
+  /** How many people follow it there. */
+  followers?: number;
+  isAsian?: boolean;
   synopsis: string;
   synopsisSource?: EpisodeSynopsisSource;
   synopsisLanguage?: 'pt-BR' | 'en';
   poster: string;
+  /** Its poster, when it has no wide image. */
   backdrop: string;
   year?: string;
   firstAirDate?: string;
@@ -331,17 +352,16 @@ export interface TvdbRichMatch {
   score: number;
 }
 
+/** The Portuguese name of some works is their name in Japanese, which few can read. */
+const firstReadable = (names: readonly string[]): string =>
+  names.find(isInLatinLetters) ?? names.find(Boolean) ?? '';
+
 function pickPreferredTranslation(
   map: Record<string, string> | undefined,
   fallback?: string
 ): string {
-  if (map && typeof map === 'object') {
-    const pt = cleanText(map.pt || map['pt-br'] || map.por);
-    if (pt) return pt;
-    const eng = cleanText(map.eng || map.en);
-    if (eng) return eng;
-  }
-  return cleanText(fallback);
+  const names = map && typeof map === 'object' ? [map.pt || map['pt-br'] || map.por, map.eng || map.en] : [];
+  return firstReadable([...names, fallback].map(cleanText));
 }
 
 function pickLocalizedTvdbOverview(
@@ -370,6 +390,11 @@ function pickLocalizedTvdbOverview(
   return { synopsis: por };
 }
 
+/** Countries and languages, as TheTVDB writes them. */
+/** What TheTVDB writes where an episode has no name. */
+const NO_NAME = /^(?:tba|tbd|unknown)$/i;
+const ASIAN_CODES = /^(?:jpn|chn|twn|hkg|kor|zho|zhtw|yue)$/i;
+
 export function parseTvdbWebSearchHit(hit: TvdbWebSearchHit): TvdbRichMatch | null {
   const tvdbId = extractTvdbIdFromHit(hit);
   if (!tvdbId) return null;
@@ -391,6 +416,8 @@ export function parseTvdbWebSearchHit(hit: TvdbWebSearchHit): TvdbRichMatch | nu
   };
   pushAlt(originalTitle);
   pushAlt(englishTitle);
+  // Its name in Portugal, which may be the one that the sites use
+  pushAlt(hit.translations?.por);
   if (Array.isArray(hit.aliases)) {
     for (const a of hit.aliases.slice(0, 12)) pushAlt(a);
   }
@@ -401,7 +428,6 @@ export function parseTvdbWebSearchHit(hit: TvdbWebSearchHit): TvdbRichMatch | nu
     isValidArtworkUrl(hit.image_url) ||
     isValidArtworkUrl(hit.image) ||
     isValidArtworkUrl(hit.thumbnail);
-  const backdrop = isValidArtworkUrl(hit.banner) || poster;
   const localizedOverview = pickLocalizedTvdbOverview(hit.overviews, hit.overview);
 
   const yearRaw =
@@ -435,11 +461,14 @@ export function parseTvdbWebSearchHit(hit: TvdbWebSearchHit): TvdbRichMatch | nu
     originalTitle,
     englishTitle,
     alternativeTitles: Array.from(altSet).slice(0, 10),
+    followers: Math.max(0, Number(hit.follower_count) || 0),
+    isAsian: [hit.country, hit.primary_language].some((code) => ASIAN_CODES.test(code ?? '')),
     synopsis: localizedOverview.synopsis,
     synopsisSource: localizedOverview.synopsisSource,
     synopsisLanguage: localizedOverview.synopsisLanguage,
     poster,
-    backdrop,
+    // The search only has the "banner", a strip of 758x140 that is no image for a card nor for a page
+    backdrop: poster,
     year,
     firstAirDate: cleanText(hit.first_air_date) || undefined,
     status: translateStatus(hit.status),
@@ -463,52 +492,91 @@ function slugToTitleCandidate(slug?: string): string | undefined {
   return humanized.length >= 2 ? humanized : undefined;
 }
 
-function scoreTvdbCandidate(
-  queryTerms: string[],
-  hit: TvdbWebSearchHit,
-  parsed: TvdbRichMatch,
-  hint?: { mediaType?: MediaKind; year?: string }
-): number {
-  const candidateTitles = [
+/** A work with dozens of aliases is a franchise: "Super Sentai" has the names of its 40 series. */
+const TVDB_ALIASES_OF_A_FRANCHISE = 40;
+/** From here on two names only differ in an article, a season or the punctuation. */
+const TVDB_SAME_NAME_SIMILARITY = 0.93;
+
+/** Series and films are numbered apart: 325 is "Shrek" and also a series. */
+const keyOfTvdbWork = ({ mediaType, tvdbId }: TvdbRichMatch) =>
+  `${mediaType === 'movie' ? 'movie' : 'series'}:${tvdbId}`;
+
+/** The names that TheTVDB has for a work, but for those in languages that no site uses. */
+function namesOfTvdbWork(hit: TvdbWebSearchHit, parsed: TvdbRichMatch) {
+  const tidy = (names: ReadonlyArray<string | undefined>) => [
+    ...new Set(names.map((name) => cleanText(name)).filter(Boolean)),
+  ];
+  const own = tidy([
     parsed.title,
     parsed.originalTitle,
     parsed.englishTitle,
     slugToTitleCandidate(parsed.slug),
-    ...parsed.alternativeTitles,
     hit.translations?.pt,
     hit.translations?.por,
     hit.translations?.eng,
     hit.translations?.jpn,
-  ].filter((t): t is string => Boolean(t && t.trim()));
+  ]);
+  const aliases = tidy(hit.aliases ?? []);
+  // "Mo Dao Zu Shi (The Grandmaster of Demonic Cultivation)" is two names, unlike "Link Click (JP)"
+  const twoNames = own.flatMap((name) => {
+    const [, first, second] = /^(.+?)\s*\((.+)\)$/.exec(name) ?? [];
+    return second && aliases.includes(second) ? [first, second] : [];
+  });
+  own.push(...twoNames.filter((name) => !own.includes(name)));
+  const all = [...new Set([...own, ...aliases])];
+  return { all, own, ofTheWork: aliases.length < TVDB_ALIASES_OF_A_FRANCHISE ? all : own };
+}
 
-  let bestSim = 0;
-  for (const q of queryTerms) {
-    const qStripped = stripSeasonFromTitle(q);
-    for (const c of candidateTitles) {
-      bestSim = Math.max(bestSim, scoreTitleSimilarity(q, c));
-      if (qStripped && qStripped !== q) {
-        bestSim = Math.max(bestSim, scoreTitleSimilarity(qStripped, c) * 0.94);
-      }
-      const cStripped = stripSeasonFromTitle(c);
-      if (cStripped && cStripped !== c) {
-        bestSim = Math.max(bestSim, scoreTitleSimilarity(q, cStripped) * 0.94);
-      }
-    }
-  }
+/**
+ * How alike the most similar of the names are. A name without its season counts for a bit less.
+ * `onlyWhole` leaves out the names that say more than the title ("Appleseed XIII" for "Appleseed").
+ */
+function similarityOfNames(
+  titles: readonly string[],
+  names: readonly string[],
+  { onlyWhole = false }: { onlyWhole?: boolean } = {}
+): number {
+  const read = (name: string) => ({ name, series: stripSeasonFromTitle(name) });
+  const known = names.map(read);
+  return Math.max(
+    0,
+    ...titles.map(read).flatMap((title) =>
+      known.map((name) => {
+        const isPartOfName = `${normalizeTitleForMatch(name.name)} `.startsWith(
+          `${normalizeTitleForMatch(title.series)} `
+        );
+        const similarity = Math.max(
+          scoreTitleSimilarity(title.name, name.name),
+          scoreTitleSimilarity(title.series, name.name) * 0.95,
+          scoreTitleSimilarity(title.name, name.series) * 0.95,
+          scoreTitleSimilarity(title.series, name.series) * 0.95
+        );
+        return onlyWhole && isPartOfName && similarity < TVDB_SAME_NAME_SIMILARITY ? 0 : similarity;
+      })
+    )
+  );
+}
 
-  let score = bestSim;
+/** What puts one work before another with a name about as similar. */
+function rankTvdbWork(
+  similarity: number,
+  hit: TvdbWebSearchHit,
+  parsed: TvdbRichMatch,
+  hint?: { mediaType?: MediaKind; year?: string }
+): number {
+  let score = similarity;
 
   // Popularity tie-breaker via follower_count (prevents obscure 1978 titles beating mainstream anime/shows)
-  const followers = typeof hit.follower_count === 'number' && hit.follower_count > 0 ? hit.follower_count : 0;
-  score += Math.min(0.18, Math.log10(followers + 1) * 0.03);
+  score += Math.min(0.18, Math.log10((parsed.followers ?? 0) + 1) * 0.03);
 
   // Reward mediaType alignment
   if (hint?.mediaType) {
     if (hint.mediaType === 'movie') {
       score += parsed.mediaType === 'movie' ? 0.14 : -0.25;
     } else if (hint.mediaType === 'anime') {
+      // The anime of a name is mostly the Japanese one, but other countries of Asia make them too
       if (parsed.mediaType === 'anime') score += 0.14;
-      else if (parsed.mediaType === 'series') score += 0.04;
+      else if (parsed.mediaType === 'series') score += parsed.isAsian ? 0.07 : 0.04;
       else score -= 0.18;
     } else if (hint.mediaType === 'series') {
       if (parsed.mediaType === 'series' || parsed.mediaType === 'anime') score += 0.1;
@@ -568,109 +636,240 @@ async function getTvdbBearerToken(
   }
 }
 
-const TVDB_WEB_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+type TvdbSearchType = 'all' | 'anime' | 'series' | 'movie';
 type TvdbWebSearchHitPair = Array<{ hit: TvdbWebSearchHit; parsed: TvdbRichMatch }>;
-const tvdbWebSearchCacheByFetcher = new WeakMap<
-  HttpFetcher,
-  Map<string, { value?: TvdbWebSearchHitPair; expiresAt: number; inFlight?: Promise<TvdbWebSearchHitPair> }>
->();
+/** What is read from a hit is not kept with it: it would take almost as much space again. */
+type SavedTvdbHits = Array<{ hit: TvdbWebSearchHit }>;
+
+/** One question to TheTVDB's public web search (no API key required). */
+interface TvdbSearch {
+  text: string;
+  type: TvdbSearchType;
+  hits: number;
+  onlyJapanese?: boolean;
+  /** Only works that started within a year of this one. */
+  around?: string;
+}
+
+const TVDB_SEARCH_TTL_MS = 5 * 60 * 1000;
+const TVDB_SEARCHES_KEPT = 400;
+/** It answers those of a request one after the other, about 100 ms each. */
+const TVDB_SEARCHES_PER_REQUEST = 6;
+
+const TVDB_SEARCH_TYPE_FILTERS: Record<TvdbSearchType, string[]> = {
+  all: ['type:series', 'type:movie'],
+  anime: ['type:series'],
+  series: ['type:series'],
+  movie: ['type:movie'],
+};
+
+/** Popular works come with their names and overviews in dozens of languages. */
+function onlyUsedLanguages(texts?: Record<string, string>): Record<string, string> | undefined {
+  if (!texts || typeof texts !== 'object') return undefined;
+  const used = ['pt', 'pt-br', 'pt_br', 'por', 'eng', 'en', 'jpn'];
+  return Object.fromEntries(Object.entries(texts).filter(([language]) => used.includes(language)));
+}
+
+function readTvdbHit(hit: TvdbWebSearchHit): TvdbWebSearchHitPair {
+  const parsed = parseTvdbWebSearchHit(hit);
+  return parsed ? [{ hit, parsed: { ...parsed, names: namesOfTvdbWork(hit, parsed).all } }] : [];
+}
+
+/** What one request answers to each search; undefined when it fails. */
+async function askTvdbSearch(
+  fetchHttp: HttpFetcher,
+  searches: readonly TvdbSearch[]
+): Promise<TvdbWebSearchHitPair[] | undefined> {
+  try {
+    const res = await fetchHttp(TVDB_WEB_SEARCH_URL, {
+      method: 'POST',
+      accept: 'application/json',
+      contentType: 'application/json',
+      referer: `${TVDB_WEB_ORIGIN}/search`,
+      headers: { Origin: TVDB_WEB_ORIGIN },
+      body: JSON.stringify({
+        requests: searches.map(({ text, type, hits, onlyJapanese, around }) => ({
+          indexName: 'TVDB',
+          params: {
+            query: text,
+            hitsPerPage: hits,
+            facetFilters: [
+              TVDB_SEARCH_TYPE_FILTERS[type],
+              ...(onlyJapanese ? [['primary_language:jpn']] : []),
+              ...(around ? [[-1, 0, 1].map((years) => `year:${Number(around) + years}`)] : []),
+            ],
+          },
+        })),
+      }),
+      timeoutMs: 9000,
+    });
+    if (!res.ok) return undefined;
+    const { results = [] } = JSON.parse(res.body) as {
+      results?: Array<{ hits?: TvdbWebSearchHit[] }>;
+    };
+    return searches.map((_, i) =>
+      (results[i]?.hits ?? []).flatMap((raw) =>
+        readTvdbHit({
+          ...raw,
+          translations: onlyUsedLanguages(raw.translations),
+          overviews: onlyUsedLanguages(raw.overviews),
+        })
+      )
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Asks TheTVDB's search, with one request for the searches that are wanted at the same time. */
+class TvdbSearcher {
+  private readonly fetchHttp: HttpFetcher;
+  private readonly answers = new Map<string, { hits: TvdbWebSearchHitPair; expiresAt: number }>();
+  private readonly asking = new Map<string, Promise<TvdbWebSearchHitPair>>();
+  private waiting: Array<{ search: TvdbSearch; answer: (hits?: TvdbWebSearchHitPair) => void }> = [];
+  /** When it last did not answer to something that it had not answered before either. */
+  failedAt = 0;
+
+  constructor(fetchHttp: HttpFetcher) {
+    this.fetchHttp = fetchHttp;
+  }
+
+  async ask(searches: readonly TvdbSearch[]): Promise<TvdbWebSearchHitPair> {
+    return (await Promise.all(searches.map((search) => this.askOne(search)))).flat();
+  }
+
+  private askOne(search: TvdbSearch): Promise<TvdbWebSearchHitPair> {
+    const { text, type, hits, onlyJapanese, around } = search;
+    const key = [type, onlyJapanese ? 'jpn' : 'any', around, hits, text.toLowerCase()].join('::');
+    const known = this.answers.get(key);
+    if (known && known.expiresAt > Date.now()) return Promise.resolve(known.hits);
+    const alreadyAsking = this.asking.get(key);
+    if (alreadyAsking) return alreadyAsking;
+
+    const asking = new Promise<TvdbWebSearchHitPair | undefined>((answer) => {
+      if (this.waiting.length === 0) setTimeout(() => this.send(), 0);
+      this.waiting.push({ search, answer });
+    }).then(async (found) => {
+      if (found) this.remember(key, found);
+      const last = found ? null : await lastAnswer<SavedTvdbHits>(this.fetchHttp, 'tvdb-search', key);
+      if (!found && !last) this.failedAt = Date.now();
+      this.asking.delete(key);
+      return found ?? last?.value.flatMap(({ hit }) => readTvdbHit(hit)) ?? [];
+    });
+    this.asking.set(key, asking);
+    return asking;
+  }
+
+  private send(): void {
+    const wanted = this.waiting;
+    this.waiting = [];
+    for (let i = 0; i < wanted.length; i += TVDB_SEARCHES_PER_REQUEST) {
+      const together = wanted.slice(i, i + TVDB_SEARCHES_PER_REQUEST);
+      void askTvdbSearch(
+        this.fetchHttp,
+        together.map(({ search }) => search)
+      ).then((answers) => together.forEach(({ answer }, n) => answer(answers?.[n])));
+    }
+  }
+
+  private remember(key: string, hits: TvdbWebSearchHitPair): void {
+    const saved: SavedTvdbHits = hits.map(({ hit }) => ({ hit }));
+    saveAnswer(this.fetchHttp, 'tvdb-search', key, saved);
+    this.answers.set(key, { hits, expiresAt: Date.now() + TVDB_SEARCH_TTL_MS });
+    const [oldest] = this.answers.keys();
+    if (this.answers.size > TVDB_SEARCHES_KEPT) this.answers.delete(oldest);
+  }
+}
+
+const tvdbSearcherByFetcher = new WeakMap<HttpFetcher, TvdbSearcher>();
+
+function tvdbSearcherOf(fetchHttp: HttpFetcher): TvdbSearcher {
+  const searcher = tvdbSearcherByFetcher.get(fetchHttp) ?? new TvdbSearcher(fetchHttp);
+  tvdbSearcherByFetcher.set(fetchHttp, searcher);
+  return searcher;
+}
 
 /**
- * Queries TheTVDB's public web search API (no API key required) for series, anime, and movies.
+ * The search lists what it finds in no order of relevance, so a name that many works have ("Monster")
+ * only brings the anime when the Japanese works are asked for apart.
  */
+const inEveryLanguage = (search: TvdbSearch): TvdbSearch[] => [{ ...search, onlyJapanese: true }, search];
+
+/** Queries TheTVDB's public web search for series, anime and movies. */
 export async function searchTheTvdbWebHits(
   fetchHttp: HttpFetcher,
   query: string,
-  options: {
-    mediaType?: 'all' | 'anime' | 'series' | 'movie';
-    limit?: number;
-  } = {}
+  options: { mediaType?: TvdbSearchType; limit?: number } = {}
 ): Promise<TvdbWebSearchHitPair> {
-  const cleanQuery = query.trim();
-  if (!cleanQuery) return [];
+  const text = query.trim();
+  if (!text) return [];
 
-  const limit = Math.min(20, Math.max(5, options.limit || 12));
-  const cacheKey = `${options.mediaType || 'all'}::${limit}::${cleanQuery.toLowerCase()}`;
-  let map = tvdbWebSearchCacheByFetcher.get(fetchHttp);
-  if (!map) {
-    map = new Map();
-    tvdbWebSearchCacheByFetcher.set(fetchHttp, map);
-  }
-  const now = Date.now();
-  const existing = map.get(cacheKey);
-  if (existing) {
-    if (existing.expiresAt > now && existing.value !== undefined) {
-      return existing.value;
-    }
-    if (existing.inFlight) {
-      return existing.inFlight;
-    }
-  }
+  const hits = Math.min(20, Math.max(5, options.limit || 12));
+  const found = await tvdbSearcherOf(fetchHttp).ask(
+    inEveryLanguage({ text, type: options.mediaType ?? 'all', hits })
+  );
+  return [...new Map(found.map((work) => [keyOfTvdbWork(work.parsed), work] as const)).values()];
+}
 
-  const facetFilters =
-    options.mediaType === 'movie'
-      ? [['type:movie']]
-      : options.mediaType === 'series' || options.mediaType === 'anime'
-        ? [['type:series']]
-        : [['type:series', 'type:movie']];
+/** Whether a search got no answer since then, nor had one from before. */
+export const hasTvdbSearchFailedSince = (fetchHttp: HttpFetcher, time: number): boolean =>
+  tvdbSearcherOf(fetchHttp).failedAt >= time;
 
-  const req = (async (): Promise<TvdbWebSearchHitPair> => {
-    try {
-      const res = await fetchHttp(TVDB_WEB_SEARCH_URL, {
-        method: 'POST',
-        accept: 'application/json',
-        contentType: 'application/json',
-        referer: `${TVDB_WEB_ORIGIN}/search`,
-        headers: { Origin: TVDB_WEB_ORIGIN },
-        body: JSON.stringify({
-          requests: [
-            {
-              indexName: 'TVDB',
-              params: {
-                query: cleanQuery,
-                hitsPerPage: limit,
-                facetFilters,
-              },
-            },
-          ],
-        }),
-        timeoutMs: 9000,
-      });
+/** The works that TheTVDB finds with a text, in the order it lists them, which is not of relevance. */
+export async function findTvdbWorksByText(fetchHttp: HttpFetcher, text: string): Promise<TvdbRichMatch[]> {
+  const asked = firstWords(text, TVDB_WORDS_OF_LONG_TITLE);
+  const works = (await searchTheTvdbWebHits(fetchHttp, asked, { limit: 20 })).map(({ parsed }) => parsed);
+  return asked === text ? works : works.filter(({ names = [] }) => relevanceOf(text, names) > 0);
+}
 
-      if (!res.ok) return [];
-      const payload = JSON.parse(res.body) as {
-        results?: Array<{ hits?: TvdbWebSearchHit[] }>;
-      };
-      const hits = payload?.results?.[0]?.hits || [];
-      const out: TvdbWebSearchHitPair = [];
-      for (const hit of hits) {
-        const parsed = parseTvdbWebSearchHit(hit);
-        if (parsed) out.push({ hit, parsed });
-      }
-      return out;
-    } catch {
-      return [];
-    }
+const animationsByFetcher = new WeakMap<HttpFetcher, Map<number, Promise<boolean>>>();
+
+/**
+ * Whether a work is an animation, and not a series or a film with actors. The search says so for the
+ * films, but for a series only its page does.
+ */
+export async function isTvdbAnimation(fetchHttp: HttpFetcher, work: TvdbRichMatch): Promise<boolean> {
+  if (work.mediaType === 'movie') return work.genres.some((genre) => /^(?:anima|anime)/i.test(genre));
+  const answers = animationsByFetcher.get(fetchHttp) ?? new Map<number, Promise<boolean>>();
+  animationsByFetcher.set(fetchHttp, answers);
+  const known = answers.get(work.tvdbId);
+  if (known) return known;
+
+  const asking = (async () => {
+    const page = work.slug ? `series/${encodeURIComponent(work.slug)}` : `dereferrer/series/${work.tvdbId}`;
+    const res = await fetchHttp(`${TVDB_WEB_ORIGIN}/${page}`, { referer: `${TVDB_WEB_ORIGIN}/`, timeoutMs: 5000 });
+    if (!res.ok) throw new Error(`TheTVDB retornou HTTP ${res.status}.`);
+    return /\/genres\/(?:animation|anime)"/i.test(res.body);
   })();
+  answers.set(work.tvdbId, asking);
+  return asking.catch(() => {
+    answers.delete(work.tvdbId);
+    return false;
+  });
+}
 
-  if (map.size > 80) {
-    const oldest = map.keys().next().value;
-    if (oldest) map.delete(oldest);
-  }
-  const slot: { value?: TvdbWebSearchHitPair; expiresAt: number; inFlight?: Promise<TvdbWebSearchHitPair> } = {
-    expiresAt: 0,
-    inFlight: req,
-  };
-  map.set(cacheKey, slot);
+/** A film rarely gets another image, and the lists are shown many times a day. */
+const WIDE_IMAGE_IS_NEW_MS = 7 * 24 * 60 * 60 * 1000;
 
-  try {
-    const value = await req;
-    slot.value = value;
-    slot.expiresAt = Date.now() + TVDB_WEB_SEARCH_CACHE_TTL_MS;
-    return value;
-  } finally {
-    slot.inFlight = undefined;
-  }
+/** The wide image of a work, which the search does not have: only its page does. Empty when there is none. */
+export async function fetchTvdbWideImage(
+  fetchHttp: HttpFetcher,
+  { tvdbId, slug, mediaType }: Pick<TvdbRichMatch, 'tvdbId' | 'slug' | 'mediaType'>
+): Promise<string> {
+  const type = mediaType === 'movie' ? 'movie' : 'series';
+  const key = `${type}:${tvdbId}`;
+  const last = await lastAnswer<string>(fetchHttp, 'tvdb-image', key);
+  if (last && Date.now() - last.savedAt < WIDE_IMAGE_IS_NEW_MS) return last.value;
+
+  const folder = type === 'movie' ? 'movies' : 'series';
+  const page = slug ? `${folder}/${encodeURIComponent(slug)}` : `dereferrer/${type}/${tvdbId}`;
+  const url = `${TVDB_WEB_ORIGIN}/${page}`;
+  const res = await fetchHttp(url, { referer: `${TVDB_WEB_ORIGIN}/`, timeoutMs: 5000 }).catch(() => null);
+  const work = res?.ok ? parseTvdbPublicHtml(res.body, tvdbId, mediaType, url) : null;
+  if (!work) return last?.value ?? '';
+  const image = wideImageOf(work);
+  saveAnswer(fetchHttp, 'tvdb-image', key, image);
+  return image;
 }
 
 export async function searchTheTvdb(
@@ -765,13 +964,16 @@ export async function searchTheTvdb(
   // 2. Public keyless TheTVDB web search
   const webHits = await searchTheTvdbWebHits(fetchHttp, effectiveSearchQuery, options);
   const scored = webHits
-    .map(({ hit, parsed }) => ({
-      parsed,
-      rank: scoreTvdbCandidate([effectiveSearchQuery], hit, parsed, {
-        mediaType: options.mediaType && options.mediaType !== 'all' ? options.mediaType : undefined,
-        year: parsedQuery.year,
-      }),
-    }))
+    .map(({ hit, parsed }) => {
+      const similarity = similarityOfNames([effectiveSearchQuery], namesOfTvdbWork(hit, parsed).all);
+      return {
+        parsed,
+        rank: rankTvdbWork(similarity, hit, parsed, {
+          mediaType: options.mediaType && options.mediaType !== 'all' ? options.mediaType : undefined,
+          year: parsedQuery.year,
+        }),
+      };
+    })
     .sort((a, b) => b.rank - a.rank);
 
   return scored.map(({ parsed }) => {
@@ -791,110 +993,297 @@ export async function searchTheTvdb(
   });
 }
 
+export interface TvdbMatchOptions {
+  mediaType?: MediaKind;
+  year?: string;
+  /**
+   * An episode of this title came out just now (a "Novos lançamentos" card). Among the works with
+   * (nearly) the same name, the ones on air go first, so a new anime or a remake is not taken for
+   * an older series or live-action drama of the same name.
+   */
+  preferAiring?: boolean;
+  /** Years of other works that have this same name: it is not a record of any of them. */
+  notFromYears?: readonly string[];
+}
+
+/**
+ * How much lower a work's title similarity may be than the best one's and still count as "the
+ * same name" (the same title with a year, a final period or another romanization).
+ */
+export const TVDB_SAME_NAME_SIMILARITY_MARGIN = 0.08;
+
+/** A title this similar ends the search: no other name of the work needs to be tried. */
+const TVDB_CONFIDENT_SIMILARITY = 0.85;
+/** The same words. */
+const TVDB_EXACT_SIMILARITY = 0.98;
+
+function isTvdbHitOnAir(hit: TvdbWebSearchHit): boolean {
+  return /^(?:continuing|upcoming|in production)$/i.test(cleanText(hit.status));
+}
+
+/** TheTVDB says that a series ended on the day of its last episode, when the sites are still posting it. */
+const startedThisYearOrTheLast = ({ year }: TvdbRichMatch) => Number(year) >= new Date().getFullYear() - 1;
+
+interface TvdbCandidate {
+  match: TvdbRichMatch;
+  rank: number;
+  sim: number;
+  /** The title is one of its names: not just alike, nor the name of something that is part of it. */
+  isNamed: boolean;
+  /** So is what the title has besides the number of the season ("One Piece 2: A Série"). */
+  hasWholeName: boolean;
+  onAir: boolean;
+  /** Not on air anymore, but its last episodes may have come out now. */
+  mayHaveJustEnded: boolean;
+  /** Order in which the search returned it (ties keep it). */
+  order: number;
+}
+
+/**
+ * Best first. For a title with an episode out now (`preferAiring`), the works on air among those
+ * with (nearly) the same name go first, then the ones that may have just ended, and then the older ones.
+ */
+function orderTvdbCandidates(candidates: readonly TvdbCandidate[], preferAiring?: boolean): TvdbCandidate[] {
+  const ranked = [...candidates].sort(
+    (a, b) =>
+      Number(b.hasWholeName) - Number(a.hasWholeName) ||
+      Number(b.isNamed) - Number(a.isNamed) ||
+      b.rank - a.rank ||
+      a.order - b.order
+  );
+  if (!preferAiring || ranked.length < 2) return ranked;
+  const topSim = Math.max(...ranked.map((c) => c.sim));
+  const sameName = ranked.filter((c) => c.sim >= topSim - TVDB_SAME_NAME_SIMILARITY_MARGIN);
+  const first = [...sameName.filter((c) => c.onAir), ...sameName.filter((c) => !c.onAir && c.mayHaveJustEnded)];
+  return [...first, ...ranked.filter((c) => !first.includes(c))];
+}
+
+/**
+ * The search only finds the names with every word it is given, and TheTVDB often has a shorter one. It
+ * also finds nothing for some long names that are exactly what it has, and takes longer.
+ */
+const TVDB_WORDS_OF_LONG_TITLE = 5;
+/** For the names that TheTVDB has in another romanization ("ja Nai", "janai"). */
+const TVDB_WORDS_OF_ANY_TITLE = 3;
+const TVDB_HITS_PER_TITLE = 8;
+/** A film is told apart from the others of its series only when they are all there. */
+const TVDB_HITS_PER_FILM_SERIES = 20;
+const TVDB_OTHER_TITLES_SEARCHED = 3;
+
+const firstWords = (title: string, count: number) => {
+  const words = title.split(/[\s–—-]+/).filter(Boolean);
+  return words.length > count ? words.slice(0, count).join(' ') : title;
+};
+
+/** A work cannot have started after what is part of it came out. The sites may be a year off. */
+const startedAfter = ({ year }: TvdbRichMatch, cardYear?: string) => Number(year) > Number(cardYear) + 1;
+
+interface TvdbTitleLookup {
+  /** The names that a record of the work would have. */
+  names: string[];
+  /** The series that the title says it is of ("One Piece: Episode of Sabo"). */
+  parent?: string;
+  /** The title without the number of a season that comes before the rest of its name. */
+  wholeName?: string;
+  year?: string;
+  /** What to search for: each round only while the ones before found nothing good. */
+  rounds: TvdbSearch[][];
+}
+
+function prepareTvdbLookup(titles: readonly string[], options: TvdbMatchOptions): TvdbTitleLookup | null {
+  const readable = [...new Set(titles.map((title) => cleanText(title.replace(/×/g, ' x '))))].filter(Boolean);
+  if (readable.length === 0) return null;
+  const read = readable.map((title) => {
+    const { cleanQuery, year } = extractQueryYear(title);
+    const series = cleanText(stripSeasonFromTitle(cleanQuery || title)) || title;
+    return { title, series, year };
+  });
+  const [main, ...others] = read;
+  const year = options.year || read.map((title) => title.year).find(Boolean);
+  const type: TvdbSearchType =
+    options.mediaType === 'movie' || options.mediaType === 'anime' || options.mediaType === 'series'
+      ? options.mediaType
+      : 'all';
+  const search = (text: string, hits = TVDB_HITS_PER_TITLE) => inEveryLanguage({ text, type, hits });
+
+  if (type === 'movie') {
+    const textsOf = (title: string) => filmSearchTexts(title).map((text) => firstWords(text, TVDB_WORDS_OF_LONG_TITLE));
+    const [name, ...series] = textsOf(main.title);
+    const otherNames = others.map(({ title }) => textsOf(title)[0]);
+    return {
+      names: readable,
+      year,
+      rounds: [
+        search(name ?? main.title),
+        [
+          ...otherNames.slice(0, TVDB_OTHER_TITLES_SEARCHED).flatMap((text) => search(text)),
+          ...series.flatMap((text) =>
+            year
+              ? [{ text, type, hits: TVDB_HITS_PER_FILM_SERIES, around: year }]
+              : search(text, TVDB_HITS_PER_FILM_SERIES)
+          ),
+        ],
+      ],
+    };
+  }
+
+  const parent = extractSafeParentPrefixForTvdb(main.title) ?? undefined;
+  const wholeName = main.title.replace(/\s\d{1,2}(?=:\s|\s[–—-]\s)/, '');
+  const fewWords = firstWords(main.series, TVDB_WORDS_OF_ANY_TITLE);
+  const isLong = firstWords(main.series, TVDB_WORDS_OF_LONG_TITLE) !== main.series;
+  return {
+    names: [...new Set(read.flatMap(({ title, series }) => [series, title]))],
+    parent,
+    wholeName: wholeName === main.title ? undefined : wholeName,
+    year,
+    rounds: [
+      search(firstWords(main.series, TVDB_WORDS_OF_LONG_TITLE)),
+      [
+        ...(parent ? search(parent) : []),
+        ...(isLong ? [{ text: fewWords, type, hits: TVDB_HITS_PER_TITLE, onlyJapanese: true }] : []),
+        ...others
+          .slice(0, TVDB_OTHER_TITLES_SEARCHED)
+          .flatMap(({ series }) => search(firstWords(series, TVDB_WORDS_OF_LONG_TITLE))),
+      ],
+    ],
+  };
+}
+
 /**
  * Finds the single best matching TheTVDB record for a given title/hints (anime, series, or movie).
  */
 export async function findBestTheTvdbMatch(
   fetchHttp: HttpFetcher,
-  terms: string[],
-  options: {
-    mediaType?: MediaKind;
-    year?: string;
-  } = {}
+  titles: readonly string[],
+  options: TvdbMatchOptions = {}
 ): Promise<TvdbRichMatch | null> {
-  const uniqueTerms: string[] = [];
-  let inferredYear = options.year;
-  const pushTerm = (rawCandidate: string | null | undefined) => {
-    const clean = cleanText(rawCandidate);
-    if (clean.length < 2) return;
-    if (!uniqueTerms.some((x) => x.toLowerCase() === clean.toLowerCase())) {
-      uniqueTerms.push(clean);
+  const ranked = await rankTheTvdbMatches(fetchHttp, titles, options);
+  return ranked[0] ?? null;
+}
+
+/** Below this, two names only have some words or letters in common ("Agate", "GATE"). */
+const TVDB_MIN_SIMILARITY = 0.75;
+/** The series itself goes before the franchise that has its name among many others. */
+const TVDB_FRANCHISE_HANDICAP = 0.15;
+/** Between two works about as popular, it is the one that goes by the name, and not also by it. */
+const TVDB_OWN_NAME_BONUS = 0.01;
+const TVDB_FILM_SIMILARITY: Record<FilmLikeness, number> = {
+  same: 1,
+  sameNumber: 0.9,
+  sameYear: 0.8,
+  other: 0,
+};
+
+/**
+ * Every TheTVDB record that matches the title, best first (`score` is the title similarity). The
+ * first of the `titles` is the one that names the work; the others are other names it has.
+ */
+export async function rankTheTvdbMatches(
+  fetchHttp: HttpFetcher,
+  titles: readonly string[],
+  options: TvdbMatchOptions = {}
+): Promise<TvdbRichMatch[]> {
+  const lookup = prepareTvdbLookup(titles, options);
+  if (!lookup) return [];
+  const { mediaType } = options;
+  const { names, parent, wholeName, year, rounds } = lookup;
+
+  const compare = (hit: TvdbWebSearchHit, parsed: TvdbRichMatch) => {
+    const known = namesOfTvdbWork(hit, parsed);
+    if (mediaType === 'movie') {
+      const likeness = compareFilms({ titles: names, year }, { names: known.all, year: parsed.year });
+      const sim = TVDB_FILM_SIMILARITY[likeness];
+      const isNamed = likeness === 'same';
+      return { sim, isNamed, hasWholeName: false, rank: rankTvdbWork(sim, hit, parsed, { mediaType, year }) };
     }
+    const hasWholeName =
+      wholeName !== undefined &&
+      similarityOfNames([wholeName], known.ofTheWork) >= TVDB_EXACT_SIMILARITY;
+    const isNamed = similarityOfNames(names, known.ofTheWork) >= TVDB_CONFIDENT_SIMILARITY;
+    const onlyWhole = !isNamed && !(Math.abs(Number(parsed.year) - Number(year)) <= 1);
+    const sim = similarityOfNames(names, known.all, { onlyWhole });
+    const isItsOwnName = similarityOfNames(names, known.own) >= TVDB_SAME_NAME_SIMILARITY;
+    const handicap =
+      (known.ofTheWork.length < known.all.length ? TVDB_FRANCHISE_HANDICAP : 0) -
+      (isItsOwnName ? TVDB_OWN_NAME_BONUS : 0);
+
+    const mayBeParent = parent && !isNamed && !(Number(parsed.year) > Number(year));
+    const parentSim = mayBeParent ? similarityOfNames([parent], known.all, { onlyWhole: true }) : 0;
+    const rest = { isNamed, hasWholeName };
+    return parentSim >= TVDB_CONFIDENT_SIMILARITY && parentSim > sim
+      ? // The year of a special says nothing about the one its series started in
+        { ...rest, sim: parentSim, rank: rankTvdbWork(parentSim, hit, parsed, { mediaType }) - handicap }
+      : { ...rest, sim, rank: rankTvdbWork(sim, hit, parsed, { mediaType, year }) - handicap };
   };
-  for (const raw of terms) {
-    const t = cleanText(raw);
-    if (t.length < 2) continue;
-    const extracted = extractQueryYear(t);
-    if (!inferredYear && extracted.year) {
-      inferredYear = extracted.year;
-    }
-    pushTerm(extracted.cleanQuery || t);
-    if (extracted.year && extracted.cleanQuery !== t) {
-      pushTerm(t);
-    }
-    const stripped = stripSeasonFromTitle(extracted.cleanQuery || t);
-    if (stripped.length >= 2 && stripped.toLowerCase() !== t.toLowerCase()) {
-      pushTerm(stripped);
-    }
-    const parentPrefix = extractSafeParentPrefixForTvdb(extracted.cleanQuery || t);
-    if (parentPrefix && parentPrefix.toLowerCase() !== t.toLowerCase()) {
-      pushTerm(parentPrefix);
-    }
-    const cleanBase = stripped || extracted.cleanQuery || t;
-    const dehyphenated = cleanBase.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
-    if (dehyphenated.toLowerCase() !== cleanBase.toLowerCase()) {
-      pushTerm(dehyphenated);
-    }
-    const words = dehyphenated.split(' ').filter(Boolean);
-    if (words.length >= 6) {
-      const meaningful = words.filter((w) => w.length >= 2);
-      if (meaningful.length >= 4) {
-        pushTerm(meaningful.slice(0, 4).join(' '));
-      }
-      if (meaningful.length >= 3) {
-        pushTerm(meaningful.slice(0, 3).join(' '));
-      }
-    }
-    if (uniqueTerms.length >= 8) break;
-  }
-  if (!uniqueTerms.length) return null;
-  const effectiveOptions = inferredYear ? { ...options, year: inferredYear } : options;
 
-  const searchType: 'all' | 'anime' | 'series' | 'movie' =
-    options.mediaType === 'movie'
-      ? 'movie'
-      : options.mediaType === 'anime' || options.mediaType === 'series'
-        ? options.mediaType
-        : 'all';
-
-  let best: { match: TvdbRichMatch; rank: number; sim: number } | null = null;
-
-  for (const term of uniqueTerms.slice(0, 5)) {
-    const webHits = await searchTheTvdbWebHits(fetchHttp, term, {
-      mediaType: searchType,
-      limit: 10,
-    });
-    for (const { hit, parsed } of webHits) {
-      const candidateTitles = [
-        parsed.title,
-        parsed.originalTitle,
-        parsed.englishTitle,
-        slugToTitleCandidate(parsed.slug),
-        ...parsed.alternativeTitles,
-        hit.translations?.pt,
-        hit.translations?.por,
-        hit.translations?.eng,
-        hit.translations?.jpn,
-      ].filter((x): x is string => Boolean(x));
-
-      let pureSim = 0;
-      for (const qt of uniqueTerms) {
-        for (const ct of candidateTitles) {
-          pureSim = Math.max(pureSim, scoreTitleSimilarity(qt, ct));
-          const ctBase = stripSeasonFromTitle(ct);
-          if (ctBase) pureSim = Math.max(pureSim, scoreTitleSimilarity(stripSeasonFromTitle(qt), ctBase) * 0.95);
-        }
-      }
-
-      const rank = scoreTvdbCandidate(uniqueTerms, hit, parsed, effectiveOptions);
-      if (pureSim >= 0.48 && (!best || rank > best.rank)) {
-        best = { match: { ...parsed, score: pureSim }, rank, sim: pureSim };
-      }
+  const candidates = new Map<string, TvdbCandidate>();
+  let ranked: TvdbCandidate[] = [];
+  for (const round of rounds) {
+    for (const { hit, parsed } of await tvdbSearcherOf(fetchHttp).ask(round)) {
+      if (candidates.has(keyOfTvdbWork(parsed)) || startedAfter(parsed, year)) continue;
+      if (parsed.year && options.notFromYears?.includes(parsed.year)) continue;
+      const { sim, isNamed, hasWholeName, rank } = compare(hit, parsed);
+      if (sim < TVDB_MIN_SIMILARITY) continue;
+      candidates.set(keyOfTvdbWork(parsed), {
+        match: { ...parsed, score: sim },
+        rank,
+        sim,
+        isNamed,
+        hasWholeName,
+        onAir: isTvdbHitOnAir(hit),
+        mayHaveJustEnded: startedThisYearOrTheLast(parsed),
+        order: candidates.size,
+      });
     }
-    if (best && best.sim >= 0.85) break;
+    ranked = orderTvdbCandidates([...candidates.values()], options.preferAiring);
+    if (ranked[0]?.isNamed) break;
   }
 
-  return best ? best.match : null;
+  if (mediaType !== 'movie' || ranked[0]?.isNamed) return ranked.map(({ match }) => match);
+  // Two films of the series with that number, or in that year: nothing tells which one it is
+  const best = Math.max(...ranked.map(({ sim }) => sim));
+  const likely = ranked.filter(({ sim }) => sim === best);
+  return likely.length === 1 ? [likely[0].match] : [];
+}
+
+export interface TvdbBatchCardQuery extends TvdbMatchOptions {
+  key: string;
+  title: string;
+  alternativeTitles?: readonly string[];
+}
+
+/** Waits for the lookups, but no longer than `ms`: whatever arrived by then is used. */
+async function waitAtMost(work: Promise<unknown>, ms: number): Promise<void> {
+  if (ms <= 0) {
+    await work;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    work,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+/**
+ * Finds the TheTVDB records of many titles at once, in as few requests as possible. It answers within
+ * `timeoutMs` with the titles found until then.
+ */
+export async function batchFindBestTheTvdbMatches(
+  fetchHttp: HttpFetcher,
+  queries: readonly TvdbBatchCardQuery[],
+  { timeoutMs = 3500 }: { timeoutMs?: number } = {}
+): Promise<Map<string, TvdbRichMatch>> {
+  const results = new Map<string, TvdbRichMatch>();
+  const lookups = queries.map(async ({ key, title, alternativeTitles = [], ...options }) => {
+    const match = await findBestTheTvdbMatch(fetchHttp, [title, ...alternativeTitles], options);
+    if (match) results.set(key, match);
+  });
+  await waitAtMost(Promise.all(lookups), timeoutMs);
+  return results;
 }
 
 function extractCleanTranslationText($: cheerio.CheerioAPI, el: Parameters<cheerio.CheerioAPI>[0]): {
@@ -969,7 +1358,7 @@ export function parseTvdbPublicHtml(
   const engBlock = translations.get('eng') || translations.get('en');
   const jpnBlock = translations.get('jpn');
 
-  const title = ptBlock?.title || engBlock?.title || rawH1 || ogTitle;
+  const title = firstReadable([ptBlock?.title ?? '', engBlock?.title ?? '', rawH1, ogTitle]);
   if (!title) return null;
 
   const metaDescription = cleanText(
@@ -1172,7 +1561,7 @@ export function parseTvdbPublicHtml(
 
   let backdrop = '';
   const bgMatch = html.match(
-    /(?:https?:)?\/\/artworks\.thetvdb\.com\/banners\/[^"'\s)]+(?:backgrounds|fanart|banners)\/[^"'\s)]+/i
+    /(?:https?:)?\/\/artworks\.thetvdb\.com\/banners\/[^"'\s)]+(?:backgrounds|fanart)\/[^"'\s)]+/i
   );
   if (bgMatch?.[0]) backdrop = isValidArtworkUrl(bgMatch[0]);
   if (!backdrop) backdrop = poster;
@@ -1280,7 +1669,7 @@ export function parseTvdbAllSeasonsHtml(
         .attr('data-title') || ''
     );
     const rawTitle = inlinePtTitle || cleanText(titleAnchor.text());
-    const cleanEpTitle = rawTitle && !/^(?:tba|tbd)$/i.test(rawTitle) ? rawTitle : '';
+    const cleanEpTitle = NO_NAME.test(rawTitle) ? '' : rawTitle;
     const epHref = titleAnchor.attr('href') || '';
     const epIdMatch = epHref.match(/\/episodes\/(\d+)/i);
     const tvdbEpisodeId = epIdMatch ? Number.parseInt(epIdMatch[1], 10) : undefined;
@@ -1372,8 +1761,11 @@ const tvdbEpisodePageCache = new Map<
   { value: TvdbEpisodeTranslations; expiresAt: number }
 >();
 
+const tvdbEpisodePageRuns = new SharedRuns<TvdbEpisodeTranslations | null>();
+
 export function clearTvdbEpisodePageCache(): void {
   tvdbEpisodePageCache.clear();
+  tvdbEpisodePageRuns.clear();
 }
 
 function readTvdbEpisodePageCache(tvdbEpisodeId: number): TvdbEpisodeTranslations | null {
@@ -1401,46 +1793,60 @@ function writeTvdbEpisodePageCache(
   });
 }
 
+interface TvdbEpisodePageOptions {
+  tvdbSlug?: string;
+  tvdbSeriesId?: number;
+  timeoutMs?: number;
+  useCache?: boolean;
+}
+
 async function fetchPublicTvdbEpisodePage(
   fetchHttp: HttpFetcher,
   tvdbEpisodeId: number,
-  options: {
-    tvdbSlug?: string;
-    tvdbSeriesId?: number;
-    timeoutMs?: number;
-    useCache?: boolean;
-  } = {}
+  options: TvdbEpisodePageOptions = {}
 ): Promise<TvdbEpisodeTranslations | null> {
   if (!Number.isFinite(tvdbEpisodeId) || tvdbEpisodeId <= 0) return null;
-  const useCache = options.useCache !== false;
-  if (useCache) {
-    const cached = readTvdbEpisodePageCache(tvdbEpisodeId);
-    if (cached) return cached;
-  }
+  if (options.useCache === false) return loadTvdbEpisodePage(fetchHttp, tvdbEpisodeId, options);
+  return (
+    readTvdbEpisodePageCache(tvdbEpisodeId) ||
+    tvdbEpisodePageRuns.run(String(tvdbEpisodeId), () =>
+      loadTvdbEpisodePage(fetchHttp, tvdbEpisodeId, options)
+    )
+  );
+}
 
+async function loadTvdbEpisodePage(
+  fetchHttp: HttpFetcher,
+  tvdbEpisodeId: number,
+  options: TvdbEpisodePageOptions
+): Promise<TvdbEpisodeTranslations | null> {
   const slug = cleanText(options.tvdbSlug || '');
   const epPageUrl = slug
     ? `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(slug)}/episodes/${tvdbEpisodeId}`
     : `${TVDB_WEB_ORIGIN}/dereferrer/episode/${tvdbEpisodeId}`;
 
+  const key = String(tvdbEpisodeId);
+  const lastPage = async () =>
+    (await lastAnswer<TvdbEpisodeTranslations>(fetchHttp, 'tvdb-episode', key))?.value ?? null;
   try {
     const res = await fetchHttp(epPageUrl, {
       referer: `${TVDB_WEB_ORIGIN}/`,
       timeoutMs: options.timeoutMs ?? 4500,
     });
-    if (!res.ok) return null;
+    if (!res.ok) return await lastPage();
     const parsed = parseTvdbEpisodePageHtml(res.body);
     const enriched: TvdbEpisodeTranslations = {
       ...parsed,
       tvdbEpisodeId,
       ...(options.tvdbSeriesId ? { tvdbSeriesId: options.tvdbSeriesId } : {}),
     };
-    if (useCache) {
+    if (options.useCache !== false) {
       writeTvdbEpisodePageCache(tvdbEpisodeId, enriched);
     }
+    saveAnswer(fetchHttp, 'tvdb-episode', key, enriched);
     return enriched;
   } catch {
-    return null;
+    return lastPage();
   }
 }
 
@@ -1788,17 +2194,35 @@ export function buildAnimeDetailsFromTvdbRichMatch(
   };
 }
 
+interface TvdbDetailsOptions {
+  mediaType?: CanonicalMediaType;
+  credentials?: CatalogSourceCredentials;
+  slugHint?: string;
+  titleHint?: string;
+  includeEpisodes?: boolean;
+  skipEpisodePageHydration?: boolean;
+}
+
+/** What TheTVDB has of a work: now or, when it does not answer, what it had the last time that it did. */
 export async function fetchTheTvdbDetails(
   fetchHttp: HttpFetcher,
   tvdbId: number,
-  options: {
-    mediaType?: CanonicalMediaType;
-    credentials?: CatalogSourceCredentials;
-    slugHint?: string;
-    titleHint?: string;
-    includeEpisodes?: boolean;
-    skipEpisodePageHydration?: boolean;
-  } = {}
+  options: TvdbDetailsOptions = {}
+): Promise<AnimeDetails | null> {
+  const details = await askTheTvdbForDetails(fetchHttp, tvdbId, options);
+  const key = `${options.mediaType === 'movie' ? 'movie' : 'series'}:${tvdbId}`;
+  if (details && !details.officialEpisodesFailed) {
+    if (details.episodes.length > 0) saveAnswer(fetchHttp, 'tvdb-work', key, details);
+    return details;
+  }
+  const last = await lastAnswer<AnimeDetails>(fetchHttp, 'tvdb-work', key);
+  return last ? { ...last.value, officialEpisodesSavedAt: last.savedAt } : details;
+}
+
+async function askTheTvdbForDetails(
+  fetchHttp: HttpFetcher,
+  tvdbId: number,
+  options: TvdbDetailsOptions
 ): Promise<AnimeDetails | null> {
   if (!Number.isFinite(tvdbId) || tvdbId <= 0) return null;
   const mediaType = options.mediaType || 'anime';
@@ -1992,8 +2416,8 @@ export async function fetchTheTvdbDetails(
               const dedupeKey = `${sNum}:${ep.number}`;
               if (seenEpKeys.has(dedupeKey)) continue;
               seenEpKeys.add(dedupeKey);
-              const cleanApiEpName =
-                ep.name && !/^(?:tba|tbd)$/i.test(ep.name.trim()) ? ep.name.trim() : '';
+              const apiEpName = ep.name?.trim() ?? '';
+              const cleanApiEpName = NO_NAME.test(apiEpName) ? '' : apiEpName;
               const finaleType = normalizeFinaleType(ep.finaleType);
               const isSpecial = sNum === 0;
               const isOvaSpecial = isSpecial && /\bovas?\b/i.test(cleanApiEpName);
@@ -2129,16 +2553,20 @@ export async function fetchTheTvdbDetails(
   }
 
   // 2. Public TheTVDB.com page (zero API key required!)
+  let isRefused = false;
   const tryLoadPublicHtmlPage = async (
     pageUrl: string,
     effectiveType: CanonicalMediaType,
     effectiveId: number
   ): Promise<{ details: AnimeDetails; finalUrl: string } | null> => {
+    // It would refuse the other addresses of the series too, and for longer
+    if (isRefused) return null;
     try {
       const res = await fetchHttp(pageUrl, {
         referer: `${TVDB_WEB_ORIGIN}/`,
         timeoutMs: 12000,
       });
+      isRefused = !res.ok && res.status === 202;
       if (!res.ok) return null;
       const parsed = parseTvdbPublicHtml(
         res.body,
@@ -2211,6 +2639,7 @@ export async function fetchTheTvdbDetails(
   // If HTML remained unreachable but TheTVDB JSON search succeeded, build a valid profile directly from it
   if (!loaded && recoveredSearchMatch) {
     const fallbackDetails = buildAnimeDetailsFromTvdbRichMatch(recoveredSearchMatch);
+    if (includeEpisodes && fallbackDetails.kind !== 'movie') fallbackDetails.officialEpisodesFailed = true;
     if (fallbackDetails.synopsisSource === 'thetvdb-en' && fallbackDetails.synopsis) {
       const translated = await translateSynopsisToPtBr(fetchHttp, fallbackDetails.synopsis).catch(
         () => null
@@ -2266,6 +2695,9 @@ export async function fetchTheTvdbDetails(
     details.synopsisLanguage = 'pt-BR';
   }
 
+  if (details.kind !== 'movie' && includeEpisodes && !epsRes?.ok && epsRes?.status !== 404) {
+    details.officialEpisodesFailed = true;
+  }
   if (epsRes?.ok) {
     const htmlSeasonNames = extractSeasonNamesFromAllSeasonsHtml(epsRes.body, details.title);
     if (Object.keys(htmlSeasonNames).length > 0) {
@@ -2675,6 +3107,132 @@ export function buildFastMetadataDetailsFromTvdbProfile(
   };
 }
 
+const namesOfWork = (work: TvdbRichMatch): string[] =>
+  [work.title, work.originalTitle, work.englishTitle, ...work.alternativeTitles].filter((name) => name !== undefined);
+type NamedPage = Pick<AnimeDetails, 'title' | 'originalTitle' | 'alternativeTitle' | 'alternativeTitles'>;
+const namesOfPage = (details: NamedPage): string[] =>
+  [details.title, details.originalTitle, details.alternativeTitle, ...(details.alternativeTitles ?? [])].filter(
+    (name) => name !== undefined
+  );
+
+interface TvdbSpecials {
+  /** Those of the page, in its order, or none when it cannot be told which ones they are. */
+  episodes: AnimeEpisodeLink[];
+  /** What they are, when only the page or MyAnimeList says it. */
+  kind?: KindOfPage;
+  /** Those of the series that has them. */
+  externalIds?: ExternalMediaIds;
+  /** TheTVDB did not give the list of the series now. */
+  hasFailed: boolean;
+  /** When it gave the one that is used, if not now. */
+  savedAt?: number;
+}
+
+/**
+ * What a page such as "Akatsuki no Yona OVA" has on TheTVDB, which lists it among the specials of
+ * "Akatsuki no Yona". Null when nothing says it is of specials, or it is a work of its own there. One
+ * such as "One Punch Man: Road to Hero" may also be a season, as far as its name tells.
+ */
+export async function findSpecialsOfPage(
+  fetchHttp: HttpFetcher,
+  details: AnimeDetails,
+  options: { credentials?: CatalogSourceCredentials; skipEpisodePageHydration?: boolean } = {}
+): Promise<TvdbSpecials | null> {
+  const page = { ...details, episodes: details.episodes.filter(isEpisodeAvailableOnServer) };
+  const saysItInName = seriesNameOfSpecials(page.title) !== null;
+  const mayBeOfSpecials =
+    saysItInName || page.siteKind || isNamedAfterSeries(extractSeasonAndPartInfo(page.title, page.url));
+  const kind = saysItInName || !mayBeOfSpecials ? null : await kindOfPage(fetchHttp, page);
+  if (!saysItInName && !kind) return null;
+
+  const askedAt = Date.now();
+  const names = namesOfPage(page);
+  const searched = saysItInName ? names.flatMap((name) => seriesNameOfSpecials(name) ?? []) : names;
+  const works = await rankTheTvdbMatches(fetchHttp, searched, { mediaType: 'anime' }).catch(() => []);
+  const ownName = normalizeTitleForMatch(page.title);
+  const isWorkOfItsOwn = works.some(({ title, originalTitle, englishTitle }) =>
+    [title, originalTitle, englishTitle].some((name) => name && normalizeTitleForMatch(name) === ownName)
+  );
+  if (isWorkOfItsOwn) return null;
+
+  const what = kind ? { kind } : {};
+  const isNamedAfter = (work: TvdbRichMatch) => {
+    const begins = namesOfWork(work).map((name) => `${normalizeTitleForMatch(name)} `).filter((name) => name.trim());
+    return names.some((name) => begins.some((begin) => normalizeTitleForMatch(name).startsWith(begin)));
+  };
+  // The series of an OVA of 2002 is not its new version of 2011
+  const series = works.find((work) => !(Number(work.year) > Number(page.year)) && (saysItInName || isNamedAfter(work)));
+  if (!series) {
+    const hasFailed = works.length === 0 && tvdbSearcherOf(fetchHttp).failedAt >= askedAt;
+    return saysItInName || (hasFailed && kind !== 'ONA') ? { ...what, episodes: [], hasFailed } : null;
+  }
+  const tvdb = await fetchTheTvdbDetails(fetchHttp, series.tvdbId, {
+    mediaType: series.mediaType,
+    credentials: options.credentials,
+    slugHint: series.slug,
+    includeEpisodes: true,
+    skipEpisodePageHydration: options.skipEpisodePageHydration,
+  }).catch(() => null);
+  if (!tvdb || tvdb.officialEpisodesFailed) return kind === 'ONA' ? null : { ...what, episodes: [], hasFailed: true };
+
+  const namesOfSeries = [...namesOfWork(series), ...namesOfPage(tvdb)];
+  const numbers = await numbersOfPage(fetchHttp, page, kind, { names: namesOfSeries, episodes: tvdb.episodes });
+  if (kind && numbers.length === 0) {
+    if (kind === 'ONA') return null;
+    const seasons = await fetchXemSceneAliasesForTvdbId(fetchHttp, series.tvdbId, XEM_NAMES_TIMEOUT_MS);
+    if (hasEpisodesOfPage(tvdb.episodes, page, { series: namesOfSeries, seasons })) return null;
+  }
+  const episodes = numbers.flatMap(
+    (number) => tvdb.episodes.find((e) => e.seasonNumber === 0 && e.episodeNumber === number) ?? []
+  );
+  return {
+    ...what,
+    episodes: episodes.length === 1 ? [withNameOfPage(episodes[0], page.title, namesOfSeries)] : episodes,
+    externalIds: tvdb.externalIds,
+    hasFailed: false,
+    savedAt: tvdb.officialEpisodesSavedAt,
+  };
+}
+
+/** The page of the OVAs of a series, which stays apart from the page of the series. */
+async function buildPageOfSpecials(
+  fetchHttp: HttpFetcher,
+  serverDetails: AnimeDetails,
+  { episodes: specials, kind, hasFailed, savedAt }: TvdbSpecials
+): Promise<AnimeDetails> {
+  const { title, url } = serverDetails;
+  const unified = await unifyServerSeasonsWithCatalog(fetchHttp, serverDetails, specials, namesOfPage(serverDetails), {
+    isOfSpecials: true,
+  }).catch(() => null);
+  const withTheirNames = (serverEpisodes: AnimeEpisodeLink[], serverUrl: string) =>
+    specials.length === 0
+      ? nameAsSpecials(serverEpisodes, { title, kind })
+      : mergeServerAndCatalogEpisodes({
+          serverTitle: title,
+          serverUrl,
+          serverEpisodes,
+          catalogEpisodes: specials,
+          serverMatched: serverEpisodes.length > 0,
+          mediaType: 'anime',
+          unifyAllSeasons: true,
+        });
+  const episodes = withTheirNames(unified?.serverEpisodes ?? serverDetails.episodes, url);
+  const audioTracks = buildDualAudioTracks({
+    primaryAudio: extractSeasonAndPartInfo(title, url, serverDetails.audioType).audioType === 'DUB' ? 'DUB' : 'LEG',
+    primaryEpisodes: episodes,
+    primarySourceUrl: url,
+    alternateTrack: unified?.alternateAudioTrack,
+    mergeAlternateEpisodes: withTheirNames,
+  });
+  return {
+    ...serverDetails,
+    episodes,
+    ...(audioTracks ? { audioTracks } : {}),
+    ...(hasFailed ? { officialEpisodesFailed: true } : {}),
+    ...(savedAt ? { officialEpisodesSavedAt: savedAt } : {}),
+  };
+}
+
 /**
  * Builds the anime/movie/series profile & official episode schedule directly from TheTVDB
  * (+ LiveChart.me airing schedule) and attaches playable streaming links from the integrated
@@ -2722,6 +3280,14 @@ export async function enrichServerDetailsWithTheTvdb(
   );
   const tvdbAnyEnabled = tvdbInfoEnabled || tvdbGenresEnabled || tvdbCalendarEnabled;
 
+  if (!isMovie && (tvdbInfoEnabled || tvdbCalendarEnabled)) {
+    const specials = await findSpecialsOfPage(fetchHttp, serverDetails, {
+      credentials,
+      skipEpisodePageHydration: extra?.skipEpisodePageHydration,
+    });
+    if (specials) return buildPageOfSpecials(fetchHttp, serverDetails, specials);
+  }
+
   // Guard against stale/cross-anime preloaded hints (e.g. tapping a notification for Anime B
   // while Anime A's tvdbId was still in memory) so mediaDetailsCache is never poisoned!
   const validatedPreloadedTvdb =
@@ -2732,15 +3298,20 @@ export async function enrichServerDetailsWithTheTvdb(
       ? extra.preloadedTvdb
       : null;
   const preloadedMatch = validatedPreloadedTvdb?.bestMatch || null;
-  const [bestMatch, liveChartHint] = await Promise.all([
+  // The card that opens it says which work it is of, but not while TheTVDB does not answer
+  const keyOfPage = `page:${serverDetails.url}`;
+  const askedAt = Date.now();
+  const findWorks = () =>
+    rankTheTvdbMatches(fetchHttp, queryTerms, {
+      mediaType: serverDetails.kind || (isMovie ? 'movie' : 'anime'),
+      year: isLikelyLaterSeasonOrArc ? undefined : serverDetails.year,
+    });
+  const [matchOfNow, liveChartHint] = await Promise.all([
     !tvdbAnyEnabled
       ? Promise.resolve(null)
       : preloadedMatch
         ? Promise.resolve(preloadedMatch)
-        : findBestTheTvdbMatch(fetchHttp, queryTerms, {
-            mediaType: serverDetails.kind || (isMovie ? 'movie' : 'anime'),
-            year: isLikelyLaterSeasonOrArc ? undefined : serverDetails.year,
-          }),
+        : findWorks().then((works) => works[0] ?? null),
     !isMovie && livechartCalendarEnabled
       ? findLiveChartScheduleHint(fetchHttp, {
           livechartId: extra?.livechartId ?? serverDetails.externalIds?.livechartId,
@@ -2749,7 +3320,14 @@ export async function enrichServerDetailsWithTheTvdb(
       : Promise.resolve(null),
   ]);
 
-  if (!bestMatch) {
+  const hasSearchFailed = !matchOfNow && tvdbAnyEnabled && tvdbSearcherOf(fetchHttp).failedAt >= askedAt;
+  const foundMatch =
+    matchOfNow ??
+    (hasSearchFailed ? (await lastAnswer<TvdbRichMatch>(fetchHttp, 'tvdb-search', keyOfPage))?.value : null);
+
+  if (!foundMatch) {
+    const hasFailed = !isMovie && hasSearchFailed;
+    const whatFailed = hasFailed ? { officialEpisodesFailed: true } : {};
     const unifiedWithoutTvdb = !isMovie
       ? await unifyServerSeasonsWithCatalog(fetchHttp, serverDetails, [], queryTerms).catch(
           () => null
@@ -2797,6 +3375,7 @@ export async function enrichServerDetailsWithTheTvdb(
         seasonsCount: activeSeasonsCount,
         episodes: mergedWithSchedule,
         ...(audioTracks ? { audioTracks } : {}),
+        ...whatFailed,
       };
     }
 
@@ -2820,26 +3399,49 @@ export async function enrichServerDetailsWithTheTvdb(
         seasonsCount: activeSeasonsCount,
         episodes: activeEpisodes,
         ...(fallbackAudioTracks ? { audioTracks: fallbackAudioTracks } : {}),
+        ...whatFailed,
       };
     }
-    return serverDetails;
+    return { ...serverDetails, ...whatFailed };
   }
 
   // Fetch full TheTVDB details page + official episodes guide for non-movies (reusing parallel preload when available)
-  const fullTvdb =
-    validatedPreloadedTvdb &&
-    validatedPreloadedTvdb.bestMatch.tvdbId === bestMatch.tvdbId &&
-    validatedPreloadedTvdb.fullTvdb
+  const detailsOf = async (work: TvdbRichMatch): Promise<AnimeDetails | null> =>
+    validatedPreloadedTvdb?.fullTvdb && validatedPreloadedTvdb.bestMatch.tvdbId === work.tvdbId
       ? validatedPreloadedTvdb.fullTvdb
-      : await fetchTheTvdbDetails(fetchHttp, bestMatch.tvdbId, {
-          mediaType: bestMatch.mediaType,
+      : fetchTheTvdbDetails(fetchHttp, work.tvdbId, {
+          mediaType: work.mediaType,
           credentials,
-          slugHint: bestMatch.slug,
-          includeEpisodes: !isMovie && bestMatch.mediaType !== 'movie',
+          slugHint: work.slug,
+          includeEpisodes: !isMovie && work.mediaType !== 'movie',
           skipEpisodePageHydration: extra?.skipEpisodePageHydration,
         }).catch(() => null);
+  const isWorkOfPage = async (work: TvdbRichMatch, details: AnimeDetails | null): Promise<boolean> => {
+    if (!details || isMovie || work.mediaType === 'movie') return true;
+    const series = [...namesOfWork(work), ...namesOfPage(details)];
+    if (hasEpisodesOfPage(details.episodes, serverDetails, { series })) return true;
+    // It may be one of the arcs of a season, which only the names of the seasons tell
+    const seasons = await fetchXemSceneAliasesForTvdbId(fetchHttp, work.tvdbId, XEM_NAMES_TIMEOUT_MS);
+    return seasons.length > 0 && hasEpisodesOfPage(details.episodes, serverDetails, { series, seasons });
+  };
 
-  const tvdb = fullTvdb || null;
+  let bestMatch = foundMatch;
+  let tvdb = await detailsOf(bestMatch);
+  if (!(await isWorkOfPage(bestMatch, tvdb))) {
+    // Its name begins as that of the series, but it is of another one with the same name, or of none
+    const works = await findWorks().catch(() => []);
+    const rival = works.find(
+      ({ tvdbId, score }) =>
+        tvdbId !== foundMatch.tvdbId && score >= works[0].score - TVDB_SAME_NAME_SIMILARITY_MARGIN
+    );
+    const rivalDetails = rival ? await detailsOf(rival) : null;
+    if (!rival || !rivalDetails || !(await isWorkOfPage(rival, rivalDetails))) return serverDetails;
+    bestMatch = rival;
+    tvdb = rivalDetails;
+  }
+  if (tvdb && !tvdb.officialEpisodesFailed && !tvdb.officialEpisodesSavedAt) {
+    saveAnswer(fetchHttp, 'tvdb-search', keyOfPage, bestMatch);
+  }
   const resolvedKind: CanonicalMediaType =
     serverDetails.kind === 'movie' || bestMatch.mediaType === 'movie'
       ? 'movie'
@@ -2847,15 +3449,12 @@ export async function enrichServerDetailsWithTheTvdb(
         ? 'series'
         : bestMatch.mediaType;
 
-  const hasXemMapping = Boolean(
-    tvdb?.episodes?.some((e) => e.sceneSeasonNumber !== undefined || e.sceneEpisodeNumber !== undefined)
-  );
-  const xemAliasTitles =
-    hasXemMapping && resolvedKind !== 'movie'
-      ? (await fetchXemSceneAliasesForTvdbId(fetchHttp, bestMatch.tvdbId).catch(() => [])).map(
-          (a) => a.title
-        )
+  const xemAliases =
+    resolvedKind !== 'movie'
+      ? await fetchXemSceneAliasesForTvdbId(fetchHttp, bestMatch.tvdbId, XEM_NAMES_TIMEOUT_MS)
       : [];
+  // TheXEM also names single seasons ("Diamond no Ace Second Season"): those are not the series' name
+  const seasonAliases = xemAliases.filter((alias) => alias.seasonNumber > 1);
 
   const extraReferenceTitles = [
     serverDetails.originalTitle || '',
@@ -2869,7 +3468,7 @@ export async function enrichServerDetailsWithTheTvdb(
     bestMatch.originalTitle || '',
     bestMatch.englishTitle || '',
     ...bestMatch.alternativeTitles,
-    ...xemAliasTitles,
+    ...xemAliases.filter((alias) => alias.seasonNumber <= 1).map((alias) => alias.title),
   ].filter(Boolean);
 
   const [resolvedLiveChartHint, unifiedSeasons] = await Promise.all([
@@ -2878,7 +3477,7 @@ export async function enrichServerDetailsWithTheTvdb(
       : !isMovie && livechartCalendarEnabled
         ? findLiveChartScheduleHint(fetchHttp, {
             livechartId: extra?.livechartId ?? serverDetails.externalIds?.livechartId,
-            titles: extraReferenceTitles,
+            titles: [...extraReferenceTitles, ...seasonAliases.map((alias) => alias.title)],
           }).catch(() => null)
         : Promise.resolve(null),
     resolvedKind !== 'movie'
@@ -2886,7 +3485,8 @@ export async function enrichServerDetailsWithTheTvdb(
           fetchHttp,
           serverDetails,
           tvdbInfoEnabled || tvdbCalendarEnabled ? tvdb?.episodes || [] : [],
-          extraReferenceTitles
+          extraReferenceTitles,
+          { seasonAliases: xemAliases }
         ).catch(() => null)
       : Promise.resolve(null),
   ]);
@@ -2965,10 +3565,11 @@ export async function enrichServerDetailsWithTheTvdb(
     : serverDetails.poster && serverDetails.poster !== resolvedPoster
       ? serverDetails.poster
       : undefined;
-  const tvdbBackdrop = tvdb?.backdrop || bestMatch.backdrop || tvdb?.poster || bestMatch.poster;
+  const tvdbWideImage = wideImageOf(tvdb) || wideImageOf(bestMatch);
+  const tvdbBackdrop = tvdbWideImage || tvdbPoster;
   const resolvedBackdrop = hasHigherInfoSource
     ? serverDetails.backdrop || serverDetails.poster || tvdbBackdrop || ''
-    : tvdbBackdrop || serverDetails.backdrop || serverDetails.poster;
+    : tvdbWideImage || wideImageOf(serverDetails) || tvdbPoster || serverDetails.poster;
   const providerBackdropCandidate = serverDetails.backdrop || serverDetails.poster;
   const fallbackBackdrop = hasHigherInfoSource
     ? tvdbBackdrop && tvdbBackdrop !== resolvedBackdrop
@@ -2983,7 +3584,7 @@ export async function enrichServerDetailsWithTheTvdb(
   const mergedEpisodes =
     resolvedKind === 'movie'
       ? serverDetails.episodes.map((ep) => {
-          const tvdbMovieThumb = tvdb?.backdrop || bestMatch.backdrop || tvdb?.poster || bestMatch.poster;
+          const tvdbMovieThumb = tvdbWideImage || (ep.thumb ? '' : tvdbPoster);
           return {
             ...ep,
             thumb: tvdbMovieThumb || ep.thumb,
@@ -3150,6 +3751,8 @@ export async function enrichServerDetailsWithTheTvdb(
     episodes: finalMergedEpisodes,
     ...(audioTracks ? { audioTracks } : {}),
     ...(resolvedScheduleNotices.length > 0 ? { scheduleNotices: resolvedScheduleNotices } : {}),
+    ...(resolvedKind !== 'movie' && (!tvdb || tvdb.officialEpisodesFailed) ? { officialEpisodesFailed: true } : {}),
+    ...(tvdb?.officialEpisodesSavedAt ? { officialEpisodesSavedAt: tvdb.officialEpisodesSavedAt } : {}),
   };
 }
 
@@ -3187,7 +3790,7 @@ export function parseTvdbEpisodePageHtml(html: string): TvdbEpisodeTranslations 
   const rawH1 = cleanText($('h1#episode_title, h1.translated_title, h1').first().text());
   const candidateOriginalTitle =
     jpnBlock?.title ||
-    (rawH1 && !/^(?:tba|tbd)$/i.test(rawH1) ? rawH1 : '');
+    (NO_NAME.test(rawH1) ? '' : rawH1);
 
   let episodeImage = '';
   $('img').each((_, img) => {
@@ -3224,18 +3827,55 @@ function matchTvdbEpisodeFromList(
 ): AnimeEpisodeLink | undefined {
   if (!episodes.length || !Number.isFinite(episodeNumber) || episodeNumber <= 0) return undefined;
 
-  const targetSeason = Number.isFinite(seasonNumber) && seasonNumber > 0 ? seasonNumber : 1;
+  const targetSeason = Number.isFinite(seasonNumber) && seasonNumber >= 0 ? seasonNumber : 1;
   const exact = episodes.find(
-    (ep) => (ep.seasonNumber || 1) === targetSeason && ep.episodeNumber === episodeNumber
+    (ep) => (ep.seasonNumber ?? 1) === targetSeason && ep.episodeNumber === episodeNumber
   );
-  if (exact) return exact;
+  if (exact || targetSeason === 0) return exact;
 
   // Absolute episode numbering fallback (e.g. provider lists Episode 25 for Season 2 Ep 1)
-  if (targetSeason === 1 && episodeNumber <= episodes.length) {
-    return episodes[episodeNumber - 1];
+  const regular = episodes.filter((ep) => ep.seasonNumber !== 0);
+  if (targetSeason === 1 && episodeNumber <= regular.length) {
+    return regular[episodeNumber - 1];
   }
 
-  return episodes.find((ep) => ep.episodeNumber === episodeNumber);
+  return regular.find((ep) => ep.episodeNumber === episodeNumber);
+}
+
+/** Every episode of a TheTVDB series, with its season, number, name and air date. */
+export async function fetchTheTvdbEpisodeList(
+  fetchHttp: HttpFetcher,
+  series: {
+    tvdbId?: number;
+    tvdbSlug?: string;
+    mediaType?: CanonicalMediaType;
+    credentials?: CatalogSourceCredentials;
+  }
+): Promise<{ episodes: AnimeEpisodeLink[]; tvdbSlug?: string }> {
+  const { tvdbId, tvdbSlug } = series;
+  const mediaType = series.mediaType || 'anime';
+  if (tvdbSlug) {
+    try {
+      const page = `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(tvdbSlug)}`;
+      const res = await fetchHttp(`${page}/allseasons/official`, { referer: page, timeoutMs: 9000 });
+      const episodes = res.ok ? parseTvdbAllSeasonsHtml(res.body, tvdbId || 0, mediaType) : [];
+      if (episodes.length > 0) return { episodes, tvdbSlug };
+    } catch {
+      // fall through to fetchTheTvdbDetails below
+    }
+  }
+  if (!tvdbId) return { episodes: [], tvdbSlug };
+  const details = await fetchTheTvdbDetails(fetchHttp, tvdbId, {
+    mediaType,
+    slugHint: tvdbSlug,
+    credentials: series.credentials,
+    includeEpisodes: true,
+    skipEpisodePageHydration: true,
+  }).catch(() => null);
+  return {
+    episodes: details?.episodes ?? [],
+    tvdbSlug: tvdbSlug || details?.externalIds?.tvdbSlug,
+  };
 }
 
 /**
@@ -3270,8 +3910,8 @@ export async function fetchTheTvdbEpisodeTranslations(
 
   // 1. Resolve tvdbEpisodeId via series episode guide if we don't already have it
   if (!tvdbEpisodeId) {
-    const seasonNum =
-      options.seasonNumber && options.seasonNumber > 0 ? options.seasonNumber : 1;
+    // Season 0 is that of the specials
+    const seasonNum = options.seasonNumber ?? 1;
     const epNum = options.episodeNumber && options.episodeNumber > 0 ? options.episodeNumber : 0;
     if (!epNum) {
       return fallbackEngOverview ? { engOverview: fallbackEngOverview } : null;
@@ -3296,43 +3936,15 @@ export async function fetchTheTvdbEpisodeTranslations(
       }
     }
 
-    let seriesEpisodes: AnimeEpisodeLink[] = [];
-    if (tvdbSlug) {
-      try {
-        const epsRes = await fetchHttp(
-          `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(tvdbSlug)}/allseasons/official`,
-          {
-            referer: `${TVDB_WEB_ORIGIN}/series/${encodeURIComponent(tvdbSlug)}`,
-            timeoutMs: 9000,
-          }
-        );
-        if (epsRes.ok) {
-          seriesEpisodes = parseTvdbAllSeasonsHtml(
-            epsRes.body,
-            tvdbSeriesId || 0,
-            options.mediaType || 'anime'
-          );
-        }
-      } catch {
-        // fall through to fetchTheTvdbDetails below
-      }
-    }
+    const list = await fetchTheTvdbEpisodeList(fetchHttp, {
+      tvdbId: tvdbSeriesId,
+      tvdbSlug,
+      mediaType: options.mediaType,
+      credentials: options.credentials,
+    });
+    tvdbSlug = list.tvdbSlug;
 
-    if (seriesEpisodes.length === 0 && tvdbSeriesId) {
-      const details = await fetchTheTvdbDetails(fetchHttp, tvdbSeriesId, {
-        mediaType: options.mediaType || 'anime',
-        slugHint: tvdbSlug,
-        credentials: options.credentials,
-        includeEpisodes: true,
-        skipEpisodePageHydration: true,
-      }).catch(() => null);
-      if (details) {
-        seriesEpisodes = details.episodes;
-        tvdbSlug = tvdbSlug || details.externalIds?.tvdbSlug;
-      }
-    }
-
-    const matched = matchTvdbEpisodeFromList(seriesEpisodes, seasonNum, epNum);
+    const matched = matchTvdbEpisodeFromList(list.episodes, seasonNum, epNum);
     if (matched) {
       tvdbEpisodeId = matched.tvdbEpisodeId;
       if (!fallbackEngOverview && matched.overview) {
@@ -3519,7 +4131,7 @@ export function parseTvdbMediaPageTranslations(html: string): TvdbMediaTranslati
 
   let backdrop = '';
   const bgMatch = html.match(
-    /(?:https?:)?\/\/artworks\.thetvdb\.com\/banners\/[^"'\s)]+(?:backgrounds|fanart|banners)\/[^"'\s)]+/i
+    /(?:https?:)?\/\/artworks\.thetvdb\.com\/banners\/[^"'\s)]+(?:backgrounds|fanart)\/[^"'\s)]+/i
   );
   if (bgMatch?.[0]) backdrop = isValidArtworkUrl(bgMatch[0]);
   if (!backdrop) backdrop = poster;

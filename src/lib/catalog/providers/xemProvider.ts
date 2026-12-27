@@ -1,4 +1,5 @@
 import type { HttpFetcher } from '../../httpTypes.ts';
+import { lastAnswer, saveAnswer } from '../../lastAnswers.ts';
 import type { AnimeEpisodeLink } from '../../types.ts';
 
 const XEM_API_BASE = 'https://thexem.info/map';
@@ -6,6 +7,8 @@ const XEM_HAVEMAP_TTL_MS = 3 * 60 * 60 * 1000;
 const XEM_MAPPINGS_TTL_MS = 6 * 60 * 60 * 1000;
 const XEM_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 const XEM_REQUEST_TIMEOUT_MS = 2500;
+/** The names of every series come together, which takes longer on a slow phone. */
+export const XEM_NAMES_TIMEOUT_MS = 8000;
 
 export interface XemTuple {
   season: number;
@@ -144,16 +147,18 @@ export async function fetchXemMappedTvdbIds(fetchHttp: HttpFetcher): Promise<Set
     return bucket.mappedIdsInFlight;
   }
 
+  const useLastIds = async (): Promise<Set<number>> => {
+    const last = await lastAnswer<number[]>(fetchHttp, 'xem', 'ids');
+    bucket.mappedIds = { ids: new Set(last?.value), expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS };
+    return bucket.mappedIds.ids;
+  };
   const req = (async (): Promise<Set<number>> => {
     try {
       const res = await fetchHttp(`${XEM_API_BASE}/havemap?origin=tvdb`, {
         accept: 'application/json',
         timeoutMs: XEM_REQUEST_TIMEOUT_MS,
       });
-      if (!res.ok) {
-        bucket.mappedIds = { ids: new Set(), expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS };
-        return bucket.mappedIds.ids;
-      }
+      if (!res.ok) return await useLastIds();
       const parsed = JSON.parse(res.body) as { result?: string; data?: Array<string | number> };
       const ids = new Set<number>();
       if (Array.isArray(parsed?.data)) {
@@ -162,14 +167,12 @@ export async function fetchXemMappedTvdbIds(fetchHttp: HttpFetcher): Promise<Set
           if (Number.isFinite(n) && n > 0) ids.add(n);
         }
       }
-      bucket.mappedIds = {
-        ids,
-        expiresAt: Date.now() + (ids.size > 0 ? XEM_HAVEMAP_TTL_MS : XEM_FAILURE_BACKOFF_MS),
-      };
+      if (ids.size === 0) return await useLastIds();
+      bucket.mappedIds = { ids, expiresAt: Date.now() + XEM_HAVEMAP_TTL_MS };
+      saveAnswer(fetchHttp, 'xem', 'ids', [...ids]);
       return ids;
     } catch {
-      bucket.mappedIds = { ids: new Set(), expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS };
-      return bucket.mappedIds.ids;
+      return useLastIds();
     }
   })();
 
@@ -214,6 +217,12 @@ export async function fetchXemSceneMappingsForTvdbId(
     }
   }
 
+  const useLastMappings = async (): Promise<XemSceneTvdbMapping[]> => {
+    const last = await lastAnswer<XemSceneTvdbMapping[]>(fetchHttp, 'xem', `numbers:${tvdbId}`);
+    const value = last?.value ?? [];
+    bucket.mappingsById.set(tvdbId, { value, expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS });
+    return value;
+  };
   const req = (async (): Promise<XemSceneTvdbMapping[]> => {
     try {
       const res = await fetchHttp(
@@ -223,13 +232,7 @@ export async function fetchXemSceneMappingsForTvdbId(
           timeoutMs: XEM_REQUEST_TIMEOUT_MS,
         }
       );
-      if (!res.ok) {
-        bucket.mappingsById.set(tvdbId, {
-          value: [],
-          expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS,
-        });
-        return [];
-      }
+      if (!res.ok) return await useLastMappings();
       const mappings = parseXemMappingsPayload(res.body);
       if (bucket.mappingsById.size > 200) {
         const oldest = bucket.mappingsById.keys().next().value;
@@ -239,13 +242,10 @@ export async function fetchXemSceneMappingsForTvdbId(
         value: mappings,
         expiresAt: Date.now() + XEM_MAPPINGS_TTL_MS,
       });
+      saveAnswer(fetchHttp, 'xem', `numbers:${tvdbId}`, mappings);
       return mappings;
     } catch {
-      bucket.mappingsById.set(tvdbId, {
-        value: [],
-        expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS,
-      });
-      return [];
+      return useLastMappings();
     }
   })();
 
@@ -259,54 +259,60 @@ export async function fetchXemSceneMappingsForTvdbId(
   }
 }
 
+/** Asks for the names of every series, which come all together, before it is known whose are needed. */
+export function preloadXemSceneAliases(fetchHttp: HttpFetcher): void {
+  void loadXemSceneAliases(fetchHttp);
+}
+
 /**
- * Fetches alternate anime/season names registered in TheXEM for a TheTVDB series ID.
+ * Fetches alternate anime/season names registered in TheXEM for a TheTVDB series ID. Without them the
+ * arcs of a series go in the wrong seasons, so its page waits as long as they may take; an episode, which
+ * has to start playing, goes on without them after `waitMs`, and they are there for the next one.
  */
 export async function fetchXemSceneAliasesForTvdbId(
   fetchHttp: HttpFetcher,
-  tvdbId: number
+  tvdbId: number,
+  waitMs = XEM_REQUEST_TIMEOUT_MS
 ): Promise<XemSceneAlias[]> {
   if (!Number.isFinite(tvdbId) || tvdbId <= 0) return [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const names = await Promise.race([
+    loadXemSceneAliases(fetchHttp),
+    new Promise<undefined>((resolve) => {
+      timer = setTimeout(resolve, waitMs, undefined);
+    }),
+  ]);
+  clearTimeout(timer);
+  return names?.get(tvdbId) ?? [];
+}
+
+function loadXemSceneAliases(fetchHttp: HttpFetcher): Promise<Map<number, XemSceneAlias[]>> {
   const bucket = getBucket(fetchHttp);
-  const now = Date.now();
-  if (bucket.aliasesById && bucket.aliasesById.expiresAt > now) {
-    return bucket.aliasesById.map.get(tvdbId) || [];
-  }
-  if (!bucket.aliasesInFlight) {
-    bucket.aliasesInFlight = (async (): Promise<Map<number, XemSceneAlias[]>> => {
-      try {
-        const res = await fetchHttp(`${XEM_API_BASE}/allNames?origin=tvdb&seasonNumbers=true`, {
-          accept: 'application/json',
-          timeoutMs: XEM_REQUEST_TIMEOUT_MS,
-        });
-        if (!res.ok) {
-          bucket.aliasesById = {
-            map: new Map(),
-            expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS,
-          };
-          return bucket.aliasesById.map;
-        }
-        const map = parseXemAllNamesPayload(res.body);
-        bucket.aliasesById = {
-          map,
-          expiresAt: Date.now() + (map.size > 0 ? XEM_HAVEMAP_TTL_MS : XEM_FAILURE_BACKOFF_MS),
-        };
-        return map;
-      } catch {
-        bucket.aliasesById = {
-          map: new Map(),
-          expiresAt: Date.now() + XEM_FAILURE_BACKOFF_MS,
-        };
-        return bucket.aliasesById.map;
-      }
-    })();
-  }
-  try {
-    const map = await bucket.aliasesInFlight;
-    return map.get(tvdbId) || [];
-  } finally {
+  const known = bucket.aliasesById;
+  if (known && known.expiresAt > Date.now()) return Promise.resolve(known.map);
+  bucket.aliasesInFlight ??= (async () => {
+    let map = new Map<number, XemSceneAlias[]>();
+    try {
+      const res = await fetchHttp(`${XEM_API_BASE}/allNames?origin=tvdb&seasonNumbers=true`, {
+        accept: 'application/json',
+        timeoutMs: XEM_NAMES_TIMEOUT_MS,
+      });
+      if (res.ok) map = parseXemAllNamesPayload(res.body);
+    } catch {
+      // The names from before are still right
+    }
+    const failed = map.size === 0;
+    if (!failed) saveAnswer(fetchHttp, 'xem', 'names', [...map]);
+    else if (known) map = known.map;
+    else map = new Map((await lastAnswer<[number, XemSceneAlias[]][]>(fetchHttp, 'xem', 'names'))?.value);
+    bucket.aliasesById = {
+      map,
+      expiresAt: Date.now() + (failed ? XEM_FAILURE_BACKOFF_MS : XEM_HAVEMAP_TTL_MS),
+    };
     bucket.aliasesInFlight = undefined;
-  }
+    return bucket.aliasesById.map;
+  })();
+  return bucket.aliasesInFlight;
 }
 
 /**

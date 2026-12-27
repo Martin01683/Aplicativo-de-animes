@@ -20,6 +20,7 @@ import {
 import {
   loadSavedDownloadQualityPreset,
   saveDownloadQualityPreset,
+  streamFormatLabel,
   type DownloadQualityPreset,
 } from '../lib/offlineDownloadMeta';
 import { OFFLINE_LOCAL_SERVER_NUME } from '../lib/offlineDownloads';
@@ -115,6 +116,13 @@ function formatAudioChoiceLabel(choice: DownloadAudioChoice): string {
   if (choice === 'LEG') return 'Legendado';
   if (choice === 'MULTI') return 'Multi-áudio';
   return 'Qualquer disponível';
+}
+
+function serverChoiceName(display: OrganizedServerOption['display']): string {
+  const { providerName, serverName } = display;
+  return providerName && providerName.toLowerCase() !== serverName.toLowerCase()
+    ? `${providerName} · ${serverName}`
+    : serverName;
 }
 
 export function DownloadOptionsModal({
@@ -284,10 +292,29 @@ export function DownloadOptionsModal({
     return activePlayerAudio === selectedAudio;
   }, [activePlayerAudio, resolvedStreams.length, selectedAudio, selectedOption, selectedServerNume]);
 
+  const singleTorrentServer = useMemo<OrganizedServerOption | null>(
+    () =>
+      currentAudioServers.length === 1 && currentAudioServers[0].display.isTorrent
+        ? currentAudioServers[0]
+        : null,
+    [currentAudioServers]
+  );
+
+  const activeTorrentEntry = useMemo<OrganizedServerOption | null>(() => {
+    if (selectedServerNume !== 'auto') {
+      const found = currentAudioServers.find((item) => item.option.nume === selectedServerNume);
+      return found?.display.isTorrent ? found : null;
+    }
+    return singleTorrentServer;
+  }, [currentAudioServers, selectedServerNume, singleTorrentServer]);
+
   const chosenOptionObj = useMemo<PlayerOption | null>(() => {
     if (currentAudioServers.length === 0) return null;
     if (selectedServerNume !== 'auto') {
       return currentAudioServers.find((item) => item.option.nume === selectedServerNume)?.option ?? null;
+    }
+    if (singleTorrentServer) {
+      return singleTorrentServer.option;
     }
     if (matchesResolvedPlayerOption && selectedOption) {
       return selectedOption;
@@ -302,6 +329,7 @@ export function DownloadOptionsModal({
     selectedAudio,
     selectedOption,
     selectedServerNume,
+    singleTorrentServer,
   ]);
 
   if (!open) return null;
@@ -326,7 +354,10 @@ export function DownloadOptionsModal({
     let maxQualityHeight: number | null = null;
     let presetToSave: DownloadQualityPreset = selectedPreset;
 
-    if (matchesResolvedPlayerOption && selectedStreamUrl) {
+    if (activeTorrentEntry) {
+      maxQualityHeight = null;
+      preferredStreamUrl = null;
+    } else if (matchesResolvedPlayerOption && selectedStreamUrl) {
       const picked = resolvedStreams.find((s) => s.url === selectedStreamUrl);
       if (picked) {
         preferredStreamUrl = picked.url;
@@ -334,12 +365,12 @@ export function DownloadOptionsModal({
         maxQualityHeight = h > 0 ? h : null;
         presetToSave = heightToQualityPreset(maxQualityHeight);
       }
+      saveDownloadQualityPreset(presetToSave);
     } else {
       maxQualityHeight = selectedPreset === 'best' ? null : selectedPreset;
       presetToSave = selectedPreset;
+      saveDownloadQualityPreset(presetToSave);
     }
-
-    saveDownloadQualityPreset(presetToSave);
 
     onConfirm({
       audioPreference,
@@ -349,29 +380,35 @@ export function DownloadOptionsModal({
       preferredStreamUrl,
       qualityPreset: presetToSave,
       selectedOption: chosenOptionObj,
-      useResolvedEmbed: matchesResolvedPlayerOption,
+      useResolvedEmbed: activeTorrentEntry ? false : matchesResolvedPlayerOption,
       serverChoice: selectedServerNume === 'auto' ? 'auto' : 'manual',
     });
   };
 
+  const activeTorrentResolution =
+    activeTorrentEntry?.option.torrentMeta?.resolution ||
+    activeTorrentEntry?.display.qualityLabel ||
+    'Original';
+
   const summaryParts: string[] = [formatAudioChoiceLabel(selectedAudio)];
-  if (matchesResolvedPlayerOption && selectedStreamUrl) {
+  if (activeTorrentEntry) {
+    summaryParts.push(activeTorrentResolution);
+  } else if (matchesResolvedPlayerOption && selectedStreamUrl) {
     const picked = resolvedStreams.find((s) => s.url === selectedStreamUrl);
     summaryParts.push(picked?.label || 'Melhor disponível');
   } else {
     summaryParts.push(selectedPreset === 'best' ? 'Melhor disponível' : `${selectedPreset}p`);
   }
   if (currentAudioServers.length > 0) {
-    if (selectedServerNume !== 'auto') {
-      const entry = currentAudioServers.find((i) => i.option.nume === selectedServerNume);
-      if (entry) {
-        summaryParts.push(
-          entry.display.providerName &&
-            entry.display.providerName.toLowerCase() !== entry.display.serverName.toLowerCase()
-            ? `${entry.display.providerName} · ${entry.display.serverName}`
-            : entry.display.serverName
-        );
-      }
+    const explicitEntry =
+      selectedServerNume !== 'auto'
+        ? currentAudioServers.find((i) => i.option.nume === selectedServerNume)
+        : singleTorrentServer;
+    if (explicitEntry) {
+      const { videoCodec, sizeLabel } = explicitEntry.option.torrentMeta ?? {};
+      summaryParts.push(serverChoiceName(explicitEntry.display));
+      if (videoCodec) summaryParts.push(videoCodec);
+      if (sizeLabel) summaryParts.push(sizeLabel);
     } else {
       summaryParts.push('Servidor automático');
     }
@@ -490,12 +527,37 @@ export function DownloadOptionsModal({
                 <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-400" />
                 Qualidade
               </span>
-              {matchesResolvedPlayerOption && resolvedStreams.length > 0 && (
+              {!activeTorrentEntry && matchesResolvedPlayerOption && resolvedStreams.length > 0 && (
                 <span className="text-[11px] text-slate-500">Resoluções do servidor atual</span>
               )}
             </div>
 
-            {matchesResolvedPlayerOption && resolvedStreams.length > 0 ? (
+            {activeTorrentEntry ? (
+              <div
+                data-download-torrent-fixed-quality="true"
+                className="flex items-center justify-between gap-3 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-3 py-2.5"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-emerald-200 tabular-nums">
+                    {[
+                      activeTorrentResolution,
+                      activeTorrentEntry.option.torrentMeta?.videoCodec,
+                      activeTorrentEntry.option.torrentMeta?.container?.toUpperCase(),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Qualidade fixa do arquivo torrent
+                  </p>
+                </div>
+                {activeTorrentEntry.option.torrentMeta?.sizeLabel && (
+                  <span className="shrink-0 text-xs font-semibold text-slate-200 tabular-nums">
+                    {activeTorrentEntry.option.torrentMeta.sizeLabel}
+                  </span>
+                )}
+              </div>
+            ) : matchesResolvedPlayerOption && resolvedStreams.length > 0 ? (
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -516,7 +578,7 @@ export function DownloadOptionsModal({
                 </button>
                 {resolvedStreams.map((stream) => {
                   const active = selectedStreamUrl === stream.url;
-                  const fmt = stream.format === 'mp4' ? 'MP4' : stream.format === 'hls' ? 'HLS' : '';
+                  const fmt = streamFormatLabel(stream);
                   return (
                     <button
                       key={stream.url}
@@ -571,34 +633,36 @@ export function DownloadOptionsModal({
             )}
           </div>
 
-          {/* Server section (Episode mode when multiple servers exist for chosen audio) */}
-          {currentAudioServers.length > 1 && (
+          {/* Server section (shown for multiple servers, or when the lone source is a torrent) */}
+          {(currentAudioServers.length > 1 || Boolean(singleTorrentServer)) && (
             <div className="space-y-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
                 <Server className="h-3.5 w-3.5 text-slate-400" />
-                Servidor
+                {singleTorrentServer ? 'Fonte torrent' : 'Servidor'}
               </span>
               <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  aria-pressed={selectedServerNume === 'auto'}
-                  data-download-server-choice="auto"
-                  onClick={() => handleSelectServer('auto')}
-                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    selectedServerNume === 'auto'
-                      ? 'border-emerald-400/65 bg-emerald-500/15 text-emerald-200'
-                      : 'border-white/10 bg-[#171c28] text-slate-300 hover:border-white/25 hover:text-white'
-                  }`}
-                >
-                  <span>Automático</span>
-                </button>
+                {currentAudioServers.length > 1 && (
+                  <button
+                    type="button"
+                    aria-pressed={selectedServerNume === 'auto'}
+                    data-download-server-choice="auto"
+                    onClick={() => handleSelectServer('auto')}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      selectedServerNume === 'auto'
+                        ? 'border-emerald-400/65 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/10 bg-[#171c28] text-slate-300 hover:border-white/25 hover:text-white'
+                    }`}
+                  >
+                    <span>Automático</span>
+                  </button>
+                )}
                 {currentAudioServers.map(({ option, display }) => {
-                  const active = selectedServerNume === option.nume;
-                  const label =
-                    display.providerName &&
-                    display.providerName.toLowerCase() !== display.serverName.toLowerCase()
-                      ? `${display.providerName} · ${display.serverName}`
-                      : display.serverName;
+                  const active = singleTorrentServer
+                    ? true
+                    : selectedServerNume === option.nume;
+                  // Two releases of the same group only differ in the codec and the size.
+                  const hasSeedHealth = Boolean(display.isTorrent && display.seedHealth);
+                  const details = display.isTorrent ? display.metaParts.join(' · ') : display.qualityLabel;
                   return (
                     <button
                       key={option.nume}
@@ -606,29 +670,60 @@ export function DownloadOptionsModal({
                       aria-pressed={active}
                       data-download-server-choice={option.nume}
                       onClick={() => handleSelectServer(option.nume)}
-                      className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`inline-flex min-h-[34px] max-w-full flex-wrap items-center gap-x-1.5 rounded-lg border px-2.5 py-1 text-left text-xs font-medium transition-colors ${
                         active
                           ? 'border-emerald-400/65 bg-emerald-500/15 text-emerald-200'
                           : 'border-white/10 bg-[#171c28] text-slate-300 hover:border-white/25 hover:text-white'
                       }`}
                     >
-                      <span className="truncate">{label}</span>
-                      {display.qualityLabel && (
-                        <span className="text-[10px] opacity-75 tabular-nums">
-                          {display.qualityLabel}
+                      <span>{serverChoiceName(display)}</span>
+                      {hasSeedHealth && display.seedHealth ? (
+                        <span className="inline-flex flex-wrap items-center text-[10px] tabular-nums">
+                          {display.metaPartsWithoutSeeds &&
+                            display.metaPartsWithoutSeeds.length > 0 && (
+                              <span className="opacity-75">
+                                {display.metaPartsWithoutSeeds.join(' · ')}
+                                {' · '}
+                              </span>
+                            )}
+                          <span
+                            data-server-seed-health={display.seedHealth.status}
+                            className={`inline-flex items-center gap-1 ${
+                              display.seedHealth.status === 'healthy'
+                                ? 'font-medium text-emerald-400'
+                                : 'font-semibold text-amber-300'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                display.seedHealth.status === 'healthy'
+                                  ? 'bg-emerald-400'
+                                  : 'bg-amber-400'
+                              }`}
+                            />
+                            <span>{display.seedHealth.label}</span>
+                          </span>
                         </span>
-                      )}
+                      ) : details ? (
+                        <span className="text-[10px] opacity-75 tabular-nums">{details}</span>
+                      ) : null}
                     </button>
                   );
                 })}
               </div>
+              {activeTorrentEntry?.option.torrentMeta?.isSeasonPack && (
+                <p className="text-[11px] leading-snug text-slate-400">
+                  Pack de temporada: apenas este episódio será baixado.
+                </p>
+              )}
             </div>
           )}
         </div>
 
         {/* Footer */}
         <div className="shrink-0 space-y-3 border-t border-white/[0.08] bg-[#0d1018] px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-3.5">
-          <p className="truncate text-[11px] text-slate-400" data-download-options-summary="true">
+          <p className="text-[11px] leading-snug text-slate-400" data-download-options-summary="true">
             {summaryParts.join(' · ')}
           </p>
           <div className="flex items-center justify-end gap-2">

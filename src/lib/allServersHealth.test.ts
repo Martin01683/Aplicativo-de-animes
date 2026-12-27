@@ -375,6 +375,122 @@ describe('all servers health contract (TopAnimes + Hinata Soul)', () => {
     assert.match(androidResolverJava, /BrotliInputStream/);
     assert.match(androidResolverJava, /resolveNewplayHubStreams/);
     assert.match(androidGradle, /org\.brotli:dec:/);
+
+    // Cloudplay (player.booonceivu.shop -> alibabacdn.net) must keep proxy Referer on Web & Android
+    assert.match(animePlayerTsx, /requiresProxyHeaders\s*=[\s\S]{0,200}alibabacdn\\\.net/);
+    assert.match(vlcPlayerJava, /shouldSkipDirectFallbackForUrl[\s\S]{0,800}alibabacdn\.net/);
+  });
+
+  it('resolves Cloudplay (player.booonceivu.shop/?poxy=...) with embed-origin Referer and preferDirect=false', async () => {
+    const embedUrl = 'https://player.booonceivu.shop/?poxy=b-1/335788/1/12.mp4';
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      if (url === embedUrl) {
+        return makeOk(
+          `<script>(function(){var V="https://08tcxab4bdtihz6azza.alibabacdn.net/c69862?token=ok&ts=1798404135&ht=video/mp4&cdn=2",T="mp4",P="https://image.tmdb.org/t/p/original/p.jpg";var p=jwplayer("player").setup({sources:[{file:V,type:T}],image:P});})();</script>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, embedUrl, 'https://topanimes.org/');
+    assert.equal(res.status, 'resolved');
+    assert.equal(res.streams.length, 1);
+    assert.equal(res.streams[0].format, 'mp4');
+    assert.match(res.streams[0].url, /alibabacdn\.net/);
+    assert.equal(res.referer, 'https://player.booonceivu.shop/');
+    assert.equal(res.preferDirect, false);
+  });
+
+  it('marks OdaCDN/KojimaCDN unavailable when signed HLS segments return parked-domain HTML (e.g. qooglecdn.com)', async () => {
+    const embedUrl =
+      'https://topanimes.org/antivirus2/yes/?id=sbt/f-cdn/google/node/playready/a-2/letra/s/frieren-2/07/cdn_stream.m3u8';
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      if (url === embedUrl) {
+        return makeOk(
+          `<script>const csrfToken = "abcdef0123456789"; fetch('animesfhdminhapika.php?id=' + encodeURIComponent(videoId) + '&csrf=' + csrfToken);</script>`,
+          { finalUrl: url, setCookies: ['av_sess=ok; Path=/'] }
+        );
+      }
+      if (url.startsWith('https://topanimes.org/antivirus2/yes/animesfhdminhapika.php?')) {
+        return makeOk(
+          'https://doce-de-leite-vegano.b-cdn.net/sbt/f-cdn/frieren-2/07/cdn_stream.m3u8?token=ok&expires=1999999999',
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://doce-de-leite-vegano.b-cdn.net/')) {
+        return makeOk(
+          '#EXTM3U\n#EXT-X-VERSION:4\n#EXTINF:8.0,\nhttps://qooglecdn.com/?t=20260306-seg1\n',
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://qooglecdn.com/')) {
+        return makeOk(
+          '<!doctype html><html lang="en"><head><title>Parked Domain</title><!-- Send the parked domain\'s origin --></head><body>For sale</body></html>',
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, embedUrl, 'https://topanimes.org/');
+    assert.equal(res.status, 'error');
+    assert.equal(res.streams.length, 0);
+  });
+
+  it('marks antivirus2 direct MP4 (RandomPlay/KojimaCDN) unavailable when signed CDN file returns HTTP 404 XML', async () => {
+    const embedUrl =
+      'https://topanimes.org/antivirus2/yes/?id=detran/a/demo/ep13.mp4';
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      if (url === embedUrl) {
+        return makeOk(
+          `<script>const csrfToken = "abcdef0123456789"; fetch('animesfhdminhapika.php?id=' + encodeURIComponent(videoId) + '&csrf=' + csrfToken);</script>`,
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://topanimes.org/antivirus2/yes/animesfhdminhapika.php?')) {
+        return makeOk(
+          'https://doce-de-leite-vegano.b-cdn.net/detran/a/demo/ep13.mp4?token=ok&expires=1999999999',
+          { finalUrl: url }
+        );
+      }
+      if (url.startsWith('https://doce-de-leite-vegano.b-cdn.net/')) {
+        return {
+          ok: false,
+          status: 404,
+          finalUrl: url,
+          body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>',
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, embedUrl, 'https://topanimes.org/');
+    assert.equal(res.status, 'error');
+    assert.equal(res.streams.length, 0);
+  });
+
+  it('unwraps rogeriobetin.com/bg/?id=... wrapper directly to Blogger video.g?token=... and extracts MP4 streams', async () => {
+    const wrapperUrl =
+      'https://rogeriobetin.com/bg/?id=AD6v5dyDemoToken123&img=https://image.tmdb.org/t/p/original/p.jpg';
+    const seenUrls: string[] = [];
+    const mockFetch: HttpFetcher = async (url: string): Promise<HttpFetchResult> => {
+      seenUrls.push(url);
+      if (url === 'https://www.blogger.com/video.g?token=AD6v5dyDemoToken123') {
+        return makeOk(
+          `<c-wiz data-p="[[&quot;https://rr1---sn-demo.googlevideo.com/videoplayback?expire\\u003d1798400000\\u0026amp;itag\\u003d22&quot;,[22]]]"></c-wiz>`,
+          { finalUrl: url }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await resolveTopAnimesEmbed(mockFetch, wrapperUrl, 'https://topanimes.org/');
+    assert.deepEqual(seenUrls, ['https://www.blogger.com/video.g?token=AD6v5dyDemoToken123']);
+    assert.equal(res.status, 'resolved');
+    assert.equal(res.provider, 'Blogger');
+    assert.equal(res.streams.length, 1);
+    assert.equal(res.streams[0].height, 720);
   });
 });
 

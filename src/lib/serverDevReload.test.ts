@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   buildDevReloadClientScript,
   createDevReloadBootId,
@@ -206,12 +208,14 @@ async function startDevServer({
   publicPort,
 }: { disableHmr?: boolean; publicPort?: number } = {}) {
   const port = await freePort();
+  const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anisync-test-vite-cache-'));
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: 'development',
     PORT: String(port),
     DISABLE_HMR: String(disableHmr),
     ANISYNC_PUBLIC_PORT: publicPort === undefined ? undefined : String(publicPort),
+    ANISYNC_VITE_CACHE_DIR: viteCacheDir,
   };
   for (const key of Object.keys(env)) if (key.startsWith('VITEST')) delete env[key];
   const child = spawn(process.execPath, [TSX_CLI, 'server.ts'], { cwd: ROOT, env });
@@ -222,6 +226,7 @@ async function startDevServer({
   const stop = async () => {
     child.kill('SIGTERM');
     await exited;
+    fs.rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   try {
     await new Promise<void>((resolve, reject) => {
@@ -258,7 +263,26 @@ async function readFirstChunk(url: string) {
   }
 }
 
+/**
+ * What `npm run dev` has pre-bundled in the project's Vite cache: its metadata, or null when there is
+ * none. Vite reads the libraries a page loads later (the settings' drag and drop, for one) from
+ * there, so a server that wipes or rebuilds it under a running `npm run dev` makes that page answer
+ * 504 and reload instead of opening.
+ */
+function projectViteDeps(): string | null {
+  try {
+    return fs.readFileSync(path.join(ROOT, 'node_modules', '.vite', 'deps', '_metadata.json'), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 describe('npm run dev server (server.ts in development)', () => {
+  let depsBefore: string | null = null;
+  beforeAll(() => {
+    depsBefore = projectViteDeps();
+  });
+
   it('serves pages that carry the boot id its reload stream announces', async () => {
     const server = await startDevServer();
     try {
@@ -301,7 +325,13 @@ describe('npm run dev server (server.ts in development)', () => {
       const publicPort = await freePort();
       const server = await startDevServer({ publicPort });
       try {
-        expect(server.output()).toContain(`Anisync server running on http://0.0.0.0:${publicPort}`);
+        // Links every browser opens: 0.0.0.0 is only where the server listens, and only Firefox
+        // turns it into an address it can reach.
+        expect(server.output()).toContain(`Local:   http://localhost:${publicPort}/`);
+        expect(server.output()).toMatch(
+          new RegExp(`Network: http://\\d+\\.\\d+\\.\\d+\\.\\d+:${publicPort}/`),
+        );
+        expect(server.output()).not.toContain('http://0.0.0.0');
 
         const res = await fetch(`${server.url}/api/tv-cast/prepare-link`, {
           method: 'POST',
@@ -319,4 +349,9 @@ describe('npm run dev server (server.ts in development)', () => {
     },
     90_000,
   );
+
+  // Runs last: the servers above, one of them without HMR (another Vite config), have come and gone.
+  it('leaves the Vite cache of the `npm run dev` running beside them alone', () => {
+    expect(projectViteDeps()).toBe(depsBefore);
+  });
 });

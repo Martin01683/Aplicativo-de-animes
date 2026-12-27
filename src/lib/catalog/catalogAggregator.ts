@@ -4,7 +4,6 @@ import type {
   AnimeDetails,
   CalendarDubLanguage,
   CatalogArchiveCategory,
-  CatalogMediaItem,
   CatalogPreferences,
   DiscoverAudioFilter,
   DiscoverCatalogResponse,
@@ -14,9 +13,7 @@ import type {
   LiveChartScheduleMode,
   MediaKind,
   PaginatedCatalogResponse,
-  PaginatedSearchResponse,
   ProviderAvailabilityInfo,
-  SearchResultItem,
   SearchSuggestResponse,
   WeeklyCalendarResponse,
 } from '../types.ts';
@@ -42,11 +39,17 @@ import {
   resolveActivePriorityRules,
   resolveEffectiveFieldOrder,
 } from './metadataPriorities.ts';
+import { enrichCardListWithMetadataPriorities } from './catalogListMetadataEnricher.ts';
+import { findHinataSoulPages } from './entryPages.ts';
+import { findPagesOfFilm } from './filmPages.ts';
+import { listWorksOfHome, listWorksOfIndex, listWorksOfPage } from './listedWorks.ts';
 import {
   discoverAniListCatalog,
   fetchAniListMediaById,
   fetchAniListTaxonomy,
   fetchAniListWeeklySchedule,
+  mayBeSeason,
+  type DiscoverAniListOptions,
   type LiveAvailabilityVerifier,
 } from './providers/anilistProvider.ts';
 import {
@@ -59,7 +62,9 @@ import {
   enrichServerDetailsWithTheTvdb,
   fetchTheTvdbDetails,
   findBestTheTvdbMatch,
+  rankTheTvdbMatches,
   searchTheTvdb,
+  TVDB_SAME_NAME_SIMILARITY_MARGIN,
 } from './providers/thetvdbProvider.ts';
 import {
   findServerAnimePageForTitles,
@@ -68,7 +73,6 @@ import {
   getServerHomeCatalog,
   getServerRandomMedia,
   getServerRecentEpisodes,
-  getServerSearch,
   getServerSearchSuggest,
   SERVER_MATCH_SPINOFF_TOKENS,
   type SnapshotAssetReader,
@@ -82,22 +86,32 @@ export async function getAggregatedHomeCatalog(
   fetchHttp: HttpFetcher,
   options: {
     snapshotReader?: SnapshotAssetReader;
+    catalogPrefs?: CatalogPreferences;
   } = {}
 ): Promise<HomeCatalog> {
-  return getServerHomeCatalog(fetchHttp, options.snapshotReader);
+  const home = await getServerHomeCatalog(fetchHttp, options.snapshotReader);
+  return listWorksOfHome(fetchHttp, home, options.catalogPrefs);
 }
 
 /**
- * Paginated recent episodes directly from the integrated server.
+ * Paginated recent episodes from integrated servers, enriched with active metadata priorities.
  */
 export async function getAggregatedRecentEpisodes(
   fetchHttp: HttpFetcher,
   page = 1,
   options: {
     snapshotReader?: SnapshotAssetReader;
+    catalogPrefs?: CatalogPreferences;
   } = {}
 ): Promise<PaginatedCatalogResponse> {
-  return getServerRecentEpisodes(fetchHttp, page, options.snapshotReader);
+  const res = await getServerRecentEpisodes(fetchHttp, page, options.snapshotReader);
+  if (!res.items.length) return res;
+  const enrichedItems = await enrichCardListWithMetadataPriorities(
+    fetchHttp,
+    res.items,
+    options.catalogPrefs
+  );
+  return { ...res, items: enrichedItems };
 }
 
 /**
@@ -177,9 +191,12 @@ export async function getAggregatedCatalogPage(
   },
   options: {
     snapshotReader?: SnapshotAssetReader;
+    catalogPrefs?: CatalogPreferences;
   } = {}
 ): Promise<PaginatedCatalogResponse> {
-  return getServerCatalogPage(fetchHttp, params, options.snapshotReader);
+  const res = await getServerCatalogPage(fetchHttp, params, options.snapshotReader);
+  if (!res.items.length) return res;
+  return listWorksOfPage(fetchHttp, res, options.catalogPrefs);
 }
 
 const LIVE_VERIFY_NEGATIVE_TTL_MS = 20 * 60 * 1000;
@@ -193,6 +210,9 @@ function getLiveVerifyNegativeCache(fetchHttp: HttpFetcher): Map<string, number>
   }
   return map;
 }
+
+/** Every site was asked for the pages of the title a short time ago. */
+const audiosKeyOf = (aniListId: number) => `${aniListId}:audios`;
 
 function parseReleaseYear(raw: string | number | undefined): number | undefined {
   if (typeof raw === 'number') return Number.isFinite(raw) && raw > 1900 ? raw : undefined;
@@ -225,42 +245,88 @@ function isSameYearSubtitledTitle(
   return queryBases.some((qb) => qb.norm === prefix);
 }
 
+const LIVE_MATCH_SPINOFF_GUARD_TOKENS = new Set([
+  'mini',
+  'short',
+  'shorts',
+  'chibi',
+  'omake',
+  'ova',
+  'oad',
+  'recap',
+  'summary',
+  'special',
+  'specials',
+  'gaiden',
+  'spinoff',
+  'drama',
+  'cm',
+  'pv',
+]);
+
 function isLiveSearchCandidateTitleMatch(
   queryTitles: readonly string[],
   candidateTitle: string,
-  mediaKind: 'anime' | 'movie',
-  years: { aniListYear?: number; candidateYear?: string } = {}
+  years: { aniListYear?: number; candidateYear?: string; allowSeasonStripFallback?: boolean } = {}
 ): boolean {
+  const allowSeasonFallback = years.allowSeasonStripFallback !== false;
   const candVariants = expandTitleVariantsForMatch(candidateTitle);
-  const queryBases: Array<{ norm: string; compact: string }> = [];
+  const queryBases: Array<{ norm: string; compact: string; tokens: Set<string> }> = [];
   for (const raw of queryTitles) {
     for (const v of expandTitleVariantsForMatch(raw)) {
-      const base = normalizeTitleForMatch(stripSeasonFromTitle(v)) || normalizeTitleForMatch(v);
+      const base = allowSeasonFallback
+        ? normalizeTitleForMatch(stripSeasonFromTitle(v)) || normalizeTitleForMatch(v)
+        : normalizeTitleForMatch(v);
       if (!base || base.length < 3) continue;
-      queryBases.push({ norm: base, compact: base.replace(/\s+/g, '') });
+      queryBases.push({
+        norm: base,
+        compact: base.replace(/\s+/g, ''),
+        tokens: new Set(base.split(' ').filter(Boolean)),
+      });
     }
   }
   if (!queryBases.length) return false;
 
   for (const cv of candVariants) {
     const cNorm = normalizeTitleForMatch(cv);
-    const cBase = normalizeTitleForMatch(stripSeasonFromTitle(cv)) || cNorm;
+    const cBase = allowSeasonFallback
+      ? normalizeTitleForMatch(stripSeasonFromTitle(cv)) || cNorm
+      : cNorm;
     if (!cBase || cBase.length < 3) continue;
     const cCompact = cBase.replace(/\s+/g, '');
+    const cTokens = new Set(cBase.split(' ').filter(Boolean));
 
     for (const qb of queryBases) {
+      let spinoffMismatch = false;
+      for (const tok of LIVE_MATCH_SPINOFF_GUARD_TOKENS) {
+        if (qb.tokens.has(tok) !== cTokens.has(tok)) {
+          spinoffMismatch = true;
+          break;
+        }
+      }
+      if (spinoffMismatch) continue;
+
       if (qb.norm === cBase) return true;
       if (qb.compact.length >= 6 && qb.compact === cCompact) return true;
       const sim = scoreTitleSimilarity(qb.norm, cBase);
-      const minWords = Math.min(qb.norm.split(' ').length, cBase.split(' ').length);
-      const maxWords = Math.max(qb.norm.split(' ').length, cBase.split(' ').length);
+      const minWords = Math.min(qb.tokens.size, cTokens.size);
+      const maxWords = Math.max(qb.tokens.size, cTokens.size);
       // Avoid single-word partial collisions (e.g. "Monster" vs "Monster Musume")
       if (minWords === 1 && maxWords >= 2 && sim < 0.94) continue;
-      if (mediaKind === 'movie' && sim < 0.88) continue;
+      // For ONA/OVA/Special/Short entries, require symmetric token coverage so shorter parent TV
+      // series never absorb subtitled shorts (e.g. "Sousou no Frieren: ●● no Mahou" vs "Sousou no Frieren").
+      if (!allowSeasonFallback) {
+        let overlap = 0;
+        for (const t of qb.tokens) {
+          if (cTokens.has(t)) overlap += 1;
+        }
+        if (maxWords > 0 && overlap / maxWords < 0.85) continue;
+      }
       if (sim >= 0.84) return true;
     }
   }
 
+  if (!allowSeasonFallback) return false;
   return isSameYearSubtitledTitle(queryBases, candidateTitle, years);
 }
 
@@ -269,14 +335,32 @@ function createLiveDiscoverVerifier(
   options: { forceRefresh?: boolean } = {}
 ): LiveAvailabilityVerifier {
   const negativeCache = getLiveVerifyNegativeCache(fetchHttp);
-  return async ({ aniListId, titles, mediaKind, audioFilter, year }) => {
+  return async ({ aniListId, titles, mediaKind, audioFilter, year, allowSeasonStripFallback }) => {
     const negKey = `${aniListId}:${audioFilter}`;
+    if (negativeCache.size > 400) negativeCache.clear();
     if (!options.forceRefresh) {
       const negExp = negativeCache.get(negKey);
       if (negExp && negExp > Date.now()) {
         return null;
       }
     }
+
+    if (mediaKind === 'movie') {
+      const film = { titles, year: year ? String(year) : undefined };
+      const { pages, hasFailed } = await findPagesOfFilm(fetchHttp, film);
+      registerProviderIndexItems(pages.map((page) => ({ ...page, kind: 'movie' as const, aliases: titles })));
+      if (!hasFailed) negativeCache.set(audiosKeyOf(aniListId), Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
+      const found = matchTitlesAgainstProviderIndex({ titles, mediaKind, audioFilter, allowSeasonStripFallback, year });
+      if (found.available) return found;
+      if (!hasFailed) negativeCache.set(negKey, Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
+      return null;
+    }
+
+    const named = await findHinataSoulPages(fetchHttp, { titles, year });
+    registerProviderIndexItems(named.pages.map((page) => ({ ...page, aliases: titles })));
+    if (!named.hasFailed) negativeCache.set(audiosKeyOf(aniListId), Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
+    const known = matchTitlesAgainstProviderIndex({ titles, mediaKind, audioFilter, allowSeasonStripFallback, year });
+    if (known.available) return known;
 
     const latinQueries: string[] = [];
     const seenQ = new Set<string>();
@@ -314,19 +398,19 @@ function createLiveDiscoverVerifier(
 
       for (const r of suggest.results) {
         if (!r.url || r.kind === 'episode') continue;
-        if (mediaKind === 'movie' && r.kind !== 'movie') continue;
-        if (mediaKind !== 'movie' && r.kind === 'movie') continue;
+        if (r.kind === 'movie') continue;
         if (
-          !isLiveSearchCandidateTitleMatch(titles, r.title, mediaKind, {
+          !isLiveSearchCandidateTitleMatch(titles, r.title, {
             aniListYear: year,
             candidateYear: r.year,
+            allowSeasonStripFallback,
           })
         ) {
           continue;
         }
         matchedItems.push({
           title: r.title,
-          aliases: titles,
+          aliases: allowSeasonStripFallback === false ? [] : titles,
           url: r.url,
           kind: r.kind,
           audioType: r.audioType,
@@ -343,6 +427,8 @@ function createLiveDiscoverVerifier(
         titles,
         mediaKind,
         audioFilter,
+        allowSeasonStripFallback,
+        year,
       });
       if (updated.available) {
         negativeCache.delete(negKey);
@@ -351,9 +437,6 @@ function createLiveDiscoverVerifier(
     }
 
     if (hadSuccessfulQuery) {
-      if (negativeCache.size > 400) {
-        negativeCache.clear();
-      }
       negativeCache.set(negKey, Date.now() + LIVE_VERIFY_NEGATIVE_TTL_MS);
     }
     return null;
@@ -371,17 +454,21 @@ function createLiveDiscoverVerifier(
 export async function getAggregatedDiscoverCatalog(
   fetchHttp: HttpFetcher,
   filters: AniListDiscoverFilters = {},
-  options: { forceRefresh?: boolean; deferLiveVerification?: boolean } = {}
+  options: Pick<DiscoverAniListOptions, 'forceRefresh' | 'deferLiveVerification' | 'signal' | 'ensureIndex'> & {
+    /** The one that asks also looks for the pages by itself. */
+    isLookingOnSites?: boolean;
+  } = {}
 ): Promise<DiscoverCatalogResponse> {
   const negativeCache = getLiveVerifyNegativeCache(fetchHttp);
+  const isRecent = (key: string) => !options.forceRefresh && (negativeCache.get(key) ?? 0) > Date.now();
   return discoverAniListCatalog(fetchHttp, filters, {
     liveVerifier: createLiveDiscoverVerifier(fetchHttp, { forceRefresh: options.forceRefresh }),
     deferLiveVerification: options.deferLiveVerification,
-    isKnownUnavailable: ({ aniListId, audioFilter }) => {
-      if (options.forceRefresh) return false;
-      const expiresAt = negativeCache.get(`${aniListId}:${audioFilter}`);
-      return Boolean(expiresAt && expiresAt > Date.now());
-    },
+    forceRefresh: options.forceRefresh,
+    signal: options.signal,
+    ensureIndex: options.ensureIndex,
+    isKnownUnavailable: ({ aniListId, audioFilter }) => isRecent(`${aniListId}:${audioFilter}`),
+    areAudiosKnown: options.isLookingOnSites ? undefined : (aniListId) => isRecent(audiosKeyOf(aniListId)),
   });
 }
 
@@ -396,6 +483,8 @@ export async function verifyDiscoverItemAvailability(
     aniListId: number;
     titles: readonly string[];
     mediaKind: 'anime' | 'movie';
+    /** As the card says it ("TV", "Especial"). */
+    mediaFormat?: string;
     year?: number;
     audioFilter?: DiscoverAudioFilter;
     forceRefresh?: boolean;
@@ -403,12 +492,16 @@ export async function verifyDiscoverItemAvailability(
 ): Promise<ProviderAvailabilityInfo> {
   const audioFilter: DiscoverAudioFilter =
     query.audioFilter === 'DUB' || query.audioFilter === 'LEG' ? query.audioFilter : 'ALL';
+  const allowSeasonStripFallback = mayBeSeason(query.mediaFormat);
   const fromIndex = matchTitlesAgainstProviderIndex({
     titles: query.titles,
     mediaKind: query.mediaKind,
     audioFilter,
+    allowSeasonStripFallback,
+    year: query.year,
   });
-  if (fromIndex.available) return fromIndex;
+  // The list only has the pages of TopAnimes, and the dub is often on the other site
+  if (fromIndex.hasLeg && fromIndex.hasDub && !fromIndex.isOfOtherSeason) return fromIndex;
 
   const verifier = createLiveDiscoverVerifier(fetchHttp, { forceRefresh: query.forceRefresh });
   const verified = await verifier({
@@ -417,6 +510,7 @@ export async function verifyDiscoverItemAvailability(
     mediaKind: query.mediaKind,
     audioFilter,
     year: query.year,
+    allowSeasonStripFallback,
   }).catch(() => null);
   return verified?.available ? verified : fromIndex;
 }
@@ -436,10 +530,14 @@ export async function getAggregatedGlossary(
   term: string,
   type = 'all',
   options: {
+    page?: number;
     snapshotReader?: SnapshotAssetReader;
+    catalogPrefs?: CatalogPreferences;
   } = {}
 ): Promise<GlossaryResponse> {
-  return getServerGlossary(fetchHttp, term, type, options.snapshotReader);
+  const { page = 1, snapshotReader, catalogPrefs } = options;
+  const glossary = await getServerGlossary(fetchHttp, term, type, page, snapshotReader);
+  return listWorksOfIndex(fetchHttp, glossary, catalogPrefs);
 }
 
 /**
@@ -461,126 +559,6 @@ export async function getAggregatedSearchSuggest(
   return getServerSearchSuggest(fetchHttp, query);
 }
 
-function annotateAvailableSearchResult(item: SearchResultItem): SearchResultItem {
-  if (item.providerAvailability) return item;
-  const hasDub = item.audioType === 'DUB';
-  const hasLeg = item.audioType !== 'DUB';
-  return {
-    ...item,
-    providerAvailability: {
-      available: true,
-      hasLeg,
-      hasDub,
-      ...(hasLeg ? { legUrl: item.url } : {}),
-      ...(hasDub ? { dubUrl: item.url } : {}),
-      providerNames: item.sourceServerName ? [item.sourceServerName] : [],
-    },
-  };
-}
-
-function mapCatalogItemToSearchResult(item: CatalogMediaItem): SearchResultItem {
-  return {
-    id: item.id,
-    title: item.title,
-    url: item.url,
-    kind: item.kind,
-    poster: item.poster,
-    year: item.year,
-    rating: item.rating,
-    audioType: item.audioType,
-    statusBadge: item.statusBadge,
-    catalogSource: item.catalogSource,
-    sourceServerName: item.sourceServerName,
-    externalIds: item.externalIds,
-    mediaFormat: item.mediaFormat,
-    englishTitle: item.englishTitle,
-    alternativeTitles: item.alternativeTitles,
-    genres: item.genres,
-    anilistStatus: item.anilistStatus,
-    episodesCount: item.episodesCount,
-    providerAvailability: item.providerAvailability,
-  };
-}
-
-/**
- * Full Paginated Search:
- * - `onlyAvailable: true` (default): queries integrated streaming providers (plus `tvdb:<id>` shortcut).
- * - `onlyAvailable: false`: queries AniList search annotated with real provider availability so users
- *   can find, open, and favorite titles not yet available in streaming providers.
- */
-export async function getAggregatedSearch(
-  fetchHttp: HttpFetcher,
-  query: string,
-  options: {
-    page?: number;
-    onlyAvailable?: boolean;
-  } = {}
-): Promise<PaginatedSearchResponse> {
-  const page = options.page || 1;
-  const onlyAvailable = options.onlyAvailable !== false;
-
-  if (parseDirectTvdbIdQuery(query)) {
-    const results = await searchTheTvdb(fetchHttp, query).catch(() => []);
-    return {
-      query,
-      results,
-      currentPage: 1,
-      totalPages: 1,
-      onlyAvailable,
-      hasNextPage: false,
-      nextPage: null,
-      sourceMode: 'live',
-    };
-  }
-
-  if (!onlyAvailable) {
-    try {
-      const discoverRes = await getAggregatedDiscoverCatalog(fetchHttp, {
-        search: query,
-        onlyAvailable: false,
-        sort: 'POPULARITY_DESC',
-        page,
-      });
-      const nextPage = discoverRes.hasNextPage
-        ? discoverRes.nextAniListPage || page + 1
-        : null;
-      return {
-        query,
-        results: discoverRes.items.map(mapCatalogItemToSearchResult),
-        currentPage: page,
-        totalPages: nextPage ? Math.max(page + 1, nextPage) : page,
-        onlyAvailable: false,
-        hasNextPage: Boolean(discoverRes.hasNextPage && nextPage),
-        nextPage,
-        sourceMode: 'live',
-      };
-    } catch {
-      if (page > 1) {
-        throw new Error('Não foi possível carregar mais resultados do AniList agora.');
-      }
-      const fallback = await getServerSearch(fetchHttp, query, page);
-      const hasNextPage = fallback.currentPage < fallback.totalPages;
-      return {
-        ...fallback,
-        results: fallback.results.map(annotateAvailableSearchResult),
-        onlyAvailable: false,
-        hasNextPage,
-        nextPage: hasNextPage ? fallback.currentPage + 1 : null,
-      };
-    }
-  }
-
-  const res = await getServerSearch(fetchHttp, query, page);
-  const hasNextPage = res.currentPage < res.totalPages;
-  return {
-    ...res,
-    results: res.results.map(annotateAvailableSearchResult),
-    onlyAvailable: true,
-    hasNextPage,
-    nextPage: hasNextPage ? res.currentPage + 1 : null,
-  };
-}
-
 /**
  * Random Media picker strictly from the integrated server.
  */
@@ -600,6 +578,62 @@ export interface MediaDetailsResolveOptions {
   hintTvdbSlug?: string;
   hintYear?: string;
   hintMediaType?: CanonicalMediaType;
+  /**
+   * The episode a "Novos lançamentos" card shows: that episode came out just now. A title search
+   * then prefers the work on air and checks that the series reaches that episode.
+   */
+  hintReleaseEpisode?: number;
+}
+
+/** Series pages opened at most for one release card while looking for the one with its episode. */
+const RELEASE_SERIES_MAX_TRIES = 3;
+
+function reachesReleaseEpisode(details: AnimeDetails, episodeNumber: number): boolean {
+  const regular = details.episodes.filter((e) => (e.seasonNumber ?? 1) > 0);
+  return regular.some((e) => e.episodeNumber === episodeNumber) || regular.length >= episodeNumber;
+}
+
+/**
+ * The series of a release card found by its title: the work on air among those of the same name,
+ * and, when it does not reach the card's episode, the next work of the same name (at most a few
+ * series pages). Falls back to the first one when none reaches it.
+ */
+async function resolveReleaseSeriesByTitle(
+  fetchHttp: HttpFetcher,
+  terms: string[],
+  episodeNumber: number,
+  options: {
+    mediaType: CanonicalMediaType;
+    year?: string;
+    titleHint?: string;
+    skipEpisodePageHydration?: boolean;
+  }
+): Promise<AnimeDetails | null> {
+  const ranked = await rankTheTvdbMatches(fetchHttp, terms, {
+    mediaType: options.mediaType,
+    year: options.year,
+    preferAiring: true,
+  }).catch(() => []);
+  if (ranked.length === 0) return null;
+  const topSim = Math.max(...ranked.map((m) => m.score));
+  const tries = ranked
+    .filter((m, i) => i === 0 || m.score >= topSim - TVDB_SAME_NAME_SIMILARITY_MARGIN)
+    .slice(0, RELEASE_SERIES_MAX_TRIES);
+
+  let first: AnimeDetails | null = null;
+  for (const match of tries) {
+    const details =
+      (await fetchTheTvdbDetails(fetchHttp, match.tvdbId, {
+        mediaType: match.mediaType,
+        slugHint: match.slug,
+        titleHint: options.titleHint,
+        includeEpisodes: true,
+        skipEpisodePageHydration: options.skipEpisodePageHydration,
+      }).catch(() => null)) || buildAnimeDetailsFromTvdbRichMatch(match);
+    first ??= details;
+    if (reachesReleaseEpisode(details, episodeNumber)) return details;
+  }
+  return first;
 }
 
 function dedupeTitleCandidates(rawList: Array<string | undefined | null>): string[] {
@@ -761,6 +795,16 @@ export async function getAggregatedMediaDetails(
       options?.hintTitle,
       !Number.isFinite(tvdbId) ? externalId.replace(/[-_]+/g, ' ') : undefined,
     ]);
+    const releaseEpisode = options?.hintReleaseEpisode;
+    if (fallbackTerms.length > 0 && releaseEpisode && releaseEpisode > 0) {
+      const releaseSeries = await resolveReleaseSeriesByTitle(fetchHttp, fallbackTerms, releaseEpisode, {
+        mediaType,
+        year: options?.hintYear,
+        titleHint: fallbackTerms[0],
+        skipEpisodePageHydration: options?.skipEpisodePageHydration,
+      });
+      if (releaseSeries) return releaseSeries;
+    }
     if (fallbackTerms.length > 0) {
       const tvdbMatch = await findBestTheTvdbMatch(fetchHttp, fallbackTerms, {
         mediaType,
@@ -982,6 +1026,7 @@ export async function getAggregatedMediaDetails(
       findBestTheTvdbMatch(fetchHttp, searchTerms.slice(0, 5), {
         mediaType: resolvedMediaType,
         year: resolvedYear,
+        preferAiring: Boolean(options?.hintReleaseEpisode),
       }).catch(() => null),
     ]);
 

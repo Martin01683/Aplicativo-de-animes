@@ -1,6 +1,7 @@
 import { isEpisodeAvailableOnServer } from './episodeAvailability.ts';
-import { formatOfflineBytes } from './offlineDownloadMeta.ts';
-import { OFFLINE_LOCAL_SERVER_NUME } from './offlineDownloads.ts';
+// The offline server id comes from offlineDownloadMeta (types only): importing offlineDownloads here
+// would load its side effects and close an import cycle through nativeVlcPlayer and apiClient.
+import { OFFLINE_LOCAL_SERVER_NUME, formatOfflineBytes } from './offlineDownloadMeta.ts';
 import { isSameEpisodeUrl, resolveSeriesPrevNext } from './nativeVlcPlayer.ts';
 import { formatServerLabel } from './serverLabel.ts';
 import type {
@@ -13,6 +14,7 @@ import type {
 } from './types.ts';
 
 export type ServerAudioBucket = 'MULTI' | 'DUB' | 'LEG' | 'OTHER';
+export type PreferredAudioSetting = 'ALL' | 'DUB' | 'LEG';
 
 export interface CleanServerDisplay {
   serverName: string;
@@ -25,9 +27,11 @@ export interface CleanServerDisplay {
   isOffline: boolean;
   isMultiAudio: boolean;
   isTorrent: boolean;
+  seedHealth?: TorrentSeedHealth;
   audioLanguages: string[];
   subtitleLanguages: string[];
   metaParts: string[];
+  metaPartsWithoutSeeds?: string[];
 }
 
 export interface OrganizedServerOption {
@@ -89,6 +93,51 @@ export function inferEpisodeAudioFromMetadata(params: {
     if (text && DUB_PATTERN.test(text)) return 'DUB';
   }
   return 'LEG';
+}
+
+/**
+ * Audio expected for an episode: the episode's own type in the series list, then the series type,
+ * then what the page URL/titles suggest.
+ */
+export function resolveEpisodeFallbackAudio(params: {
+  episodeAudioType?: AudioType | null;
+  seriesAudioType?: AudioType | null;
+  url: string;
+  title?: string;
+  seriesTitle?: string;
+  seriesUrl?: string;
+}): 'DUB' | 'LEG' | undefined {
+  if (params.episodeAudioType === 'DUB' || params.episodeAudioType === 'LEG') {
+    return params.episodeAudioType;
+  }
+  if (params.seriesAudioType === 'DUB' || params.seriesAudioType === 'LEG') {
+    return params.seriesAudioType;
+  }
+  return inferEpisodeAudioFromMetadata({
+    url: params.url,
+    title: params.title,
+    seriesTitle: params.seriesTitle,
+    seriesUrl: params.seriesUrl,
+  });
+}
+
+/**
+ * Embedded audio track that satisfies an audio choice made before the server switch:
+ * same track id first, then same language (PT matches PT-BR and the other way around).
+ */
+export function matchPendingAudioTrack<T extends AudioTrackOption>(
+  tracks: readonly T[],
+  pending: { trackId?: string; languageKey?: string }
+): T | undefined {
+  const byId = pending.trackId ? tracks.find((t) => t.id === pending.trackId) : undefined;
+  if (byId) return byId;
+  const key = pending.languageKey;
+  if (!key) return undefined;
+  return tracks.find((t) => {
+    const code = formatLanguageShortCode(t.language || t.label);
+    if (!code) return false;
+    return code === key || code.startsWith(`${key}-`) || key.startsWith(`${code}-`);
+  });
 }
 
 /**
@@ -289,6 +338,31 @@ export function orderOptionsByAudioPreference(
   return [...preferred, ...rest];
 }
 
+/**
+ * Orders server options so offline copies always come first, followed by HTTP vs Torrent
+ * buckets according to the user's configured source priority.
+ */
+export function orderOptionsBySourcePriority(
+  options: readonly PlayerOption[],
+  priority: 'http-first' | 'torrent-first'
+): PlayerOption[] {
+  const offline: PlayerOption[] = [];
+  const http: PlayerOption[] = [];
+  const torrents: PlayerOption[] = [];
+  for (const opt of options) {
+    if (opt.nume === OFFLINE_LOCAL_SERVER_NUME) {
+      offline.push(opt);
+    } else if (opt.providerKind === 'torrent' || opt.sourceKind === 'torrent') {
+      torrents.push(opt);
+    } else {
+      http.push(opt);
+    }
+  }
+  return priority === 'torrent-first'
+    ? [...offline, ...torrents, ...http]
+    : [...offline, ...http, ...torrents];
+}
+
 function inferProviderMeta(opt: PlayerOption): { providerId: string; providerName: string } {
   if (opt.nume === OFFLINE_LOCAL_SERVER_NUME) {
     return { providerId: 'offline', providerName: 'Offline' };
@@ -319,21 +393,345 @@ export function formatLanguageShortCode(raw?: string | null): string | null {
   const value = (raw || '').trim();
   if (!value) return null;
   const lower = value.toLowerCase();
-  if (/^pt[-_]?br\b|portugu[eê]s.*(?:br|brasil|brazil)|brazilian/i.test(lower)) return 'PT-BR';
+  if (/^pt[-_]?br\b|^pob\b|portugu[eê]s.*(?:br|brasil|brazil)|brazilian/i.test(lower)) return 'PT-BR';
   if (/^pt[-_]?pt\b|portugu[eê]s.*portugal/i.test(lower)) return 'PT-PT';
   if (/^pt\b|^por\b|portugu[eê]s|portuguese/i.test(lower)) return 'PT';
   if (/^ja\b|^jp\b|^jpn\b|japon[eê]s|japanese/i.test(lower)) return 'JP';
   if (/^en\b|^eng\b|ingl[eê]s|english/i.test(lower)) return 'EN';
-  if (/^es[-_]?(?:la|419)\b|espanhol.*lat|latino/i.test(lower)) return 'ES-LA';
-  if (/^es\b|^spa\b|espanhol|espa[ñn]ol|spanish/i.test(lower)) return 'ES';
+  if (/^es[-_]?(?:la|419)\b|espanhol.*lat|latin[_ ]?america|latam|latino/i.test(lower)) return 'ES-LA';
+  if (/^es\b|^spa\b|espanhol|espa[ñn]ol|spanish|castilian/i.test(lower)) return 'ES';
   if (/^fr\b|^fra\b|^fre\b|franc[eê]s|french/i.test(lower)) return 'FR';
-  if (/^de\b|^deu\b|^ger\b|alem[aã]o|german/i.test(lower)) return 'DE';
+  if (/^de\b|^deu\b|^ger\b|alem[aã]o|german|deutsch/i.test(lower)) return 'DE';
   if (/^it\b|^ita\b|italiano|italian/i.test(lower)) return 'IT';
+  if (/^ar\b|^ara\b|[aá]rabe|arabic/i.test(lower)) return 'AR';
   if (/^ko\b|^kor\b|coreano|korean/i.test(lower)) return 'KO';
   if (/^zh\b|^zho\b|^chi\b|chin[eê]s|chinese|mandarin/i.test(lower)) return 'ZH';
   if (/^ru\b|^rus\b|russo|russian/i.test(lower)) return 'RU';
+  if (/^id\b|^ind\b|indon[eé]sio|indonesian/i.test(lower)) return 'ID';
+  if (/^th\b|^tha\b|tailand[eê]s|thai/i.test(lower)) return 'TH';
+  if (/^vi\b|^vie\b|vietnamita|vietnamese/i.test(lower)) return 'VI';
+  if (/^ms\b|^msa\b|^may\b|malaio|malay/i.test(lower)) return 'MS';
+  if (/^tr\b|^tur\b|turco|turkish/i.test(lower)) return 'TR';
+  if (/^pl\b|^pol\b|polon[eê]s|polish/i.test(lower)) return 'PL';
+  if (/^nl\b|^nld\b|^dut\b|holand[eê]s|dutch/i.test(lower)) return 'NL';
+  if (/^hi\b|^hin\b|hindi/i.test(lower)) return 'HI';
+  if (/^uk\b|^ukr\b|ucraniano|ukrainian/i.test(lower)) return 'UK';
+  if (/^he\b|^heb\b|hebraico|hebrew/i.test(lower)) return 'HE';
   if (/^[a-z]{2}(?:-[a-z]{2})?$/i.test(value)) return value.toUpperCase();
   return null;
+}
+
+const PROBED_LANGUAGE_PT_NAMES: Record<string, string> = {
+  pt: 'Português',
+  por: 'Português',
+  pob: 'Português (Brasil)',
+  'pt-br': 'Português (Brasil)',
+  'pt-pt': 'Português (Portugal)',
+  en: 'Inglês',
+  eng: 'Inglês',
+  ja: 'Japonês',
+  jp: 'Japonês',
+  jpn: 'Japonês',
+  es: 'Espanhol',
+  spa: 'Espanhol',
+  'es-la': 'Espanhol (América Latina)',
+  'es-419': 'Espanhol (América Latina)',
+  'es-es': 'Espanhol (Espanha)',
+  fr: 'Francês',
+  fra: 'Francês',
+  fre: 'Francês',
+  de: 'Alemão',
+  deu: 'Alemão',
+  ger: 'Alemão',
+  it: 'Italiano',
+  ita: 'Italiano',
+  ar: 'Árabe',
+  ara: 'Árabe',
+  ru: 'Russo',
+  rus: 'Russo',
+  ko: 'Coreano',
+  kor: 'Coreano',
+  zh: 'Chinês',
+  zho: 'Chinês',
+  chi: 'Chinês',
+  id: 'Indonésio',
+  ind: 'Indonésio',
+  th: 'Tailandês',
+  tha: 'Tailandês',
+  vi: 'Vietnamita',
+  vie: 'Vietnamita',
+  ms: 'Malaio',
+  msa: 'Malaio',
+  may: 'Malaio',
+  tr: 'Turco',
+  tur: 'Turco',
+  pl: 'Polonês',
+  pol: 'Polonês',
+  nl: 'Holandês',
+  nld: 'Holandês',
+  dut: 'Holandês',
+  hi: 'Hindi',
+  hin: 'Hindi',
+  uk: 'Ucraniano',
+  ukr: 'Ucraniano',
+  he: 'Hebraico',
+  heb: 'Hebraico',
+  sv: 'Sueco',
+  swe: 'Sueco',
+  fi: 'Finlandês',
+  fin: 'Finlandês',
+  no: 'Norueguês',
+  nor: 'Norueguês',
+  nb: 'Norueguês',
+  da: 'Dinamarquês',
+  dan: 'Dinamarquês',
+  cs: 'Tcheco',
+  ces: 'Tcheco',
+  cze: 'Tcheco',
+  hu: 'Húngaro',
+  hun: 'Húngaro',
+  ro: 'Romeno',
+  ron: 'Romeno',
+  rum: 'Romeno',
+  el: 'Grego',
+  ell: 'Grego',
+  gre: 'Grego',
+};
+
+const PROBED_SOURCE_TAG_RE =
+  /(?:^|[\s_\-./()[\]]+)(?:cr|web-?dl|webrip|web|bd|tv|amzn|nf|dsnp|atvp|hidive|funi|b-?global|bili|adn|wakanim|viz|sentai|official|full|dialogue|dialogues|subtitles?|subs?)(?=$|[\s_\-./()[\]]+)/gi;
+
+function isRawProbedTrackTitle(rawTitle?: string | null): boolean {
+  const value = (rawTitle || '').trim();
+  if (!value) return true;
+  if (/^(?:cr|web|bd|tv|amzn|nf|hidive|funi|bglobal|adn|und|unknown)$/i.test(value)) return true;
+  if (/(?:^|[\s_-])(?:cr|amzn|nf|hidive|funi|web|bd)(?:$|[\s_-])/i.test(value)) return true;
+  if (/_/.test(value) && /^(?:brazil|brazilian|latin|spanish|english|french|german|italian|arabic|russian|portuguese|castilian|european|simplified|traditional)/i.test(value)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats a clean PT-BR track label from probed container metadata (ISO language code + raw title),
+ * removing distributor tags like `CR`, `Brazilian_CR`, or `Latin_America_CR` while preserving
+ * region hints (Brasil, América Latina, Espanha) and track qualifiers (Placas / Sinais, SDH, Forçada).
+ */
+export function formatProbedTrackLabel(
+  language?: string | null,
+  rawTitle?: string | null,
+  options?: { isForced?: boolean }
+): string {
+  const rawLang = (language || '').trim().toLowerCase().replace(/_/g, '-');
+  const titleText = (rawTitle || '').trim();
+  const combined = `${rawLang} ${titleText}`.toLowerCase();
+
+  const hasSigns = /\b(?:signs?|songs?|placas?|sinais?)\b/i.test(titleText);
+  const hasSdh = /\b(?:sdh|cc|closed\s*captions?|deficientes?)\b/i.test(titleText);
+  const hasForced = Boolean(options?.isForced) || /\b(?:forced|for[cç]ad[ao]s?)\b/i.test(titleText);
+
+  let baseName = '';
+  if (rawLang && rawLang !== 'und' && rawLang !== 'unknown') {
+    baseName = PROBED_LANGUAGE_PT_NAMES[rawLang] || '';
+    if (!baseName) {
+      const primaryCode = rawLang.split('-')[0];
+      baseName = PROBED_LANGUAGE_PT_NAMES[primaryCode] || '';
+    }
+  }
+
+  // Refine or detect language & region from rawTitle
+  const isBrazil = /(?:^|[\s_\-./()[\]])(?:pt[-_]?br|pob|brazil|brazilian|brasil|brasileiro|br)(?:$|[\s_\-./()[\]])/i.test(combined);
+  const isPortugal = /(?:^|[\s_\-./()[\]])(?:pt[-_]?pt|portugal|european\s*portuguese)(?:$|[\s_\-./()[\]])/i.test(combined);
+  const isLatam = /(?:^|[\s_\-./()[\]])(?:es[-_]?(?:la|419)|latin[\s_-]*america|latam|latino|america\s*latina)(?:$|[\s_\-./()[\]])/i.test(combined);
+  const isSpain = /(?:^|[\s_\-./()[\]])(?:es[-_]?es|castilian|castelhano|spain|espanha|european\s*spanish)(?:$|[\s_\-./()[\]])/i.test(combined);
+  const isSimplified = /\b(?:simplified|chs|zh[-_]?hans|simplificado)\b/i.test(combined);
+  const isTraditional = /\b(?:traditional|cht|zh[-_]?hant|tradicional)\b/i.test(combined);
+
+  if (!baseName) {
+    if (isBrazil) baseName = 'Português (Brasil)';
+    else if (isPortugal) baseName = 'Português (Portugal)';
+    else if (isLatam) baseName = 'Espanhol (América Latina)';
+    else if (isSpain) baseName = 'Espanhol (Espanha)';
+    else {
+      const detectedCode = formatLanguageShortCode(titleText);
+      if (detectedCode) {
+        baseName = PROBED_LANGUAGE_PT_NAMES[detectedCode.toLowerCase()] || '';
+      }
+    }
+  } else {
+    if (baseName === 'Português') {
+      if (isBrazil) baseName = 'Português (Brasil)';
+      else if (isPortugal) baseName = 'Português (Portugal)';
+    } else if (baseName === 'Espanhol') {
+      if (isLatam) baseName = 'Espanhol (América Latina)';
+      else if (isSpain) baseName = 'Espanhol (Espanha)';
+    } else if (baseName === 'Chinês') {
+      if (isSimplified) baseName = 'Chinês (Simplificado)';
+      else if (isTraditional) baseName = 'Chinês (Tradicional)';
+    }
+  }
+
+  if (baseName) {
+    const qualifiers: string[] = [];
+    if (hasSigns) qualifiers.push('Placas / Sinais');
+    else if (hasForced) qualifiers.push('Forçada');
+    if (hasSdh) qualifiers.push('SDH');
+    return qualifiers.length > 0 ? `${baseName} — ${qualifiers.join(' · ')}` : baseName;
+  }
+
+  // Fallback when language is unknown: clean distributor junk from rawTitle
+  const stripped = titleText
+    .replace(PROBED_SOURCE_TAG_RE, ' ')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s\-–—:|]+|[\s\-–—:|]+$/g, '')
+    .trim();
+  if (stripped) return stripped;
+  if (rawLang && rawLang !== 'und') return rawLang.toUpperCase();
+  return titleText || 'Faixa padrão';
+}
+
+function formatTrackLanguageShortCode(track: {
+  language?: string | null;
+  label?: string | null;
+  title?: string | null;
+}): string | null {
+  const base =
+    formatLanguageShortCode(track.language) || formatLanguageShortCode(track.label);
+  if (!base) return null;
+  const hint = `${track.language || ''} ${track.label || ''} ${track.title || ''}`.toLowerCase();
+  if (base === 'PT') {
+    if (/(?:^|[\s_\-./()[\]])(?:pt[-_]?br|pob|br|brasil|brazil|brazilian|brasileiro)(?:$|[\s_\-./()[\]])/i.test(hint)) {
+      return 'PT-BR';
+    }
+    if (/(?:^|[\s_\-./()[\]])(?:pt[-_]?pt|portugal|european)(?:$|[\s_\-./()[\]])/i.test(hint)) {
+      return 'PT-PT';
+    }
+  } else if (base === 'ES') {
+    if (
+      /(?:^|[\s_\-./()[\]])(?:es[-_]?(?:la|419)|latam|latino)(?:$|[\s_\-./()[\]])|latin[\s_-]*america|am[eé]rica\s*latina/i.test(
+        hint
+      )
+    ) {
+      return 'ES-LA';
+    }
+    if (
+      /(?:^|[\s_\-./()[\]])(?:es[-_]?es|castilian|castelhano|spain|espanha|european|europeu)(?:$|[\s_\-./()[\]])/i.test(
+        hint
+      )
+    ) {
+      return 'ES-ES';
+    }
+  }
+  return base;
+}
+
+function getPortugueseRegionRank(code?: string | null): number {
+  const upper = (code || '').toUpperCase();
+  if (upper === 'PT-BR') return 0;
+  if (upper === 'PT-PT') return 2;
+  return 1;
+}
+
+function getAudioPriorityRank(
+  languageKey: string,
+  preferredAudio: PreferredAudioSetting = 'ALL'
+): number {
+  const key = languageKey.toUpperCase();
+  if (preferredAudio === 'DUB') {
+    if (key === 'PT' || key === 'PT-BR' || key === 'PT-PT') return 0;
+    if (key === 'JP') return 1;
+    if (key === 'EN') return 2;
+  } else {
+    if (key === 'JP') return 0;
+    if (key === 'PT' || key === 'PT-BR' || key === 'PT-PT') return 1;
+    if (key === 'EN') return 2;
+  }
+  return 3;
+}
+
+function getShortCodePortugueseSortName(code: string): string {
+  switch (code.toUpperCase()) {
+    case 'PT-BR':
+      return 'Português (Brasil)';
+    case 'PT-PT':
+      return 'Português (Portugal)';
+    case 'PT':
+      return 'Português';
+    case 'JP':
+      return 'Japonês';
+    case 'ES-ES':
+      return 'Espanhol (Europeu)';
+    case 'ES-LA':
+      return 'Espanhol (Latino)';
+    default: {
+      const base = PROBED_LANGUAGE_PT_NAMES[code.toLowerCase()];
+      return base || code;
+    }
+  }
+}
+
+/**
+ * Picks the best automatic embedded audio track from a multi-audio list according to
+ * Settings > Geral e Reprodução > Preferência de áudio nos provedores:
+ * - 'DUB': Português -> Japonês -> default/first
+ * - 'ALL' | 'LEG': Japonês -> Português -> default/first
+ */
+export function pickPreferredEmbeddedAudioTrack<T extends AudioTrackOption>(
+  tracks: readonly T[],
+  preferredAudio: PreferredAudioSetting = 'ALL'
+): T | null {
+  if (!tracks.length) return null;
+  const priorityOrder =
+    preferredAudio === 'DUB' ? (['PT', 'JP', 'EN'] as const) : (['JP', 'PT', 'EN'] as const);
+  for (const key of priorityOrder) {
+    if (key === 'PT') {
+      const ptBr = tracks.find((t) => formatTrackLanguageShortCode(t) === 'PT-BR');
+      if (ptBr) return ptBr;
+    }
+    const match = tracks.find(
+      (t) => normalizeAudioFilterBucket(`${t.language || ''} ${t.label || ''}`).key === key
+    );
+    if (match) return match;
+  }
+  return tracks.find((t) => t.isDefault) ?? tracks[0];
+}
+
+function collectOrderedTrackLanguageCodes(
+  tracks: ReadonlyArray<{ language?: string | null; label?: string | null; title?: string | null }>,
+  preferredAudio: PreferredAudioSetting = 'ALL'
+): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const track of tracks) {
+    const code = formatTrackLanguageShortCode(track);
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      unique.push(code);
+    }
+  }
+  return unique.sort((a, b) => {
+    const rankDiff =
+      getAudioPriorityRank(a, preferredAudio) - getAudioPriorityRank(b, preferredAudio);
+    if (rankDiff !== 0) return rankDiff;
+    const ptRegionDiff = getPortugueseRegionRank(a) - getPortugueseRegionRank(b);
+    if (ptRegionDiff !== 0) return ptRegionDiff;
+    return getShortCodePortugueseSortName(a).localeCompare(
+      getShortCodePortugueseSortName(b),
+      'pt-BR',
+      { sensitivity: 'base' }
+    );
+  });
+}
+
+export function formatAudioLanguageSummary(
+  languages: readonly string[],
+  maxVisible = 3
+): string {
+  if (languages.length <= maxVisible) {
+    return languages.join(', ');
+  }
+  return `${languages.slice(0, maxVisible).join(', ')} +${languages.length - maxVisible}`;
 }
 
 function collectUniqueLanguageCodes(values: Array<string | undefined | null>): string[] {
@@ -358,12 +756,21 @@ function buildServerMetaParts(
   const tm = opt.torrentMeta;
   if (tm?.resolution) parts.push(tm.resolution);
   else if (opt.qualityLabel && opt.providerKind === 'torrent') parts.push(opt.qualityLabel);
+  if (tm?.videoCodec) parts.push(tm.videoCodec);
+  if (tm?.bitDepth) parts.push(tm.bitDepth);
+  if (tm?.qualityLabel) {
+    if (/remux/i.test(tm.qualityLabel)) parts.push('Remux');
+    else if (/bluray/i.test(tm.qualityLabel)) parts.push('Blu-ray');
+    else if (/dvd/i.test(tm.qualityLabel)) parts.push('DVD');
+  }
+  if (tm?.revisionTag) parts.push(tm.revisionTag);
+  if (tm?.isSeasonPack) parts.push('Pack');
   if (tm?.sizeLabel) parts.push(tm.sizeLabel);
   if (typeof tm?.seeders === 'number') {
     parts.push(`${tm.seeders} ${tm.seeders === 1 ? 'seed' : 'seeds'}`);
   }
   if (audioLanguages.length > 1) {
-    parts.push(`Áudio: ${audioLanguages.join(', ')}`);
+    parts.push(`Áudio: ${formatAudioLanguageSummary(audioLanguages, 3)}`);
   } else if (opt.audioTracks && opt.audioTracks.length > 1) {
     parts.push(`${opt.audioTracks.length} áudios`);
   } else if (isMultiAudio && audioLanguages.length === 0) {
@@ -372,11 +779,17 @@ function buildServerMetaParts(
   return parts;
 }
 
+function stripRedundantQualityTierText(raw: string): string {
+  return raw
+    .replace(/(\d{3,4}p)\s*\(\s*(?:full\s*hd|fhd|hd|sd|4k|uhd|2k|qhd)\s*\)/gi, '$1')
+    .trim();
+}
+
 function resolveServerButtonQualityLabel(
   rawQuality: string | undefined,
   serverName: string
 ): string | undefined {
-  const value = (rawQuality || '').trim();
+  const value = stripRedundantQualityTierText((rawQuality || '').trim());
   if (!value) return undefined;
   if (
     !isConcreteQualityLabel(value) ||
@@ -396,16 +809,15 @@ function resolveServerButtonQualityLabel(
  */
 export function formatCleanServerOptionDisplay(
   opt: PlayerOption,
-  fallbackAudio?: AudioType
+  fallbackAudio?: AudioType,
+  preferredAudio: PreferredAudioSetting = 'ALL'
 ): CleanServerDisplay {
   const isOffline = opt.nume === OFFLINE_LOCAL_SERVER_NUME;
   const { providerId, providerName } = inferProviderMeta(opt);
   const audioType = inferPlayerOptionAudioType(opt, fallbackAudio);
   const isMultiAudio = audioType === 'MULTI';
   const isTorrent = opt.providerKind === 'torrent' || opt.sourceKind === 'torrent' || Boolean(opt.torrentMeta);
-  const audioLanguages = collectUniqueLanguageCodes(
-    (opt.audioTracks || []).map((t) => t.language || t.label)
-  );
+  const audioLanguages = collectOrderedTrackLanguageCodes(opt.audioTracks || [], preferredAudio);
   const subtitleLanguages = collectUniqueLanguageCodes(
     (opt.directSubtitles || []).map((s) => s.language || s.label)
   );
@@ -423,7 +835,7 @@ export function formatCleanServerOptionDisplay(
       offlineMetaParts.push(formatOfflineBytes(om.sizeBytes));
     }
     if (isMultiAudio && audioLanguages.length > 0) {
-      offlineMetaParts.push(`Áudio ${audioLanguages.slice(0, 3).join(', ')}`);
+      offlineMetaParts.push(`Áudio ${formatAudioLanguageSummary(audioLanguages, 3)}`);
     }
     const originProvider = (om?.originProviderName || '').trim();
     const originServer = (om?.originServerName || '').trim();
@@ -432,9 +844,7 @@ export function formatCleanServerOptionDisplay(
         ? `${originProvider} · ${originServer}`
         : originProvider || originServer || '';
     if (originLabel) offlineMetaParts.push(originLabel);
-    const formatLabel =
-      om?.format === 'mp4' ? 'MP4' : om?.format === 'hls' ? 'HLS' : '';
-    if (formatLabel) offlineMetaParts.push(formatLabel);
+    if (om?.formatLabel) offlineMetaParts.push(om.formatLabel);
     const subSummary =
       (om?.subtitleSummary || '').trim() ||
       (subtitleLanguages.length === 1
@@ -498,6 +908,10 @@ export function formatCleanServerOptionDisplay(
   const qualityLabel = opt.unavailable
     ? undefined
     : resolveServerButtonQualityLabel(opt.torrentMeta?.resolution || opt.qualityLabel, clean);
+  const seedHealth = isTorrent ? buildSeedHealth(opt.torrentMeta?.seeders) : undefined;
+  const metaPartsWithoutSeeds = isTorrent
+    ? metaParts.filter((part) => !/^\d+\s+seeds?$/i.test(part))
+    : undefined;
 
   return {
     serverName: clean,
@@ -512,9 +926,11 @@ export function formatCleanServerOptionDisplay(
     isOffline: false,
     isMultiAudio,
     isTorrent,
+    ...(seedHealth ? { seedHealth } : {}),
     audioLanguages,
     subtitleLanguages,
     metaParts,
+    ...(metaPartsWithoutSeeds ? { metaPartsWithoutSeeds } : {}),
   };
 }
 
@@ -902,7 +1318,7 @@ export interface ActiveTrackContextSummary {
   subtitleLabel: string;
 }
 
-function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
+export function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
   key: string;
   label: string;
   shortChipLabel: string;
@@ -924,6 +1340,7 @@ function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
     case 'EN':
       return { key: 'EN', label: 'Inglês', shortChipLabel: 'Inglês', tone: 'amber' };
     case 'ES-LA':
+    case 'ES-ES':
     case 'ES':
       return { key: 'ES', label: 'Espanhol', shortChipLabel: 'Espanhol', tone: 'rose' };
     case 'FR':
@@ -932,12 +1349,34 @@ function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
       return { key: 'DE', label: 'Alemão', shortChipLabel: 'Alemão', tone: 'violet' };
     case 'IT':
       return { key: 'IT', label: 'Italiano', shortChipLabel: 'Italiano', tone: 'violet' };
+    case 'AR':
+      return { key: 'AR', label: 'Árabe', shortChipLabel: 'Árabe', tone: 'violet' };
     case 'KO':
       return { key: 'KO', label: 'Coreano', shortChipLabel: 'Coreano', tone: 'violet' };
     case 'ZH':
       return { key: 'ZH', label: 'Chinês', shortChipLabel: 'Chinês', tone: 'violet' };
     case 'RU':
       return { key: 'RU', label: 'Russo', shortChipLabel: 'Russo', tone: 'violet' };
+    case 'ID':
+      return { key: 'ID', label: 'Indonésio', shortChipLabel: 'Indonésio', tone: 'violet' };
+    case 'TH':
+      return { key: 'TH', label: 'Tailandês', shortChipLabel: 'Tailandês', tone: 'violet' };
+    case 'VI':
+      return { key: 'VI', label: 'Vietnamita', shortChipLabel: 'Vietnamita', tone: 'violet' };
+    case 'MS':
+      return { key: 'MS', label: 'Malaio', shortChipLabel: 'Malaio', tone: 'violet' };
+    case 'TR':
+      return { key: 'TR', label: 'Turco', shortChipLabel: 'Turco', tone: 'violet' };
+    case 'PL':
+      return { key: 'PL', label: 'Polonês', shortChipLabel: 'Polonês', tone: 'violet' };
+    case 'NL':
+      return { key: 'NL', label: 'Holandês', shortChipLabel: 'Holandês', tone: 'violet' };
+    case 'HI':
+      return { key: 'HI', label: 'Hindi', shortChipLabel: 'Hindi', tone: 'violet' };
+    case 'UK':
+      return { key: 'UK', label: 'Ucraniano', shortChipLabel: 'Ucraniano', tone: 'violet' };
+    case 'HE':
+      return { key: 'HE', label: 'Hebraico', shortChipLabel: 'Hebraico', tone: 'violet' };
     default: {
       const cleaned = (codeOrLabel || '').replace(/\s+/g, ' ').trim();
       return {
@@ -950,23 +1389,51 @@ function normalizeAudioFilterBucket(codeOrLabel?: string | null): {
   }
 }
 
+/** A torrent's audio chip: just the track's language (Japonês, Português...). */
+/** The name the file gives a track, as text to show. */
+function cleanTrackTitle(title?: string): string {
+  return (title || '').replace(/[_\s]+/g, ' ').trim();
+}
+
+/** Tracks whose chips would say the same get what tells them apart: name, channels, codec or place. */
+function tellAudioChipsApart(chips: AudioServerTrackChip[], tracks: readonly AudioTrackOption[]): AudioServerTrackChip[] {
+  return chips.map((chip, index) => {
+    const same = chips.flatMap((other, i) => (other.label === chip.label ? [i] : []));
+    if (same.length < 2) return chip;
+    const ways: Array<(track: AudioTrackOption) => string> = [
+      (track) => cleanTrackTitle(track.title),
+      (track) => track.channels || '',
+      (track) => (track.codec || '').toUpperCase(),
+    ];
+    const differs = ways.find((way) => new Set(same.map((i) => way(tracks[i]))).size > 1);
+    const own = differs?.(tracks[index]) || `Faixa ${index + 1}`;
+    return { ...chip, label: `${chip.label} · ${own}` };
+  });
+}
+
 function formatTrackChipLabel(
   track: AudioTrackOption,
-  duplicateBucketKeys: ReadonlySet<string>,
-  isSingleTorrentTrack = false
-): { label: string; key: string; tone: AudioLanguageTone } {
+  duplicateBucketKeys: ReadonlySet<string>
+): { label: string; key: string; tone: AudioLanguageTone; regionCode: string | null } {
   const bucket = normalizeAudioFilterBucket(track.language || track.label);
+  const regionCode = formatTrackLanguageShortCode(track);
   const cleaned = (track.label || '').replace(/\s+/g, ' ').trim();
-  if (duplicateBucketKeys.has(bucket.key) && cleaned) {
-    return { label: cleaned, key: bucket.key, tone: bucket.tone };
+  if (regionCode === 'PT-PT') {
+    return { label: 'Português (Portugal)', key: bucket.key, tone: bucket.tone, regionCode };
   }
-  if (isSingleTorrentTrack && bucket.key === 'JP') {
-    return { label: 'Japonês · Original', key: bucket.key, tone: bucket.tone };
+  if (duplicateBucketKeys.has(bucket.key)) {
+    if (regionCode === 'PT-BR' && (!cleaned || /^portugu[eê]s$/i.test(cleaned))) {
+      return { label: 'Português (Brasil)', key: bucket.key, tone: bucket.tone, regionCode };
+    }
+    if (cleaned) {
+      return { label: cleaned, key: bucket.key, tone: bucket.tone, regionCode };
+    }
   }
   return {
     label: bucket.label !== 'Áudio padrão' ? bucket.label : cleaned || bucket.label,
     key: bucket.key,
     tone: bucket.tone,
+    regionCode,
   };
 }
 
@@ -1022,6 +1489,7 @@ export function buildAudioServerPanelModel(params: {
   activeEmbeddedAudioId: string | null;
   activeQualityLabel?: string;
   activeSubtitlesCount?: number;
+  preferredAudio?: PreferredAudioSetting;
 }): AudioServerPanelModel {
   const {
     groupedServers,
@@ -1029,6 +1497,7 @@ export function buildAudioServerPanelModel(params: {
     activeEmbeddedAudioId,
     activeQualityLabel,
     activeSubtitlesCount = 0,
+    preferredAudio = 'ALL',
   } = params;
 
   const flatItems: OrganizedServerOption[] = [];
@@ -1052,7 +1521,10 @@ export function buildAudioServerPanelModel(params: {
       isActive && embeddedAudioTracks.length > 0
         ? embeddedAudioTracks
         : option.audioTracks || [];
-    const isMultiAudio = display.isMultiAudio || rawTracks.length > 1;
+    const isMultiAudio =
+      isActive && embeddedAudioTracks.length > 0
+        ? rawTracks.length > 1
+        : display.isMultiAudio || rawTracks.length > 1;
     if (display.isTorrent) hasTorrents = true;
     else if (!display.isOffline) hasNonTorrents = true;
 
@@ -1068,13 +1540,11 @@ export function buildAudioServerPanelModel(params: {
     );
 
     const showInlineChips = isMultiAudio || (display.isTorrent && rawTracks.length > 0);
+    const chipRegionById = new Map<string, string | null>();
     const trackChips: AudioServerTrackChip[] = showInlineChips
-      ? rawTracks.map((track) => {
-          const formatted = formatTrackChipLabel(
-            track,
-            duplicateBuckets,
-            display.isTorrent && rawTracks.length === 1
-          );
+      ? tellAudioChipsApart(rawTracks.map((track) => {
+          const formatted = formatTrackChipLabel(track, duplicateBuckets);
+          chipRegionById.set(track.id, formatted.regionCode);
           const isChipActive =
             isActive &&
             (activeEmbeddedAudioId
@@ -1087,16 +1557,32 @@ export function buildAudioServerPanelModel(params: {
             tone: formatted.tone,
             isActive: isChipActive,
           };
-        })
+        }), rawTracks)
       : [];
 
-    // If a single-audio torrent has no explicit audioTracks array, synthesize a clean chip from its audioType
+    trackChips.sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      const rankDiff =
+        getAudioPriorityRank(a.languageKey, preferredAudio) -
+        getAudioPriorityRank(b.languageKey, preferredAudio);
+      if (rankDiff !== 0) return rankDiff;
+      if (a.languageKey === 'PT' && b.languageKey === 'PT') {
+        const ptDiff =
+          getPortugueseRegionRank(chipRegionById.get(a.id)) -
+          getPortugueseRegionRank(chipRegionById.get(b.id));
+        if (ptDiff !== 0) return ptDiff;
+      }
+      return a.label.localeCompare(b.label, 'pt-BR', { sensitivity: 'base' });
+    });
+
+    // A single-audio torrent with no track list yet: its language as deduced from the release name
+    // (dubbed: Portuguese; subtitled: Japanese), until the file's own tracks replace it.
     if (display.isTorrent && trackChips.length === 0) {
       if (display.audioType === 'DUB') {
         trackChips.push({
           id: `${option.nume}:pt`,
           languageKey: 'PT',
-          label: 'Português · Dublado',
+          label: 'Português',
           tone: 'emerald',
           isActive,
         });
@@ -1104,7 +1590,7 @@ export function buildAudioServerPanelModel(params: {
         trackChips.push({
           id: `${option.nume}:jp`,
           languageKey: 'JP',
-          label: 'Japonês · Original',
+          label: 'Japonês',
           tone: 'sky',
           isActive,
         });
@@ -1119,8 +1605,19 @@ export function buildAudioServerPanelModel(params: {
     }
 
     if (display.isOffline) {
-      singleBadge = { label: 'Offline', tone: 'emerald' };
-      if (display.audioType === 'DUB') filterKeySet.add('PT');
+      const offlineAudioLabel = display.isMultiAudio
+        ? 'Multi-áudio'
+        : display.audioType === 'DUB'
+          ? 'Dublado'
+          : display.audioType === 'LEG'
+            ? 'Legendado'
+            : null;
+      singleBadge = {
+        label: offlineAudioLabel ? `Offline · ${offlineAudioLabel}` : 'Offline',
+        tone: 'emerald',
+      };
+      if (display.isMultiAudio) filterKeySet.add('MULTI');
+      else if (display.audioType === 'DUB') filterKeySet.add('PT');
       else if (display.audioType === 'LEG') filterKeySet.add('JP');
     } else if (isMultiAudio) {
       filterKeySet.add('MULTI');
@@ -1158,7 +1655,7 @@ export function buildAudioServerPanelModel(params: {
     }
 
     const tm = option.torrentMeta;
-    const resolution =
+    const rawResolution =
       tm?.resolution ||
       (option.qualityLabel &&
       option.qualityLabel.trim().toLowerCase() !== display.serverName.trim().toLowerCase()
@@ -1167,6 +1664,7 @@ export function buildAudioServerPanelModel(params: {
       (isActive && isConcreteQualityLabel(activeQualityLabel)
         ? activeQualityLabel!.trim()
         : undefined);
+    const resolution = rawResolution ? stripRedundantQualityTierText(rawResolution) : undefined;
 
     const resolutionHeight = parseResolutionHeight(resolution || display.serverName);
     if (resolutionHeight > 0) {
@@ -1187,8 +1685,12 @@ export function buildAudioServerPanelModel(params: {
 
     if (display.isTorrent) {
       if (resolution) torrentMetaBeforeSeeds.push(resolution);
+      if (tm?.videoCodec) torrentMetaBeforeSeeds.push(tm.videoCodec);
       if (tm?.container) torrentMetaBeforeSeeds.push(tm.container.toUpperCase());
       if (tm?.sizeLabel) torrentMetaBeforeSeeds.push(tm.sizeLabel);
+      if (isMultiAudio && trackChips.length === 0) {
+        torrentMetaAfterSeeds.push('Multi-áudio');
+      }
       if (subtitleCount > 0) {
         torrentMetaAfterSeeds.push(
           subtitleCount === 1 ? '1 legenda' : `${subtitleCount} legendas`
@@ -1222,7 +1724,17 @@ export function buildAudioServerPanelModel(params: {
       }
     } else if (display.isOffline) {
       if (resolution) streamMetaParts.push(resolution);
-      if (subtitleCount > 0) {
+      let hasSubMeta = false;
+      for (const part of display.metaParts) {
+        const cleanPart = stripRedundantQualityTierText(part);
+        if (!cleanPart) continue;
+        if (resolution && cleanPart.toLowerCase() === resolution.toLowerCase()) continue;
+        if (/legenda/i.test(cleanPart)) hasSubMeta = true;
+        if (!streamMetaParts.some((existing) => existing.toLowerCase() === cleanPart.toLowerCase())) {
+          streamMetaParts.push(cleanPart);
+        }
+      }
+      if (!hasSubMeta && subtitleCount > 0) {
         streamMetaParts.push(
           subtitleCount === 1 ? '1 legenda salva' : `${subtitleCount} legendas salvas`
         );
@@ -1249,7 +1761,14 @@ export function buildAudioServerPanelModel(params: {
       singleBadge,
       resolution,
       resolutionHeight,
-      sizeLabel: tm?.sizeLabel,
+      sizeLabel:
+        tm?.sizeLabel ||
+        (display.isOffline &&
+        option.offlineMeta?.sizeBytes &&
+        Number.isFinite(option.offlineMeta.sizeBytes) &&
+        option.offlineMeta.sizeBytes > 0
+          ? formatOfflineBytes(option.offlineMeta.sizeBytes)
+          : undefined),
       seedHealth,
       subtitleCount,
       metaLine: streamMetaParts.join(' · '),
@@ -1260,7 +1779,11 @@ export function buildAudioServerPanelModel(params: {
     };
   });
 
-  // Dynamic filter chips: Todos, languages (PT-BR, Japonês, Inglês...), 1080p (if mixed), Torrent (if mixed), Multi-áudio (if present)
+  // Dynamic filter chips: Todos, Dublado, Legendado, other languages (Inglês...), 1080p (if mixed),
+  // Torrent (if mixed), Multi-áudio (if present). The PT key holds the dubbed servers and the
+  // Portuguese tracks, the JP key the subtitled servers and the Japanese tracks, so they are named
+  // "Dublado" and "Legendado": a subtitled server also has Portuguese subtitles.
+  const audioFilterLabels: Record<string, string> = { PT: 'Dublado', JP: 'Legendado' };
   const preferredOrder = ['PT', 'JP', 'EN', 'ES', 'FR', 'DE', 'IT', 'KO', 'ZH', 'RU'];
   const langCounts = new Map<string, { label: string; count: number }>();
   let multiCount = 0;
@@ -1286,7 +1809,7 @@ export function buildAudioServerPanelModel(params: {
         existing.count += 1;
       } else {
         const bucket = normalizeAudioFilterBucket(key);
-        langCounts.set(key, { label: bucket.shortChipLabel, count: 1 });
+        langCounts.set(key, { label: audioFilterLabels[key] ?? bucket.shortChipLabel, count: 1 });
       }
     }
   }
@@ -1333,6 +1856,9 @@ export function sortAudioServerCards(
   mode: AudioServerSortMode = 'quality-desc'
 ): AudioServerCardItem[] {
   return [...cards].sort((a, b) => {
+    if (a.isActive !== b.isActive) {
+      return a.isActive ? -1 : 1;
+    }
     if (a.isOffline !== b.isOffline) {
       return a.isOffline ? -1 : 1;
     }
@@ -1368,9 +1894,9 @@ export function sortAudioServerCards(
   });
 }
 
-type TrackFilterCategory = 'resolution' | 'source' | 'multi' | 'subtitleKind' | 'language';
+export type TrackFilterCategory = 'resolution' | 'source' | 'multi' | 'subtitleKind' | 'language';
 
-function getTrackFilterCategory(chipId: string): TrackFilterCategory {
+export function getTrackFilterCategory(chipId: string): TrackFilterCategory {
   switch (chipId) {
     case '1080P':
       return 'resolution';
@@ -1520,6 +2046,62 @@ export function groupTrackFilterChipsByCategory(
   return { allChip, groups };
 }
 
+/**
+ * Whether the Filtrar list has a choice: an option, besides "Todos", that keeps only part of the
+ * list. Without one the button still shows, and its list says why (describeNothingToFilter).
+ */
+export function hasTrackFilterChoices(
+  filters: readonly AudioServerFilterChip[],
+  totalCount: number
+): boolean {
+  return filters.some((f) => f.id !== 'ALL' && f.count > 0 && f.count < totalCount);
+}
+
+const FILTER_LANGUAGE_NAMES: Record<string, string> = {
+  PT: 'português',
+  JP: 'japonês',
+  EN: 'inglês',
+  ES: 'espanhol',
+  FR: 'francês',
+  DE: 'alemão',
+  IT: 'italiano',
+  KO: 'coreano',
+  ZH: 'chinês',
+  RU: 'russo',
+};
+
+/**
+ * What the Filtrar list says when it has no choice (hasTrackFilterChoices is false): why every
+ * option would show the same list, so whoever looks for the filter finds the reason instead.
+ */
+export function describeNothingToFilter(
+  kind: 'audio' | 'subtitles',
+  filters: readonly AudioServerFilterChip[],
+  totalCount: number
+): string {
+  const n = totalCount;
+  const languages = filters.filter(
+    (f) => f.id !== 'ALL' && getTrackFilterCategory(f.id) === 'language'
+  );
+  const only = languages.length === 1 && languages[0].count === n ? languages[0].id : null;
+  const language = only ? FILTER_LANGUAGE_NAMES[only] : undefined;
+  let reason = 'nenhuma opção mudaria a lista';
+  if (kind === 'audio') {
+    if (n <= 0) reason = 'este episódio ainda não tem servidores';
+    else if (n === 1) reason = 'este episódio tem só 1 servidor';
+    else if (languages.length === 0) reason = `os ${n} servidores deste episódio não informam o áudio`;
+    else if (only === 'PT') reason = `todos os ${n} servidores deste episódio são dublados`;
+    else if (only === 'JP') reason = `todos os ${n} servidores deste episódio são legendados`;
+    else if (language) reason = `todos os ${n} servidores deste episódio estão em ${language}`;
+  } else {
+    if (n <= 0) reason = 'este episódio não tem legendas';
+    else if (n === 1) reason = 'só há 1 legenda';
+    else if (languages.length === 0) reason = `as ${n} legendas não informam o idioma`;
+    else if (language) reason = `todas as ${n} legendas estão em ${language}`;
+  }
+  return `Nada para filtrar: ${reason}.`;
+}
+
 function inferSubtitleKind(
   label: string,
   explicitKind?: 'full' | 'signs' | 'sdh'
@@ -1536,6 +2118,7 @@ function inferSubtitleKind(
 
 function inferSubtitleFormatBadge(format?: string, url?: string): string | undefined {
   const cleaned = (format || '').replace(/^\./, '').trim().toUpperCase();
+  if (cleaned === 'BITMAP') return 'PGS';
   if (cleaned) return cleaned;
   if (url) {
     const m = url.match(/\.(ass|ssa|srt|vtt|sup|pgs)(?:[?#]|$)/i);
@@ -1567,6 +2150,8 @@ export function buildSubtitlePanelModel(params: {
     language?: string;
     format?: string;
     kind?: 'full' | 'signs' | 'sdh';
+    /** The name the file gives it. */
+    title?: string;
     isLocal?: boolean;
   }>;
   activeSubId: string;
@@ -1582,15 +2167,35 @@ export function buildSubtitlePanelModel(params: {
     : 'Servidor atual';
 
   let trackCounter = 0;
+  const displayLabelOf = (sub: (typeof activeServerSubtitles)[number]) =>
+    !sub.isLocal && isRawProbedTrackTitle(sub.label) ? formatProbedTrackLabel(sub.language, sub.label) : sub.label;
+  const labelCounts = new Map<string, number>();
+  for (const sub of activeServerSubtitles) {
+    const label = displayLabelOf(sub);
+    labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
+  }
+
+  const subRegionById = new Map<string, string | null>();
 
   for (const sub of activeServerSubtitles) {
     trackCounter += 1;
-    const code = formatLanguageShortCode(sub.language || sub.label);
-    const bucket = normalizeAudioFilterBucket(sub.language || sub.label);
-    const kind = inferSubtitleKind(sub.label, sub.kind);
+    const displayLabel = displayLabelOf(sub);
+    const code = formatLanguageShortCode(sub.language || displayLabel);
+    subRegionById.set(
+      sub.id,
+      formatTrackLanguageShortCode({
+        language: sub.language,
+        label: displayLabel,
+        title: sub.title,
+      }) || code
+    );
+    const bucket = normalizeAudioFilterBucket(sub.language || displayLabel);
+    const kind = inferSubtitleKind(displayLabel, sub.kind);
     const formatBadge = inferSubtitleFormatBadge(sub.format);
 
     const detailParts: string[] = [`Faixa #${trackCounter}`];
+    const title = cleanTrackTitle(sub.title);
+    if (title && (labelCounts.get(displayLabel) || 0) > 1) detailParts.unshift(`“${title}”`);
     if (sub.isLocal) {
       detailParts.push('Legenda externa sincronizada');
     } else {
@@ -1606,7 +2211,7 @@ export function buildSubtitlePanelModel(params: {
     items.push({
       key: code || sub.id,
       id: sub.id,
-      label: sub.label,
+      label: displayLabel,
       isActive: activeSubId === sub.id,
       isInActiveServer: true,
       isLocal: Boolean(sub.isLocal),
@@ -1621,11 +2226,37 @@ export function buildSubtitlePanelModel(params: {
     });
   }
 
-  // Sort signs/forced before full inside priority language so dubbed viewers see Placas/Sinais first
+  // Pin active subtitle first in its group; keep fixed Português (PT-BR -> PT -> PT-PT) -> Inglês
+  // -> alphabetical (pt-BR) order independent of raw container track order.
   const priorityItems = items
     .filter((i) => i.isPriorityLanguage)
-    .sort((a, b) => (a.kind === 'signs' ? -1 : 0) - (b.kind === 'signs' ? -1 : 0));
-  const otherItems = items.filter((i) => !i.isPriorityLanguage);
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      const ptRegionDiff =
+        getPortugueseRegionRank(subRegionById.get(a.id)) -
+        getPortugueseRegionRank(subRegionById.get(b.id));
+      if (ptRegionDiff !== 0) return ptRegionDiff;
+      const signsDiff = (a.kind === 'signs' ? -1 : 0) - (b.kind === 'signs' ? -1 : 0);
+      if (signsDiff !== 0) return signsDiff;
+      const labelDiff = a.label.localeCompare(b.label, 'pt-BR', { sensitivity: 'base' });
+      if (labelDiff !== 0) return labelDiff;
+      return a.detailLine.localeCompare(b.detailLine, 'pt-BR', { sensitivity: 'base' });
+    });
+  const otherItems = items
+    .filter((i) => !i.isPriorityLanguage)
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      const rankA = a.languageKey === 'EN' ? 0 : 1;
+      const rankB = b.languageKey === 'EN' ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      const langDiff = a.languageLabel.localeCompare(b.languageLabel, 'pt-BR', {
+        sensitivity: 'base',
+      });
+      if (langDiff !== 0) return langDiff;
+      const labelDiff = a.label.localeCompare(b.label, 'pt-BR', { sensitivity: 'base' });
+      if (labelDiff !== 0) return labelDiff;
+      return a.detailLine.localeCompare(b.detailLine, 'pt-BR', { sensitivity: 'base' });
+    });
 
   const langCounts = new Map<string, { label: string; count: number }>();
   let signsCount = 0;
@@ -1638,14 +2269,13 @@ export function buildSubtitlePanelModel(params: {
     if (item.kind === 'signs') signsCount += 1;
   }
 
-  const preferredOrder = ['PT', 'EN', 'ES', 'JP', 'FR', 'DE', 'IT', 'KO', 'ZH', 'RU'];
   const orderedLangs = Array.from(langCounts.keys()).sort((a, b) => {
-    const ia = preferredOrder.indexOf(a);
-    const ib = preferredOrder.indexOf(b);
-    if (ia !== -1 && ib !== -1) return ia - ib;
-    if (ia !== -1) return -1;
-    if (ib !== -1) return 1;
-    return a.localeCompare(b);
+    const rank = (k: string) => (k === 'PT' ? 0 : k === 'EN' ? 1 : 2);
+    const rankDiff = rank(a) - rank(b);
+    if (rankDiff !== 0) return rankDiff;
+    return langCounts
+      .get(a)!
+      .label.localeCompare(langCounts.get(b)!.label, 'pt-BR', { sensitivity: 'base' });
   });
 
   const filters: AudioServerFilterChip[] = [
@@ -1673,6 +2303,71 @@ function extractConciseTorrentName(serverName: string, releaseGroup?: string): s
   const bracketMatch = serverName.match(/^\[([^\]]{2,32})\]/);
   if (bracketMatch) return bracketMatch[1].trim();
   return serverName;
+}
+
+const PT_BR_SUB_HINT_RE =
+  /(?:^|[\s\-_/()[\].,:|])(?:pt[-_]?br|pob|pb|brasil|brazil|brazilian|brasileiro)(?:$|[\s\-_/()[\].,:|])/i;
+
+/**
+ * Selects the best default subtitle track ID for web playback:
+ * - For non-Portuguese audio (Japanese/English/subtitled): prioritizes PT-BR Full ("Completa")
+ *   ahead of PT-PT Full, SDH, Forced/Signs, and only falls back to MKV's default (usually English)
+ *   when no Portuguese subtitle is available.
+ * - For Portuguese dubbed audio: picks PT-BR Forced/Signs ("Placas/Sinais") when available,
+ *   or 'off' so full dialogue subtitles are not forced over a Portuguese dub.
+ */
+export function pickPreferredWebSubtitleId(
+  entries: ReadonlyArray<{
+    id: string;
+    label: string;
+    language?: string;
+    title?: string;
+    format?: string;
+    kind?: 'full' | 'signs' | 'sdh';
+    isDefault?: boolean;
+  }>,
+  options?: { isPortugueseAudio?: boolean }
+): string {
+  if (!entries.length) return 'off';
+  const dubbedPt = Boolean(options?.isPortugueseAudio);
+
+  let bestId: string | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const entry of entries) {
+    const combined = `${entry.label || ''} ${entry.language || ''} ${entry.title || ''}`;
+    const bucket = normalizeAudioFilterBucket(combined);
+    if (bucket.key !== 'PT') continue;
+    const kind = inferSubtitleKind(`${entry.label || ''} ${entry.title || ''}`, entry.kind);
+    const isBr = PT_BR_SUB_HINT_RE.test(combined);
+    const textBonus = entry.format === 'bitmap' ? -15 : 0;
+
+    if (dubbedPt) {
+      if (kind !== 'signs') continue;
+      const score = (isBr ? 100 : 50) + 20 + textBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = entry.id;
+      }
+    } else {
+      let score = (isBr ? 100 : 40) + textBonus;
+      if (kind === 'signs') score -= 60;
+      else if (kind === 'sdh') score += 30;
+      else score += 60;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = entry.id;
+      }
+    }
+  }
+
+  if (bestId) return bestId;
+  if (dubbedPt) return 'off';
+
+  const textEntries = entries.filter((e) => e.format !== 'bitmap');
+  const pool = textEntries.length > 0 ? textEntries : entries;
+  const defaultEntry = pool.find((e) => e.isDefault);
+  return (defaultEntry ?? pool[0]).id;
 }
 
 export function buildActiveTrackContextSummary(params: {
@@ -1723,9 +2418,10 @@ export function groupEpisodeServersByAudio(
     fallbackAudio?: AudioType;
     activeOptionNume?: string | null;
     leadAudio?: 'DUB' | 'LEG' | null;
+    preferredAudio?: PreferredAudioSetting;
   } = {}
 ): GroupedEpisodeServers {
-  const { fallbackAudio, activeOptionNume, leadAudio } = params;
+  const { fallbackAudio, activeOptionNume, leadAudio, preferredAudio = 'ALL' } = params;
 
   let offlineOption: OrganizedServerOption | null = null;
   const buckets: Record<ServerAudioBucket, OrganizedServerOption[]> = {
@@ -1740,7 +2436,7 @@ export function groupEpisodeServersByAudio(
   let activeProviderName: string | null = null;
 
   for (const opt of options) {
-    const display = formatCleanServerOptionDisplay(opt, fallbackAudio);
+    const display = formatCleanServerOptionDisplay(opt, fallbackAudio, preferredAudio);
     const isActive = Boolean(activeOptionNume && opt.nume === activeOptionNume);
     const item: OrganizedServerOption = { option: opt, display, isActive };
 
@@ -1825,9 +2521,12 @@ export function groupEpisodeServersByAudio(
   };
 }
 
+/** What {@link formatCompactAudioBarLabel} returns when the active audio is not known. */
+export const GENERIC_AUDIO_BAR_LABEL = 'Áudio';
+
 /**
- * Formats a compact, readable label for the player control bar audio/subtitle button
- * (e.g. 'PT-BR', 'JP', 'DUB', 'LEG', 'MULTI') without ever clipping or wrapping.
+ * Formats a compact, readable label for the player control bar audio button
+ * (e.g. 'PT', 'JP', 'EN', 'DUB', 'LEG', 'MULTI') matching the subtitle bar's 2-letter code style.
  */
 export function formatCompactAudioBarLabel(params: {
   activeEmbeddedTrack?: AudioTrackOption | null;
@@ -1835,12 +2534,10 @@ export function formatCompactAudioBarLabel(params: {
 }): string {
   const { activeEmbeddedTrack, activeServerAudio } = params;
   if (activeEmbeddedTrack) {
-    const lang = (activeEmbeddedTrack.language || activeEmbeddedTrack.label || '').trim().toLowerCase();
-    if (/^pt[-_]?br|portugu[eê]s.*br|brazil/i.test(lang)) return 'PT-BR';
-    if (/^pt\b|portugu[eê]s/i.test(lang)) return 'PT';
-    if (/^ja\b|^jpn\b|japon[eê]s|japanese/i.test(lang)) return 'JP';
-    if (/^en\b|^eng\b|ingl[eê]s|english/i.test(lang)) return 'EN';
-    if (/^es\b|^spa\b|espanhol|spanish/i.test(lang)) return 'ES';
+    const code =
+      formatLanguageShortCode(activeEmbeddedTrack.language) ||
+      formatLanguageShortCode(activeEmbeddedTrack.label);
+    if (code) return code.split('-')[0];
     if (activeEmbeddedTrack.language && activeEmbeddedTrack.language.length <= 5) {
       return activeEmbeddedTrack.language.toUpperCase();
     }
@@ -1848,7 +2545,7 @@ export function formatCompactAudioBarLabel(params: {
   if (activeServerAudio === 'DUB') return 'DUB';
   if (activeServerAudio === 'LEG') return 'LEG';
   if (activeServerAudio === 'MULTI') return 'MULTI';
-  return 'Áudio';
+  return GENERIC_AUDIO_BAR_LABEL;
 }
 
 export interface AlternateAudioNextEpisode {

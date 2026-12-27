@@ -20,17 +20,18 @@ export function MediaPoster({
   priority = false,
 }: MediaPosterProps) {
   const [failedUrls, setFailedUrls] = useState<string[]>([]);
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [shown, setShown] = useState<{ src: string; alt: string } | null>(null);
   const activeSrc = pickImageWithFallback([src, fallbackSrc], failedUrls);
-  const loaded = Boolean(activeSrc && loadedSrc === activeSrc);
+  // While another image of the same thing loads, the browser keeps the one that it already has
+  const loaded = Boolean(activeSrc && shown && (shown.src === activeSrc || shown.alt === alt));
 
   const imgRefCallback = useCallback(
     (node: HTMLImageElement | null) => {
       if (node && activeSrc && node.complete && node.naturalWidth > 0) {
-        setLoadedSrc(activeSrc);
+        setShown({ src: activeSrc, alt });
       }
     },
-    [activeSrc]
+    [activeSrc, alt]
   );
 
   const ratioClass = aspect === 'landscape' ? 'aspect-video' : 'aspect-[2/3]';
@@ -49,7 +50,7 @@ export function MediaPoster({
           fetchPriority={priority ? 'high' : 'auto'}
           draggable={false}
           referrerPolicy="no-referrer"
-          onLoad={() => setLoadedSrc(activeSrc)}
+          onLoad={() => setShown({ src: activeSrc, alt })}
           onError={() =>
             setFailedUrls((prev) => (prev.includes(activeSrc) ? prev : [...prev, activeSrc]))
           }

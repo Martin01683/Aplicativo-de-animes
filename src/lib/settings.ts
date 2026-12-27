@@ -16,11 +16,23 @@ import {
   type MetadataFieldRulesMap,
   type MetadataPriorityOverrides,
 } from './catalog/metadataPriorities.ts';
+import {
+  createDefaultMediaReleaseConfig,
+  sanitizeMediaReleaseConfig,
+} from './releases/releaseEvaluator.ts';
+import type { MediaReleaseConfig } from './releases/types.ts';
+import {
+  createDefaultTorrentIndexersSettings,
+  sanitizeTorrentIndexersSettings,
+  type TorrentIndexersSettings,
+} from './torrents/indexerTypes.ts';
 import type {
   CalendarDubLanguage,
   CalendarLayout,
   LiveChartScheduleMode,
 } from './types.ts';
+
+export type TorrentSourcePriority = 'http-first' | 'torrent-first';
 
 export type EpisodeCheckIntervalMinutes = 0 | 15 | 30 | 60;
 export type AppUpdateIntervalHours = 6 | 24 | 168;
@@ -68,6 +80,10 @@ export interface AppSettings {
   metadataGlobalDisabledSources: CatalogServiceId[];
   metadataFieldRules: MetadataFieldRulesMap;
   metadataWarningAccepted: boolean;
+  mediaReleases: MediaReleaseConfig;
+  torrentIndexers: TorrentIndexersSettings;
+  torrentSourcePriority: TorrentSourcePriority;
+  allowHttpToTorrentFailover: boolean;
 }
 
 export interface AppSettingsMeta {
@@ -107,6 +123,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   metadataGlobalDisabledSources: [],
   metadataFieldRules: {},
   metadataWarningAccepted: false,
+  mediaReleases: createDefaultMediaReleaseConfig(),
+  torrentIndexers: createDefaultTorrentIndexersSettings(),
+  torrentSourcePriority: 'http-first',
+  allowHttpToTorrentFailover: true,
 };
 
 export const DEFAULT_APP_SETTINGS_META: AppSettingsMeta = {
@@ -163,6 +183,10 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       metadataGlobalDisabledSources: [],
       metadataFieldRules: {},
       metadataWarningAccepted: false,
+      mediaReleases: createDefaultMediaReleaseConfig(),
+      torrentIndexers: createDefaultTorrentIndexersSettings(),
+      torrentSourcePriority: 'http-first',
+      allowHttpToTorrentFailover: DEFAULT_APP_SETTINGS.allowHttpToTorrentFailover,
     };
   }
   const input = raw as Record<string, unknown>;
@@ -277,12 +301,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
         : DEFAULT_APP_SETTINGS.autoPlayNextEpisode,
     videoScale: sanitizeVideoScaleMode(input.videoScale),
     maxConcurrentDownloads: sanitizeMaxConcurrentDownloads(input.maxConcurrentDownloads),
-    episodeSources: sanitizeEpisodeSources(input.episodeSources)
-      .filter((s) => s.builtIn)
-      .map((s) => ({
-        ...s,
-        enabled: true,
-      })),
+    episodeSources: sanitizeEpisodeSources(input.episodeSources).filter((s) => s.builtIn),
     metadataPriorities: sanitizedMetadata.metadataPriorities,
     metadataDisabledCapabilities: sanitizedMetadata.metadataDisabledCapabilities,
     metadataGlobalDisabledSources: sanitizedMetadata.metadataGlobalDisabledSources,
@@ -291,6 +310,14 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
       typeof input.metadataWarningAccepted === 'boolean'
         ? input.metadataWarningAccepted
         : DEFAULT_APP_SETTINGS.metadataWarningAccepted,
+    mediaReleases: sanitizeMediaReleaseConfig(input.mediaReleases),
+    torrentIndexers: sanitizeTorrentIndexersSettings(input.torrentIndexers),
+    torrentSourcePriority:
+      input.torrentSourcePriority === 'torrent-first' ? 'torrent-first' : 'http-first',
+    allowHttpToTorrentFailover:
+      typeof input.allowHttpToTorrentFailover === 'boolean'
+        ? input.allowHttpToTorrentFailover
+        : DEFAULT_APP_SETTINGS.allowHttpToTorrentFailover,
   };
 }
 

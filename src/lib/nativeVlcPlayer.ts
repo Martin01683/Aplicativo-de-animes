@@ -1,11 +1,22 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { isEpisodeAvailableOnServer } from './episodeAvailability';
+import { inferPlayerOptionAudioType } from './episodeServers';
 import { canonicalEpisodeKey as canonicalKey } from './favoriteAlerts';
+import { buildNativePlayerMenuModel, type NativeMenuModel, type NativeMenuState } from './nativePlayerMenu';
+import {
+  nativeMenuFallbackAudio,
+  rememberNativeMenuLaunch,
+  rememberNativeMenuServers,
+  resolveNativeMenuInput,
+  type NativeMenuLaunchContext,
+} from './nativePlayerMenuStore';
 import type { VideoScaleMode } from './playbackProgress';
+import { measuredServerFacts } from './serverFailover';
 import type {
   AnimeAudioTrackData,
   AnimeDetails,
   AnimeEpisodeLink,
+  AudioType,
   PlayerOption,
   StreamQuality,
   SubtitleTrack,
@@ -34,8 +45,18 @@ export interface NativeVlcPlayOptions {
   hasNext?: boolean;
   prevUrl?: string;
   nextUrl?: string;
+  upcomingNextNoticeTitle?: string;
+  upcomingNextNoticeBody?: string;
+  alternateAudioNext?: {
+    audio: 'DUB' | 'LEG';
+    episodeUrl: string;
+    episodeTag: string;
+    episodeTitle?: string;
+  };
   skipIntroSeconds?: number;
   autoPlayNextEpisode?: boolean;
+  /** The "Permitir troca de HTTP para Torrent" option, for the app's failover rule. */
+  allowTorrentFailover?: boolean;
 }
 
 export interface NativeVlcVisitedEpisode {
@@ -79,9 +100,18 @@ export interface NativeVlcPlayerPlugin {
   }): Promise<{ updated: boolean }>;
   consumePendingSession(): Promise<{ session: NativeVlcPlayResult | null }>;
   clearEpisodeProgress(options: { clearAll?: boolean; urls?: string[] }): Promise<void>;
+  updateMenuModel(options: {
+    episodeUrl: string;
+    revision: number;
+    model: NativeMenuModel;
+  }): Promise<{ accepted: boolean }>;
   addListener(
     eventName: 'episodeChanged',
     listenerFunc: (event: NativeVlcEpisodeChangedEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener(
+    eventName: 'menuState',
+    listenerFunc: (state: NativeMenuState) => void
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -153,10 +183,13 @@ export function resolveSeriesPrevNext(
   const ascending = isSeriesEpisodeListAscending(episodes);
   const prevStep = ascending ? -1 : 1;
   const nextStep = ascending ? 1 : -1;
+  // Two episodes may be in one video, which is then the same address
+  const isAnotherVideo = (ep: AnimeEpisodeLink) =>
+    isEpisodeAvailableOnServer(ep) && !isSameEpisodeUrl(ep.url, currentUrl);
 
   let prevUrl: string | undefined;
   for (let i = currentIndex + prevStep; i >= 0 && i < episodes.length; i += prevStep) {
-    if (isEpisodeAvailableOnServer(episodes[i])) {
+    if (isAnotherVideo(episodes[i])) {
       prevUrl = episodes[i].url;
       break;
     }
@@ -164,7 +197,7 @@ export function resolveSeriesPrevNext(
 
   let nextUrl: string | undefined;
   for (let i = currentIndex + nextStep; i >= 0 && i < episodes.length; i += nextStep) {
-    if (isEpisodeAvailableOnServer(episodes[i])) {
+    if (isAnotherVideo(episodes[i])) {
       nextUrl = episodes[i].url;
       break;
     }
@@ -280,12 +313,43 @@ export function withVisitedEpisodeArtwork(
   };
 }
 
+/**
+ * Each server goes to the native player with what the app's failover rule (failoverRule.ts) needs
+ * to know about it, worked out here as the web does: its audio, the resolution the player measured,
+ * whether it has its own direct link and whether it failed a short while ago (VlcPlayerActivity
+ * reads them for ServerFailoverRule.java).
+ */
+export function withFailoverFacts(
+  options: readonly PlayerOption[],
+  fallbackAudio?: AudioType | null
+): PlayerOption[] {
+  return options.map((opt) => {
+    const measured = measuredServerFacts(opt);
+    return {
+      ...opt,
+      failoverAudio: inferPlayerOptionAudioType(opt, fallbackAudio ?? undefined),
+      failoverHeight: measured.height,
+      failoverDirectLink: Boolean(opt.directStreamUrl && opt.directStreamUrl.trim()),
+      failoverUnavailable: measured.unavailable,
+    } as PlayerOption;
+  });
+}
+
 export async function playWithNativeVlc(
-  options: NativeVlcPlayOptions
+  options: NativeVlcPlayOptions,
+  menuContext?: NativeMenuLaunchContext
 ): Promise<NativeVlcPlayResult> {
-  return NativeVlcPlayer.play(
-    options.options ? { ...options, options: withUncensoredServerLabels(options.options) } : options
-  );
+  const normalizedOptions = options.options
+    ? {
+        ...options,
+        options: withFailoverFacts(
+          withUncensoredServerLabels(options.options),
+          menuContext?.fallbackAudio
+        ),
+      }
+    : options;
+  rememberNativeMenuLaunch(normalizedOptions, menuContext ?? {});
+  return NativeVlcPlayer.play(normalizedOptions);
 }
 
 export async function setNativeVlcVideoScale(videoScale: VideoScaleMode): Promise<void> {
@@ -302,15 +366,44 @@ export async function updateNativeVlcServerOptions(
   options: readonly PlayerOption[]
 ): Promise<boolean> {
   if (!isAndroidNativeVlcSupported() || !episodeUrl || !options.length) return false;
+  rememberNativeMenuServers(episodeUrl, options);
   try {
     const res = await NativeVlcPlayer.updateServerOptions({
       episodeUrl,
-      options: withUncensoredServerLabels(options),
+      options: withFailoverFacts(withUncensoredServerLabels(options), nativeMenuFallbackAudio(episodeUrl)),
     });
     return Boolean(res?.updated);
   } catch {
     return false;
   }
+}
+
+interface PlaceOfEpisode {
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+}
+
+/** The season and the number of the episode that the native player went to by itself. */
+export function placeOfNativeEpisode(
+  { episodeUrl, title = '' }: Pick<NativeVlcEpisodeChangedEvent, 'episodeUrl' | 'title'>,
+  known: PlaceOfEpisode | null | undefined
+): { seasonNumber: number; episodeNumber: number } {
+  const seasonXEpisode = episodeUrl.match(/-0?(\d{1,2})x0?(\d{1,4})(?:[-/?#]|$)/i);
+  const special = title.match(/\b(?:OVA|OAD|ESP|Especial|Special)\s*0?(\d{1,3})\b/i)?.[1];
+  const season =
+    seasonXEpisode?.[1] ??
+    (special ? 0 : undefined) ??
+    title.match(/(?:temporada|season|\bT|\bS)\s*0?(\d{1,2})\b/i)?.[1] ??
+    episodeUrl.match(/(?:temporada|season|\/s)0?(\d{1,2})\b/i)?.[1];
+  const episode =
+    seasonXEpisode?.[2] ??
+    special ??
+    episodeUrl.match(/(?:episodio|episode|ep)[-_]?0?(\d{1,4})\b/i)?.[1] ??
+    title.match(/(?:epis[oó]dio|ep\.?)\s*0?(\d{1,4})\b/i)?.[1];
+  return {
+    seasonNumber: known?.seasonNumber ?? Number(season ?? 1),
+    episodeNumber: known?.episodeNumber ?? Number(episode ?? 1),
+  };
 }
 
 export async function addNativeVlcEpisodeChangedListener(
@@ -321,6 +414,33 @@ export async function addNativeVlcEpisodeChangedListener(
   }
   try {
     const handle = await NativeVlcPlayer.addListener('episodeChanged', listener);
+    return () => handle.remove();
+  } catch {
+    return async () => {};
+  }
+}
+
+/**
+ * Answers every menu state the native player publishes with the menu model built by the web rules.
+ * Returns the function that stops listening.
+ */
+export async function startNativePlayerMenuBridge(): Promise<() => Promise<void>> {
+  if (!isAndroidNativeVlcSupported()) {
+    return async () => {};
+  }
+  try {
+    const handle = await NativeVlcPlayer.addListener('menuState', (state) => {
+      let model: NativeMenuModel;
+      try {
+        model = buildNativePlayerMenuModel(resolveNativeMenuInput(state));
+      } catch (error) {
+        console.warn('[nativePlayerMenu]', error);
+        return;
+      }
+      NativeVlcPlayer.updateMenuModel({ episodeUrl: state.episodeUrl, revision: state.revision, model }).catch(
+        (error: unknown) => console.warn('[nativePlayerMenu]', error)
+      );
+    });
     return () => handle.remove();
   } catch {
     return async () => {};

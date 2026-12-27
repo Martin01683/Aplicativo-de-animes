@@ -167,6 +167,12 @@ test('sanitizeAppSettings preserves valid user values and migrates legacy remove
   ]);
   assert.equal(sanitizedCaps.metadataWarningAccepted, true);
   assert.equal('catalogCredentials' in sanitizedCaps, false);
+  assert.equal(DEFAULT_APP_SETTINGS.allowHttpToTorrentFailover, true);
+  assert.equal(sanitizeAppSettings({}).allowHttpToTorrentFailover, true);
+  assert.equal(sanitizeAppSettings({ allowHttpToTorrentFailover: false }).allowHttpToTorrentFailover, false);
+  assert.equal(DEFAULT_APP_SETTINGS.torrentIndexers.options.seeding.enabled, false);
+  assert.equal(DEFAULT_APP_SETTINGS.torrentIndexers.indexers[0].seeding.enabled, false);
+  assert.doesNotMatch(modalTsx, /Desativado por padrão para evitar conexões P2P automáticas/);
   assert.equal(DEFAULT_APP_SETTINGS.metadataWarningAccepted, false);
 });
 

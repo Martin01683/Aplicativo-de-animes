@@ -38,7 +38,7 @@ export default defineConfig({
         test: {
           name: 'unit',
           environment: 'node',
-          include: ['src/lib/**/*.test.ts'],
+          include: ['src/lib/**/*.test.ts', 'src/stores/**/*.test.ts'],
           exclude: ['node_modules/**', 'dist/**', ...legacyNodeTests],
         },
       },

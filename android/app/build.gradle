@@ -17,8 +17,8 @@ apply plugin: 'com.android.application'
 //   ANDROID_KEYSTORE_PASSWORD  senha do keystore
 //   ANDROID_KEY_ALIAS          alias da chave dentro do keystore
 //   ANDROID_KEY_PASSWORD       senha da chave
-//   APP_VERSION_CODE           inteiro que sempre cresce a cada build (padrão: 1)
-//   APP_VERSION_NAME           versão exibida ao usuário (padrão: "1.0")
+//   APP_VERSION_CODE           inteiro monotônico que sempre cresce a cada build (padrão: 1; no CI: 100000000 + run*100 + attempt)
+//   APP_VERSION_NAME           versão CalVer exibida ao usuário, ex.: "2026.12.1" (padrão local: "1.0")
 //
 // Sem as variáveis de keystore, `assembleRelease` gera um APK NÃO assinado
 // (app-release-unsigned.apk), que o Android se recusa a instalar.
@@ -87,6 +87,10 @@ android {
         }
     }
     buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-teste"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -106,12 +110,18 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
     implementation "org.videolan.android:libvlc-all:3.7.8"
+    implementation "org.libtorrent4j:libtorrent4j:2.1.0-39"
+    implementation "org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39"
+    implementation "org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39"
+    implementation "org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-39"
     implementation "org.brotli:dec:0.1.2"
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1") {
         exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
         exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'
     }
     testImplementation "junit:junit:$junitVersion"
+    // Real org.json for JVM unit tests (android.jar only has stubs).
+    testImplementation "org.json:json:20250517"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
 }

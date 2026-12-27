@@ -13,19 +13,20 @@ import {
   Film,
   HardDrive,
   Heart,
-  Keyboard,
   Languages,
   Layers,
   Loader2,
   Mic,
+  Play,
   RefreshCw,
+  Search,
   Server,
   Subtitles,
   Trash2,
   Tv,
   X,
 } from 'lucide-react';
-import { apiFetch, getStreamProxyUrl } from '../lib/apiClient';
+import { apiFetch, getStreamProxyUrl, isNativeAndroidApp } from '../lib/apiClient';
 import {
   resolveEffectiveEpisodeSeriesUrl,
   resolveEpisodeAudioBadges,
@@ -46,15 +47,18 @@ import {
 } from '../lib/episodeAvailability';
 import {
   groupEpisodeServersByAudio,
-  inferEpisodeAudioFromMetadata,
   inferPlayerOptionAudioType,
+  matchPendingAudioTrack,
+  orderOptionsBySourcePriority,
+  pickPreferredEmbeddedAudioTrack,
   resolveAudioAwareSeriesNavigation,
+  resolveEpisodeFallbackAudio,
+  type PreferredAudioSetting,
   type ServerAudioBucket,
 } from '../lib/episodeServers';
 import { extractEpisodeNumber, normalizeTopAnimesUrl } from '../lib/favoriteAlerts';
 import {
   findUpcomingNextEpisode,
-  isDesktopShortcutsEnabled,
   isSameEpisodeUrl,
   resolveSeriesEpisodesForEpisode,
   type NativeVlcPlayResult,
@@ -62,6 +66,7 @@ import {
 import {
   extractOfflineMetadataFromOption,
   resolveOfflineDownloadMeta,
+  videoContainerLabel,
 } from '../lib/offlineDownloadMeta';
 import {
   buildOfflinePlayerOption,
@@ -89,17 +94,25 @@ import {
   getCachedEmbed,
   getCachedEpisodeSynopsis,
   readCachedEpisodeTitles,
+  prepareEpisodeVideo,
   resolveEmbedCachedGlobal,
   setCachedEpisodeSynopsis,
   writeCachedEpisodeTitles,
   type MediaNavigationSeed,
 } from '../lib/prefetchCache';
-import { pickBestFailoverServer, pickNextLateArrivingServer } from '../lib/serverFailover';
+import { formatFailoverNotice, settleFailoverProbes } from '../lib/failoverRule';
+import {
+  isTorrentPlayerOption,
+  measuredServerFacts,
+  pickBestFailoverServer,
+  pickNextLateArrivingServer,
+} from '../lib/serverFailover';
 import { formatServerLabel } from '../lib/serverLabel';
 import {
   enrichPlayerOptionWithResolvedMeta,
   extractBestQualityFromResolvedEmbed,
   getCachedServerQuality,
+  parseResolutionHeightFromText,
   probeHlsMasterResolution,
   setCachedServerQuality,
   subscribeServerQualityCache,
@@ -109,6 +122,34 @@ import {
   getEpisodeResumeSeconds,
   subscribeEpisodeProgressCleared,
 } from '../lib/storage';
+import type { EvaluatedRelease, MediaReleaseConfig } from '../lib/releases/types';
+import type { TorrentIndexersSettings } from '../lib/torrents/indexerTypes';
+import {
+  beaconStopTorrentStreamSession,
+  getTorrentOfflineInfo,
+  getTorrentStreamSessionStatus,
+  heartbeatTorrentStreamSession,
+  startTorrentStreamSession,
+  stopTorrentStreamSession,
+  TorrentEngineHttpError,
+  type TorrentStreamStatus,
+} from '../lib/torrents/torrentEngineClient';
+import {
+  buildTorrentOfflineEmbed,
+  pickTorrentVideoUrl,
+  type TorrentVideoSource,
+} from '../lib/torrents/torrentPlayback';
+import { describeDownload, describeTorrentStream } from '../lib/torrents/torrentStatusText';
+import {
+  selectApprovedReleasesForPlayer,
+  type EpisodeTorrentSearchReport,
+} from '../lib/torrents/torrentEpisodeMatcher';
+import {
+  buildProbedTorrentMediaKey,
+  getCachedProbedTorrentMedia,
+  saveCachedProbedTorrentMedia,
+} from '../lib/torrents/probedTorrentMediaCache';
+import { evaluatedReleaseToPlayerOption } from '../lib/torrents/torrentPlayerOption';
 import { formatSynopsisSourceCaption } from '../lib/translation';
 import {
   buildCastMediaPayload,
@@ -120,6 +161,7 @@ import type {
   AnimeEpisodeLink,
   AnimeMediaTag,
   AnimeSynopsisResult,
+  AudioTrackOption,
   AudioType,
   CatalogMediaItem,
   EpisodeDetails,
@@ -133,11 +175,15 @@ import type {
   SubtitleTrack,
 } from '../lib/types';
 import { AnimePlayer } from './AnimePlayer';
+import { EpisodeDownloadPanel } from './EpisodeDownloadPanel';
+import { buildSourceChips, EpisodeSourceChips } from './EpisodeSourceChips';
 import {
   DownloadOptionsModal,
   type DownloadOptionsSelection,
 } from './DownloadOptionsModal';
 import { MediaTagsSection } from './MediaTagsSection';
+import { TorrentReleasesModal } from './releases/TorrentReleasesModal';
+import { detectPlayerHintVariant, PlayerGesturesHint } from './PlayerGesturesHint';
 
 interface EpisodeWorkspaceProps {
   episode: EpisodeDetails;
@@ -154,6 +200,8 @@ interface EpisodeWorkspaceProps {
   initialSeriesAudioType?: AudioType;
   initialSeriesAudioTracks?: Partial<Record<'DUB' | 'LEG', AnimeAudioTrackData>>;
   loadingEpisode?: boolean;
+  /** Still jumping between episodes: this one is on screen, but nothing is asked of the sites yet. */
+  onHold?: boolean;
   loadingExtraServers?: boolean;
   loadingExtraServerNames?: string[];
   onToggleFavorite: (item: CatalogMediaItem, knownLatest?: FavoriteLatestInfo | null) => void;
@@ -198,14 +246,37 @@ interface EpisodeWorkspaceProps {
       promptWebRemote?: () => Promise<void>;
       availableStreams?: StreamQuality[];
       availableSubtitles?: SubtitleTrack[];
+      availableOptions?: PlayerOption[];
     }
   ) => void;
+  onSyncPlayableOptions?: (episodeUrl: string, options: PlayerOption[]) => void;
   offlineDownload?: OfflineDownloadRecord;
   onStartOfflineDownload?: (input: OfflineDownloadInput) => Promise<void> | void;
   onCancelOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onDeleteOfflineDownload?: (idOrUrl: string) => Promise<void> | void;
   onLoadingStateChange?: (loading: boolean) => void;
   metadataPriorityKey?: string;
+  releaseConfig?: MediaReleaseConfig;
+  torrentIndexersSettings?: TorrentIndexersSettings;
+  torrentSourcePriority?: 'http-first' | 'torrent-first';
+  allowHttpToTorrentFailover?: boolean;
+  defaultAudioFilter?: PreferredAudioSetting;
+  onStartTorrentOfflineDownload?: (
+    release: EvaluatedRelease,
+    meta: {
+      episodeUrl: string;
+      title: string;
+      seriesTitle: string;
+      seriesUrl?: string;
+      episodeLabel?: string;
+      poster?: string;
+      isMovie?: boolean;
+      seasonNumber?: number;
+      episodeNumber?: number;
+      prevUrl?: string;
+      nextUrl?: string;
+    }
+  ) => Promise<void> | void;
 }
 
 interface ScopedResolvedEmbed {
@@ -214,9 +285,19 @@ interface ScopedResolvedEmbed {
   data: ResolvedEmbed;
 }
 
-function pickInitialOption(options: PlayerOption[]): PlayerOption | null {
+function pickInitialOption(
+  options: PlayerOption[],
+  sourcePriority: 'http-first' | 'torrent-first' = 'http-first'
+): PlayerOption | null {
+  const offline = options.find((o) => o.nume === OFFLINE_LOCAL_SERVER_NUME);
+  if (offline) return offline;
+  if (sourcePriority === 'torrent-first') {
+    const firstTorrent = options.find(
+      (o) => o.providerKind === 'torrent' || o.sourceKind === 'torrent'
+    );
+    if (firstTorrent) return firstTorrent;
+  }
   return (
-    options.find((o) => o.nume === OFFLINE_LOCAL_SERVER_NUME) ||
     options.find((o) => Boolean(o.directStreamUrl)) ||
     options.find((o) =>
       ['hinatasoul', 'kojima', 'zuplay', 'abyss', 'vidstreaming', 'playerjs', 'direct'].includes(
@@ -227,6 +308,30 @@ function pickInitialOption(options: PlayerOption[]): PlayerOption | null {
     null
   );
 }
+
+function buildPlayerOptionStartKey(option: PlayerOption | null): string {
+  if (!option) return '';
+  return [
+    option.nume,
+    option.providerKind || '',
+    option.sourceKind || '',
+    option.embedUrl || '',
+    option.directStreamUrl || '',
+    option.torrentMeta?.infoHash || '',
+  ].join('::');
+}
+
+/** The saved video ready for the player; null for a torrent's, whose file has to be examined first. */
+function resolveSavedVideoNow(episodeUrl: string, record: OfflineDownloadRecord): ScopedResolvedEmbed | null {
+  if (record.storageKind === 'server-disk') return null;
+  return {
+    episodeUrl,
+    embedUrl: buildOfflinePlayerOption(record).embedUrl,
+    data: buildOfflineResolvedEmbed(record),
+  };
+}
+
+const canBrowserPlay = (mime: string): string => document.createElement('video').canPlayType(mime);
 
 export function EpisodeWorkspace({
   episode,
@@ -243,6 +348,7 @@ export function EpisodeWorkspace({
   initialSeriesAudioType,
   initialSeriesAudioTracks,
   loadingEpisode = false,
+  onHold = false,
   loadingExtraServers = false,
   loadingExtraServerNames = [],
   onToggleFavorite,
@@ -265,22 +371,169 @@ export function EpisodeWorkspace({
   switchingCastServerNume,
   onSwitchTvCastServer,
   onOpenTvCast,
+  onSyncPlayableOptions,
   offlineDownload,
   onStartOfflineDownload,
   onCancelOfflineDownload,
   onDeleteOfflineDownload,
   onLoadingStateChange,
   metadataPriorityKey = '',
+  releaseConfig,
+  torrentIndexersSettings,
+  torrentSourcePriority = 'http-first',
+  allowHttpToTorrentFailover = true,
+  defaultAudioFilter = 'ALL',
+  onStartTorrentOfflineDownload,
 }: EpisodeWorkspaceProps) {
-  const desktopShortcutsEnabled = isDesktopShortcutsEnabled();
+  const [gesturesHintVariant] = useState(detectPlayerHintVariant);
   const [confirmDeleteOffline, setConfirmDeleteOffline] = useState(false);
   const [downloadPickerOpen, setDownloadPickerOpen] = useState(false);
+  const [interactiveTorrentsOpen, setInteractiveTorrentsOpen] = useState(false);
   const [serverAudioFilter, setServerAudioFilter] = useState<'ALL' | ServerAudioBucket>('ALL');
+  const [torrentSearchState, setTorrentSearchState] = useState<{
+    episodeUrl: string;
+    options: PlayerOption[];
+    releasesByNume: Record<string, EvaluatedRelease>;
+    reports: EpisodeTorrentSearchReport[];
+  }>({ episodeUrl: '', options: [], releasesByNume: {}, reports: [] });
+  const [loadingTorrentOptions, setLoadingTorrentOptions] = useState(false);
+  const [torrentStreamStatus, setTorrentStreamStatus] = useState<TorrentStreamStatus | null>(null);
+  const [probedOptionMedia, setProbedOptionMedia] = useState<{
+    episodeUrl: string;
+    byNume: Record<string, { audioTracks?: AudioTrackOption[]; subtitles?: SubtitleTrack[] }>;
+  }>({ episodeUrl: episode.url, byNume: {} });
+  const [expandedServerAudioKeys, setExpandedServerAudioKeys] = useState<Record<string, boolean>>({});
+  const recordProbedOptionMedia = useCallback(
+    (
+      epUrl: string,
+      nume: string,
+      audioTracks?: readonly AudioTrackOption[],
+      subtitles?: readonly SubtitleTrack[],
+      cacheKey?: string | null
+    ) => {
+      const nextAudio = audioTracks && audioTracks.length > 0 ? [...audioTracks] : undefined;
+      const nextSubs = subtitles && subtitles.length > 0 ? [...subtitles] : undefined;
+      if (!nextAudio && !nextSubs) return;
+      if (cacheKey && nextAudio) {
+        saveCachedProbedTorrentMedia(cacheKey, nextAudio);
+      }
+      setProbedOptionMedia((prev) => {
+        const sameEp = isSameEpisodeUrl(prev.episodeUrl, epUrl);
+        const prevEntry = sameEp ? prev.byNume[nume] : undefined;
+        const mergedAudio = nextAudio || prevEntry?.audioTracks;
+        const mergedSubs = nextSubs || prevEntry?.subtitles;
+        const sigOf = (list?: readonly AudioTrackOption[]) =>
+          (list || [])
+            .map((t) => `${t.id}:${t.language || ''}:${t.label}:${t.title || ''}`)
+            .join('|');
+        if (
+          sameEp &&
+          prevEntry &&
+          sigOf(prevEntry.audioTracks) === sigOf(mergedAudio) &&
+          (prevEntry.subtitles?.length ?? 0) === (mergedSubs?.length ?? 0)
+        ) {
+          return prev;
+        }
+        return {
+          episodeUrl: epUrl,
+          byNume: {
+            ...(sameEp ? prev.byNume : {}),
+            [nume]: {
+              ...(mergedAudio ? { audioTracks: mergedAudio } : {}),
+              ...(mergedSubs ? { subtitles: mergedSubs } : {}),
+            },
+          },
+        };
+      });
+    },
+    []
+  );
+  const [activeTorrentAudioId, setActiveTorrentAudioId] = useState<string | null>(null);
+  const activeTorrentAudioIdRef = useRef<string | null>(null);
+  activeTorrentAudioIdRef.current = activeTorrentAudioId;
+  /** Audio chosen on a multi-audio torrent card before ffprobe finishes probing its tracks. */
+  const pendingTorrentAudioRef = useRef<{
+    serverNume: string;
+    trackId?: string;
+    languageKey?: string;
+  } | null>(null);
+  /** The torrent's video in the player, saved or being streamed: another audio is another address of it. */
+  const torrentVideoRef = useRef<TorrentVideoSource | null>(null);
+  const [torrentStreamArmedKey, setTorrentStreamArmedKey] = useState<string | null>(null);
+  const [autoLaunchNativeUrl, setAutoLaunchNativeUrl] = useState<string | null>(null);
+  const activeTorrentSessionIdRef = useRef<string | null>(null);
+  const castStateRef = useRef(castState);
+  castStateRef.current = castState;
+
+  const autoTorrentIndexers = useMemo(
+    () =>
+      releaseConfig
+        ? (torrentIndexersSettings?.indexers || []).filter((i) => i.enabled && i.enableAutomaticSearch)
+        : [],
+    [releaseConfig, torrentIndexersSettings]
+  );
+  const autoTorrentIndexersRef = useRef(autoTorrentIndexers);
+  autoTorrentIndexersRef.current = autoTorrentIndexers;
+  const hasAutoTorrentIndexers = autoTorrentIndexers.length > 0;
+  const hasInteractiveTorrentIndexers = Boolean(
+    releaseConfig &&
+      torrentIndexersSettings?.indexers.some((i) => i.enabled && i.enableInteractiveSearch)
+  );
+
+  const isTorrentSessionUsedByActiveCast = useCallback((sid: string): boolean => {
+    const cur = castStateRef.current;
+    if (!cur?.active || !sid) return false;
+    const castStream = cur.streamUrl || '';
+    const castLan = cur.lanStreamUrl || '';
+    const encodedSid = encodeURIComponent(sid);
+    return (
+      castStream.includes(sid) ||
+      castStream.includes(encodedSid) ||
+      castLan.includes(sid) ||
+      castLan.includes(encodedSid)
+    );
+  }, []);
+
+  const stopActiveTorrentSession = useCallback(
+    (preserveIfCasting = false) => {
+      const sid = activeTorrentSessionIdRef.current;
+      if (!sid) return;
+      activeTorrentSessionIdRef.current = null;
+      torrentVideoRef.current = null;
+      setTorrentStreamStatus(null);
+      setActiveTorrentAudioId(null);
+      if (preserveIfCasting && isTorrentSessionUsedByActiveCast(sid)) {
+        return;
+      }
+      void stopTorrentStreamSession(sid);
+    },
+    [isTorrentSessionUsedByActiveCast]
+  );
+
+  // Guarantee ephemeral streaming cache wipe on unmount and browser tab close
+  // (preserving the torrent session if TV Cast is actively streaming it in the background)
+  useEffect(() => {
+    const onPageHide = () => {
+      const sid = activeTorrentSessionIdRef.current;
+      if (sid && !isTorrentSessionUsedByActiveCast(sid)) {
+        beaconStopTorrentStreamSession(sid);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      stopActiveTorrentSession(true);
+    };
+  }, [isTorrentSessionUsedByActiveCast, stopActiveTorrentSession]);
 
   useEffect(() => {
     setServerAudioFilter('ALL');
     setDownloadPickerOpen(false);
-  }, [episode.url]);
+    setInteractiveTorrentsOpen(false);
+    setTorrentStreamArmedKey(null);
+    pendingTorrentAudioRef.current = null;
+    stopActiveTorrentSession(true);
+  }, [episode.url, stopActiveTorrentSession]);
 
   const openDownloadPicker = useCallback(() => {
     if (typeof document !== 'undefined' && document.fullscreenElement) {
@@ -315,39 +568,122 @@ export function EpisodeWorkspace({
 
   useEffect(() => subscribeServerQualityCache(() => setServerQualityVersion((v) => v + 1)), []);
 
+  const currentEpisodeTorrentOptions = useMemo(
+    () =>
+      isSameEpisodeUrl(torrentSearchState.episodeUrl, episode.url)
+        ? torrentSearchState.options
+        : [],
+    [episode.url, torrentSearchState]
+  );
+  const sourceChips = useMemo(
+    () =>
+      buildSourceChips(
+        episode.sourceReports || [],
+        isSameEpisodeUrl(torrentSearchState.episodeUrl, episode.url) ? torrentSearchState.reports : [],
+        currentEpisodeTorrentOptions
+      ),
+    [currentEpisodeTorrentOptions, episode.sourceReports, episode.url, torrentSearchState]
+  );
+  const sourcesBeingAsked = [
+    ...(loadingExtraServers ? loadingExtraServerNames : []),
+    ...(loadingTorrentOptions ? autoTorrentIndexers.map((i) => `${i.name} (Torrent)`) : []),
+  ];
+  const sourcesLoadingLabel =
+    sourcesBeingAsked.length > 0
+      ? `Buscando ${sourcesBeingAsked.join(', ')}...`
+      : loadingExtraServers
+        ? 'Verificando outros áudios...'
+        : '';
+
   const playableOptions = useMemo(() => {
     void serverQualityVersion;
-    const remote = episode.options
-      .filter((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME)
-      .map((o) => {
-        const formatted: PlayerOption = {
-          ...o,
-          label: formatServerLabel(o.label, `Servidor ${o.nume}`),
-        };
-        const cachedEmbed = !formatted.directStreamUrl
-          ? getCachedEmbed(formatted.embedUrl)
-          : undefined;
-        const probed = getCachedServerQuality(formatted.embedUrl || formatted.directStreamUrl);
-        return enrichPlayerOptionWithResolvedMeta(formatted, cachedEmbed, probed);
-      });
-    if (offlineReadyRecord) {
-      return [buildOfflinePlayerOption(offlineReadyRecord), ...remote];
+    const activeProbedByNume = isSameEpisodeUrl(probedOptionMedia.episodeUrl, episode.url)
+      ? probedOptionMedia.byNume
+      : null;
+    const seenNumes = new Set<string>();
+    const combinedRaw: PlayerOption[] = [];
+    for (const o of [...episode.options, ...currentEpisodeTorrentOptions]) {
+      if (!o || o.nume === OFFLINE_LOCAL_SERVER_NUME || seenNumes.has(o.nume)) continue;
+      seenNumes.add(o.nume);
+      combinedRaw.push(o);
     }
-    return remote;
-  }, [episode.options, offlineReadyRecord, serverQualityVersion]);
+    const remote = combinedRaw.map((o) => {
+      if (o.providerKind === 'torrent' || o.sourceKind === 'torrent') {
+        const probed = activeProbedByNume?.[o.nume];
+        const cached = !probed?.audioTracks?.length
+          ? getCachedProbedTorrentMedia(
+              buildProbedTorrentMediaKey(o, episode.seasonNumber, episode.episodeNumber)
+            )
+          : null;
+        const resolvedAudio = probed?.audioTracks?.length
+          ? probed.audioTracks
+          : cached?.audioTracks;
+        if (!resolvedAudio?.length && !probed?.subtitles?.length) return o;
+        return {
+          ...o,
+          ...(resolvedAudio?.length
+            ? {
+                audioTracks: resolvedAudio,
+                isMultiAudio: resolvedAudio.length > 1 || o.isMultiAudio,
+              }
+            : {}),
+          ...(probed?.subtitles?.length ? { directSubtitles: probed.subtitles } : {}),
+        };
+      }
+      const formatted: PlayerOption = {
+        ...o,
+        label: formatServerLabel(o.label, `Servidor ${o.nume}`),
+      };
+      const cachedEmbed = !formatted.directStreamUrl
+        ? getCachedEmbed(formatted.embedUrl)
+        : undefined;
+      const probed = getCachedServerQuality(formatted.embedUrl || formatted.directStreamUrl);
+      return enrichPlayerOptionWithResolvedMeta(formatted, cachedEmbed, probed);
+    });
+    const prioritized = orderOptionsBySourcePriority(remote, torrentSourcePriority);
+    if (offlineReadyRecord) {
+      const baseOffline = buildOfflinePlayerOption(offlineReadyRecord);
+      const probedOffline = activeProbedByNume?.[OFFLINE_LOCAL_SERVER_NUME];
+      const enrichedOffline = probedOffline
+        ? {
+            ...baseOffline,
+            ...(probedOffline.audioTracks?.length
+              ? {
+                  audioTracks: probedOffline.audioTracks,
+                  isMultiAudio: probedOffline.audioTracks.length > 1 || baseOffline.isMultiAudio,
+                }
+              : {}),
+            ...(probedOffline.subtitles?.length ? { directSubtitles: probedOffline.subtitles } : {}),
+          }
+        : baseOffline;
+      return [enrichedOffline, ...prioritized];
+    }
+    return prioritized;
+  }, [
+    currentEpisodeTorrentOptions,
+    episode.episodeNumber,
+    episode.options,
+    episode.seasonNumber,
+    episode.url,
+    offlineReadyRecord,
+    probedOptionMedia,
+    serverQualityVersion,
+    torrentSourcePriority,
+  ]);
+
+  useEffect(() => {
+    if (!onSyncPlayableOptions) return;
+    onSyncPlayableOptions(episode.url, playableOptions);
+  }, [episode.url, onSyncPlayableOptions, playableOptions]);
 
   const [selectedOption, setSelectedOption] = useState<PlayerOption | null>(() =>
-    pickInitialOption(playableOptions)
+    pickInitialOption(playableOptions, torrentSourcePriority)
   );
   const [resolvedState, setResolvedState] = useState<ScopedResolvedEmbed | null>(() => {
-    const initialOpt = pickInitialOption(playableOptions);
+    const initialOpt = pickInitialOption(playableOptions, torrentSourcePriority);
     if (!initialOpt) return null;
     if (initialOpt.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord) {
-      return {
-        episodeUrl: episode.url,
-        embedUrl: initialOpt.embedUrl,
-        data: buildOfflineResolvedEmbed(offlineReadyRecord),
-      };
+      return resolveSavedVideoNow(episode.url, offlineReadyRecord);
     }
     if (initialOpt.directStreamUrl) return null;
     const cached = getCachedEmbed(initialOpt.embedUrl);
@@ -365,8 +701,22 @@ export function EpisodeWorkspace({
   } | null>(null);
 
   const failedServersByEpisodeRef = useRef<Map<string, Set<string>>>(new Map());
+  /** Episodes that already had their one new round of servers after every server failed. */
+  const freshFailoverRoundsRef = useRef<Set<string>>(new Set());
+  /** The failover running now (episode + server), so a second report of the same failure waits. */
+  const failoverInFlightRef = useRef('');
+  const handleServerPlaybackFailedRef = useRef<
+    ((failedNume: string, resumeTimeSec: number, askedToPlay: boolean, reason?: string) => Promise<void>) | null
+  >(null);
   const activeEpisodeUrlRef = useRef(episode.url);
   activeEpisodeUrlRef.current = episode.url;
+  // Aborted when this episode is left: the other servers that were being checked for it stop
+  const episodeLeftRef = useRef(new AbortController());
+  useEffect(() => {
+    const episodeLeft = new AbortController();
+    episodeLeftRef.current = episodeLeft;
+    return () => episodeLeft.abort();
+  }, [episode.url]);
 
   const effectiveSeriesUrl = useMemo(
     () =>
@@ -629,11 +979,7 @@ export function EpisodeWorkspace({
       const nextOpt = pickInitialOption(playableOptions);
       setSelectedOption(nextOpt);
       if (nextOpt?.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord) {
-        setResolvedState({
-          episodeUrl: episode.url,
-          embedUrl: nextOpt.embedUrl,
-          data: buildOfflineResolvedEmbed(offlineReadyRecord),
-        });
+        setResolvedState(resolveSavedVideoNow(episode.url, offlineReadyRecord));
       } else {
         const cachedNext =
           nextOpt && !nextOpt.directStreamUrl ? getCachedEmbed(nextOpt.embedUrl) : undefined;
@@ -657,7 +1003,7 @@ export function EpisodeWorkspace({
       ) {
         return current;
       }
-      return pickInitialOption(playableOptions);
+      return pickInitialOption(playableOptions, torrentSourcePriority);
     });
 
     const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
@@ -679,6 +1025,8 @@ export function EpisodeWorkspace({
         currentResolvedOk,
         preferredAudio,
         inferAudio: (opt) => inferPlayerOptionAudioType(opt, episodeFallbackAudioRef.current),
+        measured: measuredServerFacts,
+        allowTorrentFailover: allowHttpToTorrentFailover || !episode.options.length,
       });
 
       if (freshOption && freshOption.nume !== selectedOption?.nume) {
@@ -687,6 +1035,8 @@ export function EpisodeWorkspace({
       }
     }
   }, [
+    allowHttpToTorrentFailover,
+    episode.options.length,
     episode.url,
     failoverExhaustedMsg,
     loadingEmbed,
@@ -695,6 +1045,7 @@ export function EpisodeWorkspace({
     resolved?.status,
     resolved?.streams.length,
     selectedOption,
+    torrentSourcePriority,
   ]);
 
   // Automatically select the downloaded version when a download finishes while the user
@@ -727,11 +1078,7 @@ export function EpisodeWorkspace({
         playableOptions.find((o) => o.nume === OFFLINE_LOCAL_SERVER_NUME) ||
         buildOfflinePlayerOption(offlineReadyRecord);
       setSelectedOption(offlineOpt);
-      setResolvedState({
-        episodeUrl: episode.url,
-        embedUrl: offlineOpt.embedUrl,
-        data: buildOfflineResolvedEmbed(offlineReadyRecord),
-      });
+      setResolvedState(resolveSavedVideoNow(episode.url, offlineReadyRecord));
       setFailoverExhaustedMsg('');
     }
   }, [
@@ -1058,18 +1405,18 @@ export function EpisodeWorkspace({
         if (data?.mediaTags?.length) {
           setSeriesMediaTagsState({ seriesKey, priorityKey: metadataPriorityKey, tags: data.mediaTags });
         }
-        if (data?.kind || data?.audioType || data?.catalogSource === 'thetvdb') {
-          const tvdbTitle = data.catalogSource === 'thetvdb' ? data.title : undefined;
+        if (data?.kind || data?.audioType || data?.title) {
+          const resolvedTitle = data.title?.trim() || undefined;
           seriesMetaCacheRef.current.set(seriesKey, {
             kind: data.kind,
             audioType: data.audioType,
-            seriesTitle: tvdbTitle,
+            seriesTitle: resolvedTitle,
           });
           setSeriesMetaState({
             seriesKey,
             kind: data.kind,
             audioType: data.audioType ?? null,
-            seriesTitle: tvdbTitle,
+            seriesTitle: resolvedTitle,
           });
         }
         setSeriesMediaReadyForUrl(seriesUrl);
@@ -1247,6 +1594,12 @@ export function EpisodeWorkspace({
     ]
   );
 
+  const titlesTvdbSlug = episode.externalIds?.tvdbSlug || seriesExternalIds?.tvdbSlug;
+  const titlesTvdbId = episode.externalIds?.tvdbId || seriesExternalIds?.tvdbId;
+  const openTvdbEpisodeIdRef = useRef<number | undefined>(undefined);
+
+  // The titles of the whole series, the open episode first. Changing episodes does not ask for them
+  // again: the series is the same.
   useEffect(() => {
     if (episode.isMovie || !unlocalizedSeriesEpisodeIdsKey) return;
     if (settledSeriesTitleIdsRef.current.scopeKey !== seriesTitlesScopeKey) {
@@ -1257,28 +1610,7 @@ export function EpisodeWorkspace({
       .map((s) => Number.parseInt(s, 10))
       .filter((id) => Number.isFinite(id) && id > 0);
     const { missingIds } = readCachedEpisodeTitles(parsedIds);
-    const currentSeriesEpMatch =
-      seriesEpisodes.find((ep) => isSameEpisodeUrl(ep.url, episode.url)) ||
-      (() => {
-        const epNum =
-          episode.episodeNumber ??
-          extractEpisodeNumber(episode.episodeLabel || '') ??
-          extractEpisodeNumber(episode.title) ??
-          extractEpisodeNumber(episode.url);
-        if (!epNum) return undefined;
-        const seasonNum =
-          episode.seasonNumber ??
-          extractExplicitSeasonNumber(episode.episodeLabel || '') ??
-          extractExplicitSeasonNumber(episode.title) ??
-          extractExplicitSeasonNumber(episode.seriesTitle) ??
-          1;
-        return (
-          seriesEpisodes.find(
-            (ep) => (typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 1) === seasonNum && ep.episodeNumber === epNum
-          ) || seriesEpisodes.find((ep) => ep.episodeNumber === epNum)
-        );
-      })();
-    const prioritizedId = currentSeriesEpMatch?.tvdbEpisodeId;
+    const prioritizedId = openTvdbEpisodeIdRef.current;
     const rawIdsToFetch = missingIds.filter(
       (id) => !settledSeriesTitleIdsRef.current.ids.has(id)
     );
@@ -1294,13 +1626,11 @@ export function EpisodeWorkspace({
     }
 
     let cancelled = false;
-    const tvdbSlug = episode.externalIds?.tvdbSlug || seriesExternalIds?.tvdbSlug;
-    const tvdbId = episode.externalIds?.tvdbId || seriesExternalIds?.tvdbId;
 
     const runBatch = async (batchIds: number[]) => {
       const params = new URLSearchParams({ ids: batchIds.join(',') });
-      if (tvdbSlug) params.set('tvdbSlug', tvdbSlug);
-      if (tvdbId && tvdbId > 0) params.set('tvdbId', String(tvdbId));
+      if (titlesTvdbSlug) params.set('tvdbSlug', titlesTvdbSlug);
+      if (titlesTvdbId && titlesTvdbId > 0) params.set('tvdbId', String(titlesTvdbId));
 
       const nextEntries: Record<number, string> = {};
       let okToCache = false;
@@ -1361,19 +1691,10 @@ export function EpisodeWorkspace({
       cancelled = true;
     };
   }, [
-    episode.episodeLabel,
-    episode.episodeNumber,
-    episode.externalIds?.tvdbId,
-    episode.externalIds?.tvdbSlug,
     episode.isMovie,
-    episode.seasonNumber,
-    episode.seriesTitle,
-    episode.title,
-    episode.url,
-    seriesEpisodes,
-    seriesExternalIds?.tvdbId,
-    seriesExternalIds?.tvdbSlug,
     seriesTitlesScopeKey,
+    titlesTvdbId,
+    titlesTvdbSlug,
     unlocalizedSeriesEpisodeIdsKey,
   ]);
 
@@ -1412,6 +1733,7 @@ export function EpisodeWorkspace({
     episode.url,
     localizedSeriesEpisodes,
   ]);
+  openTvdbEpisodeIdRef.current = matchedSeriesEpisode?.tvdbEpisodeId;
 
   // Fetch episode/movie synopsis & artwork following active generalInfo metadata priorities
   useEffect(() => {
@@ -1422,6 +1744,16 @@ export function EpisodeWorkspace({
         priorityKey: metadataPriorityKey,
         loading: false,
         result: cachedSynopsis.value,
+      });
+      return;
+    }
+
+    if (onHold) {
+      setLocalizedSynopsisState({
+        episodeUrl: episode.url,
+        priorityKey: metadataPriorityKey,
+        loading: true,
+        result: null,
       });
       return;
     }
@@ -1658,6 +1990,7 @@ export function EpisodeWorkspace({
     matchedSeriesEpisode?.seasonNumber,
     matchedSeriesEpisode?.tvdbEpisodeId,
     metadataPriorityKey,
+    onHold,
     seriesExternalIds?.aniListId,
     seriesExternalIds?.malId,
     seriesExternalIds?.tvdbId,
@@ -1666,83 +1999,739 @@ export function EpisodeWorkspace({
     synopsisCacheKey,
   ]);
 
-  const resolveEmbedCached = useCallback(async (opt: PlayerOption): Promise<ResolvedEmbed> => {
-    return resolveEmbedCachedGlobal(opt);
-  }, []);
+  const torrentSearchQuery = useMemo(() => {
+    const cachedSeries = effectiveSeriesUrl ? getCachedAnimeDetailsFull(effectiveSeriesUrl) : undefined;
+    const mergedExternalIds =
+      seriesExternalIds || episode.externalIds || cachedSeries?.externalIds
+        ? {
+            ...(cachedSeries?.externalIds || {}),
+            ...(seriesExternalIds || {}),
+            ...(episode.externalIds || {}),
+          }
+        : undefined;
+    const altTitles = Array.from(
+      new Set(
+        [
+          ...(episode.alternativeTitles || []),
+          ...(cachedSeries?.alternativeTitles || []),
+          cachedSeries?.originalTitle || '',
+          cachedSeries?.title || '',
+        ]
+          .map((t) => String(t || '').trim())
+          .filter((t) => t.length >= 2)
+      )
+    );
+    return {
+      title: episode.seriesTitle || episode.title,
+      originalTitle: episode.originalTitle || cachedSeries?.originalTitle,
+      alternativeTitles: altTitles.length > 0 ? altTitles : undefined,
+      animeKey: effectiveSeriesUrl || episode.seriesUrl || episode.url,
+      mediaType: (episode.isMovie
+        ? 'movie'
+        : episode.mediaType === 'series'
+          ? 'series'
+          : 'anime') as 'anime' | 'series' | 'movie',
+      seasonNumber: episode.seasonNumber,
+      episodeNumber: episode.episodeNumber ?? undefined,
+      isMovie: Boolean(episode.isMovie),
+      externalIds: mergedExternalIds,
+      runtimeMinutes: episode.isMovie ? 110 : 24,
+    };
+  }, [
+    effectiveSeriesUrl,
+    episode.alternativeTitles,
+    episode.episodeNumber,
+    episode.externalIds,
+    episode.isMovie,
+    episode.mediaType,
+    episode.originalTitle,
+    episode.seasonNumber,
+    episode.seriesTitle,
+    episode.seriesUrl,
+    episode.title,
+    episode.url,
+    seriesExternalIds,
+  ]);
 
-  const findBestAvailableServer = useCallback(
-    async (_episodeUrlKey: string, failedSet: Set<string>) => {
-      const remaining = playableOptions
-        .map((option, orderIndex) => ({ option, orderIndex }))
-        .filter((item) => !failedSet.has(item.option.nume));
-
-      if (!remaining.length) return null;
-
-      const fallbackAudio = episodeFallbackAudioRef.current;
-      const currentAudio = selectedOption
-        ? inferPlayerOptionAudioType(selectedOption, fallbackAudio)
-        : fallbackAudio || 'OTHER';
-      const sameAudioRemaining =
-        currentAudio === 'DUB' || currentAudio === 'LEG'
-          ? remaining.filter(
-              (item) => inferPlayerOptionAudioType(item.option, fallbackAudio) === currentAudio
-            )
-          : [];
-
-      if (sameAudioRemaining.length > 0) {
-        const settledSameAudio = await Promise.all(
-          sameAudioRemaining.map(async ({ option, orderIndex }) => ({
-            option,
-            orderIndex,
-            resolved: await resolveEmbedCached(option),
-          }))
-        );
-        const sameAudioWinner = pickBestFailoverServer(settledSameAudio, failedSet);
-        if (sameAudioWinner) return sameAudioWinner;
-      }
-
-      const sameAudioNumes = new Set(sameAudioRemaining.map((item) => item.option.nume));
-      const fallbackRemaining = remaining.filter((item) => !sameAudioNumes.has(item.option.nume));
-      if (!fallbackRemaining.length) return null;
-
-      const settledFallback = await Promise.all(
-        fallbackRemaining.map(async ({ option, orderIndex }) => ({
-          option,
-          orderIndex,
-          resolved: await resolveEmbedCached(option),
-        }))
-      );
-
-      return pickBestFailoverServer(settledFallback, failedSet);
-    },
-    [playableOptions, resolveEmbedCached, selectedOption]
+  // As text, which is equal when what it asks is equal: the page is often told the same details again
+  const torrentSearchBody = useMemo(
+    () =>
+      JSON.stringify({
+        query: torrentSearchQuery,
+        releaseConfig,
+        indexersSettings: torrentIndexersSettings,
+        mode: 'automatic',
+        existingOffline: offlineDownload?.releaseMeta ?? null,
+      }),
+    [offlineDownload?.releaseMeta, releaseConfig, torrentIndexersSettings, torrentSearchQuery]
   );
 
-  // Resolve chosen server via backend (and auto-failover to best quality server if resolution fails)
+  // Automatic background torrent lookup when at least one torrent indexer has auto-search enabled
   useEffect(() => {
-    if (!selectedOption) {
+    if (!hasAutoTorrentIndexers) {
+      setLoadingTorrentOptions(false);
+      return;
+    }
+    setLoadingTorrentOptions(true);
+    // Once per episode: with the details its page brings, not first with what the list knew
+    if (onHold || loadingEpisode) return;
+    const targetEpisodeUrl = episode.url;
+    let cancelled = false;
+    // What an earlier search brought stays when a new one fails
+    const searchFailed = (reports: EpisodeTorrentSearchReport[]) =>
+      setTorrentSearchState((prev) =>
+        isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl)
+          ? { ...prev, reports }
+          : { episodeUrl: targetEpisodeUrl, options: [], releasesByNume: {}, reports }
+      );
+
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/torrents/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: torrentSearchBody,
+        });
+        if (cancelled) return;
+        if (!res.ok) throw new Error(`A busca de torrents falhou (HTTP ${res.status}).`);
+        const data = (await res.json()) as {
+          evaluated?: EvaluatedRelease[];
+          playerOptions?: PlayerOption[];
+          reports?: EpisodeTorrentSearchReport[];
+        };
+        if (cancelled || !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
+        const approvedForPlayer = selectApprovedReleasesForPlayer(data.evaluated || [], 6);
+        const options =
+          Array.isArray(data.playerOptions) && data.playerOptions.length > 0
+            ? data.playerOptions
+            : approvedForPlayer.map((e, idx) => evaluatedReleaseToPlayerOption(e, idx));
+        const reports = data.reports || [];
+        if (options.length === 0 && reports.some((r) => r.status === 'error')) {
+          searchFailed(reports);
+          return;
+        }
+        const releasesByNume: Record<string, EvaluatedRelease> = {};
+        approvedForPlayer.forEach((rel, idx) => {
+          const derived = evaluatedReleaseToPlayerOption(rel, idx);
+          releasesByNume[derived.nume] = rel;
+        });
+        setTorrentSearchState({
+          episodeUrl: targetEpisodeUrl,
+          options,
+          releasesByNume,
+          reports,
+        });
+      } catch (err) {
+        // The servers of the sites go on without the torrents
+        if (cancelled) return;
+        const errorMessage = err instanceof Error ? err.message : 'A busca de torrents falhou.';
+        searchFailed(
+          autoTorrentIndexersRef.current.map((i) => ({
+            indexerId: i.id,
+            indexerName: i.name,
+            status: 'error',
+            candidatesCount: 0,
+            approvedCount: 0,
+            durationMs: 0,
+            errorMessage,
+          }))
+        );
+      } finally {
+        if (!cancelled) setLoadingTorrentOptions(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [episode.url, hasAutoTorrentIndexers, loadingEpisode, onHold, torrentSearchBody]);
+
+  const resolveTorrentAudioSelection = useCallback(
+    (
+      serverNume: string,
+      tracks: readonly AudioTrackOption[],
+      currentId: string | null
+    ): { trackId: string | null; matchedPending: boolean; shouldSwitchStream: boolean } => {
+      if (!tracks.length) {
+        return { trackId: null, matchedPending: false, shouldSwitchStream: false };
+      }
+      const pending = pendingTorrentAudioRef.current;
+      if (pending && pending.serverNume === serverNume) {
+        const matched = matchPendingAudioTrack(tracks, pending);
+        pendingTorrentAudioRef.current = null;
+        if (matched) {
+          return { trackId: matched.id, matchedPending: true, shouldSwitchStream: true };
+        }
+      }
+      if (currentId && tracks.some((t) => t.id === currentId)) {
+        return { trackId: currentId, matchedPending: false, shouldSwitchStream: false };
+      }
+      const preferred = pickPreferredEmbeddedAudioTrack(tracks, defaultAudioFilter);
+      const chosenId = preferred ? preferred.id : tracks[0].id;
+      return {
+        trackId: chosenId,
+        matchedPending: false,
+        shouldSwitchStream: chosenId !== tracks[0].id,
+      };
+    },
+    [defaultAudioFilter]
+  );
+
+  const handleSelectTorrentAudioTrack = useCallback(
+    (trackId: string, languageKey?: string) => {
+      const video = torrentVideoRef.current;
+      const currentServerNume = selectedOptionRef.current?.nume;
+      if (!video?.audioTracks.length) {
+        // Real tracks haven't been probed yet: queue this choice so it applies as soon as ffprobe finishes.
+        if (currentServerNume) {
+          pendingTorrentAudioRef.current = {
+            serverNume: currentServerNume,
+            trackId,
+            languageKey,
+          };
+        }
+        return;
+      }
+      const matched = matchPendingAudioTrack(video.audioTracks, { trackId, languageKey });
+      if (!matched) return;
+      pendingTorrentAudioRef.current = null;
+      if (!resolvedState || !isSameEpisodeUrl(resolvedState.episodeUrl, episode.url)) return;
+      const currentTimeSec = Math.max(
+        0,
+        Math.floor((playerCastHelpersRef.current?.getCurrentTimeMs?.() || 0) / 1000)
+      );
+      const url = pickTorrentVideoUrl(video, canBrowserPlay, matched.id);
+      setActiveTorrentAudioId(matched.id);
+      setResolvedState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          data: { ...prev.data, streams: prev.data.streams.map((stream) => ({ ...stream, url })) },
+        };
+      });
+      if (currentTimeSec > 0) {
+        setResumeAfterFailover({
+          timeSec: currentTimeSec,
+          autoStart: true,
+          key: Date.now(),
+        });
+      }
+    },
+    [episode.url, resolvedState]
+  );
+
+  const checkServer = useCallback(async (opt: PlayerOption, signal: AbortSignal): Promise<ResolvedEmbed> => {
+    if (opt.providerKind === 'torrent' || opt.sourceKind === 'torrent') {
+      return {
+        embedUrl: opt.embedUrl,
+        provider: opt.sourceName || 'Torrent',
+        status: 'error',
+        streams: [],
+        subtitles: [],
+        referer: '',
+        errorMessage: 'Torrents são reproduzidos sob demanda ao selecioná-los.',
+      };
+    }
+    return resolveEmbedCachedGlobal(opt, { signal });
+  }, []);
+
+  /**
+   * After a server failed: the next one by the app's single failover rule (failoverRule.ts), the
+   * same as the download's and the Android player's. The HTTP servers are checked at once (for at
+   * most FAILOVER_PROBE_DEADLINE_MS); a torrent comes in, last, only with the option on. When none
+   * is left, the links are fetched again for one new round, once per episode.
+   */
+  const findBestAvailableServer = useCallback(
+    async (episodeUrlKey: string, failedSet: Set<string>, failedOption?: PlayerOption | null) => {
+      const episodeLeft = episodeLeftRef.current.signal;
+      const fallbackAudio = episodeFallbackAudioRef.current;
+      const inferAudio = (opt: PlayerOption) => inferPlayerOptionAudioType(opt, fallbackAudio);
+      const facts = {
+        preferredAudio: failedOption ? inferAudio(failedOption) : fallbackAudio || 'OTHER',
+        inferAudio,
+        measured: measuredServerFacts,
+        allowTorrentFailover: allowHttpToTorrentFailover,
+      } as const;
+
+      const pickFrom = async () => {
+        const remaining = playableOptions.filter(
+          (option) =>
+            !failedSet.has(option.nume) &&
+            (allowHttpToTorrentFailover || !isTorrentPlayerOption(option))
+        );
+        if (!remaining.length) return null;
+        const checked = await settleFailoverProbes(
+          remaining.map((option) => async () => ({
+            option,
+            orderIndex: playableOptions.indexOf(option),
+            // A torrent is started only once it is chosen: it is never checked beforehand.
+            resolved: isTorrentPlayerOption(option) ? null : await checkServer(option, episodeLeft),
+          })),
+          (candidate) =>
+            Boolean(
+              candidate.resolved &&
+                candidate.resolved.status === 'resolved' &&
+                candidate.resolved.streams.length > 0
+            )
+        );
+        return pickBestFailoverServer(checked, failedSet, facts);
+      };
+
+      const winner = await pickFrom();
+      if (winner || episodeLeft.aborted || freshFailoverRoundsRef.current.has(episodeUrlKey)) {
+        return winner;
+      }
+      freshFailoverRoundsRef.current.add(episodeUrlKey);
+      for (const option of playableOptions) deleteCachedEmbed(option.embedUrl);
+      const failedBefore = [...failedSet];
+      failedSet.clear();
+      const renewed = await pickFrom();
+      // They failed again: one that the other site still has takes the place of the current server
+      if (!renewed && !episodeLeft.aborted) failedBefore.forEach((nume) => failedSet.add(nume));
+      return renewed;
+    },
+    [allowHttpToTorrentFailover, checkServer, playableOptions]
+  );
+
+  const findBestAvailableServerRef = useRef(findBestAvailableServer);
+  findBestAvailableServerRef.current = findBestAvailableServer;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const selectedOptionRef = useRef(selectedOption);
+  selectedOptionRef.current = selectedOption;
+  const resolvedStateRef = useRef(resolvedState);
+  resolvedStateRef.current = resolvedState;
+  const offlineReadyRecordRef = useRef(offlineReadyRecord);
+  offlineReadyRecordRef.current = offlineReadyRecord;
+
+  const selectedOptionStartKey = buildPlayerOptionStartKey(selectedOption);
+  const isSelectedTorrent =
+    selectedOption?.providerKind === 'torrent' || selectedOption?.sourceKind === 'torrent';
+  /** Streamed or saved by a torrent: the server, not the player, changes the audio of the video. */
+  const isTorrentVideoSelected =
+    isSelectedTorrent ||
+    (selectedOption?.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord?.storageKind === 'server-disk');
+  const isTorrentStreamAuthorized = Boolean(
+    isSelectedTorrent &&
+      selectedOptionStartKey &&
+      (torrentStreamArmedKey === selectedOptionStartKey ||
+        (autoLaunchNativeUrl && isSameEpisodeUrl(autoLaunchNativeUrl, episode.url)))
+  );
+
+  // Resolve chosen server via backend (or start ephemeral libtorrent streaming session for torrent options).
+  // Keyed on stable selectedOptionStartKey so background server quality updates NEVER tear down active streams.
+  useEffect(() => {
+    const targetOption = selectedOptionRef.current;
+    if (!selectedOptionStartKey || !targetOption) {
+      stopActiveTorrentSession();
       setLoadingEmbed(false);
       return;
     }
     const targetEpisodeUrl = episode.url;
-    const targetOption = selectedOption;
+    const offlineRecord = offlineReadyRecordRef.current;
 
-    if (targetOption.nume === OFFLINE_LOCAL_SERVER_NUME && offlineReadyRecord) {
-      setResolvedState((prev) =>
-        prev &&
-        isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
-        prev.embedUrl === targetOption.embedUrl &&
-        prev.data.status === 'resolved'
-          ? prev
-          : {
-              episodeUrl: targetEpisodeUrl,
-              embedUrl: targetOption.embedUrl,
-              data: buildOfflineResolvedEmbed(offlineReadyRecord),
-            }
-      );
-      setLoadingEmbed(false);
+    const isTorrentOption =
+      targetOption.providerKind === 'torrent' || targetOption.sourceKind === 'torrent';
+
+    if (!isTorrentOption) {
+      stopActiveTorrentSession();
+    }
+
+    if (targetOption.nume === OFFLINE_LOCAL_SERVER_NUME && offlineRecord) {
+      setFailoverExhaustedMsg('');
+      const current = resolvedStateRef.current;
+      const isReady =
+        current &&
+        isSameEpisodeUrl(current.episodeUrl, targetEpisodeUrl) &&
+        current.embedUrl === targetOption.embedUrl &&
+        current.data.status === 'resolved';
+      const savedVideo = resolveSavedVideoNow(targetEpisodeUrl, offlineRecord);
+      if (isReady || savedVideo) {
+        if (!isReady) setResolvedState(savedVideo);
+        setLoadingEmbed(false);
+        return;
+      }
+      let left = false;
+      const show = (data: ResolvedEmbed) =>
+        setResolvedState({ episodeUrl: targetEpisodeUrl, embedUrl: targetOption.embedUrl, data });
+      torrentVideoRef.current = null;
+      setLoadingEmbed(true);
+      getTorrentOfflineInfo(offlineRecord.id)
+        .then((info) => {
+          if (left) return;
+          torrentVideoRef.current = info;
+          recordProbedOptionMedia(
+            targetEpisodeUrl,
+            OFFLINE_LOCAL_SERVER_NUME,
+            info.audioTracks,
+            info.subtitles
+          );
+          const { trackId: chosenId } = resolveTorrentAudioSelection(
+            targetOption.nume,
+            info.audioTracks,
+            null
+          );
+          setActiveTorrentAudioId(chosenId);
+          show(buildTorrentOfflineEmbed(offlineRecord, info, canBrowserPlay, chosenId));
+          setLoadingEmbed(false);
+        })
+        .catch((err: unknown) => {
+          if (left) return;
+          const errorMessage = err instanceof Error ? err.message : 'Não foi possível abrir o vídeo salvo.';
+          show({
+            embedUrl: targetOption.embedUrl,
+            provider: 'offline',
+            status: 'error',
+            streams: [],
+            subtitles: [],
+            referer: '',
+            errorMessage,
+          });
+          setLoadingEmbed(false);
+          void handleServerPlaybackFailedRef.current?.(targetOption.nume, 0, false, errorMessage);
+        });
+      return () => {
+        left = true;
+      };
+    }
+
+    const videoIsReady = Boolean(
+      targetOption.directStreamUrl || getCachedEmbed(targetOption.embedUrl)
+    );
+    if (onHold && !videoIsReady) {
+      setLoadingEmbed(true);
       setFailoverExhaustedMsg('');
       return;
+    }
+
+    if (isTorrentOption) {
+      // Never spin up P2P libtorrent traffic before the user explicitly clicks Play or picks a torrent server.
+      if (!isTorrentStreamAuthorized) {
+        stopActiveTorrentSession();
+        setResolvedState((prev) =>
+          prev &&
+          isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
+          prev.embedUrl === targetOption.embedUrl
+            ? null
+            : prev
+        );
+        setLoadingEmbed(false);
+        setFailoverExhaustedMsg('');
+        return;
+      }
+      let cancelled = false;
+      let pollTimer: number | null = null;
+      setLoadingEmbed(true);
+      setFailoverExhaustedMsg('');
+
+      const startStreaming = async () => {
+        stopActiveTorrentSession();
+        setActiveTorrentAudioId(null);
+        setResolvedState((prev) =>
+          prev &&
+          isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
+          prev.embedUrl === targetOption.embedUrl
+            ? null
+            : prev
+        );
+        try {
+          const initialStatus = await startTorrentStreamSession({
+            magnetUri: targetOption.torrentMeta?.magnetUri || targetOption.embedUrl,
+            torrentUrl: targetOption.torrentMeta?.torrentUrl,
+            infoHash: targetOption.torrentMeta?.infoHash,
+            seasonNumber: episode.seasonNumber,
+            episodeNumber: episode.episodeNumber ?? undefined,
+          });
+          if (cancelled || !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) {
+            void stopTorrentStreamSession(initialStatus.sessionId);
+            return;
+          }
+          activeTorrentSessionIdRef.current = initialStatus.sessionId;
+          setTorrentStreamStatus(initialStatus);
+          const torrentCacheKey = buildProbedTorrentMediaKey(
+            targetOption,
+            episode.seasonNumber,
+            episode.episodeNumber
+          );
+          recordProbedOptionMedia(
+            targetEpisodeUrl,
+            targetOption.nume,
+            initialStatus.audioTracks,
+            initialStatus.subtitles,
+            torrentCacheKey
+          );
+
+          const streamHeight =
+            parseResolutionHeightFromText(
+              targetOption.torrentMeta?.resolution || targetOption.qualityLabel
+            ) || 1080;
+
+          const isTorrentStreamPlayable = (st: TorrentStreamStatus): boolean =>
+            st.state === 'streaming' &&
+            Boolean(st.playbackUrl) &&
+            (st.selectedFileSizeBytes ?? 0) > 0;
+
+          /** Its audios and codecs are only known once the start of the file arrives. */
+          const readVideo = (st: TorrentStreamStatus): TorrentVideoSource => ({
+            fileName: st.selectedFileName,
+            audioTracks: st.audioTracks ?? [],
+            videoCodec: st.videoCodec,
+            pixFmt: st.pixFmt,
+            fileUrl: st.fileUrl,
+            playbackUrl: st.playbackUrl,
+          });
+          const buildEmbedFromStatus = (
+            st: TorrentStreamStatus,
+            audioTrackId?: string | null
+          ): ResolvedEmbed => ({
+            embedUrl: targetOption.embedUrl,
+            provider: targetOption.sourceName || 'Torrent',
+            status: st.state === 'error' ? 'error' : 'resolved',
+            streams: isTorrentStreamPlayable(st)
+              ? [
+                  {
+                    label: targetOption.torrentMeta?.resolution || `${streamHeight}p`,
+                    height: streamHeight,
+                    url: pickTorrentVideoUrl(readVideo(st), canBrowserPlay, audioTrackId),
+                    format: 'mp4',
+                    container: videoContainerLabel(st.selectedFileName) ?? undefined,
+                  },
+                ]
+              : [],
+            subtitles: st.subtitles || targetOption.directSubtitles || [],
+            // Only publish concrete probed tracks here so the player never mistakes title guesses for probed tracks.
+            audioTracks: st.audioTracks && st.audioTracks.length > 0 ? st.audioTracks : [],
+            referer: '',
+            preferDirect: true,
+            errorMessage: st.errorMessage,
+          });
+
+          const initialAudio =
+            initialStatus.audioTracks && initialStatus.audioTracks.length > 0
+              ? resolveTorrentAudioSelection(
+                  targetOption.nume,
+                  initialStatus.audioTracks,
+                  null
+                ).trackId
+              : null;
+          if (initialAudio !== null) {
+            setActiveTorrentAudioId(initialAudio);
+          }
+
+          torrentVideoRef.current = readVideo(initialStatus);
+          let hasPublishedPlayableStream = false;
+          if (isTorrentStreamPlayable(initialStatus)) {
+            hasPublishedPlayableStream = true;
+            setResolvedState({
+              episodeUrl: targetEpisodeUrl,
+              embedUrl: targetOption.embedUrl,
+              data: buildEmbedFromStatus(initialStatus, initialAudio),
+            });
+            setLoadingEmbed(false);
+          }
+
+          let consecutive404s = 0;
+          let lastBufferProgressAt = Date.now();
+          let lastDownloadedBytes = initialStatus.downloadedBytes ?? 0;
+          let lastBufferPercent = initialStatus.bufferPercent ?? 0;
+          let lastState = initialStatus.state;
+          const STARTUP_STALL_TIMEOUT_MS = 45_000;
+
+          pollTimer = window.setInterval(() => {
+            const sid = activeTorrentSessionIdRef.current;
+            if (!sid || cancelled) return;
+            void heartbeatTorrentStreamSession(sid);
+            void getTorrentStreamSessionStatus(sid)
+              .then((st) => {
+                if (cancelled || activeTorrentSessionIdRef.current !== sid) return;
+                consecutive404s = 0;
+                setTorrentStreamStatus(st);
+                recordProbedOptionMedia(
+                  targetEpisodeUrl,
+                  targetOption.nume,
+                  st.audioTracks,
+                  st.subtitles,
+                  torrentCacheKey
+                );
+                torrentVideoRef.current = readVideo(st);
+                if (st.state === 'error') {
+                  // A torrent that fails switches like any other server (failoverRule.ts).
+                  if (pollTimer !== null) window.clearInterval(pollTimer);
+                  pollTimer = null;
+                  setLoadingEmbed(false);
+                  const liveMs = playerCastHelpersRef.current?.getCurrentTimeMs?.() || 0;
+                  void handleServerPlaybackFailedRef.current?.(
+                    targetOption.nume,
+                    liveMs / 1000,
+                    true,
+                    st.errorMessage || 'Falha durante o streaming P2P deste lançamento.'
+                  );
+                  return;
+                }
+                if (isTorrentStreamPlayable(st)) {
+                  hasPublishedPlayableStream = true;
+                  const nextAudio =
+                    st.audioTracks && st.audioTracks.length > 0 ? st.audioTracks : null;
+                  const resolvedAudioSelection = nextAudio
+                    ? resolveTorrentAudioSelection(
+                        targetOption.nume,
+                        nextAudio,
+                        activeTorrentAudioIdRef.current
+                      )
+                    : {
+                        trackId: activeTorrentAudioIdRef.current,
+                        matchedPending: false,
+                        shouldSwitchStream: false,
+                      };
+                  if (resolvedAudioSelection.trackId !== null) {
+                    setActiveTorrentAudioId(resolvedAudioSelection.trackId);
+                  }
+                  const built = buildEmbedFromStatus(st, resolvedAudioSelection.trackId);
+                  const nextStreamUrl = built.streams[0]?.url;
+                  const switchedStreamForPendingAudio = Boolean(
+                    resolvedAudioSelection.shouldSwitchStream &&
+                      nextStreamUrl &&
+                      nextStreamUrl !== resolvedStateRef.current?.data.streams[0]?.url
+                  );
+                  setResolvedState((prev) => {
+                    const sameTargetPrev = Boolean(
+                      prev &&
+                        isSameEpisodeUrl(prev.episodeUrl, targetEpisodeUrl) &&
+                        prev.embedUrl === targetOption.embedUrl &&
+                        prev.data.streams.length > 0
+                    );
+                    const prevAudioSig = sameTargetPrev
+                      ? (prev?.data.audioTracks || []).map((a) => a.id).join('|')
+                      : '';
+                    const nextAudioSig = nextAudio ? nextAudio.map((a) => a.id).join('|') : prevAudioSig;
+                    const hasNewTracks =
+                      (Boolean(nextAudio) && nextAudioSig !== prevAudioSig) ||
+                      (st.subtitles?.length || 0) > (sameTargetPrev ? prev?.data.subtitles?.length || 0 : 0);
+                    const shouldSwitchStream = Boolean(
+                      resolvedAudioSelection.shouldSwitchStream &&
+                        nextStreamUrl &&
+                        nextStreamUrl !== (sameTargetPrev ? prev?.data.streams[0]?.url : undefined)
+                    );
+                    if (sameTargetPrev && !hasNewTracks && !shouldSwitchStream) {
+                      return prev;
+                    }
+                    return {
+                      episodeUrl: targetEpisodeUrl,
+                      embedUrl: targetOption.embedUrl,
+                      data:
+                        sameTargetPrev && prev && !shouldSwitchStream
+                          ? { ...built, streams: prev.data.streams }
+                          : built,
+                    };
+                  });
+                  if (switchedStreamForPendingAudio) {
+                    const currentTimeSec = Math.max(
+                      0,
+                      Math.floor((playerCastHelpersRef.current?.getCurrentTimeMs?.() || 0) / 1000)
+                    );
+                    if (currentTimeSec > 0) {
+                      setResumeAfterFailover({
+                        timeSec: currentTimeSec,
+                        autoStart: true,
+                        key: Date.now(),
+                      });
+                    }
+                  }
+                  setLoadingEmbed(false);
+                } else if (!hasPublishedPlayableStream) {
+                  const dlBytes = st.downloadedBytes ?? 0;
+                  const bufPct = st.bufferPercent ?? 0;
+                  if (
+                    dlBytes > lastDownloadedBytes ||
+                    bufPct > lastBufferPercent ||
+                    st.downloadRateBytesPerSec > 0 ||
+                    st.state !== lastState
+                  ) {
+                    lastDownloadedBytes = dlBytes;
+                    lastBufferPercent = bufPct;
+                    lastState = st.state;
+                    lastBufferProgressAt = Date.now();
+                  } else if (Date.now() - lastBufferProgressAt >= STARTUP_STALL_TIMEOUT_MS) {
+                    if (pollTimer !== null) window.clearInterval(pollTimer);
+                    pollTimer = null;
+                    stopActiveTorrentSession();
+                    setLoadingEmbed(false);
+                    void handleServerPlaybackFailedRef.current?.(
+                      targetOption.nume,
+                      0,
+                      true,
+                      'Sem resposta dos peers/seeds para iniciar o buffer P2P deste lançamento.'
+                    );
+                  }
+                }
+              })
+              .catch((err: unknown) => {
+                if (cancelled || activeTorrentSessionIdRef.current !== sid) return;
+                const status =
+                  err instanceof TorrentEngineHttpError
+                    ? err.status
+                    : typeof (err as { status?: unknown } | null)?.status === 'number'
+                      ? (err as { status: number }).status
+                      : null;
+                if (status === 404) {
+                  consecutive404s += 1;
+                  if (consecutive404s >= 2) {
+                    if (pollTimer !== null) window.clearInterval(pollTimer);
+                    pollTimer = null;
+                    if (activeTorrentSessionIdRef.current === sid) {
+                      activeTorrentSessionIdRef.current = null;
+                    }
+                    torrentVideoRef.current = null;
+                    setLoadingEmbed(false);
+                    setTorrentStreamStatus((prev) =>
+                      prev && prev.sessionId === sid
+                        ? {
+                            ...prev,
+                            state: 'error',
+                            errorMessage: 'A sessão de streaming P2P foi encerrada pelo servidor.',
+                          }
+                        : prev
+                    );
+                    const liveMs = playerCastHelpersRef.current?.getCurrentTimeMs?.() || 0;
+                    void handleServerPlaybackFailedRef.current?.(
+                      targetOption.nume,
+                      liveMs / 1000,
+                      true,
+                      'A sessão de streaming P2P expirou ou foi encerrada pelo servidor.'
+                    );
+                  }
+                  return;
+                }
+                consecutive404s = 0;
+              });
+          }, 2500);
+        } catch (err) {
+          if (cancelled) return;
+          const message =
+            err instanceof Error ? err.message : 'Motor libtorrent indisponível neste dispositivo.';
+          setResolvedState({
+            episodeUrl: targetEpisodeUrl,
+            embedUrl: targetOption.embedUrl,
+            data: {
+              embedUrl: targetOption.embedUrl,
+              provider: targetOption.sourceName || 'Torrent',
+              status: 'error',
+              streams: [],
+              subtitles: [],
+              referer: '',
+              errorMessage: message,
+            },
+          });
+          setLoadingEmbed(false);
+          void handleServerPlaybackFailedRef.current?.(targetOption.nume, 0, true, message);
+        }
+      };
+
+      void startStreaming();
+      return () => {
+        cancelled = true;
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+      };
     }
 
     // Zero-latency hit when the primary stream was prefetched in the background
@@ -1772,8 +2761,10 @@ export function EpisodeWorkspace({
     setFailoverExhaustedMsg('');
 
     const run = async () => {
-      const data = await resolveEmbedCached(targetOption);
-      if (cancelled || !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
+      // Rejects only when a more recent video took its place
+      const data = await prepareEpisodeVideo(targetOption).catch(() => null);
+      if (!data || cancelled) return;
+      if (!isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
 
       if (data.status === 'resolved' && data.streams.length > 0) {
         setResolvedState({
@@ -1789,22 +2780,22 @@ export function EpisodeWorkspace({
       failedSet.add(targetOption.nume);
       failedServersByEpisodeRef.current.set(epKey, failedSet);
 
-      const winner = await findBestAvailableServer(epKey, failedSet);
+      const winner = await findBestAvailableServerRef.current(epKey, failedSet, targetOption);
       if (cancelled || !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
 
       if (winner) {
         setFailoverExhaustedMsg('');
+        if (winner.resolved) {
+          setResolvedState({
+            episodeUrl: targetEpisodeUrl,
+            embedUrl: winner.option.embedUrl,
+            data: winner.resolved,
+          });
+        } else {
+          setTorrentStreamArmedKey(buildPlayerOptionStartKey(winner.option));
+        }
         setSelectedOption(winner.option);
-        setResolvedState({
-          episodeUrl: targetEpisodeUrl,
-          embedUrl: winner.option.embedUrl,
-          data: winner.resolved,
-        });
-        onToast(
-          `Servidor indisponível — trocado para ${winner.option.label}${
-            winner.qualityLabel ? ` (${winner.qualityLabel})` : ''
-          }`
-        );
+        onToastRef.current(formatFailoverNotice(winner.option.label, winner.qualityLabel));
       } else {
         setResolvedState({
           episodeUrl: targetEpisodeUrl,
@@ -1826,12 +2817,16 @@ export function EpisodeWorkspace({
       cancelled = true;
     };
   }, [
+    episode.episodeNumber,
+    episode.seasonNumber,
     episode.url,
-    findBestAvailableServer,
-    offlineReadyRecord,
-    onToast,
-    resolveEmbedCached,
-    selectedOption,
+    isTorrentStreamAuthorized,
+    offlineReadyRecord?.id,
+    onHold,
+    recordProbedOptionMedia,
+    resolveTorrentAudioSelection,
+    selectedOptionStartKey,
+    stopActiveTorrentSession,
   ]);
 
   const recordServerQualityFromEmbed = useCallback(
@@ -1878,7 +2873,15 @@ export function EpisodeWorkspace({
 
   // Sync currently active resolved embed metadata into the shared server quality cache
   useEffect(() => {
-    if (!resolved || !selectedOption || selectedOption.nume === OFFLINE_LOCAL_SERVER_NUME) return;
+    if (
+      !resolved ||
+      !selectedOption ||
+      selectedOption.nume === OFFLINE_LOCAL_SERVER_NUME ||
+      selectedOption.providerKind === 'torrent' ||
+      selectedOption.sourceKind === 'torrent'
+    ) {
+      return;
+    }
     const keyUrl = selectedOption.embedUrl || selectedOption.directStreamUrl;
     if (!keyUrl) return;
     const controller = new AbortController();
@@ -1890,7 +2893,7 @@ export function EpisodeWorkspace({
   // active server has resolved so every server card shows its real resolution (1080p/720p/etc.)
   // and switching servers becomes instant via embedCache.
   useEffect(() => {
-    if (loadingEmbed || !resolved || resolved.status !== 'resolved') return;
+    if (onHold || loadingEmbed || !resolved || resolved.status !== 'resolved') return;
 
     const candidates = episode.options
       .filter((o) => o.nume !== OFFLINE_LOCAL_SERVER_NUME)
@@ -1910,6 +2913,7 @@ export function EpisodeWorkspace({
     if (candidates.length === 0) return;
 
     const controller = new AbortController();
+    const episodeLeft = episodeLeftRef.current.signal;
     const targetEpisodeUrl = episode.url;
     let cursor = 0;
 
@@ -1922,7 +2926,7 @@ export function EpisodeWorkspace({
         const keyUrl = opt.embedUrl || opt.directStreamUrl;
         if (!keyUrl) continue;
         try {
-          const data = await resolveEmbedCached(opt);
+          const data = await checkServer(opt, episodeLeft);
           if (
             controller.signal.aborted ||
             !isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)
@@ -1957,11 +2961,12 @@ export function EpisodeWorkspace({
       controller.abort();
     };
   }, [
+    checkServer,
     episode.options,
     episode.url,
     loadingEmbed,
+    onHold,
     recordServerQualityFromEmbed,
-    resolveEmbedCached,
     resolved,
     selectedOption,
   ]);
@@ -1980,10 +2985,21 @@ export function EpisodeWorkspace({
     [episode.options]
   );
 
+  /**
+   * A server failed while playing (the player gave up on it, or its torrent stopped): the next one
+   * by the app's single failover rule, from where the video was. It goes on by itself only when
+   * the video had been asked to play. `reason` is the message kept when no server is left.
+   */
   const handleServerPlaybackFailed = useCallback(
-    async (failedNume: string, resumeTimeSec: number) => {
+    async (failedNume: string, resumeTimeSec: number, askedToPlay: boolean, reason?: string) => {
       const targetEpisodeUrl = episode.url;
       const epKey = normalizeTopAnimesUrl(targetEpisodeUrl) || targetEpisodeUrl;
+      // Another server is already playing (picked by hand or by an earlier switch): old news.
+      if (selectedOptionRef.current && selectedOptionRef.current.nume !== failedNume) return;
+      const inFlightKey = `${epKey}::${failedNume}`;
+      if (failoverInFlightRef.current === inFlightKey) return;
+      failoverInFlightRef.current = inFlightKey;
+
       const failedSet = failedServersByEpisodeRef.current.get(epKey) ?? new Set<string>();
       failedSet.add(failedNume);
       failedServersByEpisodeRef.current.set(epKey, failedSet);
@@ -1995,38 +3011,46 @@ export function EpisodeWorkspace({
 
       setLoadingEmbed(true);
       try {
-        const winner = await findBestAvailableServer(epKey, failedSet);
+        const winner = await findBestAvailableServer(epKey, failedSet, failedOpt);
         if (!isSameEpisodeUrl(activeEpisodeUrlRef.current, targetEpisodeUrl)) return;
 
         if (winner) {
           setFailoverExhaustedMsg('');
           setResumeAfterFailover({
             timeSec: resumeTimeSec > 2 ? resumeTimeSec : 0,
-            autoStart: true,
+            autoStart: askedToPlay,
             key: Date.now(),
           });
+          if (winner.resolved) {
+            setResolvedState({
+              episodeUrl: targetEpisodeUrl,
+              embedUrl: winner.option.embedUrl,
+              data: winner.resolved,
+            });
+          } else {
+            setTorrentStreamArmedKey(buildPlayerOptionStartKey(winner.option));
+          }
           setSelectedOption(winner.option);
-          setResolvedState({
-            episodeUrl: targetEpisodeUrl,
-            embedUrl: winner.option.embedUrl,
-            data: winner.resolved,
-          });
-          onToast(
-            `Falha no servidor — trocado para ${winner.option.label}${
-              winner.qualityLabel ? ` (${winner.qualityLabel})` : ''
-            }`
-          );
+          onToast(formatFailoverNotice(winner.option.label, winner.qualityLabel));
         } else {
           setFailoverExhaustedMsg(
-            'Nenhum servidor conseguiu reproduzir este episódio. Tente outro servidor ou clique em Rebuscar.'
+            reason ||
+              'Nenhum servidor conseguiu reproduzir este episódio. Tente outro servidor ou clique em Rebuscar.'
           );
         }
       } finally {
+        if (failoverInFlightRef.current === inFlightKey) failoverInFlightRef.current = '';
         setLoadingEmbed(false);
       }
     },
     [episode.url, findBestAvailableServer, onToast, playableOptions]
   );
+  handleServerPlaybackFailedRef.current = handleServerPlaybackFailed;
+
+  // Like the Android player: once the video plays again, a later failure gets its new round.
+  const handleServerPlaybackStarted = useCallback(() => {
+    freshFailoverRoundsRef.current.delete(normalizeTopAnimesUrl(episode.url) || episode.url);
+  }, [episode.url]);
 
   const isCastingThisEpisode = Boolean(
     castState?.active && castState.episodeUrl && isSameEpisodeUrl(castState.episodeUrl, episode.url)
@@ -2041,7 +3065,14 @@ export function EpisodeWorkspace({
   }, [activeCastServerNume, isCastingThisEpisode, playableOptions]);
 
   const handleManualServerSelect = useCallback(
-    (opt: PlayerOption) => {
+    (
+      opt: PlayerOption,
+      requestedAudio?: { trackId?: string; languageKey?: string }
+    ) => {
+      pendingTorrentAudioRef.current =
+        requestedAudio && (requestedAudio.trackId || requestedAudio.languageKey)
+          ? { serverNume: opt.nume, ...requestedAudio }
+          : null;
       const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
       const failedSet = failedServersByEpisodeRef.current.get(epKey);
       if (failedSet?.has(opt.nume)) {
@@ -2066,6 +3097,9 @@ export function EpisodeWorkspace({
         }
       }
 
+      if (opt.providerKind === 'torrent' || opt.sourceKind === 'torrent') {
+        setTorrentStreamArmedKey(buildPlayerOptionStartKey(opt));
+      }
       setSelectedOption({ ...opt });
 
       if (isCastingThisEpisode && onSwitchTvCastServer) {
@@ -2079,6 +3113,7 @@ export function EpisodeWorkspace({
   const handleRetryAllServers = useCallback(() => {
     const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
     failedServersByEpisodeRef.current.delete(epKey);
+    freshFailoverRoundsRef.current.delete(epKey);
     clearCachedEmbeds();
     setFailoverExhaustedMsg('');
     const first = pickInitialOption(playableOptions);
@@ -2087,27 +3122,25 @@ export function EpisodeWorkspace({
     }
   }, [episode.url, playableOptions]);
 
-  const episodeFallbackAudio = useMemo(() => {
-    if (matchedSeriesEpisode?.audioType === 'DUB' || matchedSeriesEpisode?.audioType === 'LEG') {
-      return matchedSeriesEpisode.audioType;
-    }
-    if (effectiveSeriesAudioType === 'DUB' || effectiveSeriesAudioType === 'LEG') {
-      return effectiveSeriesAudioType;
-    }
-    return inferEpisodeAudioFromMetadata({
-      url: episode.url,
-      title: episode.title,
-      seriesTitle: episode.seriesTitle,
-      seriesUrl: effectiveSeriesUrl,
-    });
-  }, [
-    effectiveSeriesAudioType,
-    effectiveSeriesUrl,
-    episode.seriesTitle,
-    episode.title,
-    episode.url,
-    matchedSeriesEpisode?.audioType,
-  ]);
+  const episodeFallbackAudio = useMemo(
+    () =>
+      resolveEpisodeFallbackAudio({
+        episodeAudioType: matchedSeriesEpisode?.audioType,
+        seriesAudioType: effectiveSeriesAudioType,
+        url: episode.url,
+        title: episode.title,
+        seriesTitle: episode.seriesTitle,
+        seriesUrl: effectiveSeriesUrl,
+      }),
+    [
+      effectiveSeriesAudioType,
+      effectiveSeriesUrl,
+      episode.seriesTitle,
+      episode.title,
+      episode.url,
+      matchedSeriesEpisode?.audioType,
+    ]
+  );
   episodeFallbackAudioRef.current = episodeFallbackAudio;
 
   const selectedOptionEffectiveAudio = useMemo(() => {
@@ -2182,12 +3215,21 @@ export function EpisodeWorkspace({
     : (episode.nextUrl && !isUrlMarkedUnavailable(episode.nextUrl) ? episode.nextUrl : undefined) ||
       audioAwareNav.nextUrl;
 
+  /** This episode in the audio being watched: the way back from the previous or the next one */
+  const currentUrlInTrack = switchedAudioAwayFromPageUrl
+    ? audioAwareNav.matchedCurrentUrl
+    : episode.url;
+
   const alternateAudioNext = !effectiveNextUrl ? audioAwareNav.alternateAudioNext : undefined;
   const activeUpcomingNext =
     !effectiveNextUrl && !alternateAudioNext ? upcomingNextEpisode : undefined;
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [upcomingBannerTrigger, setUpcomingBannerTrigger] = useState(0);
+  const [workspaceAltAudioNoticeOpen, setWorkspaceAltAudioNoticeOpen] = useState(false);
+  useEffect(() => {
+    setWorkspaceAltAudioNoticeOpen(false);
+  }, [episode.url, alternateAudioNext?.episode.url]);
   useEffect(() => {
     if (!activeUpcomingNext) return;
     setNowMs(Date.now());
@@ -2198,7 +3240,10 @@ export function EpisodeWorkspace({
   const isTransitioning = loadingEpisode || loadingEmbed;
   const hasResolvedStreams =
     resolved?.status === 'resolved' && resolved.streams.length > 0;
-  const showPlayer = hasResolvedStreams || hasMountedPlayerRef.current;
+  const awaitingTorrentPlayClick = Boolean(
+    isSelectedTorrent && !isTorrentStreamAuthorized && !hasResolvedStreams && !loadingEpisode
+  );
+  const showPlayer = !awaitingTorrentPlayClick && (hasResolvedStreams || hasMountedPlayerRef.current);
 
   const epKey = normalizeTopAnimesUrl(episode.url) || episode.url;
   const currentFailedSet = failedServersByEpisodeRef.current.get(epKey);
@@ -2221,8 +3266,19 @@ export function EpisodeWorkspace({
         fallbackAudio: episodeFallbackAudio,
         activeOptionNume: selectedOption?.nume,
         leadAudio: leadServerAudio,
+        preferredAudio: defaultAudioFilter,
       }),
-    [episodeFallbackAudio, leadServerAudio, playableOptions, selectedOption?.nume]
+    [defaultAudioFilter, episodeFallbackAudio, leadServerAudio, playableOptions, selectedOption?.nume]
+  );
+
+  const isProbingActiveAudioTracks = Boolean(
+    selectedOption &&
+      ((isSelectedTorrent &&
+        isTorrentStreamAuthorized &&
+        torrentStreamStatus?.state !== 'error' &&
+        resolved?.status !== 'error' &&
+        (!resolved?.audioTracks || resolved.audioTracks.length === 0)) ||
+        (selectedOption.nume === OFFLINE_LOCAL_SERVER_NUME && loadingEmbed))
   );
 
   const visibleAudioGroups = useMemo(() => {
@@ -2294,14 +3350,15 @@ export function EpisodeWorkspace({
       (localizedSynopsisState.episodeUrl !== episode.url ||
         localizedSynopsisState.priorityKey !== metadataPriorityKey));
   const isEmbedPending =
-    loadingEmbed ||
-    (Boolean(selectedOption) &&
-      !loadingEpisode &&
-      !(
-        resolvedState &&
-        isSameEpisodeUrl(resolvedState.episodeUrl, episode.url) &&
-        resolvedState.embedUrl === selectedOption?.embedUrl
-      ));
+    !awaitingTorrentPlayClick &&
+    (loadingEmbed ||
+      (Boolean(selectedOption) &&
+        !loadingEpisode &&
+        !(
+          resolvedState &&
+          isSameEpisodeUrl(resolvedState.episodeUrl, episode.url) &&
+          resolvedState.embedUrl === selectedOption?.embedUrl
+        )));
   const isEpisodeWorkspaceLoading =
     loadingEpisode ||
     loadingExtraServers ||
@@ -2353,7 +3410,7 @@ export function EpisodeWorkspace({
       tvdbSynopsis.episodeTitle.trim().toLowerCase() !==
         resolvedEpisodeTitleInfo.headingTitle.trim().toLowerCase()
   );
-  const displaySynopsis = tvdbSynopsis?.synopsis || episode.synopsis;
+  const displaySynopsis = tvdbSynopsis?.synopsis || (episode.isFilmPagePending ? '' : episode.synopsis);
   const activeSynopsisSource = tvdbSynopsis?.source || episode.synopsisSource;
   const synopsisSourceCaption = formatSynopsisSourceCaption(activeSynopsisSource);
 
@@ -2397,12 +3454,18 @@ export function EpisodeWorkspace({
         genres: effectiveSeriesGenres || episode.genres,
         externalIds: episode.externalIds || seriesExternalIds,
         catalogSource: episode.catalogSource,
+        // The way back is known before the new page loads
+        ...(isSameEpisodeUrl(targetUrl, effectivePrevUrl) ? { nextUrl: currentUrlInTrack } : {}),
+        ...(isSameEpisodeUrl(targetUrl, effectiveNextUrl) ? { prevUrl: currentUrlInTrack } : {}),
       };
     },
     [
       alternateAudioNext,
+      currentUrlInTrack,
       effectiveEpisodePoster,
+      effectiveNextUrl,
       effectivePlayerSeriesEpisodes,
+      effectivePrevUrl,
       effectiveSeriesGenres,
       effectiveSeriesPoster,
       effectiveSeriesUrl,
@@ -2421,20 +3484,25 @@ export function EpisodeWorkspace({
 
   const seriesNavSeed = useMemo<MediaNavigationSeed | undefined>(() => {
     if (!effectiveSeriesUrl) return undefined;
+    const mergedExternalIds =
+      episode.externalIds || seriesExternalIds
+        ? { ...(seriesExternalIds || {}), ...(episode.externalIds || {}) }
+        : undefined;
     return {
-      title: episode.seriesTitle,
+      title: effectiveSeriesTitle || episode.seriesTitle,
       poster: effectiveSeriesPoster,
       backdrop: seriesArtwork.backdrop || episode.backdrop || effectiveSeriesPoster,
       kind: parentMediaKind,
       year: episode.year,
       genres: effectiveSeriesGenres || episode.genres,
-      externalIds: episode.externalIds || seriesExternalIds,
+      externalIds: mergedExternalIds,
       catalogSource: episode.catalogSource,
       isMovie: episode.isMovie,
     };
   }, [
     effectiveSeriesGenres,
     effectiveSeriesPoster,
+    effectiveSeriesTitle,
     effectiveSeriesUrl,
     episode.backdrop,
     episode.catalogSource,
@@ -2509,7 +3577,7 @@ export function EpisodeWorkspace({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!effectivePrevUrl || isTransitioning}
+              disabled={!effectivePrevUrl}
               onMouseEnter={() =>
                 effectivePrevUrl &&
                 onPrefetchEpisode?.(effectivePrevUrl, buildAdjacentEpisodeSeed(effectivePrevUrl), {
@@ -2545,20 +3613,19 @@ export function EpisodeWorkspace({
               <button
                 type="button"
                 data-alt-audio-next-btn="true"
-                disabled={isTransitioning}
-                onClick={() =>
-                  onNavigateUrl(
-                    alternateAudioNext.episode.url,
-                    'episode',
-                    buildAdjacentEpisodeSeed(alternateAudioNext.episode.url)
-                  )
-                }
+                onClick={() => {
+                  if (showPlayer) {
+                    setUpcomingBannerTrigger((prev) => prev + 1);
+                  } else {
+                    setWorkspaceAltAudioNoticeOpen((prev) => !prev);
+                  }
+                }}
                 title={`Fim dos episódios ${
                   alternateAudioNext.audio === 'LEG' ? 'dublados' : 'legendados'
-                } · Continuar em ${
+                } · Próximo episódio disponível apenas em ${
                   alternateAudioNext.audio === 'LEG' ? 'Legendado' : 'Dublado'
                 }`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/45 bg-sky-500/12 px-3 py-2 text-xs font-semibold text-sky-200 transition-colors hover:border-sky-300/70 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/45 bg-sky-500/12 px-3 py-2 text-xs font-semibold text-sky-200 transition-colors hover:border-sky-300/70 hover:bg-sky-500/20"
               >
                 <span>
                   {formatUpcomingEpisodeShortLabel(alternateAudioNext.episode)} ·{' '}
@@ -2615,7 +3682,7 @@ export function EpisodeWorkspace({
             })() : (
               <button
                 type="button"
-                disabled={!effectiveNextUrl || isTransitioning}
+                aria-disabled={!effectiveNextUrl}
                 onMouseEnter={() =>
                   effectiveNextUrl &&
                   onPrefetchEpisode?.(
@@ -2640,15 +3707,24 @@ export function EpisodeWorkspace({
                     { preResolvePrimaryEmbed: true }
                   )
                 }
-                onClick={() =>
-                  effectiveNextUrl &&
-                  onNavigateUrl(
-                    effectiveNextUrl,
-                    'episode',
-                    buildAdjacentEpisodeSeed(effectiveNextUrl)
-                  )
-                }
-                className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#151921] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => {
+                  if (effectiveNextUrl) {
+                    onNavigateUrl(
+                      effectiveNextUrl,
+                      'episode',
+                      buildAdjacentEpisodeSeed(effectiveNextUrl)
+                    );
+                    return;
+                  }
+                  if (showPlayer) {
+                    setUpcomingBannerTrigger((prev) => prev + 1);
+                  } else {
+                    onToast('Não há próximo episódio disponível no momento.');
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#151921] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 ${
+                  !effectiveNextUrl ? 'opacity-40 hover:opacity-70' : ''
+                }`}
               >
                 <span>Próximo</span>
                 <ChevronRight className="h-4 w-4" />
@@ -2658,9 +3734,107 @@ export function EpisodeWorkspace({
         )}
       </div>
 
+      {workspaceAltAudioNoticeOpen && alternateAudioNext && !showPlayer && (() => {
+        const altAudioLabel = alternateAudioNext.audio === 'LEG' ? 'Legendado' : 'Dublado';
+        const currentAudioSingular = alternateAudioNext.audio === 'LEG' ? 'dublado' : 'legendado';
+        const epTag = formatUpcomingEpisodeShortLabel(alternateAudioNext.episode);
+        return (
+          <div
+            data-workspace-alt-audio-notice="true"
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/40 bg-[#0f131b] px-4 py-3 text-xs text-slate-200 shadow-lg"
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-semibold text-white">
+                {epTag} disponível apenas em {altAudioLabel}
+              </div>
+              <p className="text-[11px] text-slate-300">
+                Este episódio ainda não está disponível {currentAudioSingular} — apenas em{' '}
+                <span className="font-semibold text-sky-300">{altAudioLabel}</span>.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceAltAudioNoticeOpen(false);
+                  onNavigateUrl(
+                    alternateAudioNext.episode.url,
+                    'episode',
+                    buildAdjacentEpisodeSeed(alternateAudioNext.episode.url)
+                  );
+                }}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#f97316] px-3 py-1.5 text-xs font-semibold text-[#0b0d12] transition-colors hover:bg-[#fb923c]"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>Continuar em {altAudioLabel}</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Fechar aviso"
+                onClick={() => setWorkspaceAltAudioNoticeOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Main Cinema Player + Metadata Layout */}
       <div className="min-w-0 space-y-5">
-        {showPlayer ? (
+        {awaitingTorrentPlayClick && selectedOption ? (
+          <div
+            data-torrent-click-to-play="true"
+            className="group relative flex aspect-video w-full flex-col items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#0b0e14] p-6 text-center shadow-2xl"
+          >
+            {effectiveEpisodePoster && (
+              <>
+                <img
+                  src={effectiveEpisodePoster}
+                  alt={resolvedEpisodeTitleInfo.playerTitle}
+                  decoding="async"
+                  referrerPolicy="no-referrer"
+                  className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-55 transition-transform duration-300 group-hover:scale-[1.02]"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0b0e14]/90 via-[#0b0e14]/45 to-[#0b0e14]/65" />
+              </>
+            )}
+            <button
+              type="button"
+              data-torrent-start-play-btn="true"
+              aria-label={`Assistir ${resolvedEpisodeTitleInfo.playerTitle} via torrent`}
+              onClick={() => {
+                setFailoverExhaustedMsg('');
+                setTorrentStreamArmedKey(selectedOptionStartKey);
+                if (isNativeAndroidApp()) {
+                  setAutoLaunchNativeUrl(episode.url);
+                } else {
+                  setResumeAfterFailover({
+                    timeSec: 0,
+                    autoStart: true,
+                    key: Date.now(),
+                  });
+                }
+              }}
+              className="relative z-10 flex h-16 w-16 items-center justify-center rounded-full bg-[#f97316] text-[#0d0f12] shadow-xl shadow-black/50 transition-transform hover:scale-105 hover:bg-[#fb923c] active:scale-95 sm:h-20 sm:w-20"
+            >
+              <Play className="ml-1 h-7 w-7 fill-current sm:h-8 sm:w-8" />
+            </button>
+            <div className="relative z-10 mt-3.5 flex flex-col items-center gap-1">
+              <span className="rounded-full border border-white/15 bg-[#0d0f12]/80 px-3 py-1 text-xs font-semibold text-white backdrop-blur-md">
+                Toque para iniciar streaming P2P
+              </span>
+              <span className="max-w-md truncate text-[11px] text-slate-300">
+                {selectedOption.label}
+                {selectedOption.torrentMeta?.resolution ? ` · ${selectedOption.torrentMeta.resolution}` : ''}
+                {' · Cache temporário'}
+              </span>
+            </div>
+          </div>
+        ) : showPlayer ? (
           <AnimePlayer
             title={resolvedEpisodeTitleInfo.playerTitle}
             episodeUrl={episode.url}
@@ -2674,6 +3848,9 @@ export function EpisodeWorkspace({
             playerOptions={playableOptions}
             selectedServerNume={selectedOption?.nume}
             fallbackAudio={episodeFallbackAudio}
+            preferredAudio={defaultAudioFilter}
+            loadingAudioTracks={isProbingActiveAudioTracks}
+            seriesAudioType={effectiveSeriesAudioType}
             streams={hasResolvedStreams ? resolved.streams : []}
             referer={resolved?.referer || 'https://topanimes.net/'}
             preferDirect={resolved?.preferDirect}
@@ -2681,6 +3858,15 @@ export function EpisodeWorkspace({
             seriesArtwork={seriesArtwork.backdrop || seriesArtwork.poster}
             subtitles={hasResolvedStreams ? resolved.subtitles : []}
             audioTracks={hasResolvedStreams ? resolved.audioTracks : undefined}
+            externalDurationSec={
+              isSelectedTorrent
+                ? torrentStreamStatus?.durationSec || undefined
+                : hasResolvedStreams
+                  ? resolved.durationSec
+                  : undefined
+            }
+            activeAudioTrackId={isTorrentVideoSelected ? activeTorrentAudioId : undefined}
+            onSelectAudioTrack={isTorrentVideoSelected ? handleSelectTorrentAudioTrack : undefined}
             hasPrev={Boolean(effectivePrevUrl)}
             hasNext={Boolean(effectiveNextUrl)}
             prevUrl={effectivePrevUrl}
@@ -2729,20 +3915,53 @@ export function EpisodeWorkspace({
                 onNavigateUrl(epUrl, 'episode', buildAdjacentEpisodeSeed(epUrl));
               }
             }}
-            onSelectServer={(nume) => {
+            onSelectServer={(nume, requestedAudio) => {
               const match = playableOptions.find((o) => o.nume === nume);
-              if (match) handleManualServerSelect(match);
+              if (match) handleManualServerSelect(match, requestedAudio);
             }}
             onChangeVideoScale={onChangeVideoScale}
             onPlaybackProgress={onPlaybackProgress}
             onServerPlaybackFailed={handleServerPlaybackFailed}
+            onServerPlaybackStarted={handleServerPlaybackStarted}
+            allowTorrentFailover={allowHttpToTorrentFailover}
             onDetectedServerQuality={handleDetectedServerQuality}
             onRetryEpisodePlayback={handleRetryAllServers}
-            onNativeSessionSync={onNativeSessionSync}
+            autoLaunchNativeOnReady={Boolean(
+              autoLaunchNativeUrl && isSameEpisodeUrl(autoLaunchNativeUrl, episode.url)
+            )}
+            onConsumeAutoLaunchNative={() => setAutoLaunchNativeUrl(null)}
+            onNativeSessionSync={(result) => {
+              onNativeSessionSync?.(result);
+              if (
+                result.action === 'select' ||
+                result.action === 'prev' ||
+                result.action === 'next'
+              ) {
+                const targetUrl =
+                  result.episodeUrl && !isSameEpisodeUrl(result.episodeUrl, episode.url)
+                    ? result.episodeUrl
+                    : result.action === 'prev'
+                      ? effectivePrevUrl
+                      : result.action === 'next'
+                        ? effectiveNextUrl
+                        : undefined;
+                if (targetUrl) {
+                  setAutoLaunchNativeUrl(targetUrl);
+                  onNavigateUrl(targetUrl, 'episode', buildAdjacentEpisodeSeed(targetUrl));
+                }
+              } else if (activeTorrentSessionIdRef.current) {
+                // Closing the native Android player immediately tears down the ephemeral P2P stream
+                // and wipes its temporary cache so nothing downloads in the background.
+                stopActiveTorrentSession();
+                setTorrentStreamArmedKey(null);
+                setResolvedState((prev) =>
+                  prev && isSameEpisodeUrl(prev.episodeUrl, episode.url) ? null : prev
+                );
+              }
+            }}
             castState={castState}
             onOpenTvCast={onOpenTvCast}
             offlineDownload={offlineDownload}
-            onStartOfflineDownload={onStartOfflineDownload ? openDownloadPicker : undefined}
             onRegisterCastHelpers={handleRegisterCastHelpers}
             onToast={onToast}
           />
@@ -2876,7 +4095,7 @@ export function EpisodeWorkspace({
             </div>
 
             {/* Episode Synopsis (TheTVDB PT-BR -> DeepL -> Google Translate -> EN fallback) */}
-            {(scopedSynopsis.loading || isEpisodeSynopsisPending || loadingEpisode) &&
+            {(scopedSynopsis.loading || isEpisodeSynopsisPending || loadingEpisode || episode.isFilmPagePending) &&
             !tvdbSynopsis &&
             !displaySynopsis ? (
               <div
@@ -3103,11 +4322,12 @@ export function EpisodeWorkspace({
               </div>
 
               {(() => {
-                const hideTopSavedButton = Boolean(
-                  offlineDownload?.status === 'completed' && groupedServers.offlineOption
+                const hideTopDownloadButton = Boolean(
+                  (offlineDownload?.status === 'completed' && groupedServers.offlineOption) ||
+                    offlineDownload?.status === 'error'
                 );
                 const showTopDownloadAction = Boolean(
-                  onStartOfflineDownload && !hideTopSavedButton
+                  onStartOfflineDownload && !hideTopDownloadButton
                 );
                 if (!showTopDownloadAction && !onOpenTvCast) return null;
                 return (
@@ -3121,7 +4341,6 @@ export function EpisodeWorkspace({
                     const isQueued = dlStatus === 'queued';
                     const isBusy = dlStatus === 'resolving' || dlStatus === 'downloading';
                     const isSaved = dlStatus === 'completed';
-                    const isError = dlStatus === 'error';
 
                     if (isQueued && offlineDownload) {
                       return (
@@ -3146,6 +4365,7 @@ export function EpisodeWorkspace({
                     }
 
                     if (isBusy && offlineDownload) {
+                      const doing = describeDownload(offlineDownload);
                       return (
                         <button
                           type="button"
@@ -3155,12 +4375,12 @@ export function EpisodeWorkspace({
                           title="Toque para cancelar o download em andamento"
                           className="inline-flex h-11 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[#f97316]/50 bg-[#f97316]/14 px-3 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/22 sm:h-10 sm:w-auto sm:shrink-0 sm:gap-2 sm:px-3.5 sm:text-[13px]"
                         >
-                          <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                          <span className="tabular-nums">
-                            {dlStatus === 'resolving'
-                              ? 'Preparando...'
-                              : `Baixando ${offlineDownload.progress}%`}
-                          </span>
+                          {doing.working ? (
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                          ) : (
+                            <Clock className="h-4 w-4 shrink-0" />
+                          )}
+                          <span className="tabular-nums">{doing.label}</span>
                           <X className="h-3.5 w-3.5 shrink-0 opacity-80" />
                         </button>
                       );
@@ -3193,11 +4413,11 @@ export function EpisodeWorkspace({
                               aria-label={
                                 confirmDeleteOffline
                                   ? 'Confirmar exclusão do vídeo salvo'
-                                  : 'Apagar vídeo salvo do celular'
+                                  : 'Apagar vídeo salvo do dispositivo'
                               }
                               title={
                                 confirmDeleteOffline
-                                  ? 'Toque novamente para apagar do celular'
+                                  ? 'Toque novamente para apagar do dispositivo'
                                   : 'Apagar vídeo salvo'
                               }
                               className={`inline-flex h-full shrink-0 items-center gap-1 border-l px-2.5 text-xs transition-colors ${
@@ -3220,24 +4440,12 @@ export function EpisodeWorkspace({
                         data-episode-download-btn="true"
                         disabled={loadingEpisode && !hasResolvedStreams && !episode.options.length}
                         onClick={openDownloadPicker}
-                        aria-label={isError ? 'Tentar baixar novamente' : 'Baixar episódio para assistir offline'}
-                        title={
-                          isError
-                            ? offlineDownload?.errorMessage || 'Falha no download. Toque para escolher opções e tentar novamente.'
-                            : 'Escolher áudio e qualidade para baixar'
-                        }
-                        className={`inline-flex h-11 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-3 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:h-10 sm:w-auto sm:shrink-0 sm:px-3.5 sm:text-[13px] ${
-                          isError
-                            ? 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
-                            : 'border-white/15 bg-[#0d0f12] text-slate-200 hover:border-emerald-400/50 hover:text-white'
-                        }`}
+                        aria-label="Baixar episódio para assistir offline"
+                        title="Escolher áudio e qualidade para baixar"
+                        className="inline-flex h-11 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-white/15 bg-[#0d0f12] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-emerald-400/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 sm:h-10 sm:w-auto sm:shrink-0 sm:px-3.5 sm:text-[13px]"
                       >
-                        <Download
-                          className={`h-[18px] w-[18px] shrink-0 sm:h-4 sm:w-4 ${
-                            isError ? 'text-amber-300' : 'text-emerald-400'
-                          }`}
-                        />
-                        <span>{isError ? 'Tentar baixar' : 'Baixar'}</span>
+                        <Download className="h-[18px] w-[18px] shrink-0 text-emerald-400 sm:h-4 sm:w-4" />
+                        <span>Baixar</span>
                       </button>
                     );
                   })()}
@@ -3246,7 +4454,7 @@ export function EpisodeWorkspace({
                     <button
                       type="button"
                       data-episode-cast-btn="true"
-                      disabled={!hasResolvedStreams && !castState?.active}
+                      disabled={!hasResolvedStreams && playableOptions.length === 0 && !castState?.active}
                       onClick={() => {
                         const liveHelpers = playerCastHelpersRef.current;
                         const baseCastHelpers = liveHelpers
@@ -3254,8 +4462,9 @@ export function EpisodeWorkspace({
                               pauseLocal: () => liveHelpers.pauseLocal(),
                               canPromptWebRemote: liveHelpers.canPromptWebRemote(),
                               promptWebRemote: () => liveHelpers.promptWebRemote(),
+                              availableOptions: playableOptions,
                             }
-                          : {};
+                          : { availableOptions: playableOptions };
                         if (hasResolvedStreams && resolved) {
                           const bestStream =
                             [...resolved.streams].sort((a, b) => (b.height || 0) - (a.height || 0))[0] ||
@@ -3320,7 +4529,7 @@ export function EpisodeWorkspace({
                             availableSubtitles: resolved.subtitles,
                           });
                         } else {
-                          onOpenTvCast(null, liveHelpers ? baseCastHelpers : undefined);
+                          onOpenTvCast(null, baseCastHelpers);
                         }
                       }}
                       aria-label={
@@ -3351,12 +4560,21 @@ export function EpisodeWorkspace({
                 );
               })()}
             </div>
+
+            {offlineDownload && offlineDownload.status !== 'completed' && (
+              <EpisodeDownloadPanel
+                download={offlineDownload}
+                onCancel={onCancelOfflineDownload}
+                onRetry={onStartOfflineDownload ? openDownloadPicker : undefined}
+                onDismissError={onDeleteOfflineDownload}
+              />
+            )}
           </div>
 
           {/* Aggregated Sources & Audio-Organized Server Selector */}
           <div className="pt-4" data-episode-servers-section="true">
-            <div className="mb-2.5 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-              <div className="flex items-center justify-between gap-2 md:justify-start md:gap-3">
+            <div className="mb-2.5 flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 md:justify-start md:gap-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
                   <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
                     <Server className="h-4 w-4 shrink-0 text-[#f97316]" />
@@ -3365,133 +4583,54 @@ export function EpisodeWorkspace({
                   {isCastingThisEpisode && (
                     <span className="text-xs font-medium text-[#fb923c]">· Troca na TV</span>
                   )}
-                  {(episode.sourceReports || [])
-                    .filter((r) => r.status !== 'skipped')
-                    .map((rep) => (
-                      <span
-                        key={rep.sourceId}
-                        title={rep.errorMessage || rep.matchedTitle || rep.sourceName}
-                        className="hidden items-center gap-1.5 text-xs md:inline-flex"
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            rep.status === 'found'
-                              ? 'bg-emerald-400'
-                              : rep.status === 'error'
-                                ? 'bg-rose-400'
-                                : 'bg-slate-600'
-                          }`}
-                        />
-                        <span
-                          className={
-                            rep.status === 'found'
-                              ? 'text-slate-300'
-                              : rep.status === 'error'
-                                ? 'text-rose-300'
-                                : 'text-slate-500'
-                          }
-                        >
-                          {rep.sourceName}
-                        </span>
-                        <span className="tabular-nums text-[11px] text-slate-500">
-                          {rep.status === 'found'
-                            ? `(${rep.optionsCount})`
-                            : rep.status === 'error'
-                              ? '(erro)'
-                              : '(0)'}
-                        </span>
-                      </span>
-                    ))}
-                  {loadingExtraServers && (
-                    <span
-                      role="status"
-                      aria-live="polite"
-                      className="hidden items-center gap-1.5 text-xs text-[#fb923c] md:inline-flex"
-                    >
-                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                      <span>
-                        {loadingExtraServerNames.length > 0
-                          ? `Buscando ${loadingExtraServerNames.join(', ')}...`
-                          : 'Verificando outros áudios...'}
-                      </span>
-                    </span>
-                  )}
+                  <EpisodeSourceChips
+                    chips={sourceChips}
+                    loadingLabel={sourcesLoadingLabel}
+                    itemClassName="hidden md:inline-flex"
+                  />
                 </div>
 
-                {/* Mobile Rebuscar stays on Row 1 aligned right */}
-                {onRefreshSources && (
-                  <button
-                    type="button"
-                    disabled={loadingEpisode}
-                    onClick={onRefreshSources}
-                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:hidden"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 shrink-0 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
-                    <span>Rebuscar</span>
-                  </button>
-                )}
+                {/* Mobile actions wrap cleanly without overlapping Servidores */}
+                <div className="flex max-w-full flex-wrap items-center gap-1.5 md:hidden">
+                  {hasInteractiveTorrentIndexers && (
+                    <button
+                      type="button"
+                      data-interactive-torrent-search-btn="mobile"
+                      onClick={() => setInteractiveTorrentsOpen(true)}
+                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#f97316]/45 bg-[#f97316]/12 px-2.5 py-1 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/20"
+                    >
+                      <Search className="h-3.5 w-3.5 shrink-0" />
+                      <span>Pesquisa interativa</span>
+                    </button>
+                  )}
+
+                  {onRefreshSources && (
+                    <button
+                      type="button"
+                      disabled={loadingEpisode}
+                      onClick={onRefreshSources}
+                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-[#0d0f12] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 shrink-0 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
+                      <span>Rebuscar</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Mobile quiet provider status line */}
-              {((episode.sourceReports && episode.sourceReports.length > 0) ||
-                loadingExtraServers) && (
+              {(sourceChips.length > 0 || sourcesLoadingLabel) && (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 md:hidden">
-                  {(episode.sourceReports || [])
-                    .filter((r) => r.status !== 'skipped')
-                    .map((rep) => (
-                      <span
-                        key={rep.sourceId}
-                        title={rep.errorMessage || rep.matchedTitle || rep.sourceName}
-                        className="inline-flex items-center gap-1.5"
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            rep.status === 'found'
-                              ? 'bg-emerald-400'
-                              : rep.status === 'error'
-                                ? 'bg-rose-400'
-                                : 'bg-slate-600'
-                          }`}
-                        />
-                        <span
-                          className={
-                            rep.status === 'found'
-                              ? 'text-slate-300'
-                              : rep.status === 'error'
-                                ? 'text-rose-300'
-                                : 'text-slate-500'
-                          }
-                        >
-                          {rep.sourceName}
-                        </span>
-                        <span className="tabular-nums text-[11px] text-slate-500">
-                          {rep.status === 'found'
-                            ? `(${rep.optionsCount})`
-                            : rep.status === 'error'
-                              ? '(erro)'
-                              : '(0)'}
-                        </span>
-                      </span>
-                    ))}
-                  {loadingExtraServers && (
-                    <span
-                      role="status"
-                      aria-live="polite"
-                      className="inline-flex items-center gap-1.5 text-[#fb923c]"
-                    >
-                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                      <span>
-                        {loadingExtraServerNames.length > 0
-                          ? `Buscando ${loadingExtraServerNames.join(', ')}...`
-                          : 'Verificando outros áudios...'}
-                      </span>
-                    </span>
-                  )}
+                  <EpisodeSourceChips
+                    chips={sourceChips}
+                    loadingLabel={sourcesLoadingLabel}
+                    itemClassName="inline-flex"
+                  />
                 </div>
               )}
 
               {/* Right toolbar on desktop (and full-width audio filter on mobile) */}
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {groupedServers.hasMultipleAudioBuckets && (
                   <div
                     role="tablist"
@@ -3536,12 +4675,24 @@ export function EpisodeWorkspace({
                   </div>
                 )}
 
+                {hasInteractiveTorrentIndexers && (
+                  <button
+                    type="button"
+                    data-interactive-torrent-search-btn="true"
+                    onClick={() => setInteractiveTorrentsOpen(true)}
+                    className="hidden min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#f97316]/45 bg-[#f97316]/12 px-3 py-1.5 text-xs font-semibold text-[#fb923c] transition-colors hover:bg-[#f97316]/20 md:inline-flex"
+                  >
+                    <Search className="h-3.5 w-3.5 shrink-0" />
+                    <span>Pesquisa interativa</span>
+                  </button>
+                )}
+
                 {onRefreshSources && (
                   <button
                     type="button"
                     disabled={loadingEpisode}
                     onClick={onRefreshSources}
-                    className="hidden min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:inline-flex"
+                    className="hidden min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-[#0d0f12] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-[#f97316]/50 hover:text-white disabled:opacity-50 md:inline-flex"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 shrink-0 text-[#f97316] ${loadingEpisode ? 'animate-spin' : ''}`} />
                     <span>Rebuscar</span>
@@ -3549,6 +4700,27 @@ export function EpisodeWorkspace({
                 )}
               </div>
             </div>
+
+            {/* Live ephemeral P2P streaming HUD (buffer-only, never permanently saved) */}
+            {torrentStreamStatus && selectedOption?.providerKind === 'torrent' && (
+              <div
+                data-torrent-stream-hud="true"
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-100"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-sky-200">
+                    <Layers className="h-3.5 w-3.5 text-sky-400" />
+                    <span>{describeTorrentStream(torrentStreamStatus).title}</span>
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-sky-200/90">
+                    {describeTorrentStream(torrentStreamStatus).details}
+                  </span>
+                </div>
+                <span className="rounded bg-[#0d0f12]/70 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+                  Cache temporário · sem salvar
+                </span>
+              </div>
+            )}
 
             {/* Offline Local Server Option (if episode is saved on device) */}
             {groupedServers.offlineOption && (() => {
@@ -3651,11 +4823,11 @@ export function EpisodeWorkspace({
                         aria-label={
                           confirmDeleteOffline
                             ? 'Confirmar exclusão do vídeo salvo'
-                            : 'Apagar vídeo salvo do celular'
+                            : 'Apagar vídeo salvo do dispositivo'
                         }
                         title={
                           confirmDeleteOffline
-                            ? 'Toque novamente para apagar do celular'
+                            ? 'Toque novamente para apagar do dispositivo'
                             : 'Apagar vídeo salvo'
                         }
                         className={`inline-flex shrink-0 items-center justify-center gap-1.5 border-l px-3 text-xs font-semibold transition-colors ${
@@ -3675,7 +4847,8 @@ export function EpisodeWorkspace({
               );
             })()}
 
-            {playableOptions.length === 0 && (loadingEpisode || loadingExtraServers) ? (
+            {playableOptions.length === 0 &&
+            (loadingEpisode || loadingExtraServers || loadingTorrentOptions) ? (
               <div
                 data-servers-loading="true"
                 role="status"
@@ -3781,33 +4954,41 @@ export function EpisodeWorkspace({
                                 {provider.options.map(({ option: opt, display, isActive }) => {
                                   const switchingOnTv =
                                     isCastingThisEpisode && switchingCastServerNume === opt.nume;
-                                  return (
-                                    <button
-                                      key={opt.nume}
-                                      type="button"
-                                      data-server-option="true"
-                                      data-server-audio={group.audio}
-                                      data-server-provider={provider.providerId}
-                                      title={
-                                        display.unavailable && !isActive
-                                          ? display.unavailableReason ||
-                                            'Servidor indisponível neste episódio'
-                                          : undefined
-                                      }
-                                      disabled={Boolean(
-                                        isCastingThisEpisode && switchingCastServerNume
-                                      )}
-                                      onClick={() => handleManualServerSelect(opt)}
-                                      className={`inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border px-3 py-2 text-center text-xs font-medium leading-snug whitespace-normal break-words transition-all disabled:opacity-60 sm:min-h-[38px] sm:justify-start sm:px-3.5 sm:text-left sm:text-sm ${
-                                        !isSingleOption ? 'last:odd:col-span-2' : ''
-                                      } ${
-                                        isActive
-                                          ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.35),0_4px_14px_-4px_rgba(249,115,22,0.3)]'
-                                          : display.unavailable
-                                            ? 'border-white/[0.07] bg-[#121620] text-slate-400 opacity-80 hover:border-white/20 hover:text-slate-200 hover:opacity-100'
-                                            : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
-                                      }`}
-                                    >
+                                  const hasOverflowAudio = display.audioLanguages.length > 3;
+                                  const audioExpandKey = `${episode.url}::${opt.nume}`;
+                                  const isAudioExpanded = Boolean(
+                                    expandedServerAudioKeys[audioExpandKey]
+                                  );
+                                  const hiddenAudioCount = Math.max(
+                                    0,
+                                    display.audioLanguages.length - 3
+                                  );
+                                  const visibleAudioLanguages = isAudioExpanded
+                                    ? display.audioLanguages
+                                    : display.audioLanguages.slice(0, 3);
+                                  const metaPartsForHeader = hasOverflowAudio
+                                    ? (display.metaPartsWithoutSeeds || display.metaParts).filter(
+                                        (part) => !/^Áudio:/i.test(part)
+                                      )
+                                    : display.isTorrent
+                                      ? display.metaPartsWithoutSeeds
+                                      : display.metaParts;
+                                  const buttonTitle =
+                                    display.unavailable && !isActive
+                                      ? display.unavailableReason ||
+                                        'Servidor indisponível neste episódio'
+                                      : opt.torrentMeta?.releaseTitle
+                                        ? [
+                                            opt.torrentMeta.releaseTitle,
+                                            opt.torrentMeta.matchedFormatNames?.length
+                                              ? `Formatos: ${opt.torrentMeta.matchedFormatNames.join(', ')}`
+                                              : null,
+                                          ]
+                                            .filter(Boolean)
+                                            .join('\n')
+                                        : undefined;
+                                  const optionButtonContent = (
+                                    <>
                                       {switchingOnTv ? (
                                         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#fb923c]" />
                                       ) : isActive ? (
@@ -3846,12 +5027,142 @@ export function EpisodeWorkspace({
                                             </span>
                                           )}
                                         </span>
-                                        {display.metaParts.length > 0 && (
-                                          <span className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums">
-                                            {display.metaParts.join(' · ')}
+                                        {display.isTorrent && display.seedHealth ? (
+                                          <span className="mt-0.5 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[11px] font-normal text-slate-400 tabular-nums sm:justify-start">
+                                            {metaPartsForHeader &&
+                                              metaPartsForHeader.length > 0 && (
+                                                <span>{metaPartsForHeader.join(' · ')}</span>
+                                              )}
+                                            <span
+                                              data-server-seed-health={display.seedHealth.status}
+                                              className={`inline-flex items-center gap-1 ${
+                                                display.seedHealth.status === 'healthy'
+                                                  ? 'font-medium text-emerald-400'
+                                                  : display.seedHealth.status === 'slow'
+                                                    ? 'font-semibold text-amber-300'
+                                                    : 'font-medium text-amber-300'
+                                              }`}
+                                            >
+                                              <span
+                                                aria-hidden="true"
+                                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                                  display.seedHealth.status === 'healthy'
+                                                    ? 'bg-emerald-400'
+                                                    : 'bg-amber-400'
+                                                }`}
+                                              />
+                                              <span>{display.seedHealth.label}</span>
+                                            </span>
+                                            {isActive &&
+                                              display.audioLanguages.length === 0 &&
+                                              isProbingActiveAudioTracks && (
+                                                <span
+                                                  data-server-audio-loading="true"
+                                                  className="inline-flex items-center gap-1 text-[#fb923c]"
+                                                >
+                                                  <Loader2
+                                                    aria-hidden="true"
+                                                    className="h-3 w-3 shrink-0 animate-spin"
+                                                  />
+                                                  <span>Carregando áudios...</span>
+                                                </span>
+                                              )}
                                           </span>
-                                        )}
+                                        ) : metaPartsForHeader && metaPartsForHeader.length > 0 ? (
+                                          <span className="mt-0.5 block text-[11px] font-normal text-slate-400 tabular-nums">
+                                            {metaPartsForHeader.join(' · ')}
+                                          </span>
+                                        ) : null}
                                       </span>
+                                    </>
+                                  );
+
+                                  if (hasOverflowAudio) {
+                                    return (
+                                      <div
+                                        key={opt.nume}
+                                        data-server-option-card="true"
+                                        className={`flex flex-col overflow-hidden rounded-lg border transition-all ${
+                                          !isSingleOption ? 'last:odd:col-span-2' : ''
+                                        } ${
+                                          isActive
+                                            ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.35),0_4px_14px_-4px_rgba(249,115,22,0.3)]'
+                                            : display.unavailable
+                                              ? 'border-white/[0.07] bg-[#121620] text-slate-400 opacity-80 hover:border-white/20 hover:text-slate-200 hover:opacity-100'
+                                              : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          data-server-option="true"
+                                          data-server-audio={group.audio}
+                                          data-server-provider={provider.providerId}
+                                          title={buttonTitle}
+                                          disabled={Boolean(
+                                            isCastingThisEpisode && switchingCastServerNume
+                                          )}
+                                          onClick={() => handleManualServerSelect(opt)}
+                                          className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 px-3 py-2 text-center text-xs font-medium leading-snug whitespace-normal break-words transition-colors disabled:opacity-60 sm:min-h-[38px] sm:justify-start sm:px-3.5 sm:text-left sm:text-sm"
+                                        >
+                                          {optionButtonContent}
+                                        </button>
+                                        <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 border-t border-white/[0.06] bg-black/15 px-3 py-1.5 text-[11px] leading-snug sm:justify-start sm:px-3.5">
+                                          <span className="font-medium text-slate-400">
+                                            Áudios ({display.audioLanguages.length}):
+                                          </span>
+                                          <span
+                                            data-server-audio-languages={opt.nume}
+                                            className="text-slate-200"
+                                          >
+                                            {visibleAudioLanguages.join(', ')}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            data-server-audio-expand={opt.nume}
+                                            aria-expanded={isAudioExpanded}
+                                            aria-label={
+                                              isAudioExpanded
+                                                ? 'Mostrar menos idiomas de áudio'
+                                                : `Mostrar mais ${hiddenAudioCount} idiomas de áudio`
+                                            }
+                                            onClick={() =>
+                                              setExpandedServerAudioKeys((prev) => ({
+                                                ...prev,
+                                                [audioExpandKey]: !prev[audioExpandKey],
+                                              }))
+                                            }
+                                            className="inline-flex items-center rounded border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-200 transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-white"
+                                          >
+                                            {isAudioExpanded ? 'Menos' : `+${hiddenAudioCount}`}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+
+                                  return (
+                                    <button
+                                      key={opt.nume}
+                                      type="button"
+                                      data-server-option="true"
+                                      data-server-audio={group.audio}
+                                      data-server-provider={provider.providerId}
+                                      title={buttonTitle}
+                                      disabled={Boolean(
+                                        isCastingThisEpisode && switchingCastServerNume
+                                      )}
+                                      onClick={() => handleManualServerSelect(opt)}
+                                      className={`inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border px-3 py-2 text-center text-xs font-medium leading-snug whitespace-normal break-words transition-all disabled:opacity-60 sm:min-h-[38px] sm:justify-start sm:px-3.5 sm:text-left sm:text-sm ${
+                                        !isSingleOption ? 'last:odd:col-span-2' : ''
+                                      } ${
+                                        isActive
+                                          ? 'border-[#f97316] bg-[#181d28] text-white shadow-[0_0_0_1px_rgba(249,115,22,0.35),0_4px_14px_-4px_rgba(249,115,22,0.3)]'
+                                          : display.unavailable
+                                            ? 'border-white/[0.07] bg-[#121620] text-slate-400 opacity-80 hover:border-white/20 hover:text-slate-200 hover:opacity-100'
+                                            : 'border-white/[0.09] bg-[#141822] text-slate-200 hover:border-white/25 hover:bg-[#1a202d] hover:text-white'
+                                      }`}
+                                    >
+                                      {optionButtonContent}
                                     </button>
                                   );
                                 })}
@@ -3886,30 +5197,71 @@ export function EpisodeWorkspace({
             )}
           </div>
 
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-white/8 bg-[#0d0f12] px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-400">
-            <Keyboard className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#f97316]" />
-            {desktopShortcutsEnabled ? (
-              <span>
-                <strong className="text-slate-200">Gestos &amp; Atalhos:</strong> toque duplo nas laterais para ±5s, segure na tela ou Espaço para 2×, botão <strong className="text-slate-200">+{skipIntroSeconds}s</strong> pula abertura, e arraste arquivos <span className="font-mono">.ass/.srt/.vtt</span> para carregar legendas locais.
-              </span>
-            ) : (
-              <span>
-                <strong className="text-slate-200">Gestos:</strong> deslize esq./dir. para brilho e volume · toque duplo ±5s · segure 2×.
-              </span>
-            )}
-          </div>
+          <PlayerGesturesHint variant={gesturesHintVariant} className="mt-4" />
         </section>
       </div>
+
+      {hasInteractiveTorrentIndexers && releaseConfig && torrentIndexersSettings && (
+        <TorrentReleasesModal
+          open={interactiveTorrentsOpen}
+          onClose={() => setInteractiveTorrentsOpen(false)}
+          query={torrentSearchQuery}
+          releaseConfig={releaseConfig}
+          indexersSettings={torrentIndexersSettings}
+          existingOffline={offlineDownload?.releaseMeta ?? null}
+          onStreamRelease={(release) => {
+            const opt = evaluatedReleaseToPlayerOption(release, 0);
+            setTorrentSearchState((prev) => {
+              const existing = isSameEpisodeUrl(prev.episodeUrl, episode.url) ? prev.options : [];
+              const nextOptions = [opt, ...existing.filter((x) => x.nume !== opt.nume)];
+              const nextMap = isSameEpisodeUrl(prev.episodeUrl, episode.url)
+                ? { ...prev.releasesByNume, [opt.nume]: release }
+                : { [opt.nume]: release };
+              return {
+                episodeUrl: episode.url,
+                options: nextOptions,
+                releasesByNume: nextMap,
+                reports: isSameEpisodeUrl(prev.episodeUrl, episode.url) ? prev.reports : [],
+              };
+            });
+            setFailoverExhaustedMsg('');
+            setTorrentStreamArmedKey(buildPlayerOptionStartKey(opt));
+            if (isNativeAndroidApp()) {
+              setAutoLaunchNativeUrl(episode.url);
+            }
+            setSelectedOption(opt);
+          }}
+          onDownloadRelease={(release) => {
+            if (!onStartTorrentOfflineDownload) {
+              onToast('Download torrent indisponível neste contexto.');
+              return;
+            }
+            void onStartTorrentOfflineDownload(release, {
+              episodeUrl: episode.url,
+              title: resolvedEpisodeTitleInfo.playerTitle,
+              seriesTitle: effectiveSeriesTitle,
+              seriesUrl: effectiveSeriesUrl,
+              episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
+              poster: effectiveEpisodePoster,
+              isMovie: episode.isMovie,
+              seasonNumber: episode.seasonNumber,
+              episodeNumber: episode.episodeNumber ?? undefined,
+              prevUrl: effectivePrevUrl,
+              nextUrl: effectiveNextUrl,
+            });
+          }}
+        />
+      )}
 
       {onStartOfflineDownload && (
         <DownloadOptionsModal
           open={downloadPickerOpen}
           title={resolvedEpisodeTitleInfo.playerTitle}
           subtitle={effectiveSeriesTitle}
-          options={episode.options}
+          options={playableOptions}
           selectedOption={selectedOption}
           resolvedEmbed={hasResolvedStreams ? resolved : null}
-          loadingExtraServers={loadingExtraServers}
+          loadingExtraServers={loadingExtraServers || loadingTorrentOptions}
           fallbackAudio={initialSeriesAudioType ?? null}
           onClose={() => setDownloadPickerOpen(false)}
           onConfirm={(selection: DownloadOptionsSelection) => {
@@ -3919,6 +5271,31 @@ export function EpisodeWorkspace({
               (selection.useResolvedEmbed && selectedOption?.nume !== OFFLINE_LOCAL_SERVER_NUME
                 ? selectedOption
                 : null);
+
+            // Route permanent torrent downloads through libtorrent (never HTTP downloaders)
+            if (
+              targetOpt &&
+              (targetOpt.providerKind === 'torrent' || targetOpt.sourceKind === 'torrent') &&
+              onStartTorrentOfflineDownload
+            ) {
+              const matchedRel = torrentSearchState.releasesByNume[targetOpt.nume];
+              if (matchedRel) {
+                void onStartTorrentOfflineDownload(matchedRel, {
+                  episodeUrl: episode.url,
+                  title: resolvedEpisodeTitleInfo.playerTitle,
+                  seriesTitle: effectiveSeriesTitle,
+                  seriesUrl: effectiveSeriesUrl,
+                  episodeLabel: resolvedEpisodeTitleInfo.badge || episode.episodeLabel,
+                  poster: effectiveEpisodePoster,
+                  isMovie: episode.isMovie,
+                  seasonNumber: episode.seasonNumber,
+                  episodeNumber: episode.episodeNumber ?? undefined,
+                  prevUrl: effectivePrevUrl,
+                  nextUrl: effectiveNextUrl,
+                });
+                return;
+              }
+            }
             const extracted = extractOfflineMetadataFromOption(
               targetOpt,
               selection.audioPreference === 'DUB' || selection.audioPreference === 'LEG'

@@ -319,23 +319,29 @@ describe('metadataFieldMerger & Etapa 3 dynamic field-level engine', () => {
     assert.ok(animeSynopsis);
     assert.match(animeSynopsis.synopsis, /maga elfa/i);
 
-    const epSynopsis = await resolveLocalizedEpisodeSynopsis(mockFetch, {
-      title: 'Frieren',
-      aniListId: 154587,
-      seasonNumber: 1,
-      episodeNumber: 1,
-      providerSynopsis: 'Sinopse do ep no provedor.',
-      useCache: false,
-      catalogPrefs: {
-        metadataFieldRules: {
-          episodeTitles: { order: ['anilist', 'thetvdb', 'myanimelist', 'providers'] },
-          synopsis: { order: ['providers', 'thetvdb', 'anilist', 'myanimelist'] },
+    const firstOfSeason = (seasonNumber: number) =>
+      resolveLocalizedEpisodeSynopsis(mockFetch, {
+        title: 'Frieren',
+        aniListId: 154587,
+        seasonNumber,
+        episodeNumber: 1,
+        providerSynopsis: 'Sinopse do ep no provedor.',
+        useCache: false,
+        catalogPrefs: {
+          metadataFieldRules: {
+            episodeTitles: { order: ['anilist', 'thetvdb', 'myanimelist', 'providers'] },
+            synopsis: { order: ['providers', 'thetvdb', 'anilist', 'myanimelist'] },
+          },
         },
-      },
-    });
+      });
+    const epSynopsis = await firstOfSeason(1);
     assert.ok(epSynopsis);
     assert.equal(epSynopsis.synopsis, 'Sinopse do ep no provedor.');
     assert.equal(epSynopsis.episodeTitle, 'The Journey’s End');
+
+    // The first special is not the first episode
+    const special = await firstOfSeason(0);
+    assert.equal(special?.episodeTitle, undefined);
   });
 
   it('favoriteMetadataSync invalidates signature when custom title/artwork rules or global disables change', () => {

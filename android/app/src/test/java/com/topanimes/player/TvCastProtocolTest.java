@@ -667,4 +667,34 @@ public class TvCastProtocolTest {
         assertTrue(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.41, 0.20, 0.34, 10_000L, true, 13_000L));
         assertTrue(TvCastProtocol.shouldAcceptPolledDlnaVolume(0.20, 0.20, -1.0, 0L, false, 11_000L));
     }
+
+    @Test
+    public void parsesLocalTorrentStreamsBuildsLanTorrentUrlAndRejectsInvalidLoopbackUrls() {
+        String validTorrent = "http://127.0.0.1:49210/stream/0123456789abcdef0123456789abcdef/sess_abc-123";
+        TvCastProtocol.LocalTorrentStream parsed = TvCastProtocol.parseLocalTorrentStream(validTorrent);
+        assertNotNull(parsed);
+        assertEquals(49210, parsed.port);
+        assertEquals("0123456789abcdef0123456789abcdef", parsed.token);
+        assertEquals("sess_abc-123", parsed.sessionId);
+        assertTrue(TvCastProtocol.isSupportedCastSourceUrl(validTorrent));
+        assertTrue(TvCastProtocol.isLocalOnlyCastSourceUrl(validTorrent));
+        assertFalse(TvCastProtocol.isSafeExternalHttpUrl(validTorrent));
+
+        assertEquals(
+            "http://192.168.1.50:49152/cast/tok123/torrent/sess_abc-123/video.mkv",
+            TvCastProtocol.buildLanTorrentStreamUrl("http://192.168.1.50:49152", "tok123", "sess_abc-123", ".mkv")
+        );
+        assertEquals(
+            "http://192.168.1.50:49152/cast/tok123/torrent/sess_abc-123/video.mp4",
+            TvCastProtocol.buildLanTorrentStreamUrl("http://192.168.1.50:49152", "tok123", "sess_abc-123", ".mp4")
+        );
+        assertEquals("video/x-matroska", TvCastProtocol.guessOfflineMimeType("episode.mkv"));
+
+        // Reject arbitrary localhost endpoints, non-loopback hosts, short tokens, and path traversal
+        assertNull(TvCastProtocol.parseLocalTorrentStream("http://127.0.0.1:49210/other/abc/def"));
+        assertNull(TvCastProtocol.parseLocalTorrentStream("http://192.168.1.10:49210/stream/0123456789abcdef/sess_1"));
+        assertNull(TvCastProtocol.parseLocalTorrentStream("http://127.0.0.1:49210/stream/short/sess_1"));
+        assertNull(TvCastProtocol.parseLocalTorrentStream("http://127.0.0.1:49210/stream/0123456789abcdef/../etc"));
+        assertFalse(TvCastProtocol.isSupportedCastSourceUrl("http://127.0.0.1:49210/other/abc/def"));
+    }
 }

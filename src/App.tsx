@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from 'react';
 import { ArrowLeft, Trash2, WifiOff } from 'lucide-react';
@@ -15,7 +16,17 @@ import { CatalogView } from './components/CatalogView';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 import { Header, type NavSection } from './components/Header';
 import { MobileTabBar } from './components/MobileTabBar';
+import { useShallow } from 'zustand/react/shallow';
 import { NotificationToastStack } from './components/NotificationToastStack';
+import {
+  getSyncedTvCastStateSnapshot,
+  useCastStore,
+  useSyncedTvCastState,
+} from './stores/useCastStore';
+import { useDownloadsStore } from './stores/useDownloadsStore';
+import { useLibraryStore } from './stores/useLibraryStore';
+import { useSettingsStore } from './stores/useSettingsStore';
+import { useToastStore } from './stores/useToastStore';
 import { SearchView } from './components/SearchView';
 import {
   TvCastModal,
@@ -41,6 +52,7 @@ const loadSettingsModal = () =>
 const AnimeDetailView = lazyWithRetry(loadAnimeDetailView);
 const EpisodeWorkspace = lazyWithRetry(loadEpisodeWorkspace);
 const SettingsModal = lazyWithRetry(loadSettingsModal);
+import { useCheckLater } from './hooks/useCheckLater';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   usePageImagesPending,
@@ -71,6 +83,7 @@ import {
   inferPlayerOptionAudioType,
   mergeEpisodeServerOptionsAndReports,
 } from './lib/episodeServers';
+import { EpisodeSwitchPace } from './lib/episodeSwitchPace';
 import {
   APP_UPDATE_CANCELLED_TOAST_DEDUPE_KEY,
   buildReleaseIdentityKey,
@@ -87,13 +100,19 @@ import {
 import {
   buildAnisyncBackupPayload,
   buildBackupFilename,
+  buildSelectiveAnisyncBackupJson,
   mergeAnisyncBackupData,
   serializeAnisyncBackup,
+  type AnisyncBackupImportSelection,
   type AnisyncBackupPayload,
   type BackupImportMode,
+  type BackupSectionSelection,
 } from './lib/backup';
 import { inferMediaKindFromTarget, isAnisyncUri, parseAnisyncUri } from './lib/catalog/idCodec';
-import { serializeMetadataPrioritiesKey } from './lib/catalog/metadataPriorities';
+import {
+  resolveEffectiveFieldOrder,
+  serializeMetadataPrioritiesKey,
+} from './lib/catalog/metadataPriorities';
 import {
   advanceBaselineWithWatchedEpisodes,
   buildFavoriteBaseline,
@@ -122,8 +141,10 @@ import {
   addNativeVlcEpisodeChangedListener,
   consumeNativeVlcPendingSession,
   isSameEpisodeUrl,
+  placeOfNativeEpisode,
   resolveSeriesEpisodesForEpisode,
   setNativeVlcVideoScale,
+  startNativePlayerMenuBridge,
   updateNativeVlcServerOptions,
   withVisitedEpisodeArtwork,
   type NativeVlcPlayResult,
@@ -131,8 +152,6 @@ import {
 import {
   clearReadFavoriteAlerts,
   dismissSingleAlert,
-  dismissToastItem,
-  enqueueToastItem,
   isFavoriteMuted,
   isWithinQuietHours,
   markSingleAlertRead,
@@ -142,9 +161,7 @@ import {
   shouldRunCatchUpEpisodeCheck,
   syncAppBadge,
   toggleFavoriteMutedUrl,
-  type AppNotificationToast,
   type NotificationPermissionStatus,
-  type ToastKind,
 } from './lib/notifications';
 import {
   buildOfflineEpisodeDetails,
@@ -166,16 +183,43 @@ import {
   setOfflineDownloadConcurrency,
   startBatchEpisodeOfflineDownloads,
   startEpisodeOfflineDownload,
+  startTorrentOfflineDownload,
   subscribeOfflineDownloads,
   type OfflineDownloadInput,
   type OfflineDownloadRecord,
 } from './lib/offlineDownloads';
+import { videoContainerLabel } from './lib/offlineDownloadMeta';
+import { findQualityById } from './lib/releases/qualityDefinitions';
+import type { EvaluatedRelease } from './lib/releases/types';
+import {
+  heartbeatTorrentStreamSession,
+  startTorrentStreamSession,
+} from './lib/torrents/torrentEngineClient';
+import { resolveSeedingConfigForIndexer } from './lib/torrents/indexerTypes';
+import { refusedExtensionsFor } from './lib/torrents/refusedExtensions';
 import {
   CLEAR_ALL_HISTORY_LOCK_SECONDS,
+  cleanDisplayTitle,
+  findMatchingReleaseEpisode,
   formatClearAllHistoryConfirmLabel,
-  type LibraryTabId,
+  releaseSeriesEpisodes,
   type SettingsFocusTarget,
 } from './lib/libraryLists';
+import {
+  createReleaseTitleQueue,
+  releaseLookupOutcome,
+  releaseTitleLookups,
+  type ReleaseTitleLookup,
+  type ReleaseTitleOutcome,
+  type ReleaseTitleQueue,
+} from './lib/releaseTitleHydration';
+import {
+  asKnownRelease,
+  releaseCardOfSeries,
+  releasePriorities,
+  withKnownReleases,
+  type ReleaseSeries,
+} from './lib/releaseCards';
 import {
   canonicalEpisodeProgressKey,
   collectHistorySeriesNeedingMetadata,
@@ -196,8 +240,9 @@ import {
 } from './lib/navigationHistory';
 import { isActivePageLoading } from './lib/pageLoadingState';
 import { latestOnly } from './lib/latestOnly';
+import { loadAnimePage, openKnownAnimePage, type SavedPageState } from './lib/animePageLoader';
 import {
-  buildOptimisticEpisodeDetails,
+  episodeShownWhileLoading,
   canBackgroundPrefetch,
   clearPrefetchCaches,
   deleteCachedEpisodeDetails,
@@ -207,6 +252,8 @@ import {
   fetchArchivePageCached,
   fetchCalendarCached,
   fetchEpisodeDetailsFast,
+  fetchRestOfFilm,
+  filmShownWhilePending,
   fetchFilteredCatalogCached,
   fetchGlossaryCached,
   fetchReleasesPageCached,
@@ -217,13 +264,16 @@ import {
   getCachedEpisodeDetails,
   isNavigatingWithinSameSeries,
   isSwrDataFresh,
+  loadKnownReleases,
   loadPersistedSwrSnapshot,
+  persistKnownReleases,
   persistSwrHome,
   prefetchAnimeTarget,
   prefetchArchiveCategoryTarget,
   prefetchCalendarTarget,
   prefetchEpisodeTarget,
   prefetchReleasesPageTarget,
+  hydratePersistedSwrSnapshot,
   preloadAllRouteChunks,
   readSwrCalendarSnapshot,
   preloadRouteChunk,
@@ -233,6 +283,7 @@ import {
   setCachedEpisodeDetails,
   type MediaNavigationSeed,
 } from './lib/prefetchCache';
+import { addToList } from './lib/searchWorks';
 import { formatServerLabel } from './lib/serverLabel';
 import {
   enrichPlayerOptionWithResolvedMeta,
@@ -252,7 +303,6 @@ import {
   getEpisodeCheckIntervalMs,
   shouldRunScheduledAppUpdateCheck,
   type AppSettings,
-  type AppSettingsMeta,
 } from './lib/settings';
 import {
   addTvCastStateListener,
@@ -272,7 +322,6 @@ import {
   tvCastSetTracks,
   tvCastSetVideoScale,
   type CastClockState,
-  type TvCastDeliveryPreference,
   type TvCastDevice,
   type TvCastMediaPayload,
   type TvCastStateSnapshot,
@@ -283,33 +332,25 @@ import {
   clearRecentSearches,
   collectUserBackupData,
   enrichHistoryWithAnimeDetailsInStorage,
+  hydrateMediaReleasesFromIdb,
   hydrateUnlimitedWatchData,
-  loadAcknowledgedReleaseKey,
   loadActiveRouteSession,
-  loadAppSettings,
-  loadAppSettingsMeta,
   loadEpisodeProgressMap,
-  loadFavoriteAlerts,
-  loadFavoriteBaselines,
-  loadFavorites,
   loadHistory,
-  loadMutedFavoriteUrls,
-  loadRecentSearches,
+  loadTorrentRssSeenIds,
   persistUserBackupData,
   pushHistoryEntry,
   pushRecentSearch,
   removeHistoryAnime,
   removeHistoryEpisode,
   removeRecentSearch,
-  saveAcknowledgedReleaseKey,
   saveActiveRouteSession,
-  saveAppSettings,
-  saveAppSettingsMeta,
   saveEpisodeProgress,
   saveFavoriteAlerts,
   saveFavoriteBaselines,
   saveFavorites,
   saveMutedFavoriteUrls,
+  saveTorrentRssSeenIds,
   setEpisodesWatched,
 } from './lib/storage';
 import { isHinataSoulUrl } from './lib/urlSafety';
@@ -368,20 +409,16 @@ const EMPTY_BUCKET: ArchiveCategoryBucket = {
   initialized: false,
 };
 
+const glossaryTypeOf = (category: CatalogArchiveCategory) =>
+  category === 'movies' ? 'movies' : category === 'animes' ? 'tvshows' : 'all';
+
+function getErrorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 function dedupeMediaItems(list: CatalogMediaItem[]): CatalogMediaItem[] {
   const seen = new Set<string>();
   const out: CatalogMediaItem[] = [];
-  for (const item of list) {
-    if (seen.has(item.url)) continue;
-    seen.add(item.url);
-    out.push(item);
-  }
-  return out;
-}
-
-function dedupeSearchItems(list: SearchResultItem[]): SearchResultItem[] {
-  const seen = new Set<string>();
-  const out: SearchResultItem[] = [];
   for (const item of list) {
     if (seen.has(item.url)) continue;
     seen.add(item.url);
@@ -404,62 +441,222 @@ function RouteSuspenseFallback({
   return <>{children}</>;
 }
 
+const {
+  setSettings,
+  setSettingsMeta,
+  setAcknowledgedReleaseKey,
+  setSettingsOpen,
+  setSettingsFocusSection,
+  setSettingsOpenToCategory,
+} = useSettingsStore.getState();
+
+const {
+  setLibraryTab,
+  setFavorites,
+  setMutedFavoriteUrls,
+  setBaselines,
+  setAlerts,
+  setCheckingAlerts,
+  setHistory,
+  setProgressMap,
+  setRecentSearches,
+  setPendingHistoryRemoval,
+  setClearAllHistoryCountdown,
+} = useLibraryStore.getState();
+
+const {
+  setTvCastState,
+  setTvCastClock,
+  setTvCastTickNow,
+  setTvCastModalOpen,
+  setTvCastMediaPayload,
+  setTvCastDeliveryPref,
+  setActiveTvCastDevice,
+  setActiveCastServerNume,
+  setSwitchingCastServerNume,
+  setCastServerQualityVersion,
+  setCastBarHiddenInBackground,
+  setCastAvailableStreams,
+  setCastAvailableSubtitles,
+  setCastHlsParsedVariants,
+  setSwitchingCastQualityId,
+  setSwitchingCastAudioId,
+  setSwitchingCastSubtitleId,
+  setCastEpisodeDetailsFallback,
+  setLoadingCastEpisodeServers,
+  setTvCastWebHelpers,
+} = useCastStore.getState();
+
+function ConnectedToastStack() {
+  const toasts = useToastStore((s) => s.toasts);
+  const dismissToast = useToastStore((s) => s.dismissToast);
+  return <NotificationToastStack toasts={toasts} onDismiss={dismissToast} />;
+}
+
+function ConnectedCatalogView(
+  props: Omit<ComponentProps<typeof CatalogView>, 'offlineDownloads'>
+) {
+  const offlineDownloads = useDownloadsStore((s) => s.records);
+  return <CatalogView {...props} offlineDownloads={offlineDownloads} />;
+}
+
+function ConnectedAnimeDetailView(
+  props: Omit<ComponentProps<typeof AnimeDetailView>, 'offlineDownloadsByKey'>
+) {
+  const offlineDownloads = useDownloadsStore((s) => s.records);
+  const offlineDownloadsByKey = useMemo(() => {
+    const map = new Map<string, OfflineDownloadRecord>();
+    for (const rec of offlineDownloads) {
+      if (rec.playable === false) continue;
+      map.set(rec.canonicalUrl || canonicalOfflineEpisodeUrl(rec.episodeUrl), rec);
+    }
+    return map;
+  }, [offlineDownloads]);
+  return <AnimeDetailView {...props} offlineDownloadsByKey={offlineDownloadsByKey} />;
+}
+
+function ConnectedEpisodeWorkspace(
+  props: Omit<ComponentProps<typeof EpisodeWorkspace>, 'castState' | 'offlineDownload'>
+) {
+  const castState = useSyncedTvCastState();
+  const canonicalUrl = canonicalOfflineEpisodeUrl(props.episode.url);
+  const offlineDownload = useDownloadsStore((s) =>
+    s.records.find(
+      (rec) =>
+        rec.playable !== false &&
+        (rec.canonicalUrl || canonicalOfflineEpisodeUrl(rec.episodeUrl)) === canonicalUrl
+    )
+  );
+  return <EpisodeWorkspace {...props} castState={castState} offlineDownload={offlineDownload} />;
+}
+
+function ConnectedSettingsModal(
+  props: Omit<ComponentProps<typeof SettingsModal>, 'offlineDownloads'>
+) {
+  const offlineDownloads = useDownloadsStore((s) => s.records);
+  return <SettingsModal {...props} offlineDownloads={offlineDownloads} />;
+}
+
+function ConnectedActiveCastBar(
+  props: Omit<ComponentProps<typeof ActiveCastBar>, 'castState'>
+) {
+  const castState = useSyncedTvCastState();
+  return <ActiveCastBar {...props} castState={castState} />;
+}
+
+function ConnectedTvCastModal(
+  props: Omit<ComponentProps<typeof TvCastModal>, 'castState'>
+) {
+  const castState = useSyncedTvCastState();
+  return <TvCastModal {...props} castState={castState} />;
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
   const initialSwr = useMemo(() => loadPersistedSwrSnapshot(), []);
-  const [settings, setSettings] = useState<AppSettings>(() => loadAppSettings());
-  const [settingsMeta, setSettingsMeta] = useState<AppSettingsMeta>(() => loadAppSettingsMeta());
-  const [acknowledgedReleaseKey, setAcknowledgedReleaseKey] = useState<string | null>(() =>
-    loadAcknowledgedReleaseKey()
+  const {
+    settings,
+    settingsMeta,
+    acknowledgedReleaseKey,
+    settingsOpen,
+    settingsFocusSection,
+    settingsOpenToCategory,
+  } = useSettingsStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      settingsMeta: s.settingsMeta,
+      acknowledgedReleaseKey: s.acknowledgedReleaseKey,
+      settingsOpen: s.settingsOpen,
+      settingsFocusSection: s.settingsFocusSection,
+      settingsOpenToCategory: s.settingsOpenToCategory,
+    }))
   );
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsFocusSection, setSettingsFocusSection] = useState<SettingsFocusTarget>('general');
-  const [settingsOpenToCategory, setSettingsOpenToCategory] = useState(false);
-  const [libraryTab, setLibraryTab] = useState<LibraryTabId>('pending');
-  const [tvCastState, setTvCastState] = useState<TvCastStateSnapshot>(() => ({
-    ...IDLE_TV_CAST_STATE,
-  }));
-  const [tvCastClock, setTvCastClock] = useState<CastClockState | null>(null);
+
+  const {
+    libraryTab,
+    favorites,
+    mutedFavoriteUrls,
+    baselines,
+    alerts,
+    checkingAlerts,
+    history,
+    progressMap,
+    recentSearches,
+    pendingHistoryRemoval,
+    clearAllHistoryCountdown,
+  } = useLibraryStore(
+    useShallow((s) => ({
+      libraryTab: s.libraryTab,
+      favorites: s.favorites,
+      mutedFavoriteUrls: s.mutedFavoriteUrls,
+      baselines: s.baselines,
+      alerts: s.alerts,
+      checkingAlerts: s.checkingAlerts,
+      history: s.history,
+      progressMap: s.progressMap,
+      recentSearches: s.recentSearches,
+      pendingHistoryRemoval: s.pendingHistoryRemoval,
+      clearAllHistoryCountdown: s.clearAllHistoryCountdown,
+    }))
+  );
+
+  const {
+    tvCastState,
+    tvCastClock,
+    tvCastModalOpen,
+    tvCastMediaPayload,
+    tvCastDeliveryPref,
+    activeTvCastDevice,
+    activeCastServerNume,
+    switchingCastServerNume,
+    castServerQualityVersion,
+    castBarHiddenInBackground,
+    castAvailableStreams,
+    castAvailableSubtitles,
+    castHlsParsedVariants,
+    switchingCastQualityId,
+    switchingCastAudioId,
+    switchingCastSubtitleId,
+    castEpisodeDetailsFallback,
+    loadingCastEpisodeServers,
+    tvCastWebHelpers,
+  } = useCastStore(
+    useShallow((s) => ({
+      tvCastState: s.tvCastState,
+      tvCastClock: s.tvCastClock,
+      tvCastModalOpen: s.tvCastModalOpen,
+      tvCastMediaPayload: s.tvCastMediaPayload,
+      tvCastDeliveryPref: s.tvCastDeliveryPref,
+      activeTvCastDevice: s.activeTvCastDevice,
+      activeCastServerNume: s.activeCastServerNume,
+      switchingCastServerNume: s.switchingCastServerNume,
+      castServerQualityVersion: s.castServerQualityVersion,
+      castBarHiddenInBackground: s.castBarHiddenInBackground,
+      castAvailableStreams: s.castAvailableStreams,
+      castAvailableSubtitles: s.castAvailableSubtitles,
+      castHlsParsedVariants: s.castHlsParsedVariants,
+      switchingCastQualityId: s.switchingCastQualityId,
+      switchingCastAudioId: s.switchingCastAudioId,
+      switchingCastSubtitleId: s.switchingCastSubtitleId,
+      castEpisodeDetailsFallback: s.castEpisodeDetailsFallback,
+      loadingCastEpisodeServers: s.loadingCastEpisodeServers,
+      tvCastWebHelpers: s.tvCastWebHelpers,
+    }))
+  );
+
   const tvCastClockRef = useRef<CastClockState | null>(null);
   tvCastClockRef.current = tvCastClock;
-  const [tvCastTickNow, setTvCastTickNow] = useState<number>(() => Date.now());
-  const [tvCastModalOpen, setTvCastModalOpen] = useState(false);
-  const [tvCastMediaPayload, setTvCastMediaPayload] = useState<TvCastMediaPayload | null>(null);
-  const [tvCastDeliveryPref, setTvCastDeliveryPref] = useState<TvCastDeliveryPreference>('auto');
-  const [activeTvCastDevice, setActiveTvCastDevice] = useState<TvCastDevice | null>(() =>
-    loadLastTvCastDevice()
-  );
-  const [activeCastServerNume, setActiveCastServerNume] = useState<string>('');
-  const [switchingCastServerNume, setSwitchingCastServerNume] = useState<string>('');
-  const [castServerQualityVersion, setCastServerQualityVersion] = useState(0);
 
   useEffect(() => {
     if (!tvCastModalOpen) return;
     return subscribeServerQualityCache(() => setCastServerQualityVersion((v) => v + 1));
   }, [tvCastModalOpen]);
-  const [castBarHiddenInBackground, setCastBarHiddenInBackground] = useState(false);
-  const [castAvailableStreams, setCastAvailableStreams] = useState<StreamQuality[]>([]);
-  const [castAvailableSubtitles, setCastAvailableSubtitles] = useState<SubtitleTrack[]>([]);
-  const [castHlsParsedVariants, setCastHlsParsedVariants] = useState<{
-    masterUrl: string;
-    variants: StreamQuality[];
-  }>({ masterUrl: '', variants: [] });
-  const [switchingCastQualityId, setSwitchingCastQualityId] = useState<string>('');
-  const [switchingCastAudioId, setSwitchingCastAudioId] = useState<string>('');
-  const [switchingCastSubtitleId, setSwitchingCastSubtitleId] = useState<string>('');
-  const [castEpisodeDetailsFallback, setCastEpisodeDetailsFallback] =
-    useState<EpisodeDetails | null>(null);
-  const [loadingCastEpisodeServers, setLoadingCastEpisodeServers] = useState(false);
+
   const applyCastStateRef = useRef<((next: TvCastStateSnapshot) => void) | null>(null);
   const tvCastModalOpenRef = useRef(false);
   tvCastModalOpenRef.current = tvCastModalOpen;
   const tvCastStateRef = useRef<TvCastStateSnapshot>(tvCastState);
   tvCastStateRef.current = tvCastState;
-  const [tvCastWebHelpers, setTvCastWebHelpers] = useState<{
-    pauseLocal?: () => void;
-    canPromptWebRemote?: boolean;
-    promptWebRemote?: () => Promise<void>;
-  }>({});
   const lastCastSyncedRef = useRef<{ url: string; sec: number; completed: boolean }>({
     url: '',
     sec: 0,
@@ -476,7 +673,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>(() =>
     initialRouteSession.routeStack.length > 1
       ? initialRouteSession.activeSection
-      : loadAppSettings().defaultSection
+      : useSettingsStore.getState().settings.defaultSection
   );
 
   const [catalog, setCatalog] = useState<HomeCatalog | null>(() => initialSwr?.home?.data ?? null);
@@ -484,7 +681,10 @@ export default function App() {
   const [catalogError, setCatalogError] = useState('');
 
   const [releases, setReleases] = useState<CatalogMediaItem[]>(
-    () => initialSwr?.releases?.items ?? initialSwr?.home?.data.releases ?? []
+    () =>
+      (initialSwr?.releases?.items ?? initialSwr?.home?.data.releases ?? []).map((card) =>
+        asKnownRelease(card, initialSwr?.knownReleases, releasePriorities(settings))
+      )
   );
   const [releasesPage, setReleasesPage] = useState(1);
   const [releasesTotalPages, setReleasesTotalPages] = useState(
@@ -549,14 +749,14 @@ export default function App() {
   });
 
   const [weeklyCalendarDays, setWeeklyCalendarDays] = useState<CalendarDaySection[]>(() => {
-    const { calendarScheduleMode, calendarDubLanguage } = loadAppSettings();
+    const { calendarScheduleMode, calendarDubLanguage } = useSettingsStore.getState().settings;
     return readSwrCalendarSnapshot(calendarScheduleMode, calendarDubLanguage)?.days ?? [];
   });
   const [selectedCalendarDay, setSelectedCalendarDay] = useState('hoje');
   const [loadingWeeklyCalendar, setLoadingWeeklyCalendar] = useState(false);
   const [calendarError, setCalendarError] = useState('');
   const [weeklyCalendarInitialized, setWeeklyCalendarInitialized] = useState(() => {
-    const { calendarScheduleMode, calendarDubLanguage } = loadAppSettings();
+    const { calendarScheduleMode, calendarDubLanguage } = useSettingsStore.getState().settings;
     const snap = readSwrCalendarSnapshot(calendarScheduleMode, calendarDubLanguage);
     return Boolean(snap && snap.days.length > 0 && isSwrDataFresh(snap.fetchedAtMs));
   });
@@ -572,12 +772,12 @@ export default function App() {
   const [searchHasNextPage, setSearchHasNextPage] = useState(false);
   const [searchNextPage, setSearchNextPage] = useState<number | null>(null);
   const [loadingMoreSearch, setLoadingMoreSearch] = useState(false);
-  const [recentSearches, setRecentSearches] = useState<string[]>(() => loadRecentSearches());
   const [loadingRandom, setLoadingRandom] = useState(false);
   const searchReqSeqRef = useRef(0);
 
   const [animeDetails, setAnimeDetails] = useState<AnimeDetails | null>(null);
   const [animeDetailStage, setAnimeDetailStage] = useState<AnimeDetailLoadingStage>('idle');
+  const [savedAnimePage, setSavedAnimePage] = useState<SavedPageState | null>(null);
   const [episodeDetails, setEpisodeDetails] = useState<EpisodeDetails | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [routeChunkLoading, setRouteChunkLoading] = useState(false);
@@ -594,13 +794,6 @@ export default function App() {
   const multiAudioCheckedRef = useRef<Set<string>>(new Set());
   const [detailError, setDetailError] = useState('');
 
-  const [favorites, setFavorites] = useState<CatalogMediaItem[]>(() => loadFavorites());
-  const [mutedFavoriteUrls, setMutedFavoriteUrls] = useState<string[]>(() =>
-    loadMutedFavoriteUrls()
-  );
-  const [baselines, setBaselines] = useState<FavoriteBaselineMap>(() => loadFavoriteBaselines());
-  const [alerts, setAlerts] = useState<FavoriteAlertEntry[]>(() => loadFavoriteAlerts());
-  const [checkingAlerts, setCheckingAlerts] = useState(false);
   const [notificationPermission, setNotificationPermission] =
     useState<NotificationPermissionStatus>(() => {
       if (isNativeAndroidApp()) return 'default';
@@ -609,29 +802,15 @@ export default function App() {
       }
       return 'unsupported';
     });
-  const [history, setHistory] = useState<WatchHistoryEntry[]>(() => loadHistory());
-  const [pendingHistoryRemoval, setPendingHistoryRemoval] = useState<
-    | { kind: 'all'; count: number; progressCount: number }
-    | {
-        kind: 'anime';
-        entry: WatchHistoryEntry;
-        animeName: string;
-        count: number;
-        historyCount: number;
-      }
-    | null
-  >(null);
-  const [clearAllHistoryCountdown, setClearAllHistoryCountdown] = useState(0);
   const [episodeWorkspaceSessionId, setEpisodeWorkspaceSessionId] = useState(0);
   const inFlightFavoriteSyncRef = useRef<Set<string>>(new Set());
   const favoriteSyncRunIdRef = useRef(0);
-  const [progressMap, setProgressMap] = useState<EpisodeProgressMap>(() =>
-    loadEpisodeProgressMap()
-  );
   const attemptedHistoryHydrationRef = useRef<Set<string>>(new Set());
   const historyHydrationInFlightRef = useRef(false);
-  const [toasts, setToasts] = useState<AppNotificationToast[]>([]);
-  const toastCounterRef = useRef(0);
+  const releasesHydrationGenRef = useRef(0);
+  const releaseTitleQueueRef = useRef<ReleaseTitleQueue<ReleaseTitleLookup> | null>(null);
+  const releaseSeriesCacheRef = useRef<Map<string, ReleaseSeries>>(new Map());
+  const releaseLocalizedTitlesRef = useRef<Map<number, string>>(new Map());
 
   const [buildInfo, setBuildInfo] = useState<AppBuildInfo>(() => getAppBuildInfo());
   const [appUpdateResult, setAppUpdateResult] = useState<AppUpdateCheckResult | null>(null);
@@ -676,6 +855,8 @@ export default function App() {
   const catalogScrollYRef = useRef(0);
   const prevRouteViewRef = useRef(route.view);
   const navRequestGenRef = useRef(0);
+  const [episodeSwitchPace] = useState(() => new EpisodeSwitchPace());
+  const [episodeOnHold, setEpisodeOnHold] = useState(false);
   const handlingPopstateRef = useRef(false);
   const initialCheckDoneRef = useRef(false);
   const initialRouteHydratedRef = useRef(false);
@@ -723,59 +904,8 @@ export default function App() {
     saveActiveRouteSession({ routeStack, activeSection });
   }, [routeStack, activeSection]);
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => dismissToastItem(prev, id));
-  }, []);
-
-  const showToast = useCallback(
-    (
-      message: string,
-      options?: {
-        kind?: ToastKind;
-        description?: string;
-        poster?: string;
-        actionLabel?: string;
-        onAction?: () => void;
-        durationMs?: number;
-        dedupeKey?: string;
-      }
-    ) => {
-      const id = `toast-${++toastCounterRef.current}-${Date.now()}`;
-      const inferredKind: ToastKind =
-        options?.kind ||
-        (/falha|erro|não foi possível|bloquead/i.test(message)
-          ? 'warning'
-          : /ativad|adicionado|concluíd|restaurad|reativad/i.test(message)
-            ? 'success'
-            : 'info');
-      const item: AppNotificationToast = {
-        id,
-        kind: inferredKind,
-        title: message,
-        description: options?.description,
-        poster: options?.poster,
-        actionLabel: options?.actionLabel,
-        onAction: options?.onAction,
-        durationMs: options?.durationMs ?? (options?.actionLabel ? 6500 : 3800),
-        dedupeKey: options?.dedupeKey,
-      };
-      setToasts((prev) => enqueueToastItem(prev, item, 3));
-    },
-    []
-  );
-
-  const [offlineDownloads, setOfflineDownloads] = useState<OfflineDownloadRecord[]>(() =>
-    getOfflineDownloadsSnapshot()
-  );
+  const showToast = useToastStore((s) => s.showToast);
   const prevOfflineStatusRef = useRef<Map<string, OfflineDownloadRecord['status']>>(new Map());
-  const offlineDownloadsByKey = useMemo(() => {
-    const map = new Map<string, OfflineDownloadRecord>();
-    for (const rec of offlineDownloads) {
-      if (rec.playable === false) continue;
-      map.set(rec.canonicalUrl || canonicalOfflineEpisodeUrl(rec.episodeUrl), rec);
-    }
-    return map;
-  }, [offlineDownloads]);
 
   const refreshProgressState = useCallback(
     (saved?: { map: EpisodeProgressMap; history: WatchHistoryEntry[] | null } | null) => {
@@ -812,6 +942,7 @@ export default function App() {
       ({
         history: nextHistory,
         progressMap: nextProgress,
+        favorites: nextFavorites,
         hydratedFromIdb,
         addedCount,
         updatedCount,
@@ -820,16 +951,40 @@ export default function App() {
         historyRef.current = nextHistory;
         setHistory(nextHistory);
         setProgressMap(nextProgress);
+        if (nextFavorites.length > 0) {
+          favoritesRef.current = nextFavorites;
+          setFavorites(nextFavorites);
+        }
         if (addedCount > 0) {
           showToast(
             addedCount === 1
               ? '1 episódio assistido anteriormente foi sincronizado ao histórico.'
-              : `${addedCount} episódios assistidos anteriormente foram sincronizados ao histórico.`,
+              : `${addedCount} episódios assistidos anteriormente foi sincronizado ao histórico.`,
             { kind: 'info', dedupeKey: 'history-legacy-backfill' }
           );
         }
       }
     );
+    void hydratePersistedSwrSnapshot().then((snap) => {
+      if (cancelled || !snap) return;
+      if (snap.home?.data) {
+        setCatalog((prev) => prev ?? snap.home!.data);
+        setLoadingCatalog(false);
+      }
+      if (snap.releases?.items && snap.releases.items.length > 0) {
+        let hydratedFromSwr = false;
+        setReleases((prev) => {
+          if (prev.length > 0) return prev;
+          hydratedFromSwr = true;
+          return snap.releases!.items.map((card) =>
+            asKnownRelease(card, snap.knownReleases, releasePriorities(settingsRef.current))
+          );
+        });
+        if (hydratedFromSwr) {
+          setReleasesTotalPages((prev) => (prev > 1 ? prev : snap.releases!.totalPages || 1));
+        }
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -914,6 +1069,170 @@ export default function App() {
     };
   }, [hasHistoryNeedingMetadata]);
 
+  // Enrich Novos Lançamentos episode cards with localized PT-BR episode titles (e.g. "EP 11 — Nome do episódio")
+  // and with the image of the episode in the order of "Capas e Imagens",
+  // using the same cached metadata + /api/episode-titles pipeline as Continuar Assistindo, without blocking home render.
+  const getReleaseSeriesHydrationKey = useCallback((item: CatalogMediaItem): string => {
+    return (
+      (item.externalIds?.tvdbId ? `tvdb:${item.externalIds.tvdbId}` : '') ||
+      item.externalIds?.tvdbSlug ||
+      (item.externalIds?.aniListId ? `al:${item.externalIds.aniListId}` : '') ||
+      // The site's title stays the same after the card gets the series' name
+      cleanDisplayTitle(item.providerTitle || item.title).toLowerCase()
+    );
+  }, []);
+
+  const applyCachedReleaseEpisodeTitles = useCallback(
+    (cards: CatalogMediaItem[]): CatalogMediaItem[] => {
+      const priorities = releasePriorities(settingsRef.current);
+      const known = loadKnownReleases();
+      const options = { ...priorities, localizedTitles: releaseLocalizedTitlesRef.current };
+      const next = cards.map((card) => {
+        const series = releaseSeriesCacheRef.current.get(getReleaseSeriesHydrationKey(card));
+        return series ? releaseCardOfSeries(card, series, options) : asKnownRelease(card, known, priorities);
+      });
+      return next.some((card, i) => card !== cards[i]) ? next : cards;
+    },
+    [getReleaseSeriesHydrationKey]
+  );
+
+  // Looks up the episode names of one series' release cards and applies them. It runs from the
+  // queue below, which keeps these lookups few at a time and paced (see releaseTitleHydration.ts).
+  const hydrateReleaseTitle = useCallback(
+    async (target: ReleaseTitleLookup): Promise<ReleaseTitleOutcome> => {
+      const myGen = releasesHydrationGenRef.current;
+      let details: AnimeDetails;
+      try {
+        details = await fetchAnimeDetailsFull(target.targetUri, {
+          hints: {
+            title: target.hintTitle,
+            kind: 'anime',
+            ...(target.externalIds?.tvdbId ? { tvdbId: target.externalIds.tvdbId } : {}),
+            ...(target.externalIds?.tvdbSlug ? { tvdbSlug: target.externalIds.tvdbSlug } : {}),
+            ...(target.releaseEpisode ? { releaseEpisode: target.releaseEpisode } : {}),
+          },
+        });
+      } catch (err) {
+        return (err as { status?: number } | null)?.status === 404 ? 'not-found' : 'failed';
+      }
+      if (releasesHydrationGenRef.current !== myGen) return 'done';
+      const outcome = releaseLookupOutcome(details);
+      if (outcome !== 'done') return outcome;
+
+      const episodes = releaseSeriesEpisodes(details);
+      const sitesNameTitles =
+        resolveEffectiveFieldOrder('title', settingsRef.current)[0] === 'providers';
+      releaseSeriesCacheRef.current.set(target.key, {
+        title: sitesNameTitles ? '' : details.title,
+        episodes,
+        image: details.backdrop === details.poster ? undefined : details.backdrop,
+      });
+
+      // The TVDB episode IDs of this series' cards on screen that still lack a PT-BR title
+      const unlocalizedIds = new Set<number>();
+      for (const card of releasesRef.current) {
+        if (getReleaseSeriesHydrationKey(card) !== target.key) continue;
+        const found = findMatchingReleaseEpisode(card, episodes);
+        const epId = found?.matched.tvdbEpisodeId;
+        if (
+          epId &&
+          epId > 0 &&
+          !found.matched.titleLocalized &&
+          !releaseLocalizedTitlesRef.current.has(epId)
+        ) {
+          unlocalizedIds.add(epId);
+        }
+      }
+
+      // Apply right away with the titles at hand (often already English or cached PT-BR)
+      setReleases((prev) => applyCachedReleaseEpisodeTitles(prev));
+      // A list of another day may not have the newest episode
+      const outcomeOfList: ReleaseTitleOutcome = details.officialEpisodesSavedAt ? 'failed' : 'done';
+      if (unlocalizedIds.size === 0) return outcomeOfList;
+
+      // Then the official PT-BR title of just those episodes via /api/episode-titles
+      const params = new URLSearchParams({ ids: Array.from(unlocalizedIds).join(',') });
+      const resolvedTvdbId = details.externalIds?.tvdbId || target.externalIds?.tvdbId;
+      const resolvedSlug = details.externalIds?.tvdbSlug || target.externalIds?.tvdbSlug;
+      if (resolvedTvdbId) params.set('tvdbId', String(resolvedTvdbId));
+      if (resolvedSlug) params.set('tvdbSlug', resolvedSlug);
+
+      const res = await apiFetch(`/api/episode-titles?${params.toString()}`).catch(() => null);
+      if (releasesHydrationGenRef.current !== myGen) return 'done';
+      if (!res?.ok) return 'failed';
+      const data = (await res.json().catch(() => null)) as {
+        titlesById?: Record<string, string>;
+      } | null;
+      if (releasesHydrationGenRef.current !== myGen || !data?.titlesById) return 'done';
+      let gotLocalized = false;
+      for (const [k, v] of Object.entries(data.titlesById)) {
+        const numId = Number.parseInt(k, 10);
+        if (Number.isFinite(numId) && numId > 0 && typeof v === 'string' && v.trim()) {
+          releaseLocalizedTitlesRef.current.set(numId, v.trim());
+          gotLocalized = true;
+        }
+      }
+      if (gotLocalized) {
+        setReleases((prev) => applyCachedReleaseEpisodeTitles(prev));
+      }
+      return outcomeOfList;
+    },
+    [applyCachedReleaseEpisodeTitles, getReleaseSeriesHydrationKey]
+  );
+
+  const hydrateReleaseTitleRef = useRef(hydrateReleaseTitle);
+  useEffect(() => {
+    hydrateReleaseTitleRef.current = hydrateReleaseTitle;
+  }, [hydrateReleaseTitle]);
+
+  // One queue for the whole app: it looks up each series once, a few at a time, in small batches
+  // with a pause between them, and waits longer after a failure.
+  const getReleaseTitleQueue = useCallback((): ReleaseTitleQueue<ReleaseTitleLookup> => {
+    releaseTitleQueueRef.current ??= createReleaseTitleQueue<ReleaseTitleLookup>({
+      hydrate: (target) => hydrateReleaseTitleRef.current(target),
+    });
+    return releaseTitleQueueRef.current;
+  }, []);
+
+  const enqueueReleaseTitleLookups = useCallback(
+    (cards: CatalogMediaItem[]) => {
+      getReleaseTitleQueue().enqueue(releaseTitleLookups(cards, getReleaseSeriesHydrationKey));
+    },
+    [getReleaseSeriesHydrationKey, getReleaseTitleQueue]
+  );
+
+  // Runs for every new list, also one of the same size, and queues all the series whose cards still
+  // lack the name (the queue skips the ones already looked up).
+  useEffect(() => {
+    if (activeSection !== 'releases' || releases.length === 0) return;
+
+    // Immediately apply any already-cached episode titles (e.g. after /api/episodes replaces /api/home items)
+    const applied = applyCachedReleaseEpisodeTitles(releases);
+    if (applied !== releases) setReleases((prev) => applyCachedReleaseEpisodeTitles(prev));
+
+    enqueueReleaseTitleLookups(applied);
+
+    const lookedUp = applied.filter((card) =>
+      releaseSeriesCacheRef.current.has(getReleaseSeriesHydrationKey(card))
+    );
+    if (lookedUp.length > 0) {
+      const priorities = releasePriorities(settingsRef.current);
+      persistKnownReleases(withKnownReleases(loadKnownReleases(), lookedUp, priorities));
+    }
+  }, [
+    activeSection,
+    releases,
+    applyCachedReleaseEpisodeTitles,
+    enqueueReleaseTitleLookups,
+    getReleaseSeriesHydrationKey,
+  ]);
+
+  // Nothing keeps looking up names once the app is gone.
+  useEffect(() => {
+    const queue = getReleaseTitleQueue();
+    return () => queue.reset();
+  }, [getReleaseTitleQueue]);
+
   useEffect(() => {
     const sync = () => {
       const next = getOfflineDownloadsSnapshot();
@@ -936,7 +1255,6 @@ export default function App() {
         nextMap.set(rec.id, rec.status);
       }
       prevOfflineStatusRef.current = nextMap;
-      setOfflineDownloads(next);
     };
 
     const initialMap = new Map<string, OfflineDownloadRecord['status']>();
@@ -981,6 +1299,91 @@ export default function App() {
   useEffect(() => {
     setOfflineDownloadConcurrency(settings.maxConcurrentDownloads);
   }, [settings.maxConcurrentDownloads]);
+
+  // Hydrate large release/custom-format configs mirrored in IndexedDB
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateMediaReleasesFromIdb().then((hydrated) => {
+      if (cancelled || !hydrated) return;
+      const hydratedReleases = hydrated.mediaReleases;
+      setSettings((prev) => {
+        if (
+          hydratedReleases.customFormats.length > prev.mediaReleases.customFormats.length ||
+          hydratedReleases.qualityProfiles.length > prev.mediaReleases.qualityProfiles.length
+        ) {
+          return { ...prev, mediaReleases: hydratedReleases };
+        }
+        return prev;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleStartTorrentOfflineDownload = useCallback(
+    async (
+      release: EvaluatedRelease,
+      meta: {
+        episodeUrl: string;
+        title: string;
+        seriesTitle: string;
+        seriesUrl?: string;
+        episodeLabel?: string;
+        poster?: string;
+        isMovie?: boolean;
+        seasonNumber?: number;
+        episodeNumber?: number;
+        prevUrl?: string;
+        nextUrl?: string;
+      }
+    ) => {
+      try {
+        const qualityName = findQualityById(release.parsed.qualityId)?.name || 'Torrent';
+        await startTorrentOfflineDownload({
+          ...meta,
+          magnetUri: release.candidate.magnetUri,
+          torrentUrl: release.candidate.torrentUrl,
+          infoHash: release.candidate.infoHash,
+          qualityLabel: qualityName,
+          serverLabel: release.parsed.releaseGroup || release.candidate.indexerName,
+          sourceName: release.candidate.indexerName,
+          sourceId: release.candidate.indexerId,
+          audioType: release.parsed.isDualAudio ? 'DUB' : 'LEG',
+          isMultiAudio: release.parsed.isDualAudio || release.parsed.isMultiAudio,
+          sizeBytes: release.candidate.sizeBytes,
+          isSeasonPack: release.parsed.isSeasonPack,
+          absoluteNumber:
+            release.parsed.absoluteEpisodeNumbers.length === 1
+              ? release.parsed.absoluteEpisodeNumbers[0]
+              : undefined,
+          releaseMeta: {
+            qualityId: release.parsed.qualityId,
+            revision: release.parsed.revision,
+            customFormatScore: release.customFormatScore,
+            matchedFormatNames: release.matchedFormats.map((f) => f.name),
+            releaseGroup: release.parsed.releaseGroup,
+            infoHash: release.candidate.infoHash,
+          },
+          seeding: resolveSeedingConfigForIndexer(
+            settingsRef.current.torrentIndexers,
+            release.candidate.indexerId
+          ),
+          blockedExtensions: refusedExtensionsFor(settingsRef.current.torrentIndexers, release.candidate.indexerId),
+        });
+        showToast('Download torrent iniciado (salvo em Downloads).', {
+          dedupeKey: `torrent-dl-${canonicalOfflineEpisodeUrl(meta.episodeUrl)}`,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Não foi possível iniciar o download torrent.';
+        showToast(msg, { kind: 'warning' });
+      }
+    },
+    [showToast]
+  );
 
   const handleStartOfflineDownload = useCallback(
     async (input: OfflineDownloadInput) => {
@@ -1060,34 +1463,47 @@ export default function App() {
 
   const handleCancelOfflineDownload = useCallback(
     async (idOrUrl: string) => {
-      await cancelEpisodeOfflineDownload(idOrUrl);
-      showToast('Download cancelado.');
+      try {
+        await cancelEpisodeOfflineDownload(idOrUrl);
+        showToast('Download cancelado.');
+      } catch (err) {
+        showToast(getErrorText(err, 'Não foi possível cancelar o download.'), { kind: 'warning' });
+      }
     },
     [showToast]
   );
 
   const handleDeleteOfflineDownload = useCallback(
     async (idOrUrl: string) => {
-      await deleteEpisodeOfflineDownload(idOrUrl);
-      showToast('Vídeo salvo removido do dispositivo.');
+      try {
+        await deleteEpisodeOfflineDownload(idOrUrl);
+        showToast('Vídeo salvo removido do dispositivo.');
+      } catch (err) {
+        showToast(getErrorText(err, 'Não foi possível apagar o vídeo salvo.'), { kind: 'warning' });
+      }
     },
     [showToast]
   );
 
   const handleDeleteOfflineDownloadsBatch = useCallback(
     async (ids: string[], label: string) => {
-      const removed = await deleteOfflineDownloadsBatch(ids);
+      const { removed, errors } = await deleteOfflineDownloadsBatch(ids);
       if (removed > 0) {
         showToast(
           `Removido: ${label} (${removed} ${removed === 1 ? 'episódio' : 'episódios'}).`
         );
       }
+      if (errors.length > 0) showToast(errors.join(' '), { kind: 'warning' });
     },
     [showToast]
   );
 
   const handleDeleteAllOfflineDownloads = useCallback(async () => {
-    await deleteAllOfflineDownloads();
+    const { errors } = await deleteAllOfflineDownloads();
+    if (errors.length > 0) {
+      showToast(`Alguns vídeos continuam no dispositivo. ${errors.join(' ')}`, { kind: 'warning' });
+      return;
+    }
     showToast('Todos os vídeos salvos foram removidos.');
   }, [showToast]);
 
@@ -1124,11 +1540,7 @@ export default function App() {
       }));
     }
     settingsRef.current = { ...settingsRef.current, ...patch };
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      saveAppSettings(next);
-      return next;
-    });
+    setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
   const resetSettings = useCallback(() => {
@@ -1137,25 +1549,35 @@ export default function App() {
     clearPrefetchCaches('all');
     setSettings(defaults);
     setWeeklyCalendarInitialized(false);
-    saveAppSettings(defaults);
     void setNativeVlcVideoScale(defaults.videoScale);
     setOfflineDownloadConcurrency(defaults.maxConcurrentDownloads);
     showToast('Configurações restauradas para o padrão.');
   }, [showToast]);
 
   const handleExportBackup = useCallback(
-    async (destination: 'downloads' | 'share' = 'downloads') => {
+    async (
+      destination: 'downloads' | 'share' = 'downloads',
+      options?: {
+        filename?: string;
+        content?: string;
+        selection?: BackupSectionSelection;
+      }
+    ) => {
       try {
-        const data = collectUserBackupData();
-        const payload = buildAnisyncBackupPayload(data, {
-          appVersion: buildInfo.androidVersionName || buildInfo.version,
-        });
-        const filename = buildBackupFilename();
-        const res = await exportBackupJsonFile(
-          filename,
-          serializeAnisyncBackup(payload),
-          destination
-        );
+        const filename = options?.filename || buildBackupFilename();
+        const content =
+          options?.content !== undefined
+            ? options.content
+            : options?.selection
+              ? buildSelectiveAnisyncBackupJson(collectUserBackupData(), options.selection, {
+                  appVersion: buildInfo.androidVersionName || buildInfo.version,
+                })
+              : serializeAnisyncBackup(
+                  buildAnisyncBackupPayload(collectUserBackupData(), {
+                    appVersion: buildInfo.androidVersionName || buildInfo.version,
+                  })
+                );
+        const res = await exportBackupJsonFile(filename, content, destination);
         showToast(res.message);
       } catch {
         showToast('Não foi possível exportar o backup.');
@@ -1165,9 +1587,13 @@ export default function App() {
   );
 
   const handleImportBackup = useCallback(
-    (payload: AnisyncBackupPayload, mode: BackupImportMode) => {
+    (
+      payload: AnisyncBackupPayload,
+      mode: BackupImportMode,
+      selection?: Partial<AnisyncBackupImportSelection>
+    ) => {
       const current = collectUserBackupData();
-      const nextData = mergeAnisyncBackupData(current, payload.data, mode);
+      const nextData = mergeAnisyncBackupData(current, payload.data, mode, selection);
       const persisted = persistUserBackupData(nextData);
       attemptedHistoryHydrationRef.current.clear();
       clearPrefetchCaches('all');
@@ -1296,6 +1722,129 @@ export default function App() {
     [deliverSystemNotification]
   );
 
+  const syncTorrentRssAlerts = useCallback(
+    async (options: { notify?: boolean } = {}): Promise<FavoriteAlertEntry[]> => {
+      const hasRssIndexers = settingsRef.current.torrentIndexers.indexers.some(
+        (i) => i.enabled && i.enableRss
+      );
+      const favs = favoritesRef.current;
+      if (!hasRssIndexers || !favs.length || !navigator.onLine) return [];
+      try {
+        const res = await apiFetch('/api/torrents/rss/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            favorites: favs.slice(0, 30),
+            mutedFavoriteUrls: mutedFavoriteUrlsRef.current,
+            seenIds: loadTorrentRssSeenIds(),
+            releaseConfig: settingsRef.current.mediaReleases,
+            indexersSettings: settingsRef.current.torrentIndexers,
+          }),
+        });
+        if (!res.ok) return [];
+        const data = (await res.json()) as {
+          alerts?: FavoriteAlertEntry[];
+          nextSeenIds?: string[];
+        };
+        if (Array.isArray(data.nextSeenIds)) {
+          saveTorrentRssSeenIds(data.nextSeenIds);
+        }
+        const audioFilter = settingsRef.current.notifyAudioFilter;
+        const watchedSet = watchedEpisodeKeysRef.current;
+        const existingIds = new Set(alertsRef.current.map((a) => a.id));
+        const fresh = (Array.isArray(data.alerts) ? data.alerts : []).filter((a) => {
+          if (existingIds.has(a.id)) return false;
+          if (audioFilter === 'DUB' && a.audioType === 'LEG') return false;
+          if (audioFilter === 'LEG' && a.audioType === 'DUB') return false;
+          if (a.episodeUrl && watchedSet.has(a.episodeUrl)) return false;
+          return true;
+        });
+        if (fresh.length === 0) return [];
+        const merged = [...fresh, ...alertsRef.current].slice(0, 80);
+        alertsRef.current = merged;
+        setAlerts(merged);
+        saveFavoriteAlerts(merged);
+
+        if (options.notify) {
+          const first = fresh[0];
+          const inQuietHours = isWithinQuietHours(settingsRef.current);
+          if (settingsRef.current.showInAppEpisodeToasts) {
+            showToast(
+              fresh.length === 1
+                ? `Novo episódio (Torrent): ${first.animeTitle}`
+                : `${fresh.length} novos episódios via Torrent`,
+              {
+                kind: 'episode',
+                description:
+                  fresh.length === 1
+                    ? `${first.episodeLabel}${first.audioType ? ` · ${first.audioType}` : ''} pronto para assistir`
+                    : `${first.animeTitle} (${first.episodeLabel}) e mais ${fresh.length - 1}`,
+                poster: first.poster || undefined,
+                actionLabel: fresh.length === 1 ? 'Assistir' : 'Ver avisos',
+                onAction: () => {
+                  if (fresh.length === 1) {
+                    setAlerts((prev) => {
+                      const next = markSingleAlertRead(prev, first.id);
+                      saveFavoriteAlerts(next);
+                      return next;
+                    });
+                    openNotificationTargetRef.current(first.episodeUrl, 'episode');
+                  } else {
+                    setSearchOpen(false);
+                    setActiveSection('library');
+                    setRouteStack([{ view: 'catalog' }]);
+                  }
+                },
+                dedupeKey: `rss-drop-${first.id}`,
+                durationMs: 7000,
+              }
+            );
+          }
+          if (settingsRef.current.notificationSound && !inQuietHours) {
+            playNotificationChime();
+          }
+          void deliverSystemNotification({
+            title:
+              fresh.length === 1
+                ? `Novo episódio (Torrent): ${first.animeTitle}`
+                : `${fresh.length} novos avisos dos favoritos`,
+            body:
+              fresh.length === 1
+                ? `${first.episodeLabel}${first.audioType ? ` (${first.audioType})` : ''} já está disponível via Torrent.`
+                : `${first.animeTitle} (${first.episodeLabel}) e mais ${fresh.length - 1} aviso(s).`,
+            channel: 'episodes',
+            tag: `anisync-${first.id}`,
+            targetUrl: first.episodeUrl,
+            targetKind: 'episode',
+          });
+        }
+        return fresh;
+      } catch {
+        return [];
+      }
+    },
+    [deliverSystemNotification, showToast]
+  );
+
+  // Periodic torrent RSS sync integrated into Favoritos / NotificationCenter
+  useEffect(() => {
+    const intervalMin = settings.torrentIndexers.options.rssSyncIntervalMinutes;
+    const hasRssIndexers = settings.torrentIndexers.indexers.some((i) => i.enabled && i.enableRss);
+    if (intervalMin <= 0 || !hasRssIndexers) return;
+
+    const intervalMs = Math.max(10, intervalMin) * 60 * 1000;
+    const initialTimer = window.setTimeout(() => {
+      void syncTorrentRssAlerts({ notify: true });
+    }, 15_000);
+    const periodicTimer = window.setInterval(() => {
+      void syncTorrentRssAlerts({ notify: true });
+    }, intervalMs);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [settings.torrentIndexers, syncTorrentRssAlerts]);
+
   const checkFavoriteUpdates = useCallback(
     async (options: { manual?: boolean; currentReleases?: CatalogMediaItem[] } = {}) => {
       if (checkingAlertsRef.current) return;
@@ -1409,43 +1958,43 @@ export default function App() {
         setAlerts(detection.nextAlerts);
         saveFavoriteAlerts(detection.nextAlerts);
 
-        const checkedAt = new Date().toISOString();
-        setSettingsMeta((prev) => {
-          const next = { ...prev, lastEpisodeCheckAt: checkedAt };
-          saveAppSettingsMeta(next);
-          return next;
-        });
+        // Also check torrent RSS indexers during manual/periodic favorite checks
+        const freshRssAlerts = await syncTorrentRssAlerts({ notify: false });
+        const combinedNewAlerts = [...freshRssAlerts, ...detection.newAlerts];
 
-        if (detection.newAlerts.length > 0) {
-          const first = detection.newAlerts[0];
+        const checkedAt = new Date().toISOString();
+        setSettingsMeta((prev) => ({ ...prev, lastEpisodeCheckAt: checkedAt }));
+
+        if (combinedNewAlerts.length > 0) {
+          const first = combinedNewAlerts[0];
           const isSingleAvailable =
-            detection.newAlerts.length === 1 && first.alertKind === 'available';
+            combinedNewAlerts.length === 1 && first.alertKind === 'available';
           const inQuietHours = isWithinQuietHours(settingsRef.current);
 
           if (settingsRef.current.showInAppEpisodeToasts) {
             showToast(
               isSingleAvailable
                 ? `Agora disponível: ${first.animeTitle}`
-                : detection.newAlerts.length === 1
+                : combinedNewAlerts.length === 1
                   ? `Novo episódio: ${first.animeTitle}`
-                  : `${detection.newAlerts.length} novos avisos disponíveis`,
+                  : `${combinedNewAlerts.length} novos avisos disponíveis`,
               {
                 kind: 'episode',
                 description: isSingleAvailable
                   ? `${first.episodeLabel}${first.audioType ? ` · ${first.audioType}` : ''}`
-                  : detection.newAlerts.length === 1
+                  : combinedNewAlerts.length === 1
                     ? `${first.episodeLabel}${first.audioType ? ` · ${first.audioType}` : ''} pronto para assistir`
-                    : `${first.animeTitle} (${first.episodeLabel}) e mais ${detection.newAlerts.length - 1}`,
+                    : `${first.animeTitle} (${first.episodeLabel}) e mais ${combinedNewAlerts.length - 1}`,
                 poster: first.poster || undefined,
                 actionLabel: isSingleAvailable
                   ? first.targetKind === 'movie'
                     ? 'Assistir'
                     : 'Ver episódios'
-                  : detection.newAlerts.length === 1
+                  : combinedNewAlerts.length === 1
                     ? 'Assistir'
                     : 'Ver avisos',
                 onAction: () => {
-                  if (detection.newAlerts.length === 1) {
+                  if (combinedNewAlerts.length === 1) {
                     setAlerts((prev) => {
                       const next = markSingleAlertRead(prev, first.id);
                       saveFavoriteAlerts(next);
@@ -1475,7 +2024,7 @@ export default function App() {
             playNotificationChime();
           }
 
-          void dispatchDeviceNotifications(detection.newAlerts);
+          void dispatchDeviceNotifications(combinedNewAlerts);
         } else if (options.manual) {
           showToast('Nenhum novo episódio encontrado agora.');
         }
@@ -1484,14 +2033,13 @@ export default function App() {
         setCheckingAlerts(false);
       }
     },
-    [dispatchDeviceNotifications, showToast]
+    [dispatchDeviceNotifications, showToast, syncTorrentRssAlerts]
   );
 
   const markReleaseAcknowledged = useCallback((targetRelease: RemoteAppRelease | null | undefined) => {
     if (!targetRelease) return;
     const key = buildReleaseIdentityKey(targetRelease);
     setAcknowledgedReleaseKey(key);
-    saveAcknowledgedReleaseKey(key);
     setAppUpdateResult((prev) =>
       prev
         ? {
@@ -1599,7 +2147,7 @@ export default function App() {
       downloadingAppUpdateRef.current = true;
       setDownloadingAppUpdate(true);
       if (isNativeAndroidApp()) {
-        setToasts([]);
+        useToastStore.getState().clearToasts();
       }
       const initialProgress: ApkDownloadProgressEvent | null = isNativeAndroidApp()
         ? { downloadedBytes: 0, totalBytes: asset.sizeBytes || 0, percent: 0, stage: 'downloading' }
@@ -1734,11 +2282,7 @@ export default function App() {
         });
 
         setAppUpdateResult(evaluated);
-        setSettingsMeta((prev) => {
-          const next = { ...prev, lastAppUpdateCheckAt: checkedAt };
-          saveAppSettingsMeta(next);
-          return next;
-        });
+        setSettingsMeta((prev) => ({ ...prev, lastAppUpdateCheckAt: checkedAt }));
 
         if (evaluated.hasUpdate && evaluated.latestRelease) {
           const key = buildReleaseIdentityKey(evaluated.latestRelease);
@@ -1807,7 +2351,9 @@ export default function App() {
       persistSwrHome(home);
 
       // Show home releases right away if no fuller page-1 list has arrived yet
-      setReleases((prev) => (prev.length === 0 ? home.releases : prev));
+      setReleases((prev) =>
+        prev.length === 0 ? applyCachedReleaseEpisodeTitles(home.releases) : prev
+      );
 
       setArchiveState((prev) => ({
         ...prev,
@@ -1836,7 +2382,7 @@ export default function App() {
       const epData = await episodesPromise;
       const loadedReleases =
         epData && epData.items.length > 0 ? epData.items : home.releases;
-      setReleases(loadedReleases);
+      setReleases(applyCachedReleaseEpisodeTitles(loadedReleases));
       setReleasesPage(epData?.currentPage || 1);
       setReleasesTotalPages(epData?.totalPages || 1);
 
@@ -1858,7 +2404,7 @@ export default function App() {
       setLoadingCatalog(false);
       setLoadingInitialReleases(false);
     }
-  }, [checkFavoriteUpdates]);
+  }, [applyCachedReleaseEpisodeTitles, checkFavoriteUpdates]);
 
   useEffect(() => {
     void fetchCatalog();
@@ -2212,7 +2758,7 @@ export default function App() {
         setArchiveState((prev) => {
           const current = prev[category];
           const merged = append
-            ? dedupeMediaItems([...current.items, ...(data.items || [])])
+            ? addToList(current.items, data.items || [])
             : data.items || [];
           return {
             ...prev,
@@ -2236,8 +2782,12 @@ export default function App() {
     [showToast]
   );
 
+  /** A page of the previous filter may arrive after the first one of the filter chosen now. */
+  const filteredRequestRef = useRef(0);
+
   const fetchFilteredCatalog = useCallback(
     async (opts: { genre?: string; year?: string; page: number; append: boolean }) => {
+      const request = ++filteredRequestRef.current;
       setFilteredCatalog((prev) => ({ ...prev, loading: true }));
       try {
         const data = await fetchFilteredCatalogCached({
@@ -2246,6 +2796,7 @@ export default function App() {
           year: opts.year,
           page: opts.page,
         });
+        if (request !== filteredRequestRef.current) return;
 
         if (data.filters && data.filters.genres.length > 0) {
           setCatalogFilters(data.filters);
@@ -2253,7 +2804,7 @@ export default function App() {
 
         setFilteredCatalog((prev) => ({
           items: opts.append
-            ? dedupeMediaItems([...prev.items, ...(data.items || [])])
+            ? addToList(prev.items, data.items || [])
             : data.items || [],
           currentPage: data.currentPage || opts.page,
           totalPages: data.totalPages || 1,
@@ -2261,6 +2812,7 @@ export default function App() {
           initialized: true,
         }));
       } catch (err) {
+        if (request !== filteredRequestRef.current) return;
         setFilteredCatalog((prev) => ({ ...prev, loading: false, initialized: true }));
         showToast(err instanceof Error ? err.message : 'Falha ao filtrar títulos.');
       }
@@ -2322,24 +2874,21 @@ export default function App() {
   }, [activeSection, fetchWeeklyCalendar, loadingWeeklyCalendar, weeklyCalendarInitialized]);
 
   const fetchGlossaryCatalog = useCallback(
-    async (term: string, category: CatalogArchiveCategory) => {
+    async (term: string, category: CatalogArchiveCategory, page = 1) => {
+      const request = ++filteredRequestRef.current;
       setFilteredCatalog((prev) => ({ ...prev, loading: true }));
       try {
-        const type =
-          category === 'movies'
-            ? 'movies'
-            : category === 'animes'
-              ? 'tvshows'
-              : 'all';
-        const data = await fetchGlossaryCached(term, type);
-        setFilteredCatalog({
-          items: Array.isArray(data.items) ? data.items : [],
-          currentPage: 1,
-          totalPages: 1,
+        const data = await fetchGlossaryCached(term, glossaryTypeOf(category), page);
+        if (request !== filteredRequestRef.current) return;
+        setFilteredCatalog((prev) => ({
+          items: page > 1 ? addToList(prev.items, data.items || []) : data.items || [],
+          currentPage: data.currentPage || page,
+          totalPages: data.totalPages || 1,
           loading: false,
           initialized: true,
-        });
+        }));
       } catch (err) {
+        if (request !== filteredRequestRef.current) return;
         setFilteredCatalog((prev) => ({ ...prev, loading: false, initialized: true }));
         showToast(err instanceof Error ? err.message : 'Falha ao consultar índice alfabético.');
       }
@@ -2374,7 +2923,9 @@ export default function App() {
     setLoadingMoreReleases(true);
     try {
       const data = await fetchReleasesPageCached(nextPage);
-      setReleases((prev) => dedupeMediaItems([...prev, ...(data.items || [])]));
+      setReleases((prev) =>
+        dedupeMediaItems([...prev, ...applyCachedReleaseEpisodeTitles(data.items || [])])
+      );
       setReleasesPage(data.currentPage || nextPage);
       setReleasesTotalPages(data.totalPages || releasesTotalPages);
     } catch (err) {
@@ -2382,7 +2933,7 @@ export default function App() {
     } finally {
       setLoadingMoreReleases(false);
     }
-  }, [loadingMoreReleases, releasesPage, releasesTotalPages, showToast]);
+  }, [applyCachedReleaseEpisodeTitles, loadingMoreReleases, releasesPage, releasesTotalPages, showToast]);
 
   const handleSelectArchiveCategory = useCallback((category: CatalogArchiveCategory) => {
     setSelectedGenre('');
@@ -2466,13 +3017,26 @@ export default function App() {
 
   const handleLoadMoreFiltered = useCallback(() => {
     if (filteredCatalog.loading || filteredCatalog.currentPage >= filteredCatalog.totalPages) return;
+    const nextPage = filteredCatalog.currentPage + 1;
+    if (selectedGlossary) {
+      void fetchGlossaryCatalog(selectedGlossary, archiveCategory, nextPage);
+      return;
+    }
     void fetchFilteredCatalog({
       genre: selectedGenre || undefined,
       year: selectedYear || undefined,
-      page: filteredCatalog.currentPage + 1,
+      page: nextPage,
       append: true,
     });
-  }, [fetchFilteredCatalog, filteredCatalog, selectedGenre, selectedYear]);
+  }, [
+    archiveCategory,
+    fetchFilteredCatalog,
+    fetchGlossaryCatalog,
+    filteredCatalog,
+    selectedGenre,
+    selectedGlossary,
+    selectedYear,
+  ]);
 
   const handleLoadMoreArchiveCategory = useCallback(
     (category: CatalogArchiveCategory) => {
@@ -2615,9 +3179,7 @@ export default function App() {
       const totalPages = data.totalPages || searchTotalPages;
       const hasNext =
         typeof data.hasNextPage === 'boolean' ? data.hasNextPage : currentPage < totalPages;
-      setSearchResults((prev) =>
-        dedupeSearchItems([...(prev || []), ...(data.results || [])])
-      );
+      setSearchResults((prev) => addToList(prev || [], data.results || []));
       setSearchPage(currentPage);
       setSearchTotalPages(totalPages);
       setSearchHasNextPage(hasNext);
@@ -2642,23 +3204,33 @@ export default function App() {
   ]);
 
   const loadAnimeDetailsForRoute = useCallback(
-    async (url: string, reqGen: number, seed?: MediaNavigationSeed) => {
+    async (
+      url: string,
+      reqGen: number,
+      seed?: MediaNavigationSeed,
+      options?: { preserveExisting?: boolean; refresh?: boolean }
+    ) => {
       preloadRouteChunk('anime');
-      const fullCached = getCachedAnimeDetailsFull(url);
+      const preserveExisting = Boolean(options?.preserveExisting);
+      const fullCached = options?.refresh ? undefined : openKnownAnimePage(url);
       if (fullCached) {
         setAnimeDetails(fullCached);
         setAnimeDetailStage('ready');
+        setSavedAnimePage(null);
         setLoadingDetail(false);
         setDetailError('');
         return;
       }
 
-      // Build the profile & episodes directly from TheTVDB (never flash provider artwork/metadata
-      // or raw unmerged provider episodes only to overwrite them moments later).
-      setLoadingDetail(true);
+      // Build the profile & episodes directly from metadata priorities. When refreshing an already-open
+      // anime page (e.g. after closing Settings), keep the current page visible until full data arrives.
       setDetailError('');
-      setAnimeDetails(null);
-      setAnimeDetailStage('seed');
+      if (!preserveExisting) {
+        setLoadingDetail(true);
+        setAnimeDetails(null);
+        setAnimeDetailStage('seed');
+        setSavedAnimePage(null);
+      }
 
       const fallbackFav = !seed ? findMatchingFavorite(url, favoritesRef.current) : undefined;
       const effectiveTitle = seed?.title || fallbackFav?.title;
@@ -2677,45 +3249,22 @@ export default function App() {
             }
           : undefined;
 
-      let fullResolved = false;
-
-      // Stage 1 (fast): render official TheTVDB + MAL metadata immediately (~400ms)
-      // without waiting on slow video providers (TopAnimes / HinataSoul).
-      const metadataPromise = fetchAnimeDetailsMetadata(url, { hints })
-        .then((metaDetails) => {
-          if (!metaDetails || fullResolved || navRequestGenRef.current !== reqGen) return;
-          setAnimeDetails(metaDetails);
-          setAnimeDetailStage('quick');
-          setLoadingDetail(false);
-        })
-        .catch(() => {
-          // Silently fall through to Stage 2 full resolution
-        });
-
-      // Stage 2 (parallel): resolve playable episodes, DUB/LEG tracks, and provider-only
-      // tags (e.g. Sem Censura) while reusing the already-coalesced TheTVDB profile.
+      // On in-place refreshes (`preserveExisting`) the page stays, so playable episodes never flash as
+      // temporarily unavailable.
       try {
-        const fullDetails = await fetchAnimeDetailsFull(url, { hints });
-        fullResolved = true;
-        if (navRequestGenRef.current !== reqGen) return;
-        setAnimeDetails(fullDetails);
-        setAnimeDetailStage('ready');
+        await loadAnimePage(url, {
+          hints,
+          keepsPage: preserveExisting,
+          refresh: options?.refresh,
+          isCurrent: () => navRequestGenRef.current === reqGen,
+          show: ({ details, stage, saved }) => {
+            setAnimeDetails(details);
+            setAnimeDetailStage(stage);
+            setSavedAnimePage(saved);
+            setLoadingDetail(false);
+          },
+        });
       } catch (err) {
-        fullResolved = true;
-        if (navRequestGenRef.current !== reqGen) return;
-        // Fallback strictly to the provider page if the primary TVDB-enriched request fails
-        if (!isAnisyncUri(url)) {
-          try {
-            const providerFallback = await fetchAnimeDetailsQuick(url);
-            if (navRequestGenRef.current !== reqGen) return;
-            setAnimeDetails(providerFallback);
-            setAnimeDetailStage('ready');
-            return;
-          } catch {
-            // Fall through and surface original error below
-          }
-        }
-        await metadataPromise;
         if (navRequestGenRef.current !== reqGen) return;
         setDetailError(
           err instanceof Error ? err.message : 'Falha ao carregar detalhes do título.'
@@ -2729,6 +3278,21 @@ export default function App() {
     },
     []
   );
+
+  const animeRoute = route.view === 'anime' ? route : null;
+  const lacksWhatDidNotAnswer =
+    isOnline &&
+    animeRoute !== null &&
+    animeDetailStage === 'ready' &&
+    Boolean(savedAnimePage?.failed || animeDetails?.officialEpisodesFailed || animeDetails?.officialEpisodesSavedAt);
+  useCheckLater(lacksWhatDidNotAnswer ? animeDetails : null, () => {
+    if (!animeRoute || !animeDetails) return;
+    const reqGen = ++navRequestGenRef.current;
+    void loadAnimeDetailsForRoute(animeRoute.url || animeDetails.url, reqGen, undefined, {
+      preserveExisting: true,
+      refresh: true,
+    });
+  });
 
   const resolveKnownEpisodeMeta = useCallback((targetUrl: string) => {
     const key = canonicalEpisodeProgressKey(targetUrl);
@@ -2758,6 +3322,8 @@ export default function App() {
           poster: currentAnime.poster,
           backdrop: matchedEp.thumb || currentAnime.backdrop || currentAnime.poster,
           episodeLabel: matchedEp.numberLabel || undefined,
+          seasonNumber: matchedEp.seasonNumber,
+          episodeNumber: matchedEp.episodeNumber,
           isMovie: currentAnime.kind === 'movie',
         };
       }
@@ -2772,6 +3338,8 @@ export default function App() {
         poster: currentEp.backdrop || currentEp.poster,
         backdrop: currentEp.backdrop || currentEp.poster,
         episodeLabel: currentEp.episodeLabel,
+        seasonNumber: currentEp.seasonNumber,
+        episodeNumber: currentEp.episodeNumber,
         isMovie: currentEp.isMovie,
       };
     }
@@ -2809,7 +3377,7 @@ export default function App() {
     return null;
   }, []);
 
-  const augmentSecondaryEpisodeSources = useCallback(
+  const lookUpExtraServers = useCallback(
     (
       ep: EpisodeDetails,
       cacheUrl: string,
@@ -2875,8 +3443,11 @@ export default function App() {
             originalTitle: ep.originalTitle,
             alternativeTitles: ep.alternativeTitles,
             seriesUrl: ep.seriesUrl,
+            episodeUrl: ep.url,
+            externalIds: ep.externalIds,
             mediaType: ep.isMovie ? 'movie' : ep.mediaType || 'anime',
-            seasonNumber: ep.seasonNumber || 1,
+            // Without a season when a "… Part 2" page could not be placed: only the same part serves
+            seasonNumber: ep.seasonNumber,
             episodeNumber: ep.episodeNumber || 1,
             audioPreference: 'ALL',
           },
@@ -2938,6 +3509,27 @@ export default function App() {
     []
   );
 
+  const augmentSecondaryEpisodeSources = useCallback(
+    (ep: EpisodeDetails, cacheUrl: string, opts?: { bypassCache?: boolean }) => {
+      if (!ep.isFilmPagePending) {
+        lookUpExtraServers(ep, cacheUrl, opts);
+        return;
+      }
+      // The other site may know the film only by a name that its page has
+      void fetchRestOfFilm(ep).then((film) => {
+        const withPage = (shown: EpisodeDetails | null) =>
+          shown && isSameEpisodeUrl(shown.url, ep.url)
+            ? { ...film, options: shown.options, sourceReports: shown.sourceReports }
+            : shown;
+        setCachedEpisodeDetails(cacheUrl, film);
+        setEpisodeDetails(withPage);
+        setCastEpisodeDetailsFallback(withPage);
+        lookUpExtraServers(film, cacheUrl, opts);
+      });
+    },
+    [lookUpExtraServers]
+  );
+
   const loadEpisodeDetailsForRoute = useCallback(
     async (
       url: string,
@@ -2952,6 +3544,12 @@ export default function App() {
       if (!options.preserveExisting) {
         setEpisodeWorkspaceSessionId((prev) => prev + 1);
       }
+      // The page changes now; the sites are asked about this episode only if the viewer stays on it
+      const mayLoad = episodeSwitchPace.staysOpen(
+        () => navRequestGenRef.current === reqGen,
+        setEpisodeOnHold,
+        { atOnce: options.bypassCache }
+      );
       const openedEpKeys = new Set(
         getEpisodeIdentityKeys({
           url,
@@ -2996,7 +3594,7 @@ export default function App() {
             setEpisodeDetails(cachedEp);
             setLoadingDetail(false);
             setDetailError('');
-            augmentSecondaryEpisodeSources(cachedEp, url);
+            if (await mayLoad) augmentSecondaryEpisodeSources(cachedEp, url);
             return;
           }
           const matchedSeriesEps = resolveSeriesEpisodesForEpisode(
@@ -3038,7 +3636,8 @@ export default function App() {
           if (
             !isOfflineOrphanUrl(url) &&
             !readyOffline.isOrphan &&
-            (typeof navigator === 'undefined' || navigator.onLine !== false)
+            (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+            (await mayLoad)
           ) {
             void fetchEpisodeDetailsFast(url, {
               sources: settingsRef.current.episodeSources,
@@ -3077,7 +3676,7 @@ export default function App() {
           setLoadingDetail(false);
           setDetailError('');
           // Prefetched episodes only load the primary source; always trigger secondary source augmentation!
-          augmentSecondaryEpisodeSources(cachedEp, url);
+          if (await mayLoad) augmentSecondaryEpisodeSources(cachedEp, url);
           return;
         }
       } else {
@@ -3087,43 +3686,45 @@ export default function App() {
       setDetailError('');
       setLoadingDetail(true);
       setLoadingExtraServers(null);
-      if (!options.preserveExisting) {
-        const mergedSeed: MediaNavigationSeed | undefined =
-          options.seed || knownMeta
-            ? {
-                title: options.seed?.title || knownMeta?.title,
-                seriesTitle: options.seed?.seriesTitle || knownMeta?.seriesTitle,
-                seriesUrl: options.seed?.seriesUrl || knownMeta?.seriesUrl,
-                poster: options.seed?.poster || knownMeta?.poster,
-                backdrop: options.seed?.backdrop || knownMeta?.backdrop || options.seed?.poster,
-                episodeLabel: options.seed?.episodeLabel || knownMeta?.episodeLabel,
-                seasonNumber: options.seed?.seasonNumber,
-                episodeNumber: options.seed?.episodeNumber,
-                prevUrl: options.seed?.prevUrl,
-                nextUrl: options.seed?.nextUrl,
-                kind: options.seed?.kind,
-                isMovie: options.seed?.isMovie ?? knownMeta?.isMovie,
-                year: options.seed?.year,
-                genres: options.seed?.genres,
-                externalIds: options.seed?.externalIds,
-                catalogSource: options.seed?.catalogSource,
-              }
-            : undefined;
-        const optimisticEp = buildOptimisticEpisodeDetails(
+      const mergedSeed: MediaNavigationSeed | undefined =
+        options.seed || knownMeta
+          ? {
+              title: options.seed?.title || knownMeta?.title,
+              seriesTitle: options.seed?.seriesTitle || knownMeta?.seriesTitle,
+              seriesUrl: options.seed?.seriesUrl || knownMeta?.seriesUrl,
+              poster: options.seed?.poster || knownMeta?.poster,
+              backdrop: options.seed?.backdrop || knownMeta?.backdrop || options.seed?.poster,
+              episodeLabel: options.seed?.episodeLabel || knownMeta?.episodeLabel,
+              seasonNumber: options.seed?.seasonNumber,
+              episodeNumber: options.seed?.episodeNumber,
+              prevUrl: options.seed?.prevUrl,
+              nextUrl: options.seed?.nextUrl,
+              kind: options.seed?.kind,
+              isMovie: options.seed?.isMovie ?? knownMeta?.isMovie,
+              year: options.seed?.year,
+              genres: options.seed?.genres,
+              externalIds: options.seed?.externalIds,
+              catalogSource: options.seed?.catalogSource,
+            }
+          : undefined;
+      setEpisodeDetails((shown) =>
+        episodeShownWhileLoading({
           url,
-          mergedSeed,
-          animeDetailsRef.current
-        );
-        setEpisodeDetails(optimisticEp);
-      }
+          seed: mergedSeed,
+          parentAnime: animeDetailsRef.current,
+          shown: options.preserveExisting ? shown : null,
+        })
+      );
+      if (!(await mayLoad)) return;
       try {
-        const rawEp = await fetchEpisodeDetailsFast(url, {
+        const answer = await fetchEpisodeDetailsFast(url, {
           sources: settingsRef.current.episodeSources,
           audioPreference: settingsRef.current.defaultAudioFilter,
           deferCrossSources: !options.bypassCache,
           bypassCache: options.bypassCache,
         });
         if (navRequestGenRef.current !== reqGen) return;
+        const rawEp = filmShownWhilePending(answer, mergedSeed);
         const ep: EpisodeDetails = {
           ...rawEp,
           seriesTitle:
@@ -3159,7 +3760,7 @@ export default function App() {
         }
       }
     },
-    [augmentSecondaryEpisodeSources, resolveKnownEpisodeMeta]
+    [augmentSecondaryEpisodeSources, episodeSwitchPace, resolveKnownEpisodeMeta]
   );
 
   const syncNativeSessionResult = useCallback(
@@ -3327,6 +3928,14 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let removeListener: (() => Promise<void>) | null = null;
+    let stopMenuBridge: (() => Promise<void>) | null = null;
+    void startNativePlayerMenuBridge().then((stop) => {
+      if (!active) {
+        void stop();
+      } else {
+        stopMenuBridge = stop;
+      }
+    });
     void addNativeVlcEpisodeChangedListener((event) => {
       if (!active || !event?.episodeUrl) return;
       const targetUrl = event.episodeUrl;
@@ -3352,36 +3961,6 @@ export default function App() {
         '';
       if (!resolvedSeriesTitle) return;
 
-      const urlSeasonXEp = targetUrl.match(/-0?(\d{1,2})x0?(\d{1,4})(?:[-/?#]|$)/i);
-      const seasonMatch =
-        (event.title || '').match(/(?:temporada|season|\bT|\bS)\s*0?(\d{1,2})\b/i) ||
-        targetUrl.match(/(?:temporada|season|\/s)0?(\d{1,2})\b/i);
-      const epMatch =
-        targetUrl.match(/(?:episodio|episode|ep)[-_]?0?(\d{1,4})\b/i) ||
-        (event.title || '').match(/(?:epis[oó]dio|ep\.?)\s*0?(\d{1,4})\b/i);
-      const parsedSeasonFromText = urlSeasonXEp
-        ? Number.parseInt(urlSeasonXEp[1], 10)
-        : seasonMatch
-          ? Number.parseInt(seasonMatch[1], 10)
-          : undefined;
-      const parsedEpFromText = urlSeasonXEp
-        ? Number.parseInt(urlSeasonXEp[2], 10)
-        : epMatch
-          ? Number.parseInt(epMatch[1], 10)
-          : undefined;
-      const seasonNumber =
-        typeof cachedEp?.seasonNumber === 'number'
-          ? cachedEp.seasonNumber
-          : typeof parsedSeasonFromText === 'number' && Number.isFinite(parsedSeasonFromText)
-            ? parsedSeasonFromText
-            : 1;
-      const episodeNumber =
-        typeof cachedEp?.episodeNumber === 'number'
-          ? cachedEp.episodeNumber
-          : typeof parsedEpFromText === 'number' && Number.isFinite(parsedEpFromText)
-            ? parsedEpFromText
-            : 1;
-
       void apiFetch('/api/sources/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3392,9 +3971,10 @@ export default function App() {
             originalTitle: cachedEp?.originalTitle || currentEp?.originalTitle,
             alternativeTitles: cachedEp?.alternativeTitles || currentEp?.alternativeTitles,
             seriesUrl: event.seriesUrl || cachedEp?.seriesUrl || known?.seriesUrl || '',
+            externalIds: cachedEp?.externalIds,
             mediaType: event.isMovie ? 'movie' : cachedEp?.mediaType || 'anime',
-            seasonNumber,
-            episodeNumber,
+            episodeUrl: targetUrl,
+            ...placeOfNativeEpisode(event, cachedEp ?? known),
             audioPreference: settingsRef.current.defaultAudioFilter,
           },
         }),
@@ -3420,6 +4000,9 @@ export default function App() {
       active = false;
       if (removeListener) {
         void removeListener();
+      }
+      if (stopMenuBridge) {
+        void stopMenuBridge();
       }
     };
   }, [resolveKnownEpisodeMeta]);
@@ -3517,11 +4100,34 @@ export default function App() {
       settings.metadataFieldRules,
     ]
   );
-  const prevMetadataPriorityKeyRef = useRef(metadataPriorityKey);
+  // Defer applying metadata priority changes until Settings closes so dragging pills in
+  // "Metadados e Prioridades" never reloads views or fires redundant API requests behind the modal.
+  const [appliedMetadataPriorityKey, setAppliedMetadataPriorityKey] = useState(metadataPriorityKey);
+  useEffect(() => {
+    if (!settingsOpen && appliedMetadataPriorityKey !== metadataPriorityKey) {
+      setAppliedMetadataPriorityKey(metadataPriorityKey);
+    }
+  }, [appliedMetadataPriorityKey, metadataPriorityKey, settingsOpen]);
+
+  const prevMetadataPriorityKeyRef = useRef(appliedMetadataPriorityKey);
 
   useEffect(() => {
-    if (prevMetadataPriorityKeyRef.current === metadataPriorityKey) return;
-    prevMetadataPriorityKeyRef.current = metadataPriorityKey;
+    if (prevMetadataPriorityKeyRef.current === appliedMetadataPriorityKey) return;
+    prevMetadataPriorityKeyRef.current = appliedMetadataPriorityKey;
+
+    clearPrefetchCaches('catalog');
+    releasesHydrationGenRef.current += 1;
+    getReleaseTitleQueue().reset();
+    releaseSeriesCacheRef.current.clear();
+    releaseLocalizedTitlesRef.current.clear();
+    if (activeSection === 'releases') enqueueReleaseTitleLookups(releasesRef.current);
+    void fetchCatalog();
+
+    const currentRoute = routeRef.current;
+
+    if (currentRoute.view === 'catalog' && searchOpen && searchQuery.trim()) {
+      void handleSearch(searchQuery, { onlyAvailable: searchOnlyAvailable });
+    }
 
     if (weeklyCalendarInitialized) {
       setWeeklyCalendarInitialized(false);
@@ -3530,10 +4136,11 @@ export default function App() {
       }
     }
 
-    const currentRoute = routeRef.current;
     if (currentRoute.view === 'anime' && currentRoute.url) {
       const reqGen = ++navRequestGenRef.current;
-      void loadAnimeDetailsForRoute(currentRoute.url, reqGen);
+      void loadAnimeDetailsForRoute(currentRoute.url, reqGen, undefined, {
+        preserveExisting: true,
+      });
       return;
     }
 
@@ -3544,6 +4151,7 @@ export default function App() {
           .then((freshSeries) => {
             if (animeDetailsRef.current?.url === loadedSeriesUrl) {
               setAnimeDetails(freshSeries);
+              setSavedAnimePage(null);
             }
           })
           .catch(() => {
@@ -3558,10 +4166,17 @@ export default function App() {
     }
   }, [
     activeSection,
+    appliedMetadataPriorityKey,
+    enqueueReleaseTitleLookups,
+    fetchCatalog,
     fetchWeeklyCalendar,
+    getReleaseTitleQueue,
+    handleSearch,
     loadAnimeDetailsForRoute,
     loadEpisodeDetailsForRoute,
-    metadataPriorityKey,
+    searchOnlyAvailable,
+    searchOpen,
+    searchQuery,
     weeklyCalendarInitialized,
   ]);
 
@@ -3640,6 +4255,7 @@ export default function App() {
       seed?: MediaNavigationSeed,
       options?: { preResolvePrimaryEmbed?: boolean }
     ) => {
+      if (episodeSwitchPace.isJumping()) return;
       prefetchEpisodeTarget(episodeUrl, {
         seed,
         sources: settingsRef.current.episodeSources,
@@ -3648,7 +4264,7 @@ export default function App() {
         intentTriggered: true,
       });
     },
-    []
+    [episodeSwitchPace]
   );
 
   const handlePrefetchItem = useCallback(
@@ -3712,20 +4328,22 @@ export default function App() {
   const handlePrefetchMoreFiltered = useCallback(() => {
     if (
       filteredCatalog.currentPage >= filteredCatalog.totalPages ||
-      (!selectedGenre && !selectedYear)
+      (!selectedGenre && !selectedYear && !selectedGlossary)
     ) {
       return;
     }
     const nextPage = filteredCatalog.currentPage + 1;
     scheduleBackgroundPrefetch(
-      `filtered:${archiveCategory}:${selectedGenre}:${selectedYear}:p${nextPage}`,
-      () =>
-        fetchFilteredCatalogCached({
-          category: archiveCategory,
-          genre: selectedGenre || undefined,
-          year: selectedYear || undefined,
-          page: nextPage,
-        }),
+      `filtered:${archiveCategory}:${selectedGenre}:${selectedYear}:${selectedGlossary}:p${nextPage}`,
+      (): Promise<unknown> =>
+        selectedGlossary
+          ? fetchGlossaryCached(selectedGlossary, glossaryTypeOf(archiveCategory), nextPage)
+          : fetchFilteredCatalogCached({
+              category: archiveCategory,
+              genre: selectedGenre || undefined,
+              year: selectedYear || undefined,
+              page: nextPage,
+            }),
       { intentTriggered: true }
     );
   }, [
@@ -3733,6 +4351,7 @@ export default function App() {
     filteredCatalog.currentPage,
     filteredCatalog.totalPages,
     selectedGenre,
+    selectedGlossary,
     selectedYear,
   ]);
 
@@ -3879,7 +4498,8 @@ export default function App() {
   }, [preserveUnwatchedAlertsIntoBaselines, showToast]);
 
   useEffect(() => {
-    if (!animeDetails?.url) return;
+    // The newest episode of a saved page may be an old one, and without the official list it may be another
+    if (!animeDetails?.url || savedAnimePage || animeDetails.officialEpisodesFailed) return;
     const favMatch = findMatchingFavorite(animeDetails.url, favoritesRef.current, {
       title: animeDetails.title,
       originalTitle: animeDetails.originalTitle,
@@ -3964,7 +4584,7 @@ export default function App() {
         saveFavoriteBaselines(nextBaselinesMeta);
       }
     }
-  }, [animeDetails, animeDetailStage, favorites, generalInfoPrioritySignature]);
+  }, [animeDetails, animeDetailStage, favorites, generalInfoPrioritySignature, savedAnimePage]);
 
   // Keep favorited anime titles/posters (used across Listas -> Pendentes, Favoritos, and Notificações)
   // synchronized with the user's configured "Metadados e Prioridades" order.
@@ -4484,6 +5104,18 @@ export default function App() {
     }
   }, []);
 
+  const [syncedCastOptionsState, setSyncedCastOptionsState] = useState<{
+    episodeUrl: string;
+    options: PlayerOption[];
+  }>({ episodeUrl: '', options: [] });
+
+  const handleSyncPlayableOptions = useCallback(
+    (episodeUrl: string, options: PlayerOption[]) => {
+      setSyncedCastOptionsState({ episodeUrl, options });
+    },
+    []
+  );
+
   const handleOpenTvCast = useCallback(
     (
       payload: TvCastMediaPayload | null,
@@ -4493,8 +5125,15 @@ export default function App() {
         promptWebRemote?: () => Promise<void>;
         availableStreams?: StreamQuality[];
         availableSubtitles?: SubtitleTrack[];
+        availableOptions?: PlayerOption[];
       }
     ) => {
+      if (helpers?.availableOptions && (payload?.episodeUrl || episodeDetails?.url)) {
+        setSyncedCastOptionsState({
+          episodeUrl: payload?.episodeUrl || episodeDetails?.url || '',
+          options: helpers.availableOptions,
+        });
+      }
       if (payload) {
         const cur = tvCastStateRef.current;
         if (
@@ -4511,6 +5150,10 @@ export default function App() {
         if (payload.selectedServerNume) {
           setActiveCastServerNume(payload.selectedServerNume);
         }
+      } else if (episodeDetails?.url) {
+        setTvCastMediaPayload((prev) =>
+          prev?.episodeUrl && isSameEpisodeUrl(prev.episodeUrl, episodeDetails.url) ? prev : null
+        );
       }
       setCastHlsParsedVariants({ masterUrl: '', variants: [] });
       if (helpers?.availableStreams) {
@@ -4551,7 +5194,7 @@ export default function App() {
       });
       setTvCastModalOpen(true);
     },
-    [clearStaleCastError]
+    [clearStaleCastError, episodeDetails?.url]
   );
 
   const handleCastSeekCommitted = useCallback((targetMs: number) => {
@@ -4587,19 +5230,26 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [handleRefreshLiveTvCastState, tvCastModalOpen, tvCastState.active]);
 
-  const syncedTvCastState: TvCastStateSnapshot = useMemo(() => {
-    if (!tvCastState.active || !tvCastClock) return tvCastState;
-    const syncedPosMs = computeSyncedCastPositionMs(
-      tvCastClock,
-      tvCastState.durationMs,
-      tvCastTickNow
-    );
-    if (syncedPosMs === tvCastState.positionMs) return tvCastState;
-    return { ...tvCastState, positionMs: syncedPosMs };
-  }, [tvCastClock, tvCastState, tvCastTickNow]);
-
-  const syncedTvCastStateRef = useRef<TvCastStateSnapshot>(syncedTvCastState);
-  syncedTvCastStateRef.current = syncedTvCastState;
+  // Keep torrent stream sessions alive while TV Cast is actively streaming them even after leaving the episode page
+  useEffect(() => {
+    if (!tvCastState.active || !tvCastState.streamUrl) return;
+    const rawStream = tvCastState.streamUrl;
+    const desktopMatch = rawStream.match(/\/api\/torrent\/stream\/([^/?#]+)\/(?:playback|file)/i);
+    const androidMatch = rawStream.match(/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/stream\/[^/?#]+\/([^/?#]+)/i);
+    const rawSid = desktopMatch?.[1] || androidMatch?.[1];
+    if (!rawSid) return;
+    let sessionId = rawSid;
+    try {
+      sessionId = decodeURIComponent(rawSid);
+    } catch {
+      // keep rawSid
+    }
+    void heartbeatTorrentStreamSession(sessionId);
+    const timer = window.setInterval(() => {
+      void heartbeatTorrentStreamSession(sessionId);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [tvCastState.active, tvCastState.streamUrl]);
 
   // Load episode server options on demand when opening TV Cast controls (both pre-cast and active cast)
   useEffect(() => {
@@ -4673,28 +5323,58 @@ export default function App() {
     tvCastState.episodeUrl,
   ]);
 
-  const activeCastOfflineRecord = useMemo(() => {
+  const castOfflineTargetKey = useMemo(() => {
     const targetUrl =
       activeCastEpisodeDetails?.url ||
       (tvCastState.active && tvCastState.episodeUrl) ||
       tvCastMediaPayload?.episodeUrl ||
       '';
-    if (!targetUrl) return null;
-    const rec = offlineDownloadsByKey.get(canonicalOfflineEpisodeUrl(targetUrl));
-    return rec && rec.status === 'completed' ? rec : null;
+    return targetUrl ? canonicalOfflineEpisodeUrl(targetUrl) : '';
   }, [
     activeCastEpisodeDetails?.url,
-    offlineDownloadsByKey,
     tvCastMediaPayload?.episodeUrl,
     tvCastState.active,
     tvCastState.episodeUrl,
   ]);
 
+  // Narrow selector: returns null when not casting / unchanged, so App never re-renders on download progress ticks
+  const activeCastOfflineRecord = useDownloadsStore((s) => {
+    if (!castOfflineTargetKey) return null;
+    const rec = s.records.find(
+      (r) =>
+        r.status === 'completed' &&
+        r.playable !== false &&
+        (r.canonicalUrl || canonicalOfflineEpisodeUrl(r.episodeUrl)) === castOfflineTargetKey
+    );
+    return rec ?? null;
+  });
+
   const castModalServerOptions = useMemo<PlayerOption[]>(() => {
     void castServerQualityVersion;
-    const rawOpts = activeCastEpisodeDetails?.options || [];
+    const baseOpts = activeCastEpisodeDetails?.options || [];
+    const targetUrl =
+      activeCastEpisodeDetails?.url ||
+      (tvCastState.active && tvCastState.episodeUrl) ||
+      tvCastMediaPayload?.episodeUrl ||
+      '';
+    const extraSynced =
+      targetUrl &&
+      syncedCastOptionsState.episodeUrl &&
+      isSameEpisodeUrl(syncedCastOptionsState.episodeUrl, targetUrl)
+        ? syncedCastOptionsState.options
+        : [];
+    const seenNumes = new Set<string>();
+    const rawOpts: PlayerOption[] = [];
+    for (const o of [...baseOpts, ...extraSynced]) {
+      if (!o || o.nume === OFFLINE_LOCAL_SERVER_NUME || seenNumes.has(o.nume)) continue;
+      seenNumes.add(o.nume);
+      rawOpts.push(o);
+    }
     const remote = selectTvCastServerOptions(rawOpts)
       .map((o) => {
+        if (o.providerKind === 'torrent' || o.sourceKind === 'torrent') {
+          return o;
+        }
         const formatted: PlayerOption = {
           ...o,
           label: formatServerLabel(o.label, `Servidor ${o.nume}`),
@@ -4709,7 +5389,15 @@ export default function App() {
       return [buildOfflinePlayerOption(activeCastOfflineRecord), ...remote];
     }
     return remote;
-  }, [activeCastEpisodeDetails, activeCastOfflineRecord, castServerQualityVersion]);
+  }, [
+    activeCastEpisodeDetails,
+    activeCastOfflineRecord,
+    castServerQualityVersion,
+    syncedCastOptionsState,
+    tvCastMediaPayload?.episodeUrl,
+    tvCastState.active,
+    tvCastState.episodeUrl,
+  ]);
 
   const castEpisodeAudioHint = useMemo<AudioType>(() => {
     const hintText = `${activeCastEpisodeDetails?.seriesTitle || ''} ${activeCastEpisodeDetails?.title || ''}`;
@@ -4779,7 +5467,7 @@ export default function App() {
   const handleSwitchTvCastServer = useCallback(
     async (opt: PlayerOption, discoveredDevices?: readonly TvCastDevice[]) => {
       clearStaleCastError();
-      const curState = syncedTvCastStateRef.current;
+      const curState = getSyncedTvCastStateSnapshot();
       const isCasting = curState.active && hasRemoteTvControls(curState);
       if (
         opt.nume === activeCastServerNume &&
@@ -4821,6 +5509,47 @@ export default function App() {
             (await ensureOfflinePlaybackSource(activeCastOfflineRecord)) ||
             activeCastOfflineRecord;
           resolved = buildOfflineResolvedEmbed(hydratedRecord);
+        } else if (opt.providerKind === 'torrent' && opt.torrentMeta) {
+          const status = await startTorrentStreamSession({
+            magnetUri: opt.torrentMeta.magnetUri || opt.embedUrl,
+            torrentUrl: opt.torrentMeta.torrentUrl,
+            infoHash: opt.torrentMeta.infoHash,
+            seasonNumber: activeCastEpisodeDetails?.seasonNumber ?? undefined,
+            episodeNumber: activeCastEpisodeDetails?.episodeNumber ?? undefined,
+          });
+          if (!status.playbackUrl) {
+            resolved = {
+              embedUrl: opt.embedUrl,
+              provider: 'torrent',
+              status: 'error' as const,
+              streams: [],
+              subtitles: [],
+              referer: 'https://topanimes.net/',
+              errorMessage: 'Não foi possível preparar o streaming torrent para a TV.',
+            };
+          } else {
+            const resHeight = Number.parseInt(
+              (opt.torrentMeta.resolution || '').replace(/\D+/g, ''),
+              10
+            ) || 1080;
+            resolved = {
+              embedUrl: opt.embedUrl,
+              provider: 'torrent',
+              status: 'resolved' as const,
+              streams: [
+                {
+                  label: opt.torrentMeta.resolution || '1080p',
+                  height: resHeight,
+                  url: status.playbackUrl,
+                  format: 'mp4' as const,
+                  container: videoContainerLabel(status.selectedFileName) ?? undefined,
+                },
+              ],
+              subtitles: status.subtitles || [],
+              audioTracks: status.audioTracks || [],
+              referer: 'https://topanimes.net/',
+            };
+          }
         } else {
           resolved = await resolveEmbedCachedGlobal(opt);
         }
@@ -4861,11 +5590,12 @@ export default function App() {
         setCastAvailableStreams(resolved.streams);
         setCastAvailableSubtitles(resolved.subtitles);
 
-        const livePositionMs = isCasting
-          ? syncedTvCastStateRef.current.positionMs
+        const liveCastNow = isCasting ? getSyncedTvCastStateSnapshot() : null;
+        const livePositionMs = liveCastNow
+          ? liveCastNow.positionMs
           : tvCastMediaPayload?.startPositionMs || 0;
-        const liveDurationMs = isCasting
-          ? syncedTvCastStateRef.current.durationMs
+        const liveDurationMs = liveCastNow
+          ? liveCastNow.durationMs
           : tvCastMediaPayload?.durationMs || 0;
         const ep = activeCastEpisodeDetails;
         const epAudioHintText = `${ep?.seriesTitle || ''} ${ep?.title || ''}`;
@@ -4986,18 +5716,18 @@ export default function App() {
 
   const activeCastQualityId = useMemo(() => {
     const activeUrl =
-      (syncedTvCastState.active && syncedTvCastState.streamUrl) ||
+      (tvCastState.active && tvCastState.streamUrl) ||
       tvCastMediaPayload?.streamUrl ||
       '';
     const match = castModalQualityOptions.find((q) => q.url === activeUrl);
     return match?.id || castModalQualityOptions[0]?.id || '';
-  }, [castModalQualityOptions, syncedTvCastState.active, syncedTvCastState.streamUrl, tvCastMediaPayload?.streamUrl]);
+  }, [castModalQualityOptions, tvCastState.active, tvCastState.streamUrl, tvCastMediaPayload?.streamUrl]);
 
   const handleSelectCastQuality = useCallback(
     async (opt: TvCastQualityOption, discoveredDevices: TvCastDevice[]) => {
       if (opt.readOnly || opt.id === activeCastQualityId) return;
       clearStaleCastError();
-      const curState = syncedTvCastStateRef.current;
+      const curState = getSyncedTvCastStateSnapshot();
       const basePayload = tvCastMediaPayload;
       const livePosMs = curState.active ? curState.positionMs : basePayload?.startPositionMs || 0;
       const liveDurMs = curState.active ? curState.durationMs : basePayload?.durationMs || 0;
@@ -5091,11 +5821,11 @@ export default function App() {
 
     // 1. Live Chromecast embedded AUDIO tracks (when the stream itself contains multi-audio)
     if (
-      syncedTvCastState.active &&
-      syncedTvCastState.deviceProtocol === 'chromecast' &&
-      Array.isArray(syncedTvCastState.mediaTracks)
+      tvCastState.active &&
+      tvCastState.deviceProtocol === 'chromecast' &&
+      Array.isArray(tvCastState.mediaTracks)
     ) {
-      const embeddedAudio = syncedTvCastState.mediaTracks.filter((tr) => tr.type === 'AUDIO');
+      const embeddedAudio = tvCastState.mediaTracks.filter((tr) => tr.type === 'AUDIO');
       if (embeddedAudio.length > 0) {
         for (const tr of embeddedAudio) {
           const shortCode = formatLanguageShortCode(tr.language || tr.name);
@@ -5142,7 +5872,7 @@ export default function App() {
     if (!hasBothServerAudios) {
       const seriesUrl =
         activeCastEpisodeDetails?.seriesUrl ||
-        (syncedTvCastState.active ? syncedTvCastState.seriesUrl : '') ||
+        (tvCastState.active ? tvCastState.seriesUrl : '') ||
         tvCastMediaPayload?.seriesUrl ||
         '';
       const parentAnime =
@@ -5155,7 +5885,7 @@ export default function App() {
       const legTrack = parentAnime?.audioTracks?.LEG;
       const curEpUrl =
         activeCastEpisodeDetails?.url ||
-        (syncedTvCastState.active ? syncedTvCastState.episodeUrl : '') ||
+        (tvCastState.active ? tvCastState.episodeUrl : '') ||
         tvCastMediaPayload?.episodeUrl ||
         '';
       if (dubTrack && legTrack && curEpUrl) {
@@ -5199,12 +5929,12 @@ export default function App() {
     }
 
     // 3. Otherwise display the real fixed audio language of the currently selected server cleanly (read-only)
-    if (tvCastMediaPayload || syncedTvCastState.active) {
+    if (tvCastMediaPayload || tvCastState.active) {
       const inferredAudio = selectedCastServerOption
         ? inferPlayerOptionAudioType(selectedCastServerOption, castEpisodeAudioHint)
         : null;
       const rawLabel =
-        (syncedTvCastState.active ? syncedTvCastState.audioLabel : '') ||
+        (tvCastState.active ? tvCastState.audioLabel : '') ||
         tvCastMediaPayload?.audioLabel ||
         '';
       const epTextHint = `${activeCastEpisodeDetails?.seriesTitle || ''} ${activeCastEpisodeDetails?.title || ''}`;
@@ -5246,26 +5976,26 @@ export default function App() {
     castEpisodeAudioHint,
     castModalServerOptions,
     selectedCastServerOption,
-    syncedTvCastState.active,
-    syncedTvCastState.audioLabel,
-    syncedTvCastState.deviceProtocol,
-    syncedTvCastState.episodeUrl,
-    syncedTvCastState.mediaTracks,
-    syncedTvCastState.seriesUrl,
+    tvCastState.active,
+    tvCastState.audioLabel,
+    tvCastState.deviceProtocol,
+    tvCastState.episodeUrl,
+    tvCastState.mediaTracks,
+    tvCastState.seriesUrl,
     tvCastMediaPayload,
   ]);
 
   const activeCastAudioId = useMemo(() => {
     if (
-      syncedTvCastState.active &&
-      syncedTvCastState.deviceProtocol === 'chromecast' &&
-      Array.isArray(syncedTvCastState.activeTrackIds)
+      tvCastState.active &&
+      tvCastState.deviceProtocol === 'chromecast' &&
+      Array.isArray(tvCastState.activeTrackIds)
     ) {
       for (const opt of castModalAudioOptions) {
         if (
           opt.kind === 'chromecast-track' &&
           typeof opt.trackId === 'number' &&
-          syncedTvCastState.activeTrackIds.includes(opt.trackId)
+          tvCastState.activeTrackIds.includes(opt.trackId)
         ) {
           return opt.id;
         }
@@ -5273,7 +6003,7 @@ export default function App() {
     }
     const curEpUrl =
       activeCastEpisodeDetails?.url ||
-      (syncedTvCastState.active ? syncedTvCastState.episodeUrl : '') ||
+      (tvCastState.active ? tvCastState.episodeUrl : '') ||
       tvCastMediaPayload?.episodeUrl ||
       '';
     const verMatch = castModalAudioOptions.find(
@@ -5284,10 +6014,10 @@ export default function App() {
   }, [
     activeCastEpisodeDetails?.url,
     castModalAudioOptions,
-    syncedTvCastState.active,
-    syncedTvCastState.activeTrackIds,
-    syncedTvCastState.deviceProtocol,
-    syncedTvCastState.episodeUrl,
+    tvCastState.active,
+    tvCastState.activeTrackIds,
+    tvCastState.deviceProtocol,
+    tvCastState.episodeUrl,
     tvCastMediaPayload?.episodeUrl,
   ]);
 
@@ -5299,7 +6029,7 @@ export default function App() {
       if (opt.kind === 'chromecast-track' && typeof opt.trackId === 'number') {
         setSwitchingCastAudioId(opt.id);
         try {
-          const curState = syncedTvCastStateRef.current;
+          const curState = getSyncedTvCastStateSnapshot();
           const tracks = curState.mediaTracks || [];
           const activeIds = curState.activeTrackIds || [];
           const preservedTextIds = activeIds.filter((aid) =>
@@ -5334,10 +6064,7 @@ export default function App() {
             deferCrossSources: false,
           });
           augmentSecondaryEpisodeSources(targetEp, opt.targetEpisodeUrl);
-          const candidateOptions = targetEp.options.filter(
-            (o) => o.providerKind !== 'abyss' && !/aniplay/i.test(o.label)
-          );
-          const orderedOptions = candidateOptions.length > 0 ? candidateOptions : targetEp.options;
+          const orderedOptions = targetEp.options;
           if (orderedOptions.length === 0) {
             showToast(`Nenhum servidor disponível para ${opt.label}.`);
             return;
@@ -5366,7 +6093,7 @@ export default function App() {
           setCastAvailableStreams(chosenResolved.streams);
           setCastAvailableSubtitles(chosenResolved.subtitles);
 
-          const curState = syncedTvCastStateRef.current;
+          const curState = getSyncedTvCastStateSnapshot();
           const isCasting = curState.active && hasRemoteTvControls(curState);
           const livePosMs = isCasting ? curState.positionMs : tvCastMediaPayload?.startPositionMs || 0;
           const liveDurMs = isCasting ? curState.durationMs : tvCastMediaPayload?.durationMs || 0;
@@ -5463,15 +6190,15 @@ export default function App() {
 
     const castStreamMatchesPayload =
       !tvCastMediaPayload?.streamUrl ||
-      !syncedTvCastState.streamUrl ||
-      syncedTvCastState.streamUrl === tvCastMediaPayload.streamUrl;
+      !tvCastState.streamUrl ||
+      tvCastState.streamUrl === tvCastMediaPayload.streamUrl;
 
     const chromecastTextTracks =
-      syncedTvCastState.active &&
-      syncedTvCastState.deviceProtocol === 'chromecast' &&
+      tvCastState.active &&
+      tvCastState.deviceProtocol === 'chromecast' &&
       castStreamMatchesPayload &&
-      Array.isArray(syncedTvCastState.mediaTracks)
-        ? syncedTvCastState.mediaTracks.filter((tr) => tr.type === 'TEXT')
+      Array.isArray(tvCastState.mediaTracks)
+        ? tvCastState.mediaTracks.filter((tr) => tr.type === 'TEXT')
         : [];
 
     const activeDisplay = selectedCastServerOption
@@ -5490,10 +6217,10 @@ export default function App() {
     castEpisodeAudioHint,
     selectedCastServerOption,
     switchingCastServerNume,
-    syncedTvCastState.active,
-    syncedTvCastState.deviceProtocol,
-    syncedTvCastState.mediaTracks,
-    syncedTvCastState.streamUrl,
+    tvCastState.active,
+    tvCastState.deviceProtocol,
+    tvCastState.mediaTracks,
+    tvCastState.streamUrl,
     tvCastMediaPayload?.selectedServerNume,
     tvCastMediaPayload?.streamUrl,
     tvCastMediaPayload?.subtitles,
@@ -5502,7 +6229,7 @@ export default function App() {
   const castModalSubtitleEmptyHint = useMemo(() => {
     const rawAudioType = selectedCastServerOption?.audioType;
     const rawLabel =
-      (syncedTvCastState.active ? syncedTvCastState.audioLabel : '') ||
+      (tvCastState.active ? tvCastState.audioLabel : '') ||
       tvCastMediaPayload?.audioLabel ||
       '';
     const isLeg = rawAudioType === 'LEG' || /\bleg/i.test(rawLabel);
@@ -5512,14 +6239,14 @@ export default function App() {
     return 'Sem legendas externas neste servidor';
   }, [
     selectedCastServerOption?.audioType,
-    syncedTvCastState.active,
-    syncedTvCastState.audioLabel,
+    tvCastState.active,
+    tvCastState.audioLabel,
     tvCastMediaPayload?.audioLabel,
   ]);
 
   const activeCastSubtitleId = useMemo(() => {
     if (castModalSubtitleOptions.length === 0) return '';
-    const curState = syncedTvCastState;
+    const curState = tvCastState;
     if (curState.active && curState.deviceProtocol === 'chromecast' && Array.isArray(curState.activeTrackIds)) {
       const matchedTrack = castModalSubtitleOptions.find(
         (opt) => !opt.disabled && typeof opt.trackId === 'number' && curState.activeTrackIds?.includes(opt.trackId)
@@ -5537,7 +6264,7 @@ export default function App() {
     if (!activeUrl) return 'off';
     const match = castModalSubtitleOptions.find((opt) => opt.url === activeUrl);
     return match?.id || 'off';
-  }, [castModalSubtitleOptions, syncedTvCastState, tvCastMediaPayload?.subtitleDisabled, tvCastMediaPayload?.subtitleUrl]);
+  }, [castModalSubtitleOptions, tvCastState, tvCastMediaPayload?.subtitleDisabled, tvCastMediaPayload?.subtitleUrl]);
 
   const handleSelectCastSubtitle = useCallback(
     async (opt: TvCastSubtitleChoice, _discoveredDevices: TvCastDevice[]) => {
@@ -5555,7 +6282,7 @@ export default function App() {
           : prev
       );
 
-      const curState = syncedTvCastStateRef.current;
+      const curState = getSyncedTvCastStateSnapshot();
       if (!curState.active || !hasRemoteTvControls(curState)) {
         showToast(disabled ? 'Legendas desativadas.' : `Legenda selecionada: ${opt.label}.`);
         return;
@@ -5601,7 +6328,7 @@ export default function App() {
       const normalized = sanitizeVideoScaleMode(nextScale);
       updateSettings({ videoScale: normalized });
       setTvCastMediaPayload((prev) => (prev ? { ...prev, videoScale: normalized } : prev));
-      const curState = syncedTvCastStateRef.current;
+      const curState = getSyncedTvCastStateSnapshot();
       if (curState.active) {
         await tvCastSetVideoScale(normalized);
       }
@@ -5998,8 +6725,8 @@ export default function App() {
         hasAppUpdate={Boolean(appUpdateResult?.hasUpdate)}
         latestRelease={appUpdateResult?.latestRelease || null}
         onOpenSettings={() => openSettingsModal('general')}
-        castActive={syncedTvCastState.active}
-        castDeviceName={syncedTvCastState.deviceName}
+        castActive={tvCastState.active}
+        castDeviceName={tvCastState.deviceName}
         onOpenTvCastControls={() => setTvCastModalOpen(true)}
         searchOpen={route.view === 'catalog' && searchOpen}
         onOpenSearch={handleOpenSearchFromHeader}
@@ -6017,7 +6744,7 @@ export default function App() {
       <main
         ref={mainRef}
         className={
-          syncedTvCastState.active && !castBarHiddenInBackground
+          tvCastState.active && !castBarHiddenInBackground
             ? 'pb-40 md:pb-24'
             : 'pb-24 md:pb-16'
         }
@@ -6062,7 +6789,7 @@ export default function App() {
           className={route.view === 'catalog' && !searchOpen ? '' : 'hidden'}
           aria-hidden={route.view !== 'catalog' || searchOpen}
         >
-          <CatalogView
+          <ConnectedCatalogView
             catalog={catalog}
             loading={loadingCatalog}
             error={catalogError}
@@ -6117,6 +6844,7 @@ export default function App() {
             onToggleFavorite={toggleFavorite}
             onToggleMuteFavorite={handleToggleMuteFavorite}
             onOpenDownloadSettings={() => openSettingsModal('downloads', true)}
+            onOpenSeedingSettings={() => openSettingsModal('torrents', true)}
             onClearHistory={requestClearAllHistory}
             onRemoveHistoryEntry={(entry) => {
               const res = removeHistoryEpisode(entry.url, entry);
@@ -6139,7 +6867,6 @@ export default function App() {
               setLibraryTab(tab);
               handleSelectSection('library');
             }}
-            offlineDownloads={offlineDownloads}
             onRefreshOfflineDownloads={handleRefreshOfflineDownloads}
             onOpenOfflineEpisode={(rec) => {
               void openMediaUrl(rec.episodeUrl, 'episode', {
@@ -6248,7 +6975,7 @@ export default function App() {
                     </RouteSuspenseFallback>
                   }
                 >
-                <AnimeDetailView
+                <ConnectedAnimeDetailView
                   anime={animeDetails}
                   isFavorite={isItemFavorited(animeDetails.url, favorites, {
                     title: animeDetails.title,
@@ -6264,6 +6991,16 @@ export default function App() {
                   onRetryDetail={() => {
                     const reqGen = ++navRequestGenRef.current;
                     void loadAnimeDetailsForRoute(animeDetails.url, reqGen);
+                  }}
+                  savedPage={savedAnimePage}
+                  onCheckAgain={() => {
+                    const reqGen = ++navRequestGenRef.current;
+                    setAnimeDetailStage('quick');
+                    setSavedAnimePage((page) => page && { ...page, failed: false });
+                    void loadAnimeDetailsForRoute(route.url || animeDetails.url, reqGen, undefined, {
+                      preserveExisting: true,
+                      refresh: true,
+                    });
                   }}
                   onToggleFavorite={toggleFavorite}
                   onToggleMuteFavorite={handleToggleMuteFavorite}
@@ -6283,13 +7020,17 @@ export default function App() {
                   onOpenAnime={(animeUrl, seed) => void openMediaUrl(animeUrl, 'anime', seed)}
                   onPrefetchEpisode={handlePrefetchEpisode}
                   onPrefetchAnime={handlePrefetchAnime}
-                  offlineDownloadsByKey={offlineDownloadsByKey}
                   onStartOfflineDownload={handleStartOfflineDownload}
                   onStartBatchOfflineDownload={handleStartBatchOfflineDownload}
                   onCancelOfflineDownload={handleCancelOfflineDownload}
                   onDeleteOfflineDownload={handleDeleteOfflineDownload}
                   onLoadingStateChange={setAnimeViewHydrating}
-                  metadataPriorityKey={metadataPriorityKey}
+                  metadataPriorityKey={appliedMetadataPriorityKey}
+                  torrentsEnabled={settings.torrentIndexers.indexers.some(
+                    (i) => i.enabled && (i.enableAutomaticSearch || i.enableInteractiveSearch)
+                  )}
+                  releaseConfig={settings.mediaReleases}
+                  torrentIndexersSettings={settings.torrentIndexers}
                   onBack={() => navigateBackStep()}
                 />
                 </Suspense>
@@ -6344,10 +7085,10 @@ export default function App() {
                         isSameEpisodeUrl(animeDetails.url, episodeDetails.seriesUrl)
                     );
                   return (
-                    <EpisodeWorkspace
+                    <ConnectedEpisodeWorkspace
                       key={`ep-ws-${episodeWorkspaceSessionId}`}
                       episode={episodeDetails}
-                      metadataPriorityKey={metadataPriorityKey}
+                      metadataPriorityKey={appliedMetadataPriorityKey}
                       isFavorite={isItemFavorited(
                         episodeDetails.seriesUrl || episodeDetails.url,
                         favorites,
@@ -6394,6 +7135,7 @@ export default function App() {
                         matchesLoadedAnime ? animeDetails?.audioTracks : undefined
                       }
                   loadingEpisode={loadingDetail}
+                  onHold={episodeOnHold}
                   loadingExtraServers={Boolean(
                     loadingExtraServers &&
                       isSameEpisodeUrl(loadingExtraServers.episodeUrl, episodeDetails.url)
@@ -6430,7 +7172,7 @@ export default function App() {
                   }
                   onBack={() => navigateBackStep()}
                   onNavigateUrl={openMediaUrl}
-                  onPrefetchEpisode={handlePrefetchEpisode}
+                  onPrefetchEpisode={episodeOnHold ? undefined : handlePrefetchEpisode}
                   onPrefetchAnime={handlePrefetchAnime}
                   onRefreshSources={handleRefreshEpisodeSources}
                   onNativeSessionSync={(result) => {
@@ -6451,14 +7193,13 @@ export default function App() {
                       setTvCastState(liveCast);
                     });
                     if (
+                      result.action !== 'select' &&
+                      result.action !== 'prev' &&
+                      result.action !== 'next' &&
                       result.episodeUrl &&
                       !isSameEpisodeUrl(result.episodeUrl, episodeDetails.url)
                     ) {
                       void openMediaUrl(result.episodeUrl, 'episode');
-                    } else if (result.action === 'prev' && episodeDetails.prevUrl) {
-                      void openMediaUrl(episodeDetails.prevUrl, 'episode');
-                    } else if (result.action === 'next' && episodeDetails.nextUrl) {
-                      void openMediaUrl(episodeDetails.nextUrl, 'episode');
                     }
                   }}
                   onPlaybackProgress={refreshProgressState}
@@ -6467,18 +7208,21 @@ export default function App() {
                   autoPlayNextEpisode={settings.autoPlayNextEpisode}
                   videoScale={settings.videoScale}
                   onChangeVideoScale={(videoScale) => updateSettings({ videoScale })}
-                  castState={syncedTvCastState}
                   activeCastServerNume={activeCastServerNume}
                   switchingCastServerNume={switchingCastServerNume}
                   onSwitchTvCastServer={(opt) => handleSwitchTvCastServer(opt)}
                   onOpenTvCast={handleOpenTvCast}
-                  offlineDownload={offlineDownloadsByKey.get(
-                    canonicalOfflineEpisodeUrl(episodeDetails.url)
-                  )}
+                  onSyncPlayableOptions={handleSyncPlayableOptions}
                   onStartOfflineDownload={handleStartOfflineDownload}
                   onCancelOfflineDownload={handleCancelOfflineDownload}
                   onDeleteOfflineDownload={handleDeleteOfflineDownload}
                   onLoadingStateChange={setEpisodeViewLoading}
+                  releaseConfig={settings.mediaReleases}
+                  torrentIndexersSettings={settings.torrentIndexers}
+                  torrentSourcePriority={settings.torrentSourcePriority}
+                  allowHttpToTorrentFailover={settings.allowHttpToTorrentFailover}
+                  defaultAudioFilter={settings.defaultAudioFilter}
+                  onStartTorrentOfflineDownload={handleStartTorrentOfflineDownload}
                 />
                   );
                 })()}
@@ -6490,8 +7234,7 @@ export default function App() {
       </main>
 
       {!castBarHiddenInBackground && (
-        <ActiveCastBar
-          castState={syncedTvCastState}
+        <ConnectedActiveCastBar
           onOpenControls={() => setTvCastModalOpen(true)}
           onStop={() => showToast('Transmissão encerrada na TV.')}
         />
@@ -6503,7 +7246,7 @@ export default function App() {
         onPrefetchSection={handlePrefetchSection}
       />
 
-      <TvCastModal
+      <ConnectedTvCastModal
         open={tvCastModalOpen}
         onClose={() => {
           setCastBarHiddenInBackground(false);
@@ -6515,13 +7258,12 @@ export default function App() {
           setTvCastModalOpen(false);
           clearStaleCastError();
         }}
-        castState={syncedTvCastState}
         mediaPayload={tvCastMediaPayload}
         deliveryPref={tvCastDeliveryPref}
         onChangeDeliveryPref={setTvCastDeliveryPref}
         videoScale={
-          syncedTvCastState.active && syncedTvCastState.videoScale
-            ? syncedTvCastState.videoScale
+          tvCastState.active && tvCastState.videoScale
+            ? tvCastState.videoScale
             : settings.videoScale
         }
         onChangeVideoScale={handleSelectCastVideoScale}
@@ -6572,7 +7314,7 @@ export default function App() {
           onReset={closeSettingsModal}
         >
           <Suspense fallback={null}>
-          <SettingsModal
+          <ConnectedSettingsModal
             open={settingsOpen}
             focusSection={settingsFocusSection}
             openToCategory={settingsOpenToCategory}
@@ -6608,7 +7350,6 @@ export default function App() {
             onApplySwUpdate={handleApplySwUpdate}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
-            offlineDownloads={offlineDownloads}
             onOpenDownloadsTab={() => {
               setLibraryTab('downloads');
               handleSelectSection('library');
@@ -6699,7 +7440,7 @@ export default function App() {
         </div>
       )}
 
-      <NotificationToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ConnectedToastStack />
     </div>
   );
 }

@@ -7,6 +7,7 @@ import { LiveChartCalendar } from './LiveChartCalendar';
 import type { LibraryTabId } from '../lib/libraryLists';
 import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
 import type {
+  CalendarDayNotice,
   CalendarDaySection,
   CatalogMediaItem,
   FavoriteAlertEntry,
@@ -116,6 +117,7 @@ function LibraryHarness() {
       alerts={[]}
       offlineDownloads={offlineDownloads}
       onOpenDownloadSettings={vi.fn()}
+      onOpenSeedingSettings={vi.fn()}
       onOpenItem={vi.fn()}
       onClearHistory={vi.fn()}
       onRemoveHistoryEntry={vi.fn()}
@@ -324,6 +326,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
         offlineDownloads={[]}
         onOpenItem={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
         onOpenOfflineEpisode={vi.fn()}
@@ -433,6 +436,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
         ]}
         onOpenItem={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
         onOpenOfflineEpisode={vi.fn()}
@@ -468,6 +472,61 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(container.querySelector('[data-download-episode-row="dl-leg-2"]')).toBeNull();
   });
 
+  it('separates what is downloading, with its total speed, from the saved episodes', () => {
+    const base = {
+      episodeUrl: 'anisync://episode/tvdb/101/s1/e1',
+      canonicalUrl: 'anisync://episode/tvdb/101/s1/e1',
+      title: 'Episódio 1',
+      seriesTitle: 'Solo Leveling',
+      episodeLabel: 'EP 1',
+      seasonNumber: 1,
+      episodeNumber: 1,
+      progress: 100,
+      downloadedBytes: 1024,
+      totalBytes: 4096,
+      sizeBytes: 1024,
+      format: 'mp4' as const,
+      storageKind: 'native' as const,
+      subtitles: [],
+      savedAt: 1,
+    };
+    const saved = { ...base, id: 'salvo', status: 'completed' as const };
+    const going = (id: string, speedBytesPerSec: number) => ({ ...base, id, status: 'downloading' as const, progress: 25, speedBytesPerSec });
+    const list = (offlineDownloads: OfflineDownloadRecord[]) => (
+      <LibraryListsView
+        activeTab="downloads"
+        onChangeTab={vi.fn()}
+        alerts={[]}
+        favorites={[]}
+        history={[]}
+        offlineDownloads={offlineDownloads}
+        onOpenItem={vi.fn()}
+        onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
+        onClearHistory={vi.fn()}
+        onRemoveHistoryEntry={vi.fn()}
+        onOpenOfflineEpisode={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onDeleteOfflineDownloadsBatch={vi.fn()}
+        onClearOfflineQueue={vi.fn()}
+        onDeleteAllOfflineDownloads={vi.fn()}
+        onSelectSection={vi.fn()}
+        renderFavoriteCard={(fav) => <div key={fav.id}>{fav.title}</div>}
+        renderHistoryCard={(entry) => <div key={entry.url}>{entry.title}</div>}
+      />
+    );
+
+    const { rerender } = render(list([saved, going('a', 1024 * 1024), going('b', 512 * 1024)]));
+    expect(screen.getByRole('region', { name: /^Em andamento/ })).toHaveTextContent('Baixando a 1,50 MB/s');
+    expect(screen.getByRole('heading', { name: 'Episódios salvos' })).toBeInTheDocument();
+
+    rerender(list([saved]));
+    expect(screen.queryByRole('region', { name: /^Em andamento/ })).toBeNull();
+    // Alone, the list needs no title
+    expect(screen.queryByRole('heading', { name: 'Episódios salvos' })).toBeNull();
+  });
+
   it('keeps the "Apagar anime inteiro" button the same size and place when it asks for confirmation', async () => {
     const user = userEvent.setup();
     const onDeleteOfflineDownloadsBatch = vi.fn();
@@ -501,6 +560,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
         offlineDownloads={[episode(1), episode(2)]}
         onOpenItem={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
         onOpenOfflineEpisode={vi.fn()}
@@ -604,6 +664,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
         onRefreshOfflineDownloads={onRefreshOfflineDownloads}
         onOpenItem={vi.fn()}
         onOpenDownloadSettings={vi.fn()}
+        onOpenSeedingSettings={vi.fn()}
         onClearHistory={vi.fn()}
         onRemoveHistoryEntry={vi.fn()}
         onOpenOfflineEpisode={onOpenOfflineEpisode}
@@ -626,7 +687,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
 
     // Storage summary card shows real disk usage (145 + 55 = 200 MB) and "Apagar todos"
     const storageCard = container.querySelector('[data-downloads-storage-card="true"]');
-    expect(storageCard?.textContent).toContain('200.0 MB');
+    expect(storageCard?.textContent).toContain('200,0 MB');
     expect(container.querySelector('[data-downloads-delete-all="true"]')).not.toBeNull();
 
     // Dedicated orphan section renders both items with real sizes
@@ -635,7 +696,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
 
     const playableRow = container.querySelector('[data-orphan-download-row="dl_orphan_video"]');
     expect(playableRow?.textContent).toContain('dl_orphan_video');
-    expect(playableRow?.textContent).toContain('145.0 MB');
+    expect(playableRow?.textContent).toContain('145,0 MB');
 
     const playBtn = playableRow?.querySelector('button[aria-label*="Assistir"]') as HTMLButtonElement | null;
     expect(playBtn).not.toBeNull();
@@ -644,7 +705,7 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
 
     const brokenRow = container.querySelector('[data-orphan-download-row="leftover_chunk.tmp"]');
     expect(brokenRow?.textContent).toContain('leftover_chunk.tmp');
-    expect(brokenRow?.textContent).toContain('55.0 MB');
+    expect(brokenRow?.textContent).toContain('55,0 MB');
     // Non-playable orphan must NOT show Assistir, only Excluir
     expect(brokenRow?.querySelector('button[aria-label*="Assistir"]')).toBeNull();
 
@@ -658,6 +719,157 @@ describe('LibraryListsView filter bars across all 4 tabs', () => {
     expect(refreshBtn).not.toBeNull();
     await user.click(refreshBtn!);
     expect(onRefreshOfflineDownloads).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("LiveChartCalendar: each day's notices from LiveChart", () => {
+  const at = (year: number, month: number, day: number, hour: number, minute: number) =>
+    Math.floor(new Date(year, month, day, hour, minute, 0).getTime() / 1000);
+  const card = (id: number, title: string, airingAt: number): CatalogMediaItem => ({
+    id: `lc-${id}`,
+    title,
+    url: `anisync://anime/livechart/${id}`,
+    kind: 'anime',
+    poster: '',
+    audioType: 'LEG',
+    episodeLabel: 'EP 4',
+    airingAt,
+    catalogSource: 'livechart',
+    scheduleMeta: {
+      livechartId: id,
+      releaseLabel: 'Sub - Crunchyroll',
+      hasDub: false,
+      hasSub: true,
+      isJapaneseBroadcast: false,
+      serviceName: 'Crunchyroll',
+    },
+  });
+  const notice = (livechartId: number, title: string, overrides: Partial<CalendarDayNotice> = {}): CalendarDayNotice => ({
+    livechartId,
+    title,
+    url: `anisync://anime/livechart/${livechartId}`,
+    message: 'Sem episódio',
+    originalMessage: 'No episode',
+    translationSource: 'deepl',
+    sentiment: 'negative',
+    hasDub: false,
+    hasSub: true,
+    isJapaneseBroadcast: false,
+    ...overrides,
+  });
+  const RAYEARTH = notice(12737, 'Magic Knight Rayearth (2026)', {
+    romanizedTitle: 'Mahou Kishi Rayearth (2026)',
+    message: 'Sem episódio nas próximas 2 semanas',
+    episodeLabel: 'EP 11',
+    timestampSec: at(2026, 11, 23, 12, 15),
+    episodeAiringAt: at(2027, 0, 6, 12, 15),
+  });
+  const week = (wednesday: Partial<CalendarDaySection>): CalendarDaySection[] => [
+    {
+      id: 'hoje',
+      label: 'Hoje',
+      dateIso: '2026-12-22',
+      dateLabel: '22 dez',
+      isToday: true,
+      items: [card(1, 'Frieren', at(2026, 11, 22, 11, 0))],
+    },
+    {
+      id: '2026-12-23',
+      label: 'Quarta',
+      dateIso: '2026-12-23',
+      dateLabel: '23 dez',
+      isToday: false,
+      items: [card(2, 'Dandadan', at(2026, 11, 23, 13, 0))],
+      ...wednesday,
+    },
+  ];
+  const show = (days: CalendarDaySection[], selectedDayId: string) => {
+    const onOpenItem = vi.fn();
+    const view = render(
+      <LiveChartCalendar
+        days={days}
+        selectedDayId={selectedDayId}
+        scheduleMode="streams"
+        loading={false}
+        favorites={[]}
+        onSelectDay={vi.fn()}
+        onChangeScheduleMode={vi.fn()}
+        onRefresh={vi.fn()}
+        onOpenItem={onOpenItem}
+        onToggleFavorite={vi.fn()}
+      />
+    );
+    return { ...view, onOpenItem };
+  };
+  const noticesOf = (container: HTMLElement) => container.querySelector('[data-calendar-day-notices="2026-12-23"]');
+
+  it('shows them under the day, with the episode that waits and its new date, and opens the anime', async () => {
+    const user = userEvent.setup();
+    const { container, onOpenItem } = show(week({ notices: [RAYEARTH] }), 'all');
+
+    const block = noticesOf(container);
+    expect(block).toHaveTextContent('Magic Knight Rayearth (2026)');
+    expect(block).toHaveTextContent('EP 11');
+    expect(block).toHaveTextContent('12:15: Sem episódio nas próximas 2 semanas');
+    expect(block).toHaveTextContent('Nova data: 06 jan, 12:15');
+    expect(block).toHaveTextContent('LiveChart · Traduzido via DeepL');
+    expect(container.querySelectorAll('[data-calendar-day-notices]')).toHaveLength(1);
+
+    await user.click(screen.getByRole('button', { name: /Magic Knight Rayearth/ }));
+    expect(onOpenItem).toHaveBeenCalledWith(
+      RAYEARTH.url,
+      'anime',
+      expect.objectContaining({ title: 'Magic Knight Rayearth (2026)', externalIds: { livechartId: 12737 } })
+    );
+  });
+
+  it('tells in the choice of day which days have notices', () => {
+    show(week({ notices: [RAYEARTH, notice(3, 'KERORO☆')] }), 'hoje');
+    expect(screen.getByRole('tab', { name: /Quarta.*2 avisos/ })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /Hoje.*aviso/ })).toBeNull();
+    expect(screen.getByRole('option', { name: 'Quarta · 23 dez (1 anime · 2 avisos)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Hoje · 22 dez (1 anime)' })).toBeInTheDocument();
+  });
+
+  it('shows a day that only has notices', () => {
+    const { container } = show(week({ items: [], notices: [RAYEARTH] }), '2026-12-23');
+    expect(noticesOf(container)).toHaveTextContent('Magic Knight Rayearth (2026)');
+    expect(screen.queryByText(/Nenhum anime encontrado/)).toBeNull();
+  });
+
+  it('filters them like the cards: by either title, by audio, and by service, which they do not have', async () => {
+    const user = userEvent.setup();
+    const dubbed = notice(4, 'Sakamoto Days', { hasDub: true, hasSub: false });
+    const days = week({ notices: [RAYEARTH, dubbed] });
+    days[1].items[0].scheduleMeta!.hasDub = true;
+    days[0].items[0].scheduleMeta!.serviceName = 'Netflix';
+    const { container } = show(days, '2026-12-23');
+
+    const search = screen.getByRole('textbox', { name: 'Filtrar animes no calendário' });
+    await user.type(search, 'mahou kishi');
+    expect(noticesOf(container)).toHaveTextContent('Magic Knight Rayearth (2026)');
+    expect(noticesOf(container)).not.toHaveTextContent('Sakamoto Days');
+    await user.clear(search);
+
+    await user.click(screen.getByRole('button', { name: /Com Dub/ }));
+    expect(noticesOf(container)).toHaveTextContent('Sakamoto Days');
+    expect(noticesOf(container)).not.toHaveTextContent('Magic Knight Rayearth');
+    await user.click(screen.getByRole('button', { name: /^Todos/ }));
+
+    await user.click(screen.getByRole('button', { name: /^Crunchyroll/ }));
+    expect(noticesOf(container)).toBeNull();
+  });
+
+  it('folds a long list', async () => {
+    const user = userEvent.setup();
+    const many = Array.from({ length: 5 }, (_, idx) => notice(100 + idx, `Anime ${idx + 1}`));
+    const { container } = show(week({ notices: many }), '2026-12-23');
+    const shown = () => noticesOf(container)!.querySelectorAll('[data-calendar-day-notice]').length;
+    expect(shown()).toBe(3);
+    await user.click(screen.getByRole('button', { name: 'Ver mais 2 avisos' }));
+    expect(shown()).toBe(5);
+    await user.click(screen.getByRole('button', { name: 'Mostrar menos avisos' }));
+    expect(shown()).toBe(3);
   });
 });
 

@@ -1820,5 +1820,15 @@ test('clearing history or removing an in-progress episode resets resume seconds 
   }
 });
 
-
-
+test('a special marked as watched is called what its page calls it', () => {
+  const titleOf = (numberLabel: string, title: string) =>
+    syncWatchedEpisodesInHistory(
+      [],
+      [{ url: 'https://www.hinatasoul.com/videos/489014', numberLabel, title, seasonNumber: 0, episodeNumber: 2, seriesTitle: 'Slime OVA' }],
+      true
+    )[0].title;
+  assert.equal(titleOf('OVA 2', 'OVA 2 — Extra: A tragédia de M?'), 'Slime OVA — OVA 2 — Extra: A tragédia de M?');
+  assert.equal(titleOf('OVA 2', 'Extra: A tragédia de M?'), 'Slime OVA — OVA 2 — Extra: A tragédia de M?');
+  assert.equal(titleOf('ESP 2', 'Especial 2 — Out Run'), 'Slime OVA — Especial 2 — Out Run');
+  assert.equal(titleOf('ESP 2', 'Out Run'), 'Slime OVA — Especial 2 — Out Run');
+});

@@ -1,4 +1,22 @@
 import type { AnisyncBackupData } from './backup';
+import {
+  deleteHistoryAndProgressKeys,
+  deleteKvFromDb,
+  flushAnisyncDbWrites,
+  getAnisyncDb,
+  putHistoryRowInDb,
+  putProgressRowInDb,
+  readAllFavoritesFromDb,
+  readAllHistoryFromDb,
+  readAllProgressFromDb,
+  readKvFromDb,
+  readLegacyUserDataDb,
+  replaceFavoritesInDb,
+  replaceHistoryInDb,
+  replaceProgressInDb,
+  trackDbWrite,
+  writeKvToDb,
+} from './db/anisyncDb.ts';
 import { clearNativeVlcEpisodeProgress } from './nativeVlcPlayer';
 import {
   buildWatchedProgressMap,
@@ -85,17 +103,26 @@ const ACK_RELEASE_KEY = 'anisync:ack_release:v1';
 const LEGACY_ACK_RELEASE_KEY = 'topvlc:ack_release:v1';
 const ROUTE_SESSION_KEY = 'anisync:route_session:v1';
 const MUTED_FAVORITES_KEY = 'anisync:muted_favorites:v1';
+const TORRENT_RSS_SEEN_KEY = 'anisync:torrent_rss_seen:v1';
 
-const USER_DATA_IDB_NAME = 'anisync-user-data-v1';
-const USER_DATA_IDB_VERSION = 1;
-const USER_DATA_IDB_STORE = 'kv';
-const IDB_HISTORY_RECORD_KEY = 'history';
-const IDB_PROGRESS_RECORD_KEY = 'progress';
+const KV_SETTINGS_KEY = 'settings';
+const KV_SETTINGS_RELEASES_KEY = 'settings_media_releases';
+const KV_LEGACY_MIGRATED_KEY = 'legacyUserDataMigratedV1';
+const KV_ALERTS_KEY = 'alerts';
+const KV_MUTED_FAVORITES_KEY = 'mutedFavoriteUrls';
+const KV_BASELINES_KEY = 'baselines';
+const KV_RECENT_SEARCHES_KEY = 'recentSearches';
+const KV_SETTINGS_META_KEY = 'settingsMeta';
+const KV_ACK_RELEASE_KEY = 'acknowledgedReleaseKey';
+const KV_TORRENT_RSS_SEEN_KEY = 'torrentRssSeenIds';
 
 let cachedLocalStorageRef: Storage | null = null;
 let cachedIdbRef: IDBFactory | null = null;
-let userDataDbPromise: Promise<IDBDatabase | null> | null = null;
-const idbWriteChains = new Map<string, Promise<void>>();
+
+let favoritesMemoryCache: CatalogMediaItem[] | null = null;
+let favoritesHydratedFromIdb = false;
+let favoritesClearedBeforeHydration = false;
+const deletedFavoriteKeysBeforeHydration = new Set<string>();
 
 let historyMemoryCache: WatchHistoryEntry[] | null = null;
 let historyOverflowedLocalStorage = false;
@@ -108,6 +135,10 @@ let progressOverflowedLocalStorage = false;
 let progressHydratedFromIdb = false;
 let progressClearedBeforeHydration = false;
 const deletedProgressKeysBeforeHydration = new Set<string>();
+
+function historyRowKey(entry: Pick<WatchHistoryEntry, 'url'>): string {
+  return canonicalEpisodeProgressKey(entry.url) || entry.url.trim();
+}
 
 function collectIdentityKeysForTombstone(item: EpisodeIdentityInput): string[] {
   const keys = new Set<string>();
@@ -146,14 +177,20 @@ function matchesTombstones(targetSet: Set<string>, item: EpisodeIdentityInput): 
   return false;
 }
 
+function favoriteItemKey(item: Pick<CatalogMediaItem, 'url' | 'id'> | null | undefined): string {
+  return (item?.url || item?.id || '').trim();
+}
+
 function syncStorageContext(): void {
   const currentLs = typeof localStorage !== 'undefined' ? localStorage : null;
   const currentIdb = typeof indexedDB !== 'undefined' ? indexedDB : null;
   if (cachedLocalStorageRef !== currentLs || cachedIdbRef !== currentIdb) {
     cachedLocalStorageRef = currentLs;
     cachedIdbRef = currentIdb;
-    userDataDbPromise = null;
-    idbWriteChains.clear();
+    favoritesMemoryCache = null;
+    favoritesHydratedFromIdb = false;
+    favoritesClearedBeforeHydration = false;
+    deletedFavoriteKeysBeforeHydration.clear();
     historyMemoryCache = null;
     historyOverflowedLocalStorage = false;
     historyHydratedFromIdb = false;
@@ -167,122 +204,26 @@ function syncStorageContext(): void {
   }
 }
 
-function openUserDataDb(): Promise<IDBDatabase | null> {
-  syncStorageContext();
-  if (typeof indexedDB === 'undefined') {
-    return Promise.resolve(null);
-  }
-  if (userDataDbPromise) return userDataDbPromise;
-
-  userDataDbPromise = new Promise<IDBDatabase | null>((resolve) => {
-    try {
-      const req = indexedDB.open(USER_DATA_IDB_NAME, USER_DATA_IDB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(USER_DATA_IDB_STORE)) {
-          db.createObjectStore(USER_DATA_IDB_STORE, { keyPath: 'key' });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onclose = () => {
-          userDataDbPromise = null;
-        };
-        resolve(db);
-      };
-      req.onerror = () => {
-        userDataDbPromise = null;
-        resolve(null);
-      };
-    } catch {
-      userDataDbPromise = null;
-      resolve(null);
-    }
-  });
-  return userDataDbPromise;
-}
-
-async function idbReadRecord<T>(key: string): Promise<T | null> {
-  const pendingWrite = idbWriteChains.get(key);
-  if (pendingWrite) {
-    await pendingWrite.catch(() => undefined);
-  }
-  const db = await openUserDataDb();
-  if (!db) return null;
-  return new Promise<T | null>((resolve) => {
-    try {
-      const tx = db.transaction(USER_DATA_IDB_STORE, 'readonly');
-      const store = tx.objectStore(USER_DATA_IDB_STORE);
-      const req = store.get(key);
-      req.onsuccess = () => {
-        const record = req.result as { key: string; value?: T } | undefined;
-        resolve(record && record.value !== undefined ? record.value : null);
-      };
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-function enqueueIdbMutation(key: string, fn: (db: IDBDatabase) => Promise<void>): Promise<void> {
-  const prev = idbWriteChains.get(key) ?? Promise.resolve();
-  const next = prev
-    .catch(() => undefined)
-    .then(async () => {
-      const db = await openUserDataDb();
-      if (!db) return;
-      await fn(db);
-    })
-    .catch(() => undefined);
-  idbWriteChains.set(key, next);
-  return next;
-}
-
-function idbWriteRecord(key: string, value: unknown): Promise<void> {
-  return enqueueIdbMutation(
-    key,
-    (db) =>
-      new Promise<void>((resolve) => {
-        try {
-          const tx = db.transaction(USER_DATA_IDB_STORE, 'readwrite');
-          tx.objectStore(USER_DATA_IDB_STORE).put({ key, value });
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        } catch {
-          resolve();
-        }
-      })
-  );
-}
-
-function idbDeleteRecord(key: string): Promise<void> {
-  return enqueueIdbMutation(
-    key,
-    (db) =>
-      new Promise<void>((resolve) => {
-        try {
-          const tx = db.transaction(USER_DATA_IDB_STORE, 'readwrite');
-          tx.objectStore(USER_DATA_IDB_STORE).delete(key);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        } catch {
-          resolve();
-        }
-      })
-  );
-}
-
 export async function flushUnlimitedStorageWrites(): Promise<void> {
-  await Promise.all(Array.from(idbWriteChains.values()));
+  await flushAnisyncDbWrites();
 }
 
 function readWithLegacyFallback(primaryKey: string, legacyKey: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
   const primary = localStorage.getItem(primaryKey);
   if (primary !== null) return primary;
   return localStorage.getItem(legacyKey);
+}
+
+function readRawFavoritesFromLocalStorage(): CatalogMediaItem[] {
+  try {
+    const raw = readWithLegacyFallback(FAVORITES_KEY, LEGACY_FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 function readRawHistoryFromLocalStorage(): WatchHistoryEntry[] {
@@ -310,21 +251,43 @@ function readRawProgressFromLocalStorage(): EpisodeProgressMap {
 }
 
 export function loadFavorites(): CatalogMediaItem[] {
-  try {
-    const raw = readWithLegacyFallback(FAVORITES_KEY, LEGACY_FAVORITES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+  syncStorageContext();
+  if (favoritesMemoryCache !== null) {
+    return favoritesMemoryCache;
   }
+  return readRawFavoritesFromLocalStorage();
 }
 
 export function saveFavorites(items: CatalogMediaItem[]): void {
+  syncStorageContext();
+  if (!favoritesHydratedFromIdb) {
+    if (items.length === 0) {
+      favoritesClearedBeforeHydration = true;
+      deletedFavoriteKeysBeforeHydration.clear();
+    } else {
+      const prevItems = favoritesMemoryCache ?? readRawFavoritesFromLocalStorage();
+      const nextKeys = new Set(items.map(favoriteItemKey).filter(Boolean));
+      favoritesClearedBeforeHydration = false;
+      for (const prev of prevItems) {
+        const key = favoriteItemKey(prev);
+        if (key && !nextKeys.has(key)) {
+          deletedFavoriteKeysBeforeHydration.add(key);
+        }
+      }
+      for (const key of nextKeys) {
+        deletedFavoriteKeysBeforeHydration.delete(key);
+      }
+    }
+  }
+  favoritesMemoryCache = items;
+  void replaceFavoritesInDb(items);
   try {
-    localStorage.setItem(FAVORITES_KEY, JSON.stringify(items.slice(0, 60)));
+    if (typeof localStorage !== 'undefined') {
+      // Keep a compact cold-start preview in localStorage while Dexie stores unlimited favorites
+      localStorage.setItem(FAVORITES_KEY, JSON.stringify(items.slice(0, 60)));
+    }
   } catch {
-    // ignore storage quota errors
+    // ignore storage quota errors — full list is safely persisted in Dexie
   }
 }
 
@@ -332,7 +295,8 @@ export function loadHistory(): WatchHistoryEntry[] {
   syncStorageContext();
   try {
     const rawItems =
-      historyMemoryCache !== null && (historyHydratedFromIdb || historyOverflowedLocalStorage)
+      historyMemoryCache !== null &&
+      (historyHydratedFromIdb || historyOverflowedLocalStorage || getAnisyncDb() !== null)
         ? historyMemoryCache
         : readRawHistoryFromLocalStorage();
     if (rawItems.length === 0) return [];
@@ -413,45 +377,24 @@ export function pushHistoryEntry(entry: WatchHistoryEntry): WatchHistoryEntry[] 
   return next;
 }
 
-export function clearHistory(): void {
-  syncStorageContext();
-  historyMemoryCache = [];
-  historyOverflowedLocalStorage = false;
-  historyClearedBeforeHydration = true;
-  deletedHistoryKeysBeforeHydration.clear();
-  try {
-    localStorage.removeItem(HISTORY_KEY);
-    localStorage.removeItem(LEGACY_HISTORY_KEY);
-  } catch {
-    // ignore
-  }
-  void idbDeleteRecord(IDB_HISTORY_RECORD_KEY);
+function clearHistoryTableInDb(): void {
+  const db = getAnisyncDb();
+  if (!db) return;
+  void trackDbWrite(db.history.clear()).catch(() => undefined);
 }
 
-function persistHistoryList(items: WatchHistoryEntry[]): void {
-  syncStorageContext();
-  historyMemoryCache = items;
-  if (items.length === 0) {
-    historyOverflowedLocalStorage = false;
-    historyClearedBeforeHydration = true;
-    try {
-      localStorage.removeItem(HISTORY_KEY);
-      localStorage.removeItem(LEGACY_HISTORY_KEY);
-    } catch {
-      // ignore
-    }
-    void idbDeleteRecord(IDB_HISTORY_RECORD_KEY);
-    return;
-  }
+function clearProgressTableInDb(): void {
+  const db = getAnisyncDb();
+  if (!db) return;
+  void trackDbWrite(db.progress.clear()).catch(() => undefined);
+}
 
-  historyClearedBeforeHydration = false;
-  void idbWriteRecord(IDB_HISTORY_RECORD_KEY, items);
+function writeHistoryToLocalStorageFallback(items: WatchHistoryEntry[]): void {
+  if (typeof localStorage === 'undefined') return;
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(items));
     historyOverflowedLocalStorage = false;
   } catch {
-    // localStorage quota exceeded — keep 100% of unlimited history in memory + IndexedDB
-    // and store a compact recent preview slice in localStorage for instant cold start.
     historyOverflowedLocalStorage = true;
     for (const previewSize of [200, 50]) {
       try {
@@ -462,6 +405,122 @@ function persistHistoryList(items: WatchHistoryEntry[]): void {
       }
     }
   }
+}
+
+function writeProgressToLocalStorageFallback(map: EpisodeProgressMap): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    progressOverflowedLocalStorage = false;
+  } catch {
+    progressOverflowedLocalStorage = true;
+    const sortedKeys = Object.keys(map).sort(
+      (a, b) => (Date.parse(map[b]?.updatedAt || '') || 0) - (Date.parse(map[a]?.updatedAt || '') || 0)
+    );
+    for (const previewSize of [500, 150]) {
+      try {
+        const subset: EpisodeProgressMap = {};
+        for (const k of sortedKeys.slice(0, previewSize)) {
+          subset[k] = map[k];
+        }
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify(subset));
+        break;
+      } catch {
+        // try smaller subset
+      }
+    }
+  }
+}
+
+function persistSingleHistoryRow(
+  entry: WatchHistoryEntry,
+  nextHistory: WatchHistoryEntry[],
+  removedKeys: readonly string[] = []
+): void {
+  syncStorageContext();
+  historyMemoryCache = nextHistory;
+  historyClearedBeforeHydration = false;
+  if (getAnisyncDb()) {
+    void putHistoryRowInDb(historyRowKey(entry), entry).then((ok) => {
+      if (!ok) writeHistoryToLocalStorageFallback(historyMemoryCache ?? nextHistory);
+    });
+    if (removedKeys.length > 0) {
+      void deleteHistoryAndProgressKeys(removedKeys, []);
+    }
+    return;
+  }
+  writeHistoryToLocalStorageFallback(nextHistory);
+}
+
+function persistSingleProgressRow(
+  key: string,
+  entry: EpisodePlaybackProgress,
+  nextMap: EpisodeProgressMap
+): void {
+  syncStorageContext();
+  progressMemoryCache = nextMap;
+  progressClearedBeforeHydration = false;
+  if (getAnisyncDb()) {
+    void putProgressRowInDb(key, entry).then((ok) => {
+      if (!ok) writeProgressToLocalStorageFallback(progressMemoryCache ?? nextMap);
+    });
+    return;
+  }
+  writeProgressToLocalStorageFallback(nextMap);
+}
+
+export function clearHistory(): void {
+  syncStorageContext();
+  historyMemoryCache = [];
+  historyOverflowedLocalStorage = false;
+  historyClearedBeforeHydration = true;
+  deletedHistoryKeysBeforeHydration.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(HISTORY_KEY);
+      localStorage.removeItem(LEGACY_HISTORY_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  clearHistoryTableInDb();
+}
+
+function persistHistoryList(items: WatchHistoryEntry[]): void {
+  syncStorageContext();
+  historyMemoryCache = items;
+  if (items.length === 0) {
+    historyOverflowedLocalStorage = false;
+    historyClearedBeforeHydration = true;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(HISTORY_KEY);
+        localStorage.removeItem(LEGACY_HISTORY_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    clearHistoryTableInDb();
+    return;
+  }
+
+  historyClearedBeforeHydration = false;
+  if (getAnisyncDb()) {
+    void replaceHistoryInDb(items.map((entry) => ({ key: historyRowKey(entry), entry }))).then(
+      (ok) => {
+        if (!ok) writeHistoryToLocalStorageFallback(historyMemoryCache ?? items);
+      }
+    );
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, 50)));
+      } catch {
+        // ignore quota — Dexie holds the complete unlimited history
+      }
+    }
+    return;
+  }
+  writeHistoryToLocalStorageFallback(items);
 }
 
 function clearEpisodesProgressTargets(targets: EpisodeIdentityInput[]): EpisodeProgressMap {
@@ -665,7 +724,10 @@ export function removeHistoryAnime(entry: WatchHistoryEntry): {
 
 export function loadEpisodeProgressMap(): EpisodeProgressMap {
   syncStorageContext();
-  if (progressMemoryCache !== null && (progressHydratedFromIdb || progressOverflowedLocalStorage)) {
+  if (
+    progressMemoryCache !== null &&
+    (progressHydratedFromIdb || progressOverflowedLocalStorage || getAnisyncDb() !== null)
+  ) {
     return progressMemoryCache;
   }
   return readRawProgressFromLocalStorage();
@@ -679,40 +741,25 @@ export function saveEpisodeProgressMap(map: EpisodeProgressMap): void {
     progressOverflowedLocalStorage = false;
     progressClearedBeforeHydration = true;
     try {
-      localStorage.removeItem(PROGRESS_KEY);
-      localStorage.removeItem(LEGACY_PROGRESS_KEY);
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(PROGRESS_KEY);
+        localStorage.removeItem(LEGACY_PROGRESS_KEY);
+      }
     } catch {
       // ignore
     }
-    void idbDeleteRecord(IDB_PROGRESS_RECORD_KEY);
+    clearProgressTableInDb();
     return;
   }
 
   progressClearedBeforeHydration = false;
-  void idbWriteRecord(IDB_PROGRESS_RECORD_KEY, map);
-  try {
-    localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
-    progressOverflowedLocalStorage = false;
-  } catch {
-    // localStorage quota exceeded — keep 100% of unlimited progress in memory + IndexedDB
-    // and store a compact recent preview subset in localStorage for instant cold start.
-    progressOverflowedLocalStorage = true;
-    const sortedKeys = keys.sort(
-      (a, b) => (Date.parse(map[b]?.updatedAt || '') || 0) - (Date.parse(map[a]?.updatedAt || '') || 0)
-    );
-    for (const previewSize of [500, 150]) {
-      try {
-        const subset: EpisodeProgressMap = {};
-        for (const k of sortedKeys.slice(0, previewSize)) {
-          subset[k] = map[k];
-        }
-        localStorage.setItem(PROGRESS_KEY, JSON.stringify(subset));
-        break;
-      } catch {
-        // try smaller subset
-      }
-    }
+  if (getAnisyncDb()) {
+    void replaceProgressInDb(map).then((ok) => {
+      if (!ok) writeProgressToLocalStorageFallback(progressMemoryCache ?? map);
+    });
+    return;
   }
+  writeProgressToLocalStorageFallback(map);
 }
 
 function mergeHistoryListsUnlimited(
@@ -776,16 +823,16 @@ function mergeProgressMapsUnlimited(
 }
 
 /**
- * Hydrates unlimited watch history and episode progress from IndexedDB on startup,
- * automatically migrating any existing localStorage entries into IndexedDB and
- * backfilling legacy completed episodes from `progressMap` into Watch History
- * without data loss or duplicates.
+ * Hydrates unlimited favorites, watch history, episode progress, and app settings from Dexie
+ * (AnisyncDB) on startup, automatically migrating any existing localStorage and legacy IndexedDB
+ * (`anisync-user-data-v1`) entries into normalized Dexie tables without data loss or duplicates.
  */
 export async function hydrateUnlimitedWatchData(
   context?: Pick<ReconcileWatchedHistoryContext, 'offlineDownloads'>
 ): Promise<{
   history: WatchHistoryEntry[];
   progressMap: EpisodeProgressMap;
+  favorites: CatalogMediaItem[];
   hydratedFromIdb: boolean;
   addedCount: number;
   updatedCount: number;
@@ -798,7 +845,7 @@ export async function hydrateUnlimitedWatchData(
     offlineDownloads: context?.offlineDownloads,
   });
 
-  const db = await openUserDataDb();
+  const db = getAnisyncDb();
   if (!db) {
     const localProgress = loadEpisodeProgressMap();
     let addedCount = 0;
@@ -819,32 +866,100 @@ export async function hydrateUnlimitedWatchData(
     return {
       history: loadHistory(),
       progressMap: localProgress,
+      favorites: loadFavorites(),
       hydratedFromIdb: false,
       addedCount,
       updatedCount,
     };
   }
 
-  const [idbProgressRaw, idbHistoryRaw] = await Promise.all([
-    idbReadRecord<EpisodeProgressMap>(IDB_PROGRESS_RECORD_KEY),
-    idbReadRecord<WatchHistoryEntry[]>(IDB_HISTORY_RECORD_KEY),
+  await flushAnisyncDbWrites();
+
+  const [dexieProgressRaw, dexieHistoryRaw, dexieFavoritesRaw, alreadyMigrated] = await Promise.all([
+    readAllProgressFromDb(),
+    readAllHistoryFromDb(),
+    readAllFavoritesFromDb(),
+    readKvFromDb<boolean>(KV_LEGACY_MIGRATED_KEY),
   ]);
 
-  const idbProgressRawSanitized = idbProgressRaw ? sanitizeEpisodeProgressMap(idbProgressRaw) : {};
+  let legacyProgressRaw: EpisodeProgressMap = {};
+  let legacyHistoryRaw: WatchHistoryEntry[] = [];
+  let migrationOk = true;
+  if (!alreadyMigrated) {
+    const legacyRes = await readLegacyUserDataDb();
+    if (legacyRes.status === 'error') {
+      migrationOk = false;
+    } else if (legacyRes.status === 'ok' && legacyRes.data) {
+      const legacy = legacyRes.data;
+      if (legacy.progress) {
+        legacyProgressRaw = sanitizeEpisodeProgressMap(legacy.progress);
+      }
+      if (Array.isArray(legacy.history)) {
+        legacyHistoryRaw = legacy.history.filter((item): item is WatchHistoryEntry =>
+          Boolean(item && typeof item.url === 'string' && item.url.trim())
+        );
+      }
+      if (legacy.mediaReleases) {
+        const ok = await writeKvToDb(KV_SETTINGS_RELEASES_KEY, legacy.mediaReleases);
+        if (!ok) migrationOk = false;
+      }
+    }
+  }
+
+  // Favorites hydration + unlimited migration (respecting cold-start removals/clears)
+  if (!favoritesClearedBeforeHydration) {
+    const localFavs = favoritesMemoryCache ?? readRawFavoritesFromLocalStorage();
+    const filteredDexieFavs = dexieFavoritesRaw.filter(
+      (item) => !deletedFavoriteKeysBeforeHydration.has(favoriteItemKey(item))
+    );
+    const filteredLocalFavs = localFavs.filter(
+      (item) => !deletedFavoriteKeysBeforeHydration.has(favoriteItemKey(item))
+    );
+    if (filteredDexieFavs.length > 0 || filteredLocalFavs.length > 0 || (favoritesMemoryCache?.length ?? 0) > 0) {
+      const seenFav = new Set<string>();
+      const mergedFavs: CatalogMediaItem[] = [];
+      for (const item of [...(favoritesMemoryCache ?? []), ...filteredDexieFavs, ...filteredLocalFavs]) {
+        const k = favoriteItemKey(item);
+        if (!k || seenFav.has(k)) continue;
+        seenFav.add(k);
+        mergedFavs.push(item);
+      }
+      favoritesMemoryCache = mergedFavs;
+      const needsFavSync =
+        mergedFavs.length !== dexieFavoritesRaw.length ||
+        filteredDexieFavs.length !== dexieFavoritesRaw.length;
+      if (needsFavSync) {
+        const ok = await replaceFavoritesInDb(mergedFavs);
+        if (!ok) migrationOk = false;
+      }
+    } else {
+      favoritesMemoryCache = [];
+    }
+  } else {
+    favoritesMemoryCache = favoritesMemoryCache ?? [];
+  }
+  favoritesHydratedFromIdb = true;
+  deletedFavoriteKeysBeforeHydration.clear();
+
+  const combinedIdbProgressRaw = mergeProgressMapsUnlimited(
+    sanitizeEpisodeProgressMap(dexieProgressRaw),
+    legacyProgressRaw
+  );
   const idbProgress: EpisodeProgressMap = {};
-  for (const [k, entry] of Object.entries(idbProgressRawSanitized)) {
+  for (const [k, entry] of Object.entries(combinedIdbProgressRaw)) {
     if (!entry) continue;
-    if (deletedProgressKeysBeforeHydration.has(k) || matchesTombstones(deletedProgressKeysBeforeHydration, entry)) {
+    if (
+      deletedProgressKeysBeforeHydration.has(k) ||
+      matchesTombstones(deletedProgressKeysBeforeHydration, entry)
+    ) {
       continue;
     }
     idbProgress[k] = entry;
   }
-  const idbHistory = (Array.isArray(idbHistoryRaw)
-    ? idbHistoryRaw.filter((item): item is WatchHistoryEntry =>
-        Boolean(item && typeof item.url === 'string' && item.url.trim())
-      )
-    : []
-  ).filter((item) => !matchesTombstones(deletedHistoryKeysBeforeHydration, item));
+
+  const combinedIdbHistory = mergeHistoryListsUnlimited(dexieHistoryRaw, legacyHistoryRaw).filter(
+    (item) => !matchesTombstones(deletedHistoryKeysBeforeHydration, item)
+  );
 
   // Progress hydration + migration
   let effectiveProgress: EpisodeProgressMap;
@@ -857,10 +972,11 @@ export async function hydrateUnlimitedWatchData(
     effectiveProgress = mergedProgress;
     const mergedKeysCount = Object.keys(mergedProgress).length;
     if (
-      mergedKeysCount > Object.keys(idbProgress).length ||
-      Object.keys(idbProgress).length < Object.keys(idbProgressRawSanitized).length
+      mergedKeysCount > Object.keys(dexieProgressRaw).length ||
+      Object.keys(idbProgress).length < Object.keys(combinedIdbProgressRaw).length
     ) {
-      void idbWriteRecord(IDB_PROGRESS_RECORD_KEY, mergedProgress);
+      const ok = await replaceProgressInDb(mergedProgress);
+      if (!ok) migrationOk = false;
     }
   } else {
     progressHydratedFromIdb = true;
@@ -873,7 +989,7 @@ export async function hydrateUnlimitedWatchData(
   let updatedCount = 0;
   if (!historyClearedBeforeHydration) {
     const localHistory = historyMemoryCache ?? readRawHistoryFromLocalStorage();
-    const mergedHistory = mergeHistoryListsUnlimited(localHistory, idbHistory);
+    const mergedHistory = mergeHistoryListsUnlimited(localHistory, combinedIdbHistory);
     const reconciled = reconcileWatchedProgressIntoHistory(
       mergedHistory,
       effectiveProgress,
@@ -885,18 +1001,32 @@ export async function hydrateUnlimitedWatchData(
     historyHydratedFromIdb = true;
     deletedHistoryKeysBeforeHydration.clear();
     if (addedCount > 0 || updatedCount > 0) {
-      persistHistoryList(reconciled.history);
-    } else if (mergedHistory.length > idbHistory.length) {
-      void idbWriteRecord(IDB_HISTORY_RECORD_KEY, mergedHistory);
+      const ok = await replaceHistoryInDb(
+        reconciled.history.map((entry) => ({ key: historyRowKey(entry), entry }))
+      );
+      if (!ok) {
+        migrationOk = false;
+        writeHistoryToLocalStorageFallback(reconciled.history);
+      }
+    } else if (mergedHistory.length > dexieHistoryRaw.length) {
+      const ok = await replaceHistoryInDb(
+        mergedHistory.map((entry) => ({ key: historyRowKey(entry), entry }))
+      );
+      if (!ok) migrationOk = false;
     }
   } else {
     historyHydratedFromIdb = true;
     deletedHistoryKeysBeforeHydration.clear();
   }
 
+  if (!alreadyMigrated && migrationOk) {
+    await writeKvToDb(KV_LEGACY_MIGRATED_KEY, true);
+  }
+
   return {
     history: loadHistory(),
     progressMap: loadEpisodeProgressMap(),
+    favorites: loadFavorites(),
     hydratedFromIdb: true,
     addedCount,
     updatedCount,
@@ -981,7 +1111,12 @@ export function saveEpisodeProgress(params: {
 
   const nextMap = upsertEpisodeProgressMap(currentMap, snapshot, Number.POSITIVE_INFINITY);
   clearTombstones(deletedProgressKeysBeforeHydration, snapshot);
-  saveEpisodeProgressMap(nextMap);
+  const progressKey = canonicalEpisodeProgressKey(snapshot.url);
+  if (progressKey) {
+    persistSingleProgressRow(progressKey, snapshot, nextMap);
+  } else {
+    saveEpisodeProgressMap(nextMap);
+  }
 
   const key = canonicalEpisodeProgressKey(params.url);
   const currentHistory = loadHistory();
@@ -1024,6 +1159,19 @@ export function saveEpisodeProgress(params: {
       completed: snapshot.completed,
     };
 
+    const updatedKey = historyRowKey(updatedItem);
+    const removedDupKeys: string[] = [];
+    const oldItemKey = historyRowKey(item);
+    if (oldItemKey && oldItemKey !== updatedKey) removedDupKeys.push(oldItemKey);
+    for (let idx = 0; idx < currentHistory.length; idx += 1) {
+      if (idx === existingIdx) continue;
+      const entry = currentHistory[idx];
+      if (isSameUnifiedEpisode(entry, updatedItem)) {
+        const dupKey = historyRowKey(entry);
+        if (dupKey && dupKey !== updatedKey) removedDupKeys.push(dupKey);
+      }
+    }
+
     const rest = currentHistory.filter(
       (entry, idx) => idx !== existingIdx && !isSameUnifiedEpisode(entry, updatedItem)
     );
@@ -1034,7 +1182,7 @@ export function saveEpisodeProgress(params: {
         .map((entry, idx) => (idx === existingIdx ? updatedItem : entry))
         .filter((entry, idx) => idx === existingIdx || !isSameUnifiedEpisode(entry, updatedItem));
     }
-    persistHistoryList(updatedHistory);
+    persistSingleHistoryRow(updatedItem, updatedHistory, removedDupKeys);
   } else if (key && params.meta?.title) {
     const seriesTitle = (params.meta.seriesTitle || '').trim() || undefined;
     const seriesUrl = (params.meta.seriesUrl || '').trim() || undefined;
@@ -1055,7 +1203,7 @@ export function saveEpisodeProgress(params: {
       completed: snapshot.completed,
     };
     updatedHistory = [newItem, ...currentHistory];
-    persistHistoryList(updatedHistory);
+    persistSingleHistoryRow(newItem, updatedHistory);
   }
 
   return { map: nextMap, history: updatedHistory };
@@ -1147,12 +1295,14 @@ export function clearAllEpisodeProgress(): void {
   progressClearedBeforeHydration = true;
   deletedProgressKeysBeforeHydration.clear();
   try {
-    localStorage.removeItem(PROGRESS_KEY);
-    localStorage.removeItem(LEGACY_PROGRESS_KEY);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(PROGRESS_KEY);
+      localStorage.removeItem(LEGACY_PROGRESS_KEY);
+    }
   } catch {
     // ignore
   }
-  void idbDeleteRecord(IDB_PROGRESS_RECORD_KEY);
+  clearProgressTableInDb();
   void clearNativeVlcEpisodeProgress({ clearAll: true });
   notifyEpisodeProgressCleared({ all: true });
 }
@@ -1169,14 +1319,17 @@ export function loadFavoriteAlerts(): FavoriteAlertEntry[] {
 }
 
 export function saveFavoriteAlerts(alerts: FavoriteAlertEntry[]): void {
+  const sliced = alerts.slice(0, 60);
+  void writeKvToDb(KV_ALERTS_KEY, sliced);
   try {
-    localStorage.setItem(ALERTS_KEY, JSON.stringify(alerts.slice(0, 60)));
+    localStorage.setItem(ALERTS_KEY, JSON.stringify(sliced));
   } catch {
     // ignore
   }
 }
 
 export function clearFavoriteAlerts(): void {
+  void deleteKvFromDb(KV_ALERTS_KEY);
   try {
     localStorage.removeItem(ALERTS_KEY);
     localStorage.removeItem(LEGACY_ALERTS_KEY);
@@ -1199,8 +1352,10 @@ export function loadMutedFavoriteUrls(): string[] {
 }
 
 export function saveMutedFavoriteUrls(urls: string[]): void {
+  const sliced = urls.slice(0, 200);
+  void writeKvToDb(KV_MUTED_FAVORITES_KEY, sliced);
   try {
-    localStorage.setItem(MUTED_FAVORITES_KEY, JSON.stringify(urls.slice(0, 100)));
+    localStorage.setItem(MUTED_FAVORITES_KEY, JSON.stringify(sliced));
   } catch {
     // ignore
   }
@@ -1218,6 +1373,7 @@ export function loadFavoriteBaselines(): FavoriteBaselineMap {
 }
 
 export function saveFavoriteBaselines(baselines: FavoriteBaselineMap): void {
+  void writeKvToDb(KV_BASELINES_KEY, baselines);
   try {
     localStorage.setItem(BASELINES_KEY, JSON.stringify(baselines));
   } catch {
@@ -1236,8 +1392,60 @@ export function loadAppSettings(): AppSettings {
 }
 
 export function saveAppSettings(settings: AppSettings): void {
+  const sanitized = sanitizeAppSettings(settings);
+  void writeKvToDb(KV_SETTINGS_KEY, sanitized);
+  void writeKvToDb(KV_SETTINGS_RELEASES_KEY, sanitized.mediaReleases);
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitizeAppSettings(settings)));
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));
+  } catch {
+    // If large custom format libraries overflow localStorage, persist core settings
+    // in localStorage and keep full mediaReleases safely in Dexie.
+    try {
+      const compact = {
+        ...sanitized,
+        mediaReleases: {
+          ...sanitized.mediaReleases,
+          customFormats: sanitized.mediaReleases.customFormats.slice(0, 20),
+        },
+      };
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(compact));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function hydrateMediaReleasesFromIdb(): Promise<AppSettings | null> {
+  const stored = await readKvFromDb<AppSettings['mediaReleases']>(KV_SETTINGS_RELEASES_KEY);
+  if (stored) {
+    const current = loadAppSettings();
+    return sanitizeAppSettings({ ...current, mediaReleases: stored });
+  }
+  const legacy = await readLegacyUserDataDb();
+  if (legacy.status !== 'ok' || !legacy.data?.mediaReleases) return null;
+  await writeKvToDb(KV_SETTINGS_RELEASES_KEY, legacy.data.mediaReleases);
+  const current = loadAppSettings();
+  return sanitizeAppSettings({ ...current, mediaReleases: legacy.data.mediaReleases });
+}
+
+export function loadTorrentRssSeenIds(): string[] {
+  try {
+    const raw = localStorage.getItem(TORRENT_RSS_SEEN_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveTorrentRssSeenIds(ids: readonly string[]): void {
+  const sliced = ids.slice(-500);
+  void writeKvToDb(KV_TORRENT_RSS_SEEN_KEY, sliced);
+  try {
+    localStorage.setItem(TORRENT_RSS_SEEN_KEY, JSON.stringify(sliced));
   } catch {
     // ignore
   }
@@ -1260,6 +1468,7 @@ export function loadAppSettingsMeta(): AppSettingsMeta {
 }
 
 export function saveAppSettingsMeta(meta: AppSettingsMeta): void {
+  void writeKvToDb(KV_SETTINGS_META_KEY, meta);
   try {
     localStorage.setItem(SETTINGS_META_KEY, JSON.stringify(meta));
   } catch {
@@ -1276,6 +1485,8 @@ export function loadAcknowledgedReleaseKey(): string | null {
 }
 
 export function saveAcknowledgedReleaseKey(key: string | null): void {
+  if (key) void writeKvToDb(KV_ACK_RELEASE_KEY, key);
+  else void deleteKvFromDb(KV_ACK_RELEASE_KEY);
   try {
     if (!key) {
       localStorage.removeItem(ACK_RELEASE_KEY);
@@ -1437,9 +1648,11 @@ export function saveRecentSearches(items: string[]): void {
       if (cleanList.length >= MAX_RECENT_SEARCHES) break;
     }
     if (cleanList.length === 0) {
+      void deleteKvFromDb(KV_RECENT_SEARCHES_KEY);
       localStorage.removeItem(RECENT_SEARCHES_KEY);
       return;
     }
+    void writeKvToDb(KV_RECENT_SEARCHES_KEY, cleanList);
     localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(cleanList));
   } catch {
     // ignore storage errors
@@ -1467,6 +1680,7 @@ export function removeRecentSearch(query: string): string[] {
 }
 
 export function clearRecentSearches(): void {
+  void deleteKvFromDb(KV_RECENT_SEARCHES_KEY);
   try {
     localStorage.removeItem(RECENT_SEARCHES_KEY);
   } catch {

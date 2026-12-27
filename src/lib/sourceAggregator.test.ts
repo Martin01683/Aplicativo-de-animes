@@ -508,7 +508,8 @@ test('TopAnimes resolves Season 1 and Season 2 (LEG + DUB) when queried from Hin
       const kw = decodeURIComponent((url.split('keyword=')[1] || '').split('&')[0] || '');
       searchedKeywords.push(kw);
       // Simulate real WordPress search: fails if hyphenated "- Dublado" or "2nd Season" is sent,
-      // succeeds cleanly for "Sousou no Frieren" and "Sousou no Frieren 2".
+      // succeeds cleanly for "Sousou no Frieren" and "Sousou no Frieren 2". It lists only a few pages,
+      // so the second season has to be asked for by its name.
       if (/-|2nd season/i.test(kw)) {
         return { status: 200, ok: true, finalUrl: url, body: '{}' };
       }
@@ -541,14 +542,6 @@ test('TopAnimes resolves Season 1 and Season 2 (LEG + DUB) when queried from Hin
           '2': {
             title: 'Sousou no Frieren Dublado',
             url: 'https://topanimes.net/animes/sousou-no-frieren-dublado/',
-          },
-          '101': {
-            title: 'Sousou no Frieren 2',
-            url: 'https://topanimes.net/animes/sousou-no-frieren-2/',
-          },
-          '102': {
-            title: 'Sousou no Frieren 2 Dublado',
-            url: 'https://topanimes.net/animes/sousou-no-frieren-2-dublado/',
           },
         }),
       };
@@ -689,7 +682,7 @@ test('Hinata Soul recognizes coempregos.com.br and follows fatshark -> rs12fbv -
   assert.equal(isHinataSoulEmbedUrl('https://example.com/video'), false);
 
   clearHinataSoulCaches();
-  const r2Url = 'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590377.mp4';
+  const r2Url = 'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/zful/590377.mp4';
   const mockFetcher: HttpFetcher = async (url, opts) => {
     if (url.startsWith('https://fatshark.xyz/filez5.php')) {
       return {
@@ -756,33 +749,42 @@ test('Hinata Soul recognizes coempregos.com.br and follows fatshark -> rs12fbv -
   assert.equal(fromCoempregos.streams[0].url, `${r2Url}?X-Amz-Signature=signed590377`);
 });
 
-test('Hinata Soul dynamically discovers rotated R2 account origin from episode wrapper link and falls back cleanly on wrapper failure', async () => {
+test('Hinata Soul self-heals on R2 403 rotation and NEVER overwrites episode filename even if coempregos returns another episode', async () => {
   clearHinataSoulCaches();
   const rotatedOrigin = 'https://9999aaaa0000bbbb1111cccc2222dddd.r2.cloudflarestorage.com';
-  const epUrl = 'https://www.hinatasoul.com/videos/590530';
-  const epHtml = `
+  const ep11Url = 'https://www.hinatasoul.com/videos/590404';
+  const ep11Html = `
     <html><body>
-      <h1 class="epTituloNome">Kusuriya no Hitorigoto 3rd Season - Dublado ep 8</h1>
-      <meta itemprop="contentURL" content="https://static.merceriadajoanasd21.online/iphonec/590530.mp4" />
+      <h1 class="epTituloNome">Romelia Senki ep 11</h1>
+      <meta itemprop="contentURL" content="https://static.merceriadajoanasd21.online/iphonec/590404.mp4" />
       <div class="AbasBox">
-        <div class="flickity-viewport"><div class="flickity-slider">
-          <div class="Aba is-selected" aba-type="0" data-target="0">SD</div>
-          <div class="Aba" aba-type="1" data-target="1">HD</div>
-          <div class="Aba active" aba-type="2" data-target="2">FULLHD</div>
-        </div></div>
+        <div class="Aba is-selected" aba-type="0" data-target="0">SD</div>
+        <div class="Aba" aba-type="1" data-target="1">HD</div>
+        <div class="Aba active" aba-type="2" data-target="2">FULLHD</div>
       </div>
       <div class="videoBox">
-        <div class="playerContainer" id="0"><div id="jwContainer_0"></div><a href="https://fatshark.xyz/filez5.php?t=sd"></a></div>
-        <div class="playerContainer" id="1"><div id="jwContainer_1"></div><a href="https://fatshark.xyz/filez5.php?t=hd"></a></div>
-        <div class="playerContainer" id="2"><div id="jwContainer_2"></div><a href="https://fatshark.xyz/filez5.php?t=fhd"></a></div>
+        <div class="playerContainer" id="0"><a href="https://fatshark.xyz/filez5.php?t=sd"></a></div>
+        <div class="playerContainer" id="1"><a href="https://fatshark.xyz/filez5.php?t=hd"></a></div>
+        <div class="playerContainer" id="2"><a href="https://fatshark.xyz/filez5.php?t=fhd"></a></div>
       </div>
     </body></html>
   `;
 
+  let rangeProbeCount = 0;
   let fatsharkCalls = 0;
-  const dynamicFetcher: HttpFetcher = async (url, opts) => {
-    if (url === epUrl) {
-      return { status: 200, ok: true, finalUrl: url, body: epHtml };
+  const mockFetcher: HttpFetcher = async (url, opts) => {
+    if (url === ep11Url) {
+      return { status: 200, ok: true, finalUrl: url, body: ep11Html };
+    }
+    if (url.startsWith('https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/')) {
+      rangeProbeCount += 1;
+      assert.equal(opts?.range, 'bytes=0-0', 'R2 health probe must use a 1-byte Range GET');
+      return {
+        status: 403,
+        ok: false,
+        finalUrl: url,
+        body: '<Error><Code>AccessDenied</Code></Error>',
+      };
     }
     if (url.startsWith('https://fatshark.xyz/filez5.php?t=fhd')) {
       fatsharkCalls += 1;
@@ -802,11 +804,12 @@ test('Hinata Soul dynamically discovers rotated R2 account origin from episode w
       };
     }
     if (url.startsWith('https://www.coempregos.com.br/?token=fhd')) {
+      // Simulate coempregos IP-slot collision returning Episode 12 (590627.mp4) during Episode 11 probe!
       return {
         status: 200,
         ok: true,
-        finalUrl: url,
-        body: `<iframe src="https://www.anitube23.vip/playerricas.php?name=apphd/590530.mp4&amp;url=${rotatedOrigin}/zful/590530.mp4"></iframe>`,
+        finalUrl: 'https://www.coempregos.com.br/',
+        body: `<iframe src="https://www.anitube23.vip/playerricas.php?name=apphd/590627.mp4&amp;url=${rotatedOrigin}/zful/590627.mp4"></iframe>`,
       };
     }
     if (url === 'https://cdn.taboola.com/libtrc/unpkg/tfa.js') {
@@ -825,64 +828,175 @@ test('Hinata Soul dynamically discovers rotated R2 account origin from episode w
         status: 200,
         ok: true,
         finalUrl: url,
-        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=rotated590530' }]),
+        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=sig590404' }]),
       };
     }
     return { status: 404, ok: false, finalUrl: url, body: '' };
   };
 
-  const resolved = await resolveEmbedByUrl(dynamicFetcher, epUrl);
+  const resolved = await resolveEmbedByUrl(mockFetcher, ep11Url);
   assert.equal(resolved.status, 'resolved');
-  assert.equal(fatsharkCalls, 1, 'should probe only one quality tab to discover the live R2 origin');
+  assert.equal(rangeProbeCount, 1);
+  assert.equal(fatsharkCalls, 1);
   assert.equal(resolved.referer, 'https://www.anitube23.vip/');
+  // Must use rotatedOrigin while STRICTLY keeping Episode 11's 590404.mp4 (never 590627.mp4!)
   assert.deepEqual(
     resolved.streams.map((s) => [s.height, s.url]),
     [
-      [1080, `${rotatedOrigin}/zful/590530.mp4?X-Amz-Signature=rotated590530`],
-      [720, `${rotatedOrigin}/z333/590530.mp4?X-Amz-Signature=rotated590530`],
-      [480, `${rotatedOrigin}/ziphonec/590530.mp4?X-Amz-Signature=rotated590530`],
+      [1080, `${rotatedOrigin}/zful/590404.mp4?X-Amz-Signature=sig590404`],
+      [720, `${rotatedOrigin}/z333/590404.mp4?X-Amz-Signature=sig590404`],
+      [480, `${rotatedOrigin}/ziphonec/590404.mp4?X-Amz-Signature=sig590404`],
     ]
   );
+});
 
-  // When wrapper host fails, falls back cleanly to the updated default R2 origin
+test('Hinata Soul contentURL-less fallback retries and rejects wrong video IDs from coempregos collisions', async () => {
   clearHinataSoulCaches();
-  const fallbackFetcher: HttpFetcher = async (url, opts) => {
-    if (url === epUrl) {
-      return { status: 200, ok: true, finalUrl: url, body: epHtml };
-    }
+  const ep11Url = 'https://www.hinatasoul.com/videos/590404';
+  const noContentUrlHtml = `
+    <html><body>
+      <h1 class="epTituloNome">Romelia Senki ep 11</h1>
+      <div class="AbasBox">
+        <div class="Aba active" aba-type="2" data-target="2">FULLHD</div>
+      </div>
+      <div class="videoBox">
+        <div class="playerContainer" id="2"><a href="https://fatshark.xyz/filez5.php?t=fhd"></a></div>
+      </div>
+    </body></html>
+  `;
+
+  let coempregosHits = 0;
+  const mockFetcher: HttpFetcher = async (url, opts) => {
+    if (url === ep11Url) return { status: 200, ok: true, finalUrl: url, body: noContentUrlHtml };
     if (url.startsWith('https://fatshark.xyz/')) {
-      throw new Error('wrapper timeout');
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: '<meta http-equiv="refresh" content="0; url=https://www.coempregos.com.br/?token=fhd">',
+      };
+    }
+    if (url.startsWith('https://www.coempregos.com.br/')) {
+      coempregosHits += 1;
+      // First attempt returns wrong episode (590627.mp4); retry returns the right one (590404.mp4)
+      const vid = coempregosHits === 1 ? '590627.mp4' : '590404.mp4';
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: 'https://www.coempregos.com.br/',
+        body: `<iframe src="https://www.anitube22.vip/playerricas.php?url=https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/zful/${vid}"></iframe>`,
+      };
     }
     if (url === 'https://cdn.taboola.com/libtrc/unpkg/tfa.js') {
       return { status: 200, ok: true, finalUrl: url, body: 't'.repeat(300) };
     }
     if (url.startsWith('https://ads.animeyabu.net/adblock2.php')) {
-      if (opts?.method === 'POST') {
-        return {
-          status: 200,
-          ok: true,
-          finalUrl: url,
-          body: JSON.stringify([{ ads: 'OK', publicidade: '?step1tok' }]),
-        };
-      }
       return {
         status: 200,
         ok: true,
         finalUrl: url,
-        body: JSON.stringify([{ ads: 'OK', publicidade: '?X-Amz-Signature=default590530' }]),
+        body: JSON.stringify([
+          { ads: 'OK', publicidade: opts?.method === 'POST' ? '?tok' : '?X-Amz-Signature=ok' },
+        ]),
       };
     }
     return { status: 404, ok: false, finalUrl: url, body: '' };
   };
 
-  const fallbackRes = await resolveEmbedByUrl(fallbackFetcher, epUrl);
-  assert.equal(fallbackRes.status, 'resolved');
+  const resolved = await resolveEmbedByUrl(mockFetcher, ep11Url);
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(coempregosHits, 2, 'should retry once after video ID mismatch');
   assert.equal(
-    fallbackRes.streams[0].url,
-    'https://25b7a1dbd011b5126076ba3687aba146.r2.cloudflarestorage.com/zful/590530.mp4?X-Amz-Signature=default590530'
+    resolved.streams[0].url,
+    'https://93b8425266e7d2c2320ee0df78b3c4b6.r2.cloudflarestorage.com/zful/590404.mp4?X-Amz-Signature=ok'
   );
 });
 
+test('Hinata Soul does not map missing episode 11 to episode 12 or map Season 3 to Season 1', async () => {
+  clearHinataSoulCaches();
+  const mockFetcher: HttpFetcher = async (url) => {
+    if (url.includes('busca=Romelia')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <div class="ultimosAnimesHomeItem">
+            <a href="/animes/romelia-senki">
+              <div class="ultimosAnimesHomeItemInfos"><div class="ultimosAnimesHomeItemInfosNome">Romelia Senki</div></div>
+            </a>
+          </div>`,
+      };
+    }
+    if (url === 'https://www.hinatasoul.com/animes/romelia-senki') {
+      // Simulate episodes 1..10 and 12 (episode 11 missing -> 11 items total!)
+      const items = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]
+        .map(
+          (n) => `
+          <div class="ultimosEpisodiosHomeItem">
+            <a href="/videos/5900${n}" title="Romelia Senki ep ${n}">
+              <div class="ultimosEpisodiosHomeItemInfosNum">Episódio ${String(n).padStart(2, '0')}</div>
+            </a>
+          </div>`
+        )
+        .join('');
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `<div class="tituloPage"><h1>Romelia Senki</h1></div><div class="mainSingle"><div class="right"><div class="aniContainer">${items}</div></div></div>`,
+      };
+    }
+    if (url.includes('busca=Jujutsu')) {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <div class="ultimosAnimesHomeItem">
+            <a href="/animes/jujutsu-kaisen">
+              <div class="ultimosAnimesHomeItemInfos"><div class="ultimosAnimesHomeItemInfosNome">Jujutsu Kaisen</div></div>
+            </a>
+          </div>`,
+      };
+    }
+    if (url === 'https://www.hinatasoul.com/animes/jujutsu-kaisen') {
+      return {
+        status: 200,
+        ok: true,
+        finalUrl: url,
+        body: `
+          <div class="tituloPage"><h1>Jujutsu Kaisen</h1></div>
+          <div class="mainSingle"><div class="right"><div class="aniContainer">
+            <div class="ultimosEpisodiosHomeItem">
+              <a href="/videos/300011" title="Jujutsu Kaisen ep 11">
+                <div class="ultimosEpisodiosHomeItemInfosNum">Episódio 11</div>
+              </a>
+            </div>
+          </div></div></div>`,
+      };
+    }
+    return { status: 404, ok: false, finalUrl: url, body: '' };
+  };
+
+  // Missing Episode 11 MUST return 0 options (never Episode 12 at index 10!)
+  const missingEp11 = await resolveFromHinataSoulSource(mockFetcher, HINATASOUL_BUILTIN_SOURCE, {
+    title: 'Romelia Senki',
+    mediaType: 'anime',
+    seasonNumber: 1,
+    episodeNumber: 11,
+  });
+  assert.equal(missingEp11.options.length, 0);
+
+  // Season 3 MUST NOT fall back to Season 1 ("Jujutsu Kaisen")
+  const season3Miss = await resolveFromHinataSoulSource(mockFetcher, HINATASOUL_BUILTIN_SOURCE, {
+    title: 'Jujutsu Kaisen',
+    mediaType: 'anime',
+    seasonNumber: 3,
+    episodeNumber: 11,
+  });
+  assert.equal(season3Miss.options.length, 0);
+});
 
 
 

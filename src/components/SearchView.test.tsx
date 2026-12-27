@@ -214,6 +214,9 @@ describe('Header search icon & dedicated SearchView', () => {
       />
     );
 
+    // A card is a work, not a page of a provider: it does not name the site it came from.
+    expect(screen.queryByText(/TopAnimes/)).toBeNull();
+
     expect(screen.getByText('Em breve')).toBeInTheDocument();
     expect(screen.getByText('DUB · LEG')).toBeInTheDocument();
 

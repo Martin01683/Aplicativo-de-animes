@@ -1016,7 +1016,7 @@ function formatWatchedEpisodeHistoryTitle(
 
   if (
     cleanTitle &&
-    /(?:epis[oó]dio|ep\.?\s*\d+|\bT\d+\s*[·\-:]\s*EP|\b\d+\s*x\s*\d+)/i.test(cleanTitle)
+    /(?:epis[oó]dio|ep\.?\s*\d+|\bT\d+\s*[·\-:]\s*EP|\b\d+\s*x\s*\d+|^(?:ova|especial)\s*\d+)/i.test(cleanTitle)
   ) {
     return formatHistoryEpisodeTitle(cleanTitle, cleanSeries);
   }
@@ -1028,7 +1028,7 @@ function formatWatchedEpisodeHistoryTitle(
         : 1;
     const epPrefix =
       seasonNum === 0
-        ? `Especial ${ep.episodeNumber}`
+        ? `${/\bova\b/i.test(ep.numberLabel || '') ? 'OVA' : 'Especial'} ${ep.episodeNumber}`
         : seasonNum > 1
           ? `T${seasonNum} · Episódio ${ep.episodeNumber}`
           : `Episódio ${ep.episodeNumber}`;

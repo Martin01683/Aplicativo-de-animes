@@ -31,14 +31,18 @@ import {
   buildMdnsQueryPacket,
   buildSoapEnvelope,
   CAST_NS_RECEIVER,
+  convertAssToVtt,
   convertSrtToVtt,
   convertVttToSrt,
   decodeCastV2Message,
   encodeCastV2Message,
+  extractLocalTorrentPlaybackPath,
   formatDlnaTime,
   frameCastV2Message,
   isChromecastVideoCapable,
   isGenuineServerDlnaCompletion,
+  isLocalTorrentPlaybackUrl,
+  isSupportedServerCastUrl,
   parseDlnaMuteState,
   parseDlnaRenderingControlLastChange,
   parseDlnaTimeMs,
@@ -843,7 +847,7 @@ describe('serverTvCast Node Wi-Fi discovery & protocol codecs', () => {
     const appTsx = readFileSync(resolve(ROOT, 'src/App.tsx'), 'utf8');
     assert.match(appTsx, /const clearStaleCastError = useCallback/);
     assert.match(appTsx, /\(tvCastState\.active && tvCastState\.episodeUrl\)/);
-    assert.match(appTsx, /\(syncedTvCastState\.active \? syncedTvCastState\.audioLabel : ''\)/);
+    assert.match(appTsx, /\((?:syncedTvCastState|tvCastState)\.active \? (?:syncedTvCastState|tvCastState)\.audioLabel : ''\)/);
     assert.match(appTsx, /onDismissError=\{clearStaleCastError\}/);
     assert.match(modal, /data-cast-error-banner="true"/);
 
@@ -1079,5 +1083,93 @@ describe('serverTvCast Node Wi-Fi discovery & protocol codecs', () => {
     assert.match(serverCastTs, /handleServerDlnaRenderingControlNotify/);
     assert.match(serverCastTs, /method:\s*'SUBSCRIBE'/);
     assert.match(serverTs, /\/api\/tv-cast\/upnp-event\/:token\/rc/);
+  });
+
+  it('supports local torrent streams on both Android TV Cast LAN proxy and desktop server cast without dropping sessions', () => {
+    // Desktop server URL recognition (relative + loopback absolute)
+    assert.equal(
+      extractLocalTorrentPlaybackPath('/api/torrent/stream/sess_123/playback'),
+      '/api/torrent/stream/sess_123/playback'
+    );
+    assert.equal(
+      extractLocalTorrentPlaybackPath('http://127.0.0.1:3000/api/torrent/stream/sess_123/playback?t=1'),
+      '/api/torrent/stream/sess_123/playback?t=1'
+    );
+    assert.equal(
+      extractLocalTorrentPlaybackPath('http://localhost:3000/api/torrent/offline/dl_abc/playback'),
+      '/api/torrent/offline/dl_abc/playback'
+    );
+    // What the app's player uses is not what a TV needs: it gets the whole copy it can seek in.
+    assert.equal(
+      extractLocalTorrentPlaybackPath('/api/torrent/offline/dl_abc/file'),
+      '/api/torrent/offline/dl_abc/playback'
+    );
+    assert.equal(
+      extractLocalTorrentPlaybackPath('/api/torrent/offline/dl_abc/playback?web=1&audio=1'),
+      '/api/torrent/offline/dl_abc/playback?audio=1'
+    );
+    assert.equal(
+      extractLocalTorrentPlaybackPath('http://192.168.1.50:3000/api/torrent/stream/sess_123/playback'),
+      null
+    );
+    assert.equal(isLocalTorrentPlaybackUrl('/api/torrent/stream/sess_123/playback'), true);
+    assert.equal(isLocalTorrentPlaybackUrl('http://127.0.0.1:3000/api/torrent/stream/sess_123/playback'), true);
+    assert.equal(isSupportedServerCastUrl('/api/torrent/stream/sess_123/playback'), true);
+    assert.equal(isSupportedServerCastUrl('http://127.0.0.1:3000/api/torrent/stream/sess_123/playback'), true);
+    assert.equal(isSupportedServerCastUrl('http://127.0.0.1:3000/api/secret'), false);
+
+    // Android Java & server wiring guards
+    const protocolJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TvCastProtocol.java'
+    );
+    const serviceJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TvCastService.java'
+    );
+    const torrentJava = readRepoFile(
+      'android/app/src/main/java/com/topanimes/player/TorrentEnginePlugin.java'
+    );
+    const episodeWorkspaceTsx = readRepoFile('src/components/EpisodeWorkspace.tsx');
+    const appTsx = readRepoFile('src/App.tsx');
+    const serverTs = readRepoFile('server.ts');
+
+    assert.match(protocolJava, /public static LocalTorrentStream parseLocalTorrentStream\(String rawUrl\)/);
+    assert.match(protocolJava, /public static String buildLanTorrentStreamUrl\(/);
+    assert.match(protocolJava, /public static boolean isLocalOnlyCastSourceUrl\(String rawUrl\)/);
+    assert.match(torrentJava, /static boolean isActiveStreamPlaybackUrl\(String playbackUrl\)/);
+    assert.match(torrentJava, /static String getActiveStreamPlaybackUrlBySessionId\(String sessionId\)/);
+    assert.match(torrentJava, /static void touchStreamSession\(String playbackUrl\)/);
+    assert.match(serviceJava, /serveLanTorrentStream\(/);
+    assert.match(serviceJava, /TorrentEnginePlugin\.isActiveStreamPlaybackUrl\(/);
+    assert.match(serviceJava, /TorrentEnginePlugin\.touchStreamSession\(/);
+    assert.match(episodeWorkspaceTsx, /isTorrentSessionUsedByActiveCast/);
+    assert.match(appTsx, /heartbeatTorrentStreamSession/);
+    assert.match(serverTs, /req\.method === 'HEAD'/);
+  });
+
+  it('converts ASS/SSA subtitles to WebVTT/SRT and wires Desktop TV Cast subtitle proxy for both live and offline torrent tracks', () => {
+    const assSample = [
+      '[Script Info]',
+      'Title: Sample Anime',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:01.25,0:00:04.50,Default,,0,0,0,,{\\an8\\i1}Olá, mundo!\\NSegunda linha.',
+      'Dialogue: 0,0:01:05.00,0:01:08.10,Default,,0,0,0,,Texto com, vírgula',
+    ].join('\n');
+
+    const vtt = convertAssToVtt(assSample);
+    assert.ok(vtt.startsWith('WEBVTT'));
+    assert.match(vtt, /00:00:01\.250 --> 00:00:04\.500/);
+    assert.match(vtt, /Olá, mundo!\nSegunda linha\./);
+    assert.doesNotMatch(vtt, /\\an8|\\i1/);
+    assert.match(vtt, /00:01:05\.000 --> 00:01:08\.100\nTexto com, vírgula/);
+
+    const srt = convertVttToSrt(vtt);
+    assert.match(srt, /00:00:01,250 --> 00:00:04,500/);
+    assert.match(srt, /Texto com, vírgula/);
+
+    const serverTs = readRepoFile('server.ts');
+    assert.match(serverTs, /convertSubtitleTextWithFfmpeg/);
+    assert.match(serverTs, /convertAssToVtt/);
+    assert.match(serverTs, /\\\/api\\\/torrent\\\/\(\?:stream\|offline\)/);
   });
 });

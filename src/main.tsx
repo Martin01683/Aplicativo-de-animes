@@ -1,9 +1,11 @@
+import {QueryClientProvider} from '@tanstack/react-query';
 import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 import {initApiClient, isNativeAndroidApp, preloadApiRouter} from './lib/apiClient';
 import {canAttemptStaleChunkReload} from './lib/lazyImport';
+import {anisyncQueryClient} from './lib/query/queryClient';
 
 if (!isNativeAndroidApp() && import.meta.env.PROD) {
   registerSW({immediate: true});
@@ -64,5 +66,9 @@ if (typeof document !== 'undefined') {
 void initApiClient();
 preloadApiRouter();
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <QueryClientProvider client={anisyncQueryClient}>
+    <App />
+  </QueryClientProvider>
+);
 

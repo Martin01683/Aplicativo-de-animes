@@ -1,3 +1,5 @@
+import { DragDropProvider, PointerSensor } from '@dnd-kit/react';
+import { isSortableOperation, useSortable } from '@dnd-kit/react/sortable';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -48,9 +50,158 @@ export interface MetadataPrioritiesPanelProps {
 
 const TEST_TIMEOUT_MS = 9000;
 const CONFIRM_RESET_MS = 4000;
-const TOUCH_HOLD_DRAG_MS = 260;
-const TOUCH_HOLD_CANCEL_PX = 8;
-const MOUSE_DRAG_THRESHOLD_PX = 5;
+
+const PRIORITY_ROW_SENSORS = [
+  PointerSensor.configure({
+    preventActivation(event) {
+      const target = event.target as HTMLElement | null;
+      return Boolean(target?.closest('[data-remove-from-line]'));
+    },
+  }),
+];
+
+interface SortablePriorityPillProps {
+  rowKey: string;
+  rowLabel: string;
+  step: LivePriorityStepView;
+  idx: number;
+  totalSteps: number;
+  isReorderable: boolean;
+  onReorder: (fromIdx: number, toIdx: number) => void;
+  onToggleLineSource: (sourceId: MetadataSourceId) => void;
+}
+
+function SortablePriorityPill({
+  rowKey,
+  rowLabel,
+  step,
+  idx,
+  totalSteps,
+  isReorderable,
+  onReorder,
+  onToggleLineSource,
+}: SortablePriorityPillProps) {
+  const { ref, isDragging } = useSortable({
+    id: `${rowKey}:${step.sourceId}`,
+    index: idx,
+    group: rowKey,
+    disabled: !isReorderable,
+  });
+
+  const statusDotClass =
+    step.testStatus === 'ok'
+      ? 'bg-emerald-400'
+      : step.testStatus === 'slow'
+        ? 'bg-amber-400'
+        : step.testStatus === 'error'
+          ? 'bg-rose-400'
+          : '';
+
+  return (
+    <li
+      ref={ref}
+      className={`group/pill flex min-w-0 items-center md:inline-flex md:gap-1 ${
+        isDragging ? 'z-20' : ''
+      }`}
+    >
+      <ChevronRight
+        aria-hidden="true"
+        className="hidden h-3 w-3 shrink-0 text-slate-600 md:block md:group-first/pill:hidden"
+      />
+      <div
+        data-priority-pill={`${rowKey}:${step.sourceId}`}
+        data-priority-source={step.sourceId}
+        data-priority-dragging={isDragging ? 'true' : undefined}
+        draggable={false}
+        onDragStart={(ev) => ev.preventDefault()}
+        onContextMenu={(ev) => {
+          if (isReorderable) ev.preventDefault();
+        }}
+        title={
+          step.isGloballyDisabled
+            ? `${step.label} · Desativada globalmente em Fontes e Latência`
+            : `${step.rank}º (${step.roleLabel}): ${step.label}${
+                step.detail ? ` (${step.detail})` : ''
+              }`
+        }
+        className={`flex min-h-[36px] w-full min-w-0 select-none items-center justify-between gap-0.5 rounded-lg border px-1.5 py-1 text-[10.5px] font-medium transition-colors sm:text-[11px] md:min-h-[32px] md:w-auto md:justify-start md:gap-1.5 md:px-2.5 md:text-[11px] ${
+          isReorderable
+            ? isDragging
+              ? 'touch-none cursor-grabbing'
+              : 'touch-pan-y cursor-grab active:cursor-grabbing'
+            : ''
+        } ${
+          isDragging
+            ? 'scale-[1.02] border-[#f97316] bg-[#3a2518] text-white shadow-lg shadow-[#f97316]/20 ring-1 ring-[#f97316]/60'
+            : step.isGloballyDisabled
+              ? 'border-dashed border-white/10 bg-[#0c0e13]/70 text-slate-500 opacity-50'
+              : step.isPrimaryActive
+                ? 'border-[#723a15] bg-[#2a1c14] text-[#fdba74]'
+                : 'border-white/10 bg-[#151921] text-slate-200 hover:border-white/20'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-0.5 md:gap-1.5">
+          {isReorderable && (
+            <button
+              type="button"
+              data-drag-handle={`${rowKey}:${step.sourceId}`}
+              aria-label={`Reordenar ${step.label} em ${rowLabel}. Use setas esquerda e direita ou segure e arraste.`}
+              onKeyDown={(ev) => {
+                if (ev.key === 'ArrowLeft' && idx > 0) {
+                  ev.preventDefault();
+                  onReorder(idx, idx - 1);
+                } else if (ev.key === 'ArrowRight' && idx < totalSteps - 1) {
+                  ev.preventDefault();
+                  onReorder(idx, idx + 1);
+                }
+              }}
+              className="-ml-0.5 inline-flex h-6 w-4 shrink-0 cursor-grab items-center justify-center rounded text-current opacity-55 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] active:cursor-grabbing md:w-5"
+            >
+              <GripVertical aria-hidden="true" className="h-3 w-3" />
+            </button>
+          )}
+
+          {step.rank !== null && (
+            <span className="shrink-0 font-mono text-[9.5px] tabular-nums opacity-75 md:text-[10px]">
+              {step.rank}º
+            </span>
+          )}
+
+          <span className="truncate">{step.label}</span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
+          {statusDotClass && (
+            <span
+              aria-label={
+                step.testStatus === 'ok'
+                  ? 'Fonte respondeu normalmente'
+                  : step.testStatus === 'slow'
+                    ? 'Fonte respondeu com lentidão'
+                    : 'Falha no último teste'
+              }
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass}`}
+            />
+          )}
+
+          {step.canRemoveFromLine && (
+            <button
+              type="button"
+              data-remove-from-line={`${rowKey}:${step.sourceId}`}
+              aria-label={`Ignorar ${step.label} apenas em ${rowLabel}`}
+              title={`Ignorar ${step.label} só nesta linha`}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={() => onToggleLineSource(step.sourceId)}
+              className="-mr-0.5 inline-flex h-5 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-current opacity-55 transition-colors hover:bg-white/10 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] md:w-5"
+            >
+              <X aria-hidden="true" className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </div>
+    </li>
+  );
+}
 
 function formatHttpStatusShort(svc: LiveCatalogServiceView): string {
   const code = svc.statusCode ?? 200;
@@ -96,18 +247,12 @@ export function MetadataPrioritiesPanel({
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
   const [newlyCreatedFieldId, setNewlyCreatedFieldId] = useState<MetadataFieldRuleId | null>(null);
-  const [draggingTarget, setDraggingTarget] = useState<{
-    rowKey: string;
-    sourceId: MetadataSourceId;
-  } | null>(null);
 
   const restoreBtnRef = useRef<HTMLButtonElement | null>(null);
   const deleteAllBtnRef = useRef<HTMLButtonElement | null>(null);
   const addRuleContainerRef = useRef<HTMLDivElement | null>(null);
-  const rowListRefs = useRef<Record<string, HTMLOListElement | null>>({});
   const customRuleCardRefs = useRef<Partial<Record<MetadataFieldRuleId, HTMLDivElement | null>>>({});
   const activeControllersRef = useRef<Set<AbortController>>(new Set());
-  const cleanupDragRef = useRef<(() => void) | null>(null);
 
   const configRef = useRef<MetadataPriorityConfig>({
     metadataPriorities: settings.metadataPriorities,
@@ -146,12 +291,10 @@ export function MetadataPrioritiesPanel({
     };
   }, [addRuleMenuOpen, closeAddRuleMenu, onOverlayOpenChange]);
 
-  // Abort pending tests and drag listeners on unmount
+  // Abort pending tests on unmount
   useEffect(() => {
     const controllers = activeControllersRef.current;
     return () => {
-      cleanupDragRef.current?.();
-      cleanupDragRef.current = null;
       for (const ctrl of controllers) {
         ctrl.abort();
       }
@@ -482,178 +625,6 @@ export function MetadataPrioritiesPanel({
     });
   };
 
-  /**
-   * Drag handler attached to the entire priority pill (`[data-priority-pill]`).
-   * - On touch / pen (Android / Mobile): requires holding still (~260ms) before drag activates so
-   *   vertical scrolling never moves pills by accident. Moving > 8px or scrolling before the hold
-   *   completes cancels the hold immediately and preserves native scrolling.
-   * - On desktop mouse: starts dragging smoothly as soon as the pointer moves >= 5px.
-   * - Clicking/tapping the inline remove (`×`) button is always excluded.
-   */
-  const startPillPointerDrag = (
-    event: React.PointerEvent<HTMLDivElement>,
-    rowKey: string,
-    sourceId: MetadataSourceId,
-    isReorderable: boolean,
-    onCommitReorder: (fromIdx: number, toIdx: number) => void
-  ) => {
-    if (!isReorderable) return;
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
-
-    const targetEl = event.target as HTMLElement | null;
-    if (targetEl?.closest('[data-remove-from-line]')) return;
-
-    cleanupDragRef.current?.();
-    const pointerId = event.pointerId;
-    const isTouchLike = event.pointerType === 'touch' || event.pointerType === 'pen';
-    const startX = event.clientX;
-    const startY = event.clientY;
-    let dragArmed = !isTouchLike;
-    let hasDragged = false;
-    let holdTimer: number | null = null;
-    // Ordem que a linha já tem depois das trocas feitas neste arrasto. O React pode ainda
-    // não ter redesenhado a lista quando chega o próximo movimento; ler a posição da pílula
-    // no DOM nessa hora repetia a troca e a desfazia (no Android isso acontecia sempre).
-    let currentOrder: string[] | null = null;
-
-    const updateDragPosition = (clientX: number, clientY: number) => {
-      const listEl = rowListRefs.current[rowKey];
-      if (!listEl) return;
-
-      const stepEls = Array.from(listEl.querySelectorAll<HTMLElement>('[data-priority-pill]'));
-      if (!currentOrder || currentOrder.length !== stepEls.length) {
-        currentOrder = stepEls.map((el) => el.getAttribute('data-priority-source') || '');
-      }
-      const fromIdx = currentOrder.indexOf(sourceId);
-      if (fromIdx < 0) return;
-
-      let targetIdx = -1;
-      let bestDist = Infinity;
-      for (let i = 0; i < stepEls.length; i += 1) {
-        const rect = stepEls[i].getBoundingClientRect();
-        if (
-          clientX >= rect.left &&
-          clientX <= rect.right &&
-          clientY >= rect.top &&
-          clientY <= rect.bottom
-        ) {
-          targetIdx = i;
-          break;
-        }
-        const cx = rect.left + rect.width / 2;
-        const cy = rect.top + rect.height / 2;
-        const dist = Math.hypot(clientX - cx, clientY - cy);
-        if (dist < bestDist) {
-          bestDist = dist;
-          targetIdx = i;
-        }
-      }
-
-      if (targetIdx >= 0 && targetIdx !== fromIdx) {
-        const nextOrder = [...currentOrder];
-        const [moved] = nextOrder.splice(fromIdx, 1);
-        nextOrder.splice(targetIdx, 0, moved);
-        currentOrder = nextOrder;
-        onCommitReorder(fromIdx, targetIdx);
-      }
-    };
-
-    const stopDrag = () => {
-      if (holdTimer !== null) {
-        window.clearTimeout(holdTimer);
-        holdTimer = null;
-      }
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerEnd);
-      window.removeEventListener('pointercancel', handlePointerEnd);
-      window.removeEventListener('touchmove', handleTouchMove);
-      window.removeEventListener('touchend', stopDrag);
-      window.removeEventListener('touchcancel', stopDrag);
-      window.removeEventListener('scroll', handleWindowScroll, true);
-      cleanupDragRef.current = null;
-      setDraggingTarget(null);
-    };
-
-    const handleWindowScroll = () => {
-      if (!dragArmed) {
-        stopDrag();
-      }
-    };
-
-    const handlePointerEnd = (endEv: PointerEvent) => {
-      if (endEv.pointerId !== pointerId) return;
-      stopDrag();
-    };
-
-    const handlePointerMove = (moveEv: PointerEvent) => {
-      if (moveEv.pointerId !== pointerId) return;
-      const dist = Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY);
-
-      if (!dragArmed) {
-        if (dist >= TOUCH_HOLD_CANCEL_PX) {
-          stopDrag();
-        }
-        return;
-      }
-
-      if (!hasDragged) {
-        if (dist < MOUSE_DRAG_THRESHOLD_PX) {
-          return;
-        }
-        hasDragged = true;
-        setDraggingTarget({ rowKey, sourceId });
-      }
-
-      if (moveEv.cancelable) {
-        moveEv.preventDefault();
-      }
-      updateDragPosition(moveEv.clientX, moveEv.clientY);
-    };
-
-    // No toque só impede a rolagem da tela: quem move a pílula é o pointermove, que o
-    // Android também dispara. Mover aqui de novo aplicava cada troca duas vezes.
-    const handleTouchMove = (touchEv: TouchEvent) => {
-      const touch = touchEv.touches[0];
-      if (!touch) return;
-      if (!dragArmed) {
-        if (Math.hypot(touch.clientX - startX, touch.clientY - startY) >= TOUCH_HOLD_CANCEL_PX) {
-          stopDrag();
-        }
-        return;
-      }
-      if (touchEv.cancelable) {
-        touchEv.preventDefault();
-      }
-    };
-
-    if (isTouchLike) {
-      holdTimer = window.setTimeout(() => {
-        holdTimer = null;
-        dragArmed = true;
-        hasDragged = true;
-        setDraggingTarget({ rowKey, sourceId });
-        try {
-          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-            navigator.vibrate(15);
-          }
-        } catch {
-          // ignore vibration errors on unsupported environments
-        }
-      }, TOUCH_HOLD_DRAG_MS);
-    }
-
-    cleanupDragRef.current = stopDrag;
-    window.addEventListener('pointermove', handlePointerMove, { passive: false });
-    window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
-    if (isTouchLike) {
-      window.addEventListener('touchmove', handleTouchMove, { passive: false });
-      window.addEventListener('touchend', stopDrag);
-      window.addEventListener('touchcancel', stopDrag);
-      window.addEventListener('scroll', handleWindowScroll, true);
-    }
-  };
-
   // ============================================================================
   // 1ST-ACCESS WARNING GATE (Identical texts on Desktop & Mobile)
   // ============================================================================
@@ -755,155 +726,62 @@ export function MetadataPrioritiesPanel({
     } = opts;
 
     return (
-      <ol
-        ref={(el) => {
-          rowListRefs.current[rowKey] = el;
+      <DragDropProvider
+        sensors={PRIORITY_ROW_SENSORS}
+        onDragEnd={(event) => {
+          if (event.canceled) return;
+          if (!isSortableOperation(event.operation)) return;
+          const { source } = event.operation;
+          if (!source) return;
+          const fromIdx = source.sortable.initialIndex;
+          const toIdx = source.sortable.index;
+          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+            onReorder(fromIdx, toIdx);
+          }
         }}
-        aria-label={`Ordem de prioridade para ${rowLabel}`}
-        className="grid grid-cols-2 gap-1.5 md:flex md:flex-wrap md:items-center md:gap-y-1.5 md:gap-x-1"
       >
-        {steps.map((step, idx) => {
-          const isDragging =
-            draggingTarget?.rowKey === rowKey && draggingTarget?.sourceId === step.sourceId;
-          const statusDotClass =
-            step.testStatus === 'ok'
-              ? 'bg-emerald-400'
-              : step.testStatus === 'slow'
-                ? 'bg-amber-400'
-                : step.testStatus === 'error'
-                  ? 'bg-rose-400'
-                  : '';
-
-          return (
-            <li
+        <ol
+          aria-label={`Ordem de prioridade para ${rowLabel}`}
+          className="grid grid-cols-2 gap-1.5 md:flex md:flex-wrap md:items-center md:gap-y-1.5 md:gap-x-1"
+        >
+          {steps.map((step, idx) => (
+            <SortablePriorityPill
               key={`${rowKey}-${step.sourceId}`}
-              className="flex min-w-0 items-center md:inline-flex md:gap-1"
+              rowKey={rowKey}
+              rowLabel={rowLabel}
+              step={step}
+              idx={idx}
+              totalSteps={steps.length}
+              isReorderable={isReorderable}
+              onReorder={onReorder}
+              onToggleLineSource={onToggleLineSource}
+            />
+          ))}
+
+          {lineDisabledSources.map((src, idx) => (
+            <li
+              key={`${rowKey}-disabled-${src.sourceId}`}
+              className="flex min-w-0 items-center gap-1.5 md:inline-flex md:ml-1"
             >
-              {idx > 0 && (
-                <ChevronRight
-                  aria-hidden="true"
-                  className="hidden h-3 w-3 shrink-0 text-slate-600 md:block"
-                />
-              )}
-              <div
-                data-priority-pill={`${rowKey}:${step.sourceId}`}
-                data-priority-source={step.sourceId}
-                data-priority-dragging={isDragging ? 'true' : undefined}
-                onPointerDown={(ev) =>
-                  startPillPointerDrag(ev, rowKey, step.sourceId, isReorderable, onReorder)
-                }
-                onContextMenu={(ev) => {
-                  if (isReorderable) ev.preventDefault();
-                }}
-                title={
-                  step.isGloballyDisabled
-                    ? `${step.label} · Desativada globalmente em Fontes e Latência`
-                    : `${step.rank}º (${step.roleLabel}): ${step.label}${
-                        step.detail ? ` (${step.detail})` : ''
-                      }`
-                }
-                className={`flex min-h-[36px] w-full min-w-0 select-none items-center justify-between gap-0.5 rounded-lg border px-1.5 py-1 text-[10.5px] font-medium transition-all sm:text-[11px] md:min-h-[32px] md:w-auto md:justify-start md:gap-1.5 md:px-2.5 md:text-[11px] ${
-                  isReorderable
-                    ? isDragging
-                      ? 'touch-none cursor-grabbing'
-                      : 'touch-pan-y cursor-grab active:cursor-grabbing'
-                    : ''
-                } ${
-                  isDragging
-                    ? 'z-10 scale-[1.02] border-[#f97316] bg-[#3a2518] text-white shadow-lg shadow-[#f97316]/20 ring-1 ring-[#f97316]/60'
-                    : step.isGloballyDisabled
-                      ? 'border-dashed border-white/10 bg-[#0c0e13]/70 text-slate-500 opacity-50'
-                      : step.isPrimaryActive
-                        ? 'border-[#723a15] bg-[#2a1c14] text-[#fdba74]'
-                        : 'border-white/10 bg-[#151921] text-slate-200 hover:border-white/20'
-                }`}
+              <button
+                type="button"
+                data-reenable-in-line={`${rowKey}:${src.sourceId}`}
+                onClick={() => onToggleLineSource(src.sourceId)}
+                aria-label={`Reativar ${src.label} em ${rowLabel}`}
+                className="inline-flex min-h-[36px] w-full items-center justify-center gap-1 rounded-lg border border-dashed border-white/12 bg-transparent px-2.5 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:border-white/30 hover:text-slate-200 md:min-h-[32px] md:w-auto"
               >
-                <div className="flex min-w-0 items-center gap-0.5 md:gap-1.5">
-                  {isReorderable && (
-                    <button
-                      type="button"
-                      data-drag-handle={`${rowKey}:${step.sourceId}`}
-                      aria-label={`Reordenar ${step.label} em ${rowLabel}. Use setas esquerda e direita ou segure e arraste.`}
-                      onKeyDown={(ev) => {
-                        if (ev.key === 'ArrowLeft' && idx > 0) {
-                          ev.preventDefault();
-                          onReorder(idx, idx - 1);
-                        } else if (ev.key === 'ArrowRight' && idx < steps.length - 1) {
-                          ev.preventDefault();
-                          onReorder(idx, idx + 1);
-                        }
-                      }}
-                      className="-ml-0.5 inline-flex h-6 w-4 shrink-0 cursor-grab items-center justify-center rounded text-current opacity-55 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] active:cursor-grabbing md:w-5"
-                    >
-                      <GripVertical aria-hidden="true" className="h-3 w-3" />
-                    </button>
-                  )}
-
-                  {step.rank !== null && (
-                    <span className="shrink-0 font-mono text-[9.5px] tabular-nums opacity-75 md:text-[10px]">
-                      {step.rank}º
-                    </span>
-                  )}
-
-                  <span className="truncate">{step.label}</span>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
-                  {statusDotClass && (
-                    <span
-                      aria-label={
-                        step.testStatus === 'ok'
-                          ? 'Fonte respondeu normalmente'
-                          : step.testStatus === 'slow'
-                            ? 'Fonte respondeu com lentidão'
-                            : 'Falha no último teste'
-                      }
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass}`}
-                    />
-                  )}
-
-                  {step.canRemoveFromLine && (
-                    <button
-                      type="button"
-                      data-remove-from-line={`${rowKey}:${step.sourceId}`}
-                      aria-label={`Ignorar ${step.label} apenas em ${rowLabel}`}
-                      title={`Ignorar ${step.label} só nesta linha`}
-                      onPointerDown={(ev) => ev.stopPropagation()}
-                      onClick={() => onToggleLineSource(step.sourceId)}
-                      className="-mr-0.5 inline-flex h-5 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-current opacity-55 transition-colors hover:bg-white/10 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[#f97316] md:w-5"
-                    >
-                      <X aria-hidden="true" className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-              </div>
+                <Plus aria-hidden="true" className="h-3 w-3 shrink-0" />
+                <span className="truncate">{src.label}</span>
+              </button>
+              {idx === lineDisabledSources.length - 1 && (
+                <span className="hidden text-[11px] text-slate-500 md:inline">
+                  (desativado só aqui)
+                </span>
+              )}
             </li>
-          );
-        })}
-
-        {lineDisabledSources.map((src, idx) => (
-          <li
-            key={`${rowKey}-disabled-${src.sourceId}`}
-            className="flex min-w-0 items-center gap-1.5 md:inline-flex md:ml-1"
-          >
-            <button
-              type="button"
-              data-reenable-in-line={`${rowKey}:${src.sourceId}`}
-              onClick={() => onToggleLineSource(src.sourceId)}
-              aria-label={`Reativar ${src.label} em ${rowLabel}`}
-              className="inline-flex min-h-[36px] w-full items-center justify-center gap-1 rounded-lg border border-dashed border-white/12 bg-transparent px-2.5 py-1 text-[11px] font-medium text-slate-400 transition-colors hover:border-white/30 hover:text-slate-200 md:min-h-[32px] md:w-auto"
-            >
-              <Plus aria-hidden="true" className="h-3 w-3 shrink-0" />
-              <span className="truncate">{src.label}</span>
-            </button>
-            {idx === lineDisabledSources.length - 1 && (
-              <span className="hidden text-[11px] text-slate-500 md:inline">
-                (desativado só aqui)
-              </span>
-            )}
-          </li>
-        ))}
-      </ol>
+          ))}
+        </ol>
+      </DragDropProvider>
     );
   };
 

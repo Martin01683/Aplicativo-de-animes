@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, it } from 'vitest';
 import { buildAniListMediaUri } from './catalog/idCodec';
 import {
+  appendSeasonToSeriesTitle,
   buildPendingListItems,
   CLEAR_ALL_HISTORY_LOCK_SECONDS,
   filterFavoriteItems,
@@ -16,11 +17,13 @@ import {
   formatPlayerHeaderTitle,
   groupOfflineDownloadsByAnime,
   inferDownloadSeasonNumber,
+  resolveEnrichedReleaseEpisodeLabel,
   resolveSettingsCategory,
   resolveSettingsMobileBackAction,
   sortFavoriteItems,
   sortHistoryItems,
   sortOfflineDownloadGroups,
+  stripLeadingSeasonPrefixFromEpisodeLabel,
 } from './libraryLists';
 import type { OfflineDownloadRecord } from './offlineDownloads';
 import type { EpisodeProgressMap } from './playbackProgress';
@@ -66,14 +69,16 @@ describe('libraryLists pure logic', () => {
     assert.equal(resolveSettingsCategory(undefined), 'general');
   });
 
-  it('resolveSettingsMobileBackAction always returns to the Settings index from any subpage', () => {
+  it('resolveSettingsMobileBackAction closes Settings directly when opened via shortcut, and returns to Settings index when opened normally', () => {
+    // Entered a subpage directly via shortcut (e.g. Listas > Downloads -> Downloads e Armazenamento)
     assert.equal(
       resolveSettingsMobileBackAction({
         openedDirectlyToCategory: true,
         navigatedViaIndex: false,
       }),
-      'index'
+      'close'
     );
+    // Entered via general Settings index and tapped a category -> returns to Settings index
     assert.equal(
       resolveSettingsMobileBackAction({
         openedDirectlyToCategory: false,
@@ -1742,6 +1747,111 @@ describe('libraryLists pure logic', () => {
     assert.equal(filteredByOrphanId.orphanItems.length, 1);
     assert.equal(filteredByOrphanId.orphanItems[0]?.id, 'stray_partial.tmp');
     assert.equal(filteredByOrphanId.totalStorageBytes, 30_000_000);
+  });
+
+  it('places season >= 2 on the anime title instead of the episode label across continue watching, history, pending, and releases', () => {
+    // 1. Direct helper checks
+    assert.deepEqual(stripLeadingSeasonPrefixFromEpisodeLabel('T2 · EP 1 — Vamos então?'), {
+      label: 'EP 1 — Vamos então?',
+      seasonNumber: 2,
+    });
+    assert.deepEqual(stripLeadingSeasonPrefixFromEpisodeLabel('Temporada 3 · Episódio 4'), {
+      label: 'Episódio 4',
+      seasonNumber: 3,
+    });
+    assert.deepEqual(stripLeadingSeasonPrefixFromEpisodeLabel('2ª Temporada — EP 12'), {
+      label: 'EP 12',
+      seasonNumber: 2,
+    });
+    assert.deepEqual(stripLeadingSeasonPrefixFromEpisodeLabel('T1 · EP 5 — Fantasmas dos Mortos'), {
+      label: 'EP 5 — Fantasmas dos Mortos',
+      seasonNumber: 1,
+    });
+    assert.equal(
+      appendSeasonToSeriesTitle('Frieren e a Jornada para o Além', 2),
+      'Frieren e a Jornada para o Além — 2ª Temporada'
+    );
+    assert.equal(
+      appendSeasonToSeriesTitle('Frieren e a Jornada para o Além — 2ª Temporada', 2),
+      'Frieren e a Jornada para o Além — 2ª Temporada'
+    );
+    assert.equal(
+      appendSeasonToSeriesTitle('Frieren e a Jornada para o Além', 1),
+      'Frieren e a Jornada para o Além'
+    );
+
+    // 2. Continue watching / History card formatting (season in title, clean episode subtitle)
+    const frierenS2: WatchHistoryEntry = {
+      url: 'https://topanimes.net/episodio/frieren-2-episodio-1/',
+      title: 'T2 · EP 1 — Vamos então?',
+      seriesTitle: 'Frieren e a Jornada para o Além',
+      seriesUrl: 'https://topanimes.net/animes/frieren/',
+      poster: 'https://img/frieren-s2.jpg',
+      kind: 'episode',
+      watchedAt: '2026-12-20T10:00:00.000Z',
+      positionSec: 120,
+      durationSec: 1440,
+      completed: false,
+      seasonNumber: 2,
+      episodeNumber: 1,
+    };
+    const formatted = formatHistoryCardTitleAndSubtitle(frierenS2);
+    assert.equal(formatted.cardTitle, 'Frieren e a Jornada para o Além — 2ª Temporada');
+    assert.equal(formatted.episodeLabel, 'EP 1 — Vamos então?');
+    assert.equal(formatContinueWatchingSubtitle(frierenS2), 'EP 1 — Vamos então?');
+
+    // Season 1 must never append "1ª Temporada" to anime title or "T1 ·" to episode label
+    const frierenS1: WatchHistoryEntry = {
+      ...frierenS2,
+      url: 'https://topanimes.net/episodio/frieren-episodio-5/',
+      title: 'T1 · EP 5 — Fantasmas dos Mortos',
+      seasonNumber: 1,
+      episodeNumber: 5,
+    };
+    const formattedS1 = formatHistoryCardTitleAndSubtitle(frierenS1);
+    assert.equal(formattedS1.cardTitle, 'Frieren e a Jornada para o Além');
+    assert.equal(formattedS1.episodeLabel, 'EP 5 — Fantasmas dos Mortos');
+
+    // Already seasoned seriesTitle must not duplicate "— 2ª Temporada"
+    const alreadySeasoned = formatHistoryCardTitleAndSubtitle({
+      ...frierenS2,
+      seriesTitle: 'Frieren e a Jornada para o Além — 2ª Temporada',
+      title: 'Temporada 2 — EP 1 — Vamos então?',
+    });
+    assert.equal(alreadySeasoned.cardTitle, 'Frieren e a Jornada para o Além — 2ª Temporada');
+    assert.equal(alreadySeasoned.episodeLabel, 'EP 1 — Vamos então?');
+
+    // 3. Pending list inherits clean title + episode subtitle
+    const pending = buildPendingListItems({
+      alerts: [],
+      history: [frierenS2],
+      favorites: [],
+      baselines: {},
+      progressMap: {},
+      filter: 'all',
+      sort: 'recent',
+    });
+    assert.equal(pending.items[0]?.title, 'Frieren e a Jornada para o Além — 2ª Temporada');
+    assert.ok(!pending.items[0]?.subtitle.includes('T2'));
+    assert.ok(pending.items[0]?.subtitle.includes('EP 1 — Vamos então?'));
+
+    // 4. Enriched release card puts season on anime title, never "T2 · EP 1" on episodeLabel
+    const enrichedRelease = resolveEnrichedReleaseEpisodeLabel(
+      {
+        title: 'Frieren e a Jornada para o Além',
+        episodeLabel: 'Episódio 1',
+        url: 'https://topanimes.net/episodio/frieren-2-episodio-1/',
+      },
+      [
+        {
+          seasonNumber: 2,
+          episodeNumber: 1,
+          title: 'Vamos então?',
+        },
+      ]
+    );
+    assert.equal(enrichedRelease?.title, 'Frieren e a Jornada para o Além — 2ª Temporada');
+    assert.equal(enrichedRelease?.episodeLabel, 'EP 1 — Vamos então?');
   });
 });
 

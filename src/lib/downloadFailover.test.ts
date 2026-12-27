@@ -408,9 +408,10 @@ describe('automatic download server choice uses the quality measured by the play
 
     const ranked = rankDownloadServerOptions(options, 'ALL');
 
+    // The working ones by the app's single provider order (failoverRule.ts): KojimaCDN, PlayerJS.
     assert.deepEqual(
       ranked.map((o) => o.nume),
-      ['playerjs', 'kojima', 'broken']
+      ['kojima', 'playerjs', 'broken']
     );
   });
 
@@ -710,5 +711,60 @@ describe('automatic download server choice uses the quality measured by the play
 
     assert.equal(outcome.result, 'https://cdn.example.com/player-720.mp4');
     assert.deepEqual(resolved, ['better']);
+  });
+
+  it('excludes torrent options from HTTP multi-server download ranking so magnet links never hit HTTP downloaders', () => {
+    const options: PlayerOption[] = [
+      makeOption('t-1', '[SubsPlease] Anime - 01', 'torrent', {
+        sourceKind: 'torrent',
+        embedUrl: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+      makeOption('1', 'HinataSoul', 'hinatasoul', { audioType: 'LEG' }),
+    ];
+    const ranked = rankDownloadServerOptions(options, 'LEG');
+    assert.deepEqual(
+      ranked.map((o) => o.nume),
+      ['1']
+    );
+  });
+});
+
+describe('the download follows the same failover rule as the player', () => {
+  afterEach(() => {
+    clearServerQualityCache();
+  });
+
+  it('orders servers exactly like the player would switch to them', async () => {
+    const { rankFailoverCandidates } = await import('./failoverRule.ts');
+    const { measuredServerFacts, playerOptionFailoverCandidate } = await import('./serverFailover.ts');
+    const { inferPlayerOptionAudioType } = await import('./episodeServers.ts');
+    const options = [
+      makeOption('blogger-dub', 'Blogger [DUB]', 'blogger', { audioType: 'DUB' }),
+      makeOption('zuplay-leg', 'Zuplay [LEG]', 'zuplay', { audioType: 'LEG' }),
+      makeOption('abyss-multi', 'Abyss', 'abyss', { isMultiAudio: true }),
+      makeOption('kojima-dub', 'KojimaCDN [DUB]', 'kojima', { audioType: 'DUB' }),
+      makeOption('linked', 'Link direto', 'other', {
+        audioType: 'DUB',
+        directStreamUrl: 'https://cdn.example.com/linked.mp4',
+      }),
+    ];
+    setCachedServerQuality('https://embed.example.com/zuplay-leg', { height: 1080 });
+    setCachedServerQuality('https://embed.example.com/kojima-dub', { height: 720 });
+    setCachedServerQuality('https://embed.example.com/abyss-multi', { height: 720 });
+
+    const download = rankDownloadServerOptions(options, 'DUB').map((o) => o.nume);
+    const player = rankFailoverCandidates(
+      options.map((option) => ({
+        ...playerOptionFailoverCandidate(option, {
+          inferAudio: (opt) => inferPlayerOptionAudioType(opt),
+          measured: measuredServerFacts,
+        }),
+        option,
+      })),
+      { preferredAudio: 'DUB' }
+    ).map((c) => c.option.nume);
+
+    assert.deepEqual(download, player);
+    assert.deepEqual(download, ['kojima-dub', 'abyss-multi', 'linked', 'blogger-dub', 'zuplay-leg']);
   });
 });

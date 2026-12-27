@@ -345,3 +345,45 @@ test('ProviderIndexStore matches AniList "STAGE" parts to the provider page that
     );
   }
 });
+
+test('ProviderIndexStore rejects ONA mini-anime shorts (Sousou no Frieren: ●● no Mahou) against main TV series', () => {
+  const store = createProviderIndexStore();
+  store.upsertEntry({
+    displayTitle: 'Sousou No Frieren',
+    url: 'https://topanimes.org/animes/sousou-no-frieren/',
+    kind: 'anime',
+    audioType: 'LEG',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+  store.upsertEntry({
+    displayTitle: 'Sousou No Frieren',
+    url: 'https://topanimes.org/animes/sousou-no-frieren-dublado/',
+    kind: 'anime',
+    audioType: 'DUB',
+    providerName: 'TopAnimes',
+    origin: 'sitemap',
+  });
+
+  const part1 = store.matchTitles({
+    titles: [
+      'Sousou no Frieren: ●● no Mahou',
+      'Sousou no Frieren Mini Anime',
+      'Frieren: Beyond Journey’s End Mini Anime',
+    ],
+    mediaKind: 'anime',
+    allowSeasonStripFallback: false,
+  });
+  assert.equal(part1.available, false);
+
+  const part3 = store.matchTitles({
+    titles: [
+      'Sousou no Frieren: ●● no Mahou Part 3',
+      'Sousou no Frieren 2nd Season Mini Anime',
+      'Frieren: Beyond Journey’s End Season 2 Mini Anime',
+    ],
+    mediaKind: 'anime',
+    allowSeasonStripFallback: false,
+  });
+  assert.equal(part3.available, false);
+});

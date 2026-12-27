@@ -316,3 +316,102 @@ test('pickNextLateArrivingServer recovers when deferred cross-provider servers a
   );
 });
 
+test('failover never jumps from HTTP to torrent unless allowTorrentFailover is opted in', () => {
+  const httpOpt = makeOpt('1', 'KojimaCDN', 'kojima');
+  const torrentOpt: PlayerOption = {
+    ...makeOpt('t-1', '[SubsPlease] Anime - 01 (1080p)', 'torrent'),
+    sourceKind: 'torrent',
+  };
+  const candidates = [
+    {
+      option: httpOpt,
+      resolved: makeResolved('1', 'resolved', [{ height: 1080, format: 'mp4' }]),
+      orderIndex: 0,
+    },
+    {
+      option: torrentOpt,
+      resolved: makeResolved('t-1', 'resolved', [{ height: 1080, format: 'mp4' }]),
+      orderIndex: 1,
+    },
+  ];
+
+  // Default (allowTorrentFailover = false): must NOT silently switch to P2P torrent
+  assert.equal(pickBestFailoverServer(candidates, new Set(['1'])), null);
+
+  // Explicit opt-in: allows failover to torrent
+  const allowed = pickBestFailoverServer(candidates, new Set(['1']), {
+    allowTorrentFailover: true,
+  });
+  assert.equal(allowed?.option.nume, 't-1');
+
+  // Late-arriving server respects the same opt-in gate
+  assert.equal(
+    pickNextLateArrivingServer({
+      options: [httpOpt, torrentOpt],
+      failedServerNumes: new Set(['1']),
+      currentSelectedNume: '1',
+      currentResolvedOk: false,
+    }),
+    null
+  );
+  assert.equal(
+    pickNextLateArrivingServer({
+      options: [httpOpt, torrentOpt],
+      failedServerNumes: new Set(['1']),
+      currentSelectedNume: '1',
+      currentResolvedOk: false,
+      allowTorrentFailover: true,
+    })?.nume,
+    't-1'
+  );
+});
+
+
+
+test('pickBestFailoverServer follows the single rule: same audio first, a multi-audio server keeps it', () => {
+  const dub480: PlayerOption = { ...makeOpt('1', 'Blogger (Dublado)', 'blogger'), audioType: 'DUB' };
+  const leg1080: PlayerOption = { ...makeOpt('2', 'Zuplay (Legendado)', 'zuplay'), audioType: 'LEG' };
+  const multi720: PlayerOption = { ...makeOpt('3', 'Abyss [Multi-Audio]', 'abyss'), isMultiAudio: true };
+  const inferAudio = (opt: PlayerOption) =>
+    opt.isMultiAudio ? 'MULTI' : opt.audioType === 'DUB' || opt.audioType === 'LEG' ? opt.audioType : 'OTHER';
+  const candidates = [
+    { option: dub480, resolved: makeResolved('1', 'resolved', [{ height: 480 }]), orderIndex: 0 },
+    { option: leg1080, resolved: makeResolved('2', 'resolved', [{ height: 1080 }]), orderIndex: 1 },
+    { option: multi720, resolved: makeResolved('3', 'resolved', [{ height: 720 }]), orderIndex: 2 },
+  ];
+  // A dubbed server failed: the multi-audio 720p beats the dubbed 480p and the subtitled 1080p.
+  assert.equal(
+    pickBestFailoverServer(candidates, new Set(['x']), { preferredAudio: 'DUB', inferAudio })?.option.nume,
+    '3'
+  );
+  // Without the multi-audio one, dubbed stays dubbed even at a lower resolution.
+  assert.equal(
+    pickBestFailoverServer(candidates, new Set(['3']), { preferredAudio: 'DUB', inferAudio })?.option.nume,
+    '1'
+  );
+});
+
+test('pickBestFailoverServer starts an allowed torrent unchecked, only after every HTTP server', () => {
+  const torrent: PlayerOption = {
+    ...makeOpt('t-1', '[Judas] Anime - 01 (1080p)', 'torrent'),
+    sourceKind: 'torrent',
+    torrentMeta: { magnetUri: 'magnet:?xt=urn:btih:abc', resolution: '1080p' },
+  } as PlayerOption;
+  const http = makeOpt('1', 'Blogger', 'blogger');
+  const candidates = [
+    { option: torrent, resolved: null, orderIndex: 0 },
+    { option: http, resolved: makeResolved('1', 'resolved', [{ height: 360 }]), orderIndex: 1 },
+  ];
+  assert.equal(
+    pickBestFailoverServer(candidates, new Set(), { allowTorrentFailover: true })?.option.nume,
+    '1'
+  );
+  const winner = pickBestFailoverServer(candidates, new Set(['1']), {
+    allowTorrentFailover: true,
+    measured: (opt) => ({ height: opt.torrentMeta?.resolution === '1080p' ? 1080 : 0, unavailable: false }),
+  });
+  assert.equal(winner?.option.nume, 't-1');
+  assert.equal(winner?.resolved, null);
+  assert.equal(winner?.qualityLabel, '1080p');
+  assert.equal(pickBestFailoverServer(candidates, new Set(['1'])), null);
+});

@@ -1,10 +1,19 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OfflineDownloadRecord } from '../lib/offlineDownloads';
-import { resolveEmbedCachedGlobal } from '../lib/prefetchCache';
+import { controlTorrentDownload, type OfflineDownloadRecord } from '../lib/offlineDownloads';
+import { prepareEpisodeVideo, resolveEmbedCachedGlobal } from '../lib/prefetchCache';
+import { normalizeTorrentTransfer } from '../lib/torrents/torrentLibrary';
 import type { EpisodeDetails } from '../lib/types';
 import { EpisodeWorkspace } from './EpisodeWorkspace';
+
+vi.mock('../lib/offlineDownloads', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/offlineDownloads')>();
+  return {
+    ...actual,
+    controlTorrentDownload: vi.fn().mockResolvedValue(undefined),
+  };
+});
 
 vi.mock('../lib/apiClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/apiClient')>();
@@ -21,31 +30,30 @@ vi.mock('../lib/apiClient', async (importOriginal) => {
 
 vi.mock('../lib/prefetchCache', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/prefetchCache')>();
+  const failedVideo = {
+    embedUrl: '',
+    provider: 'mock',
+    status: 'error',
+    streams: [],
+    subtitles: [],
+    referer: '',
+  };
   return {
     ...actual,
     fetchAnimeDetailsQuick: vi.fn().mockResolvedValue(null),
     fetchAnimeDetailsFull: vi.fn().mockResolvedValue(null),
-    resolveEmbedCachedGlobal: vi.fn().mockResolvedValue({
-      embedUrl: '',
-      provider: 'mock',
-      status: 'error',
-      streams: [],
-      subtitles: [],
-      referer: '',
-    }),
+    prepareEpisodeVideo: vi.fn().mockResolvedValue(failedVideo),
+    resolveEmbedCachedGlobal: vi.fn().mockResolvedValue(failedVideo),
   };
 });
 
+const lastPlayerProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+
 vi.mock('./AnimePlayer', () => ({
-  AnimePlayer: ({ onStartOfflineDownload }: { onStartOfflineDownload?: () => void }) => (
-    <div data-testid="mock-player">
-      {onStartOfflineDownload && (
-        <button type="button" onClick={onStartOfflineDownload}>
-          Player Download
-        </button>
-      )}
-    </div>
-  ),
+  AnimePlayer: (props: Record<string, unknown>) => {
+    lastPlayerProps.current = props;
+    return <div data-testid="mock-player" />;
+  },
 }));
 
 const sampleEpisode: EpisodeDetails = {
@@ -142,7 +150,7 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
       'Dublado'
     );
     expect(offlineCard?.querySelector('[data-offline-meta-line="true"]')?.textContent).toBe(
-      '183.4 MB · TopAnimes · KojimaCDN · MP4'
+      '183,4 MB · TopAnimes · KojimaCDN · MP4'
     );
     expect(container.querySelector('[data-playing-offline-badge="true"]')).toBeNull();
 
@@ -184,6 +192,9 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
     await user.click(screen.getByRole('button', { name: /Iniciar download/i }));
 
     expect(onStartOfflineDownload).toHaveBeenCalledTimes(1);
+    // Downloading lives on the episode and anime pages: the player gets no download action.
+    expect(lastPlayerProps.current).not.toBeNull();
+    expect(lastPlayerProps.current).not.toHaveProperty('onStartOfflineDownload');
     expect(onStartOfflineDownload).toHaveBeenCalledWith(
       expect.objectContaining({
         episodeUrl: sampleEpisode.url,
@@ -195,6 +206,21 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
         autoServer: true,
       })
     );
+  });
+
+  it('shows the computer shortcuts under the servers instead of the old one-line hint', () => {
+    render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+    expect(screen.getByRole('heading', { name: 'Atalhos do player' })).toBeInTheDocument();
+    expect(screen.queryByText(/Gestos & Atalhos/)).not.toBeInTheDocument();
   });
 
   it('shows loading indicators for genres, synopsis, tags, and servers while episode data is still loading', () => {
@@ -226,16 +252,18 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
 
   it('shows "Sem censura" only on the server that has the uncensored version, and in the header only while it is the one in use', async () => {
     // Os dois servidores tocam: sem falha, a troca automática de servidor não mexe na escolha.
-    const resolveMock = vi.mocked(resolveEmbedCachedGlobal);
-    const failingImplementation = resolveMock.getMockImplementation();
-    resolveMock.mockImplementation(async (opt) => ({
-      embedUrl: opt.embedUrl,
-      provider: 'mock',
-      status: 'resolved',
-      streams: [{ label: '1080p', height: 1080, url: `${opt.embedUrl}/video.m3u8`, format: 'hls' }],
-      subtitles: [],
-      referer: '',
-    }));
+    const videoMocks = [vi.mocked(prepareEpisodeVideo), vi.mocked(resolveEmbedCachedGlobal)];
+    const failingImplementations = videoMocks.map((mock) => mock.getMockImplementation());
+    for (const mock of videoMocks) {
+      mock.mockImplementation(async (opt) => ({
+        embedUrl: opt.embedUrl,
+        provider: 'mock',
+        status: 'resolved',
+        streams: [{ label: '1080p', height: 1080, url: `${opt.embedUrl}/video.m3u8`, format: 'hls' }],
+        subtitles: [],
+        referer: '',
+      }));
+    }
     try {
       const user = userEvent.setup();
       const episode: EpisodeDetails = {
@@ -299,8 +327,330 @@ describe('EpisodeWorkspace offline metadata & pre-download picker', () => {
       await waitFor(() => expect(isActive(hinata())).toBe(true));
       expect(headerBadge()).toBeNull();
     } finally {
-      if (failingImplementation) resolveMock.mockImplementation(failingImplementation);
+      videoMocks.forEach((mock, index) => {
+        const failing = failingImplementations[index];
+        if (failing) mock.mockImplementation(failing);
+      });
     }
+  });
+});
+
+describe('EpisodeWorkspace active download panel', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.mocked(controlTorrentDownload).mockClear();
+  });
+
+  const makeDownload = (overrides: Partial<OfflineDownloadRecord>): OfflineDownloadRecord => ({
+    ...savedDubDownload,
+    status: 'downloading',
+    progress: 38,
+    downloadedBytes: Math.round(70.2 * 1024 * 1024),
+    totalBytes: Math.round(183.4 * 1024 * 1024),
+    sizeBytes: Math.round(70.2 * 1024 * 1024),
+    speedBytesPerSec: Math.round(7.6 * 1024 * 1024),
+    engine: 'node-parallel',
+    connections: 4,
+    playbackUrl: undefined,
+    ...overrides,
+  });
+
+  it('shows a complete download progress interface on the episode page while downloading over HTTP', async () => {
+    const user = userEvent.setup();
+    const onCancelOfflineDownload = vi.fn();
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({})}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={onCancelOfflineDownload}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const panel = container.querySelector('[data-episode-download-panel="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Baixando');
+    expect(panel?.textContent).toContain('38%');
+    expect(panel?.textContent).toContain('Dublado');
+    expect(panel?.textContent).toContain('1080p');
+    expect(panel?.textContent).not.toContain('1080p (Full HD)');
+    expect(panel?.textContent).toContain('7,60 MB/s');
+    expect(panel?.textContent).toContain('faltam 15 s');
+    expect(panel?.textContent).toContain('70,2 MB de 183,4 MB');
+    expect(panel?.textContent).toContain('restam 113,2 MB');
+    expect(panel?.textContent).toContain('TopAnimes · KojimaCDN');
+
+    const engineBadge = panel?.querySelector('[data-episode-download-engine="node-parallel"]');
+    expect(engineBadge?.textContent).toContain('Motor: HTTP em partes (Node)');
+    const factsLine = panel?.querySelector('[data-episode-download-facts="true"]');
+    expect(factsLine?.textContent).not.toContain('HTTP em partes');
+
+    const progressbar = screen.getByRole('progressbar', { name: /Progresso do download/i });
+    expect(progressbar).toHaveAttribute('aria-valuenow', '38');
+
+    await user.click(screen.getByRole('button', { name: /Cancelar download deste episódio/i }));
+    expect(onCancelOfflineDownload).toHaveBeenCalledWith(savedDubDownload.id);
+  });
+
+  it('shows torrent peers/seeds and pause/resume controls inside the episode download panel', async () => {
+    const user = userEvent.setup();
+    const activeTorrent = makeDownload({
+      id: 'dl_torrent_ep1',
+      progress: 52,
+      engine: undefined,
+      connections: undefined,
+      serverLabel: 'Nyaa (Torrent) · Erai-raws',
+      sourceName: 'Nyaa',
+      sourceId: 'nyaa',
+      transfer: normalizeTorrentTransfer({
+        id: 'dl_torrent_ep1',
+        state: 'downloading',
+        active: true,
+        paused: false,
+        numPeers: 23,
+        numSeeds: 18,
+        totalSeeds: 42,
+        totalPeers: 19,
+      })!,
+    });
+
+    const { container, rerender } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={activeTorrent}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const panel = container.querySelector('[data-episode-download-panel="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Seeds: 18 (42)');
+    expect(panel?.textContent).toContain('Peers: 5 (19)');
+    expect(panel?.querySelector('[data-episode-download-engine="libtorrent"]')?.textContent).toContain(
+      'Motor: libtorrent'
+    );
+
+    await user.click(screen.getByRole('button', { name: /Pausar download/i }));
+    expect(controlTorrentDownload).toHaveBeenCalledWith('dl_torrent_ep1', 'pause');
+
+    rerender(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={{
+          ...activeTorrent,
+          transfer: normalizeTorrentTransfer({
+            id: 'dl_torrent_ep1',
+            state: 'paused',
+            active: true,
+            paused: true,
+            numPeers: 0,
+            numSeeds: 0,
+          })!,
+        }}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: /Continuar download/i }));
+    expect(controlTorrentDownload).toHaveBeenCalledWith('dl_torrent_ep1', 'resume');
+  });
+
+  it('shows queue position and remove action when the episode is queued', async () => {
+    const user = userEvent.setup();
+    const onCancelOfflineDownload = vi.fn();
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({
+          status: 'queued',
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          speedBytesPerSec: 0,
+          queuePosition: 2,
+        })}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={onCancelOfflineDownload}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const panel = container.querySelector('[data-episode-download-panel="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Na fila');
+    expect(panel?.textContent).toContain('2º');
+
+    await user.click(screen.getByRole('button', { name: /Remover da fila/i }));
+    expect(onCancelOfflineDownload).toHaveBeenCalledWith(savedDubDownload.id);
+  });
+
+  it('shows preparing status without a fake filled progress bar while resolving the download stream', async () => {
+    const user = userEvent.setup();
+    const onCancelOfflineDownload = vi.fn();
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({
+          status: 'resolving',
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          speedBytesPerSec: 0,
+        })}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={onCancelOfflineDownload}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const panel = container.querySelector('[data-episode-download-panel="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Preparando...');
+    expect(panel?.textContent).toContain('Buscando o link do vídeo');
+    expect(screen.queryByRole('progressbar', { name: /Progresso do download/i })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /Cancelar download deste episódio/i }));
+    expect(onCancelOfflineDownload).toHaveBeenCalledWith(savedDubDownload.id);
+  });
+
+  it('starts the downloading progress bar honestly at 0% in orange instead of a blue 18% bar', () => {
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({
+          status: 'downloading',
+          progress: 0,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          speedBytesPerSec: 0,
+        })}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const progressbar = screen.getByRole('progressbar', { name: /Progresso do download/i });
+    expect(progressbar).toHaveAttribute('aria-valuenow', '0');
+    const fill = progressbar.firstElementChild as HTMLElement;
+    expect(fill.style.width).toBe('0%');
+    expect(fill.className).toContain('bg-[#f97316]');
+    expect(fill.className).not.toContain('bg-sky-');
+    expect(container.querySelector('[data-episode-download-panel="true"]')?.textContent).toContain(
+      '0%'
+    );
+  });
+
+  it('shows the failure reason visibly with retry and dismiss actions on download error', async () => {
+    const user = userEvent.setup();
+    const onDeleteOfflineDownload = vi.fn();
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({
+          status: 'error',
+          progress: 24,
+          speedBytesPerSec: 0,
+          errorMessage: 'Conexão interrompida pelo servidor.',
+        })}
+        onStartOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={onDeleteOfflineDownload}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const panel = container.querySelector('[data-episode-download-panel="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Falha no download');
+    expect(panel?.textContent).toContain('Conexão interrompida pelo servidor.');
+    // No redundant top "Tentar baixar" button while the error panel already shows "Tentar novamente"
+    expect(container.querySelector('[data-episode-download-btn="true"]')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /Tentar baixar novamente este episódio/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Remover aviso de erro do download/i }));
+    expect(onDeleteOfflineDownload).toHaveBeenCalledWith(savedDubDownload.id);
+  });
+
+  it('hides the active download panel once the download completes', () => {
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={savedDubDownload}
+        onStartOfflineDownload={vi.fn()}
+        onDeleteOfflineDownload={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    expect(container.querySelector('[data-episode-download-panel="true"]')).toBeNull();
+    expect(container.querySelector('[data-offline-server-card="true"]')).not.toBeNull();
+  });
+
+  it.each([
+    ['aria2c', 'Motor: aria2c'],
+    ['ffmpeg', 'Motor: FFmpeg'],
+    ['yt-dlp', 'Motor: yt-dlp'],
+    ['yt-dlp+aria2c', 'Motor: yt-dlp + aria2c'],
+    ['libtorrent', 'Motor: libtorrent'],
+    ['native-parallel', 'Motor: HTTP em partes (nativo)'],
+    ['node-stream', 'Motor: HTTP direto (Node)'],
+  ])('highlights the active download engine badge for %s as "%s"', (engineId, expectedLabel) => {
+    const { container } = render(
+      <EpisodeWorkspace
+        episode={sampleEpisode}
+        isFavorite={false}
+        offlineDownload={makeDownload({ engine: engineId })}
+        onStartOfflineDownload={vi.fn()}
+        onCancelOfflineDownload={vi.fn()}
+        onToggleFavorite={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateUrl={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    const badge = container.querySelector(`[data-episode-download-engine="${engineId}"]`);
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toContain(expectedLabel);
   });
 });
 

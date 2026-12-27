@@ -3,16 +3,14 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Copy,
-  Download,
   Gauge,
   Languages,
   Maximize2,
-  Repeat,
   RotateCcw,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import { SubtitlesIcon } from './PlayerBarIcons';
 import {
   DEFAULT_VIDEO_SCALE,
   getVideoScaleLabel,
@@ -20,55 +18,44 @@ import {
   type VideoScaleMode,
 } from '../lib/playbackProgress';
 import type { PlayerQualityMenuModel } from '../lib/playerQualityMenu';
+import { VIDEO_SCALE_DESCRIPTIONS, formatQualityMenuSummary } from '../lib/playerMenuText';
 
 export type PlayerSettingsViewTab = 'main' | 'quality' | 'speed' | 'scale';
+
+/** The bar buttons that did not fit on the bar: the gear lists them first, in the bar's order. */
+export interface PlayerSettingsInGear {
+  quality: boolean;
+  subtitles: boolean;
+  audio: boolean;
+}
+
+const NOTHING_IN_GEAR: PlayerSettingsInGear = { quality: false, subtitles: false, audio: false };
 
 interface PlayerSettingsMenuProps {
   tab: PlayerSettingsViewTab;
   canGoBack: boolean;
   onBackToMain: () => void;
   onClose: () => void;
-  onNavigateTab: (next: 'quality' | 'subs' | 'speed' | 'scale') => void;
+  /** 'subs' and 'servers' open the Legendas and Áudio panels. */
+  onNavigateTab: (next: 'quality' | 'speed' | 'scale' | 'subs' | 'servers') => void;
+  inGear?: PlayerSettingsInGear;
+  /** The subtitle on (PT, EN...) or null when subtitles are off. */
+  activeSubtitleLabel?: string | null;
+  /** The audio playing (LEG, DUB, PT-BR...), or null when it is not known. */
+  activeAudioLabel?: string | null;
   qualityModel: PlayerQualityMenuModel;
   activeQualityLabel: string;
-  activeAudioBarLabel: string;
-  activeServerSubtitle?: string;
   speed: number;
   speedOptions: readonly number[];
   videoScale: VideoScaleMode;
   useNativeVlc: boolean;
   canRestart: boolean;
-  loop: boolean;
-  isHlsStream: boolean;
   onSelectHlsLevel: (levelIndex: number) => void;
   onSelectStreamIndex: (streamIndex: number) => void;
   onSelectSpeed: (nextSpeed: number) => void;
   onSelectVideoScale: (nextScale: VideoScaleMode) => void;
   onRestart: () => void;
-  onToggleLoop: () => void;
   onCaptureFrame: () => void;
-  onDownloadOrCopyStream: () => void;
-}
-
-const VIDEO_SCALE_DESCRIPTIONS: Record<VideoScaleMode, string> = {
-  'best-fit': 'Mantém a proporção original sem cortes',
-  'fit-screen': 'Ajusta o quadro às bordas da tela',
-  fill: 'Preenche toda a tela (pode cortar bordas)',
-  '16:9': 'Força proporção widescreen 16:9',
-  original: 'Exibe na resolução nativa do vídeo',
-};
-
-function getAudioPillClasses(audioLabel: string): string {
-  if (/^(?:dub|pt)/i.test(audioLabel)) {
-    return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300';
-  }
-  if (/^(?:leg|jp)/i.test(audioLabel)) {
-    return 'border-sky-500/35 bg-sky-500/15 text-sky-300';
-  }
-  if (/^multi/i.test(audioLabel)) {
-    return 'border-amber-500/35 bg-amber-500/15 text-amber-200';
-  }
-  return 'border-white/15 bg-white/[0.06] text-slate-300';
 }
 
 export function PlayerSettingsMenu({
@@ -77,25 +64,22 @@ export function PlayerSettingsMenu({
   onBackToMain,
   onClose,
   onNavigateTab,
+  inGear = NOTHING_IN_GEAR,
+  activeSubtitleLabel = null,
+  activeAudioLabel = null,
   qualityModel,
   activeQualityLabel,
-  activeAudioBarLabel,
-  activeServerSubtitle,
   speed,
   speedOptions,
   videoScale,
   useNativeVlc,
   canRestart,
-  loop,
-  isHlsStream,
   onSelectHlsLevel,
   onSelectStreamIndex,
   onSelectSpeed,
   onSelectVideoScale,
   onRestart,
-  onToggleLoop,
   onCaptureFrame,
-  onDownloadOrCopyStream,
 }: PlayerSettingsMenuProps) {
   const headerTitle =
     tab === 'quality'
@@ -150,67 +134,87 @@ export function PlayerSettingsMenu({
         <div className="space-y-2.5">
           {/* Primary Playback Settings Cards */}
           <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => onNavigateTab('quality')}
-              className="flex min-h-[46px] w-full items-center justify-between gap-2.5 rounded-xl border border-white/[0.09] bg-[#11151e] px-3 py-2 text-left transition-colors hover:border-white/25 hover:bg-[#171c27]"
-            >
-              <span className="flex min-w-0 items-center gap-2.5">
-                <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#f97316]/14 text-[#fb923c]">
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-[12.5px] font-semibold leading-tight text-white">
-                    Qualidade
+            {/* Qualidade, Legendas and Áudio are here only when the bar has no room for them. */}
+            {inGear.quality && (
+              <button
+                type="button"
+                data-player-settings-overflow="quality"
+                onClick={() => onNavigateTab('quality')}
+                className="flex min-h-[46px] w-full items-center justify-between gap-2.5 rounded-xl border border-white/[0.09] bg-[#11151e] px-3 py-2 text-left transition-colors hover:border-white/25 hover:bg-[#171c27]"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300">
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
                   </span>
-                  <span className="mt-0.5 block truncate text-[11px] leading-tight text-slate-400">
-                    {qualityModel.isSingleQuality
-                      ? 'Resolução única do servidor'
-                      : qualityModel.autoOption?.isActive
-                        ? 'Ajuste automático ativo'
-                        : 'Resolução manual'}
-                  </span>
-                </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                <span className="rounded-md border border-[#f97316]/35 bg-[#f97316]/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#fdba74] tabular-nums">
-                  {activeQualityLabel}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onNavigateTab('subs')}
-              className="flex min-h-[46px] w-full items-center justify-between gap-2.5 rounded-xl border border-white/[0.09] bg-[#11151e] px-3 py-2 text-left transition-colors hover:border-white/25 hover:bg-[#171c27]"
-            >
-              <span className="flex min-w-0 items-center gap-2.5">
-                <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/14 text-sky-400">
-                  <Languages className="h-3.5 w-3.5" />
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-[12.5px] font-semibold leading-tight text-white">
-                    Áudio e Legendas
-                  </span>
-                  {activeServerSubtitle && (
+                  <span className="min-w-0">
+                    <span className="block text-[12.5px] font-semibold leading-tight text-white">
+                      Qualidade
+                    </span>
                     <span className="mt-0.5 block truncate text-[11px] leading-tight text-slate-400">
-                      {activeServerSubtitle}
+                      {formatQualityMenuSummary(qualityModel)}
+                    </span>
+                  </span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1.5">
+                  <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300 tabular-nums">
+                    {activeQualityLabel}
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                </span>
+              </button>
+            )}
+
+            {inGear.subtitles && (
+              <button
+                type="button"
+                data-player-settings-overflow="subtitles"
+                onClick={() => onNavigateTab('subs')}
+                className="flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-xl border border-white/[0.09] bg-[#11151e] px-3 py-2 text-left transition-colors hover:border-white/25 hover:bg-[#171c27]"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300">
+                    <SubtitlesIcon className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="text-[12.5px] font-semibold text-white">Legendas</span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1.5">
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                      activeSubtitleLabel
+                        ? 'border-[#f97316]/35 bg-[#f97316]/12 font-mono text-[#fdba74]'
+                        : 'border-white/10 bg-white/[0.04] text-slate-300'
+                    }`}
+                  >
+                    {activeSubtitleLabel || 'Desativadas'}
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                </span>
+              </button>
+            )}
+
+            {inGear.audio && (
+              <button
+                type="button"
+                data-player-settings-overflow="audio"
+                onClick={() => onNavigateTab('servers')}
+                className="flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-xl border border-white/[0.09] bg-[#11151e] px-3 py-2 text-left transition-colors hover:border-white/25 hover:bg-[#171c27]"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.06] text-slate-300">
+                    <Languages className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="text-[12.5px] font-semibold text-white">Áudio</span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1.5">
+                  {activeAudioLabel && (
+                    <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300">
+                      {activeAudioLabel}
                     </span>
                   )}
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
                 </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                <span
-                  className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold uppercase leading-tight ${getAudioPillClasses(
-                    activeAudioBarLabel
-                  )}`}
-                >
-                  {activeAudioBarLabel}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
-              </span>
-            </button>
+              </button>
+            )}
 
             {!useNativeVlc && (
               <button
@@ -266,51 +270,23 @@ export function PlayerSettingsMenu({
           </div>
 
           {/* Secondary Utility Actions */}
-          <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0e1118]">
-            {canRestart && (
-              <button
-                type="button"
-                onClick={onRestart}
-                className="flex min-h-[40px] w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
-              >
-                <RotateCcw className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                <span>Reiniciar do início</span>
-              </button>
-            )}
-
-            {!useNativeVlc && (
-              <>
+          {(canRestart || !useNativeVlc) && (
+            <div
+              data-player-settings-actions="true"
+              className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0e1118]"
+            >
+              {canRestart && (
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={loop}
-                  onClick={onToggleLoop}
-                  className="flex min-h-[40px] w-full items-center justify-between gap-2.5 px-3 py-2 text-left text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
+                  onClick={onRestart}
+                  className="flex min-h-[40px] w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
                 >
-                  <span className="inline-flex items-center gap-2.5">
-                    <Repeat
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        loop ? 'text-[#fb923c]' : 'text-slate-400'
-                      }`}
-                    />
-                    <span>Repetir vídeo</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                      loop
-                        ? 'border-[#f97316] bg-[#f97316]'
-                        : 'border-white/15 bg-white/10'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-                        loop ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                      }`}
-                    />
-                  </span>
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <span>Reiniciar do início</span>
                 </button>
+              )}
 
+              {!useNativeVlc && (
                 <button
                   type="button"
                   onClick={onCaptureFrame}
@@ -319,24 +295,9 @@ export function PlayerSettingsMenu({
                   <Camera className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                   <span>Salvar quadro (PNG)</span>
                 </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              onClick={onDownloadOrCopyStream}
-              className="flex min-h-[40px] w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] font-medium text-slate-200 transition-colors hover:bg-white/[0.06] hover:text-white"
-            >
-              {isHlsStream ? (
-                <Copy className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              ) : (
-                <Download className="h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
-              <span>
-                {isHlsStream ? 'Copiar URL do stream (.m3u8)' : 'Baixar vídeo (MP4)'}
-              </span>
-            </button>
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -444,7 +405,7 @@ export function PlayerSettingsMenu({
       )}
 
       {tab === 'speed' && (
-        <div className="grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-4 gap-1.5">
           {speedOptions.map((sp) => {
             const isActive = speed === sp;
             return (

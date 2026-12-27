@@ -5,6 +5,7 @@ export interface HttpFetchOptions {
   contentType?: string;
   body?: string;
   headers?: Record<string, string>;
+  range?: string;
   timeoutMs?: number;
   redirect?: 'follow' | 'manual';
 }
@@ -15,6 +16,9 @@ export interface HttpFetchResult {
   finalUrl: string;
   body: string;
   retryAfter?: string;
+  rateLimitLimit?: number;
+  rateLimitRemaining?: number;
+  rateLimitReset?: number;
   setCookies?: string[];
   location?: string;
 }

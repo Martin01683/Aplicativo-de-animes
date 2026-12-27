@@ -1,4 +1,6 @@
+import { parseEpisodeDateToTimestampSec } from '../../episodeAvailability.ts';
 import type { HttpFetcher } from '../../httpTypes.ts';
+import { lastAnswer, saveAnswer } from '../../lastAnswers.ts';
 import type {
   AniListDiscoverFilters,
   AniListSortOption,
@@ -53,6 +55,7 @@ import {
   type ProviderIndexStats,
 } from '../providerIndex.ts';
 import { describeDiscoverAvailability } from '../discoverAvailability.ts';
+import type { AirDates } from '../specialPages.ts';
 import {
   hasHigherPrioritySource,
   isSourceActiveForDomain,
@@ -139,6 +142,12 @@ interface RawAniListRelationEdge {
   } | null;
 }
 
+interface RawAniListDate {
+  year?: number | null;
+  month?: number | null;
+  day?: number | null;
+}
+
 interface RawAniListMedia {
   id: number;
   idMal?: number | null;
@@ -156,9 +165,8 @@ interface RawAniListMedia {
   bannerImage?: string | null;
   averageScore?: number | null;
   seasonYear?: number | null;
-  startDate?: {
-    year?: number | null;
-  } | null;
+  startDate?: RawAniListDate | null;
+  endDate?: RawAniListDate | null;
   format?: string | null;
   status?: string | null;
   episodes?: number | null;
@@ -428,6 +436,8 @@ function stripAniListHtml(raw?: string | null): string {
     .trim();
 }
 
+export const MUSIC_VIDEO_FORMAT = 'Clipe musical';
+
 function formatAniListMediaFormat(raw?: string | null): string | undefined {
   switch ((raw || '').toUpperCase()) {
     case 'TV':
@@ -442,10 +452,18 @@ function formatAniListMediaFormat(raw?: string | null): string | undefined {
       return 'ONA';
     case 'SPECIAL':
       return 'Especial';
+    case 'MUSIC':
+      return MUSIC_VIDEO_FORMAT;
     default:
       return undefined;
   }
 }
+
+/**
+ * Whether the pages of the sites may have the work under the name of its series, as a season of it.
+ * Others go by "Series: Subtitle" too, and would get the page of the series ("Sousou no Frieren: ●● no Mahou").
+ */
+export const mayBeSeason = (mediaFormat?: string | null): boolean => !mediaFormat || mediaFormat === 'TV';
 
 function toAniListGraphQLMinimumTagRank(inclusiveMinRank: number): number {
   const clamped = Math.min(100, Math.max(0, Math.round(inclusiveMinRank)));
@@ -704,6 +722,9 @@ export function matchesExcludedTagMinRanks(
   return true;
 }
 
+/** Works are also called by words that name others: "Monster" is an OVA of "Golden Kamuy" too. */
+const isOneWord = (name: string) => /^[^\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u.test(name);
+
 function collectAniListTitles(media: RawAniListMedia): {
   primaryTitle: string;
   englishTitle?: string;
@@ -714,7 +735,7 @@ function collectAniListTitles(media: RawAniListMedia): {
   const preferred = media.title?.userPreferred?.trim() || '';
   const native = media.title?.native?.trim() || '';
   const synonyms = Array.isArray(media.synonyms)
-    ? media.synonyms.map((s) => (s || '').trim()).filter((s) => s.length >= 2)
+    ? media.synonyms.map((s) => (s || '').trim()).filter((s) => s.length >= 2 && !isOneWord(s))
     : [];
 
   const primaryTitle = romaji || english || preferred || native || `Anime #${media.id}`;
@@ -799,19 +820,102 @@ function mapRawAniListMediaToCatalogItem(
   };
 }
 
+interface RawDiscoverPageResult {
+  media: RawAniListMedia[];
+  hasNextPage: boolean;
+  total?: number;
+}
+
+const ANILIST_DISCOVER_PAGE_CACHE_TTL_MS = 10 * 60 * 1000;
+const ANILIST_DISCOVER_PAGE_CACHE_MAX_ENTRIES = 160;
+let discoverPageCacheByFetcher = new WeakMap<
+  HttpFetcher,
+  Map<string, { value: RawDiscoverPageResult; expiresAt: number }>
+>();
+
+function getDiscoverPageCache(
+  fetchHttp: HttpFetcher
+): Map<string, { value: RawDiscoverPageResult; expiresAt: number }> {
+  let cache = discoverPageCacheByFetcher.get(fetchHttp);
+  if (!cache) {
+    cache = new Map();
+    discoverPageCacheByFetcher.set(fetchHttp, cache);
+  }
+  return cache;
+}
+
+export function clearAniListDiscoverPageCache(): void {
+  discoverPageCacheByFetcher = new WeakMap();
+}
+
+function buildDiscoverPageRequestBody(
+  filters: AniListDiscoverFilters,
+  page: number,
+  perPage: number
+): string {
+  const variables = buildAniListDiscoverVariables(filters, page, perPage);
+  return JSON.stringify({ query: DISCOVER_QUERY, variables });
+}
+
+function readCachedDiscoverPage(
+  fetchHttp: HttpFetcher,
+  bodyKey: string
+): RawDiscoverPageResult | null {
+  const cache = getDiscoverPageCache(fetchHttp);
+  const hit = cache.get(bodyKey);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    cache.delete(bodyKey);
+    return null;
+  }
+  cache.delete(bodyKey);
+  cache.set(bodyKey, hit);
+  return hit.value;
+}
+
+function writeCachedDiscoverPage(
+  fetchHttp: HttpFetcher,
+  bodyKey: string,
+  value: RawDiscoverPageResult
+): void {
+  const cache = getDiscoverPageCache(fetchHttp);
+  if (cache.has(bodyKey)) {
+    cache.delete(bodyKey);
+  } else if (cache.size >= ANILIST_DISCOVER_PAGE_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(bodyKey, {
+    value,
+    expiresAt: Date.now() + ANILIST_DISCOVER_PAGE_CACHE_TTL_MS,
+  });
+}
+
+function createDiscoverAbortError(): Error {
+  const err = new Error('Consulta cancelada.');
+  err.name = 'AbortError';
+  return err;
+}
+
 function postAniListGraphQL(
   fetchHttp: HttpFetcher,
   body: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal,
+  searches = 1
 ) {
-  return defaultAniListRateLimiter.execute(body, () =>
-    fetchHttp(ANILIST_GRAPHQL_URL, {
-      method: 'POST',
-      contentType: 'application/json',
-      accept: 'application/json',
-      body,
-      timeoutMs,
-    })
+  return defaultAniListRateLimiter.execute(
+    body,
+    () =>
+      fetchHttp(ANILIST_GRAPHQL_URL, {
+        method: 'POST',
+        contentType: 'application/json',
+        accept: 'application/json',
+        body,
+        timeoutMs,
+      }),
+    signal,
+    searches
   );
 }
 
@@ -819,15 +923,20 @@ async function queryAniListPage(
   fetchHttp: HttpFetcher,
   filters: AniListDiscoverFilters,
   page: number,
-  perPage: number
-): Promise<{
-  media: RawAniListMedia[];
-  hasNextPage: boolean;
-  total?: number;
-}> {
-  const variables = buildAniListDiscoverVariables(filters, page, perPage);
-  const body = JSON.stringify({ query: DISCOVER_QUERY, variables });
-  const res = await postAniListGraphQL(fetchHttp, body, 11000);
+  perPage: number,
+  options: { forceRefresh?: boolean; signal?: AbortSignal } = {}
+): Promise<RawDiscoverPageResult> {
+  if (options.signal?.aborted) {
+    throw createDiscoverAbortError();
+  }
+  const body = buildDiscoverPageRequestBody(filters, page, perPage);
+  if (!options.forceRefresh) {
+    const cached = readCachedDiscoverPage(fetchHttp, body);
+    if (cached) {
+      return cached;
+    }
+  }
+  const res = await postAniListGraphQL(fetchHttp, body, 11000, options.signal);
 
   if (!res.ok) {
     if (res.status === 429) {
@@ -849,11 +958,13 @@ async function queryAniListPage(
   }
 
   const pageData = parsed.data?.Page;
-  return {
+  const pageResult: RawDiscoverPageResult = {
     media: Array.isArray(pageData?.media) ? pageData.media : [],
     hasNextPage: Boolean(pageData?.pageInfo?.hasNextPage),
     total: pageData?.pageInfo?.total,
   };
+  writeCachedDiscoverPage(fetchHttp, body, pageResult);
+  return pageResult;
 }
 
 export type LiveAvailabilityVerifier = (query: {
@@ -863,6 +974,8 @@ export type LiveAvailabilityVerifier = (query: {
   audioFilter: DiscoverAudioFilter;
   /** Ano de lançamento no AniList, para separar continuações de nome parecido. */
   year?: number;
+  /** False for ONA/OVA/Special/Short entries so they never match parent TV series via loose fallback. */
+  allowSeasonStripFallback?: boolean;
 }) => Promise<ProviderAvailabilityInfo | null>;
 
 export interface DiscoverAniListOptions {
@@ -877,8 +990,17 @@ export interface DiscoverAniListOptions {
    * não conhece como `unverified` para a tela conferir cada um nos provedores.
    */
   deferLiveVerification?: boolean;
+  /**
+   * Diz se já se perguntou a todos os provedores pelos áudios de um título. Sem isso, a lista não
+   * marca os títulos que podem ter outro áudio (`mayHaveOtherAudio`).
+   */
+  areAudiosKnown?: (aniListId: number) => boolean;
   /** Títulos já procurados há pouco sem sucesso continuam "Indisponível" sem nova conferência. */
   isKnownUnavailable?: (query: { aniListId: number; audioFilter: DiscoverAudioFilter }) => boolean;
+  /** Ignora cache local de páginas GraphQL quando o usuário pede atualização manual. */
+  forceRefresh?: boolean;
+  /** Permite cancelar backfill e esperas quando o usuário já mudou os filtros. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -944,13 +1066,21 @@ export async function discoverAniListCatalog(
     });
 
   const needsBackfill = onlyAvailable || hasCustomPerTagRanks || needsLocalExcludeBackfill;
-  const maxScanPages = needsBackfill ? (options.maxScanPages ?? 3) : 1;
-  const perPage = needsBackfill ? 40 : targetPageSize;
+  const hasExplicitMaxScan = typeof options.maxScanPages === 'number';
+  const maxScanPages = needsBackfill ? (options.maxScanPages ?? 2) : 1;
+  // Use AniList's official maximum (50) during backfill so page 1 scans 25% more entries per API call.
+  const perPage = needsBackfill ? 50 : targetPageSize;
   const matcher = options.matcher ?? matchTitlesAgainstProviderIndex;
   const loadIndex = options.ensureIndex ?? ((f: HttpFetcher) => ensureProviderIndexLoaded(f));
   const liveVerifier = options.liveVerifier;
   const deferLiveVerification = options.deferLiveVerification === true && !onlyAvailable;
-  let remainingLiveBudget = options.maxLiveVerifications ?? 6;
+  // TopAnimes has few of the dubs, and its list is the only one there is
+  const isDubOnly = audioFilter === 'DUB';
+  let remainingLiveBudget = options.maxLiveVerifications ?? (isDubOnly ? 20 : 6);
+
+  if (options.signal?.aborted) {
+    throw createDiscoverAbortError();
+  }
 
   // Kick off provider index warmup and the first AniList GraphQL page in parallel
   const [indexStats, firstPageResult] = await Promise.all([
@@ -963,7 +1093,10 @@ export async function discoverAniListCatalog(
         loadedAtMs: 0,
       })
     ),
-    queryAniListPage(fetchHttp, filters, startPage, perPage),
+    queryAniListPage(fetchHttp, filters, startPage, perPage, {
+      forceRefresh: options.forceRefresh,
+      signal: options.signal,
+    }),
   ]);
 
   const collected: CatalogMediaItem[] = [];
@@ -1002,21 +1135,25 @@ export async function discoverAniListCatalog(
     const preEvaluated = filteredMedia.map((raw) => {
       const { allTitles } = collectAniListTitles(raw);
       const mediaKind: 'anime' | 'movie' = raw.format === 'MOVIE' ? 'movie' : 'anime';
+      const allowSeasonStripFallback = mayBeSeason(raw.format);
+      const isMusicVideo = raw.format === 'MUSIC';
+      const year = raw.seasonYear || raw.startDate?.year || undefined;
       const availability = matcher({
-        titles: allTitles,
+        titles: isMusicVideo ? [] : allTitles,
         mediaKind,
         audioFilter,
+        allowSeasonStripFallback,
+        year,
       });
-      const year = raw.seasonYear || raw.startDate?.year || undefined;
-      return { raw, allTitles, mediaKind, availability, year };
+      const mayBeOnSites = raw.status !== 'NOT_YET_RELEASED' && !isMusicVideo && allTitles.length > 0;
+      return { raw, allTitles, mediaKind, availability, year, allowSeasonStripFallback, mayBeOnSites };
     });
 
     if (deferLiveVerification) {
       for (const entry of preEvaluated) {
         if (
           !entry.availability.available &&
-          entry.raw.status !== 'NOT_YET_RELEASED' &&
-          entry.allTitles.length > 0 &&
+          entry.mayBeOnSites &&
           !options.isKnownUnavailable?.({ aniListId: entry.raw.id, audioFilter })
         ) {
           entry.availability = { ...entry.availability, unverified: true };
@@ -1027,22 +1164,18 @@ export async function discoverAniListCatalog(
     // Bounded live check for released items not matched in the static sitemap index
     if (liveVerifier && remainingLiveBudget > 0 && !deferLiveVerification) {
       const candidates = preEvaluated
-        .filter(
-          (entry) =>
-            !entry.availability.available &&
-            entry.raw.status !== 'NOT_YET_RELEASED' &&
-            entry.allTitles.length > 0
-        )
+        .filter((entry) => !entry.availability.available && entry.mayBeOnSites)
         .slice(0, remainingLiveBudget);
 
       if (candidates.length > 0) {
         remainingLiveBudget -= candidates.length;
-        const concurrency = 3;
+        const concurrency = isDubOnly ? 5 : 3;
         let cursor = 0;
         const workers = Array.from(
           { length: Math.min(concurrency, candidates.length) },
           async () => {
             while (cursor < candidates.length) {
+              if (options.signal?.aborted) break;
               const idx = cursor++;
               const item = candidates[idx];
               try {
@@ -1052,6 +1185,7 @@ export async function discoverAniListCatalog(
                   mediaKind: item.mediaKind,
                   audioFilter,
                   year: item.year,
+                  allowSeasonStripFallback: item.allowSeasonStripFallback,
                 });
                 if (verified?.available) {
                   item.availability = verified;
@@ -1067,6 +1201,11 @@ export async function discoverAniListCatalog(
     }
 
     for (const entry of preEvaluated) {
+      const { available, hasLeg, hasDub, isOfOtherSeason } = entry.availability;
+      const isComplete = hasLeg && hasDub && !isOfOtherSeason;
+      if (options.areAudiosKnown?.(entry.raw.id) === false && available && entry.mayBeOnSites && !isComplete) {
+        entry.availability = { ...entry.availability, mayHaveOtherAudio: true };
+      }
       const mapped = mapRawAniListMediaToCatalogItem(entry.raw, entry.availability, audioFilter);
 
       if (onlyAvailable && !mapped.providerAvailability?.available) {
@@ -1087,26 +1226,56 @@ export async function discoverAniListCatalog(
 
   await processPage(lastPageResult.media);
 
-  // Backfill additional AniList pages when filtering strictly by provider availability or per-tag ranks
+  // Backfill additional AniList pages when filtering strictly by provider availability or per-tag ranks.
+  // Stop early when the user aborted or when AniList quota headroom is running low and we already have
+  // a healthy grid of results (infinite scroll can still fetch later pages on demand).
   let scannedPages = 1;
+  const MIN_ITEMS_BEFORE_BUDGET_CONSERVATION = Math.min(targetPageSize, 10);
+  const MIN_BUDGET_FOR_OPTIONAL_BACKFILL = 8;
   while (
     needsBackfill &&
     collected.length < targetPageSize &&
     lastPageResult.hasNextPage &&
-    currentScanPage < MAX_DISCOVER_PAGE &&
-    scannedPages < maxScanPages
+    currentScanPage < MAX_DISCOVER_PAGE
   ) {
+    const effectiveMaxScan =
+      !hasExplicitMaxScan &&
+      collected.length === 0 &&
+      defaultAniListRateLimiter.getRemainingBudget() >= MIN_BUDGET_FOR_OPTIONAL_BACKFILL
+        ? maxScanPages + 1
+        : maxScanPages;
+    if (scannedPages >= effectiveMaxScan) {
+      break;
+    }
+    if (options.signal?.aborted) {
+      throw createDiscoverAbortError();
+    }
     const nextScanPage = currentScanPage + 1;
+    const nextPageKey = buildDiscoverPageRequestBody(filters, nextScanPage, perPage);
+    const nextPageIsCached = !options.forceRefresh && Boolean(readCachedDiscoverPage(fetchHttp, nextPageKey));
+    if (
+      !nextPageIsCached &&
+      collected.length >= MIN_ITEMS_BEFORE_BUDGET_CONSERVATION &&
+      defaultAniListRateLimiter.getRemainingBudget() < MIN_BUDGET_FOR_OPTIONAL_BACKFILL
+    ) {
+      break;
+    }
     scannedPages += 1;
     try {
-      const nextResult = await queryAniListPage(fetchHttp, filters, nextScanPage, perPage);
+      const nextResult = await queryAniListPage(fetchHttp, filters, nextScanPage, perPage, {
+        forceRefresh: options.forceRefresh,
+        signal: options.signal,
+      });
       currentScanPage = nextScanPage;
       lastPageResult = nextResult;
       if (typeof lastPageResult.total === 'number') {
         totalAniListItems = lastPageResult.total;
       }
       await processPage(lastPageResult.media);
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
       break;
     }
   }
@@ -1389,6 +1558,27 @@ function getAniListLookupCache(fetchHttp: HttpFetcher): AniListFetcherLookupCach
   return cache;
 }
 
+/** Keeps what was found, or gives what AniList said before when it does not answer now. */
+async function keepLookup(
+  fetchHttp: HttpFetcher,
+  cacheKey: string,
+  found: AniListMediaLookupDetails | null,
+  hasFailed: boolean
+): Promise<AniListMediaLookupDetails | null> {
+  if (!found && hasFailed) {
+    return (await lastAnswer<AniListMediaLookupDetails>(fetchHttp, 'anilist-page', cacheKey))?.value ?? null;
+  }
+  if (found) saveAnswer(fetchHttp, 'anilist-page', cacheKey, found);
+  const { entries } = getAniListLookupCache(fetchHttp);
+  const [oldest] = entries.keys();
+  if (entries.size >= ANILIST_LOOKUP_MAX_ENTRIES) entries.delete(oldest);
+  entries.set(cacheKey, {
+    value: found,
+    expiresAt: Date.now() + (found ? ANILIST_LOOKUP_HIT_TTL_MS : ANILIST_LOOKUP_MISS_TTL_MS),
+  });
+  return found;
+}
+
 function pickBestAniListSearchCandidate(
   candidates: readonly RawAniListMedia[],
   queryTitles: readonly string[],
@@ -1440,6 +1630,230 @@ function pickBestAniListSearchCandidate(
   }
 
   return bestScore >= 72 ? best : null;
+}
+
+export interface AniListCardSummary {
+  aniListId: number;
+  malId?: number;
+  title: string;
+  englishTitle?: string;
+  poster?: string;
+  backdrop?: string;
+  rating?: string;
+  year?: string;
+  /** "TV", "OVA", "Especial"… */
+  mediaFormat?: string;
+}
+
+/** With what tells which episodes of a series it is. */
+export interface AniListEntry extends AniListCardSummary {
+  /** Every name it has there. */
+  names: string[];
+  /** Missing when it does not have both days. */
+  airDates: AirDates | null;
+}
+
+export interface AniListBatchCardQuery {
+  key: string;
+  title: string;
+  alternativeTitles?: readonly string[];
+  aniListId?: number;
+  malId?: number;
+  year?: string;
+  isMovie?: boolean;
+}
+
+const ANILIST_CARD_HIT_TTL_MS = 6 * 60 * 60 * 1000;
+const ANILIST_CARD_MISS_TTL_MS = 30 * 60 * 1000;
+const ANILIST_CARD_MAX_CACHE = 1000;
+const anilistCardCacheByFetcher = new WeakMap<
+  HttpFetcher,
+  Map<string, { value: AniListEntry | null; expiresAt: number }>
+>();
+
+function getAniListCardCache(fetchHttp: HttpFetcher) {
+  let cache = anilistCardCacheByFetcher.get(fetchHttp);
+  if (!cache) {
+    cache = new Map();
+    anilistCardCacheByFetcher.set(fetchHttp, cache);
+  }
+  return cache;
+}
+
+function airDatesOf({ startDate, endDate, episodes }: RawAniListMedia): AirDates | null {
+  const dayOf = (date?: RawAniListDate | null) =>
+    date?.year && date.month && date.day
+      ? parseEpisodeDateToTimestampSec(`${date.year}-${date.month}-${date.day}`)
+      : undefined;
+  const first = dayOf(startDate);
+  const last = dayOf(endDate) ?? (episodes === 1 ? first : undefined);
+  return first && last ? { first, last, ...(episodes ? { episodes } : {}) } : null;
+}
+
+function mapRawAniListMediaToCardSummary(media: RawAniListMedia): AniListEntry {
+  const { primaryTitle, englishTitle, allTitles } = collectAniListTitles(media);
+  const yearNum = media.seasonYear || media.startDate?.year;
+  return {
+    aniListId: media.id,
+    malId: media.idMal && media.idMal > 0 ? media.idMal : undefined,
+    title: primaryTitle,
+    englishTitle,
+    names: allTitles,
+    mediaFormat: formatAniListMediaFormat(media.format),
+    airDates: airDatesOf(media),
+    poster: media.coverImage?.extraLarge || media.coverImage?.large || undefined,
+    backdrop: media.bannerImage || undefined,
+    rating:
+      typeof media.averageScore === 'number' && media.averageScore > 0
+        ? (media.averageScore / 10).toFixed(1)
+        : undefined,
+    year: yearNum && yearNum > 1900 ? String(yearNum) : undefined,
+  };
+}
+
+const ANILIST_CARD_MEDIA_FIELDS = `
+  id idMal format status seasonYear averageScore episodes
+  startDate { year month day }
+  endDate { year month day }
+  title { romaji english native }
+  synonyms
+  coverImage { extraLarge large }
+  bannerImage
+`;
+
+const positiveId = (id?: number) => (typeof id === 'number' && Number.isFinite(id) && id > 0 ? Math.trunc(id) : 0);
+
+const ANILIST_IDS_PER_REQUEST = 50;
+const ANILIST_TITLES_PER_REQUEST = 15;
+
+const inChunksOf = <T>(size: number, items: readonly T[]): T[][] =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
+
+/** What a card is asked by. One with an id of its own is not looked for by its title. */
+function cardLookupOf(item: AniListBatchCardQuery) {
+  const [aniListId, malId] = [positiveId(item.aniListId), positiveId(item.malId)];
+  const title = cleanAniListLookupTitle(item.title);
+  const norm = normalizeTitleForMatch(title);
+  const year = Number(item.year?.match(/\b((?:19|20)\d{2})\b/)?.[1]) || null;
+  const otherTitles = (item.alternativeTitles ?? []).map(cleanAniListLookupTitle).filter((other) => other.length >= 2);
+  return {
+    item,
+    byId: aniListId ? { id: aniListId, isMal: false } : malId ? { id: malId, isMal: true } : null,
+    idKey: aniListId ? `id:${aniListId}` : `mal:${malId}`,
+    title: title.slice(0, 90),
+    titleKey: title.length >= 2 && norm ? `t:${norm}|${year ?? ''}|${item.isMovie ? 'm' : 'a'}` : null,
+    titles: [...new Set([title, ...otherTitles])].slice(0, 3),
+    year,
+  };
+}
+type AniListCardLookup = ReturnType<typeof cardLookupOf>;
+
+/**
+ * Finds many entries of AniList at once: up to 50 with one request by their ids there or on
+ * MyAnimeList. Those by title take one request each of the 30 that AniList allows in a minute, however
+ * they are sent, so the first titles go first, and `minRemainingBudget` requests are left for others.
+ */
+export async function batchFetchAniListCardSummaries(
+  fetchHttp: HttpFetcher,
+  queries: readonly AniListBatchCardQuery[],
+  options: { timeoutMs?: number; minRemainingBudget?: number } = {}
+): Promise<Map<string, AniListEntry>> {
+  const { timeoutMs = 3500, minRemainingBudget = 0 } = options;
+  const cache = getAniListCardCache(fetchHttp);
+  const isKept = (cacheKey: string) => (cache.get(cacheKey)?.expiresAt ?? 0) > Date.now();
+  const keep = (cacheKey: string, media?: RawAniListMedia | null) => {
+    const [oldest] = cache.keys();
+    if (cache.size >= ANILIST_CARD_MAX_CACHE) cache.delete(oldest);
+    const value = media ? mapRawAniListMediaToCardSummary(media) : null;
+    if (value) saveAnswer(fetchHttp, 'anilist-entry', cacheKey, value);
+    cache.set(cacheKey, { value, expiresAt: Date.now() + (value ? ANILIST_CARD_HIT_TTL_MS : ANILIST_CARD_MISS_TTL_MS) });
+  };
+  /** Null when AniList does not answer, which is never kept. */
+  const ask = async <T>(query: string, variables: Record<string, unknown>, searches = 1): Promise<T | null> => {
+    try {
+      const body = JSON.stringify({ query, variables });
+      const res = await postAniListGraphQL(fetchHttp, body, timeoutMs, undefined, searches);
+      return res.ok ? ((JSON.parse(res.body) as { data?: T }).data ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const askByIds = async (lookups: readonly AniListCardLookup[], isMal: boolean) => {
+    const missing = lookups.filter(({ byId, idKey }) => byId?.isMal === isMal && !isKept(idKey));
+    const ids = [...new Set(missing.flatMap(({ byId }) => byId?.id ?? []))];
+    await Promise.all(
+      inChunksOf(ANILIST_IDS_PER_REQUEST, ids).map(async (chunk) => {
+        const data = await ask<{ Page?: { media?: RawAniListMedia[] } }>(
+          `query ($ids: [Int]) { Page(page: 1, perPage: 50) { media(${isMal ? 'idMal_in' : 'id_in'}: $ids, type: ANIME) { ${ANILIST_CARD_MEDIA_FIELDS} } } }`,
+          { ids: chunk }
+        );
+        if (!data) return;
+        const media = data.Page?.media ?? [];
+        for (const id of chunk) {
+          keep(`${isMal ? 'mal' : 'id'}:${id}`, media.find((each) => (isMal ? each.idMal : each.id) === id));
+        }
+      })
+    );
+  };
+
+  const askByTitles = async (lookups: readonly AniListCardLookup[]) => {
+    const missing = new Map(lookups.flatMap((each) => (each.titleKey && !isKept(each.titleKey) ? [[each.titleKey, each]] : [])));
+    const allowed = Math.max(0, defaultAniListRateLimiter.getRemainingBudget() - minRemainingBudget);
+    await Promise.all(
+      inChunksOf(ANILIST_TITLES_PER_REQUEST, [...missing].slice(0, allowed)).map(async (chunk) => {
+        const searches = chunk.map(
+          (_, i) => `q${i}: Page(page: 1, perPage: 4) { media(search: $s${i}, type: ANIME) { ${ANILIST_CARD_MEDIA_FIELDS} } }`
+        );
+        const data = await ask<Record<string, { media?: RawAniListMedia[] } | null>>(
+          `query (${chunk.map((_, i) => `$s${i}: String`).join(', ')}) {\n${searches.join('\n')}\n}`,
+          Object.fromEntries(chunk.map(([, { title }], i) => [`s${i}`, title])),
+          chunk.length
+        );
+        if (!data) return;
+        chunk.forEach(([titleKey, { titles, year, item }], i) => {
+          const found = data[`q${i}`]?.media ?? [];
+          keep(titleKey, pickBestAniListSearchCandidate(found, titles, { targetYear: year, isMovie: item.isMovie }));
+        });
+      })
+    );
+  };
+
+  /** What it said before of those that it does not answer about now, or that there is no request left for. */
+  const lastEntries = new Map<string, AniListEntry>();
+  const recallEntries = async () => {
+    const missing = new Set(
+      lookups.flatMap(({ byId, idKey, titleKey }) => [...(byId ? [idKey] : []), ...(titleKey ? [titleKey] : [])])
+    );
+    await Promise.all(
+      [...missing].filter((cacheKey) => !isKept(cacheKey)).map(async (cacheKey) => {
+        const last = await lastAnswer<AniListEntry>(fetchHttp, 'anilist-entry', cacheKey);
+        if (last) lastEntries.set(cacheKey, last.value);
+      })
+    );
+  };
+
+  const lookups = queries.map(cardLookupOf);
+  await Promise.all([
+    askByIds(lookups, false),
+    askByIds(lookups, true),
+    askByTitles(lookups.filter(({ byId }) => !byId)),
+  ]);
+  // AniList does not have every id of MyAnimeList
+  const valueOf = (cacheKey: string | null) => {
+    if (!cacheKey) return null;
+    return isKept(cacheKey) ? cache.get(cacheKey)?.value : lastEntries.get(cacheKey);
+  };
+  const unknown = lookups.filter(({ byId, idKey }) => byId?.isMal && isKept(idKey) && !valueOf(idKey));
+  if (unknown.length > 0) await askByTitles(unknown);
+  await recallEntries();
+
+  return new Map(
+    lookups.flatMap(({ item, byId, idKey, titleKey }) => {
+      const entry = byId && !byId.isMal ? valueOf(idKey) : (valueOf(idKey) ?? valueOf(titleKey));
+      return entry ? [[item.key, entry] as const] : [];
+    })
+  );
 }
 
 /**
@@ -1505,19 +1919,7 @@ export async function fetchAniListMediaById(
   })();
 
   cache.inFlight.set(cacheKey, promise);
-  const resolved = await promise;
-
-  if (resolved || !transientError) {
-    if (cache.entries.size >= ANILIST_LOOKUP_MAX_ENTRIES) {
-      const oldest = cache.entries.keys().next().value;
-      if (oldest) cache.entries.delete(oldest);
-    }
-    cache.entries.set(cacheKey, {
-      value: resolved,
-      expiresAt: Date.now() + (resolved ? ANILIST_LOOKUP_HIT_TTL_MS : ANILIST_LOOKUP_MISS_TTL_MS),
-    });
-  }
-  return resolved;
+  return keepLookup(fetchHttp, cacheKey, await promise, transientError);
 }
 
 function cleanAniListLookupTitle(raw: string): string {
@@ -1667,19 +2069,7 @@ export async function fetchAniListMetadataForAnime(
   })();
 
   cache.inFlight.set(cacheKey, promise);
-  const resolved = await promise;
-
-  if (resolved || !hadTransientError) {
-    if (cache.entries.size >= ANILIST_LOOKUP_MAX_ENTRIES) {
-      const oldest = cache.entries.keys().next().value;
-      if (oldest) cache.entries.delete(oldest);
-    }
-    cache.entries.set(cacheKey, {
-      value: resolved,
-      expiresAt: Date.now() + (resolved ? ANILIST_LOOKUP_HIT_TTL_MS : ANILIST_LOOKUP_MISS_TTL_MS),
-    });
-  }
-  return resolved;
+  return keepLookup(fetchHttp, cacheKey, await promise, hadTransientError);
 }
 
 /**

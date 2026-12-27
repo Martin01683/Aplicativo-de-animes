@@ -379,6 +379,7 @@ test('enrichServerDetailsWithTheTvdb translates English-only TheTVDB synopsis vi
     <html><body>
       <h1>Starlight Blade</h1>
       <img class="img-responsive" src="/banners/v4/series/909090/posters/starlight.jpg" />
+      <img src="https://artworks.thetvdb.com/banners/v4/series/909090/banners/strip.jpg" />
       <div style="background-image:url('https://artworks.thetvdb.com/banners/v4/series/909090/backgrounds/starlight-bg.jpg')"></div>
       <div class="change_translation_text" data-language="eng" data-title="Starlight Blade">
         <p>Two siblings defend their floating city from ancient sky machines.</p>
@@ -463,7 +464,7 @@ test('enrichServerDetailsWithTheTvdb translates English-only TheTVDB synopsis vi
     return { status: 404, ok: false, finalUrl: url, body: '' };
   };
 
-  const enriched = await enrichServerDetailsWithTheTvdb(mockFetcher, {
+  const serverDetails: Parameters<typeof enrichServerDetailsWithTheTvdb>[1] = {
     title: 'Starlight Blade',
     url: 'https://topanimes.net/animes/starlight-blade/',
     kind: 'anime',
@@ -482,7 +483,8 @@ test('enrichServerDetailsWithTheTvdb translates English-only TheTVDB synopsis vi
         thumb: 'https://topanimes.net/wp-content/uploads/server-ep1.jpg',
       },
     ],
-  });
+  };
+  const enriched = await enrichServerDetailsWithTheTvdb(mockFetcher, serverDetails);
 
   assert.equal(
     enriched.synopsis,
@@ -510,6 +512,14 @@ test('enrichServerDetailsWithTheTvdb translates English-only TheTVDB synopsis vi
     enriched.fallbackBackdrop,
     'https://topanimes.net/wp-content/uploads/server-bg.jpg'
   );
+
+  // Without a background on TheTVDB, the wide image of the site is better than a poster or a strip
+  const withoutBackground = await enrichServerDetailsWithTheTvdb(async (url, init) => {
+    const res = await mockFetcher(url, init);
+    return { ...res, body: res.body.replace(/<div style="background-image.*<\/div>/, '') };
+  }, serverDetails);
+  assert.equal(withoutBackground.poster, enriched.poster);
+  assert.equal(withoutBackground.backdrop, 'https://topanimes.net/wp-content/uploads/server-bg.jpg');
   assert.equal(
     enriched.episodes[0].fallbackThumb,
     'https://topanimes.net/wp-content/uploads/server-ep1.jpg'
