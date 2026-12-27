@@ -2,6 +2,11 @@
 
 Todas as alterações relevantes do **Anisync** são geradas automaticamente a partir dos commits de cada release.
 
+## [v2026.12.1] — 2026-12-27
+
+### Novidades
+- Adiciona suporte completo a torrents, migra estado/banco, adota CalVer e aprimora player e servidores (`6d36fe6`)
+
 ## [v1.0.67] — 2026-12-16
 
 ### Correções
