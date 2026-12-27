@@ -25,9 +25,6 @@ jobs:
           - os: windows-latest
             artifact: anisync-torrent-engine-win32-x64
             bin: anisync-torrent-engine.exe
-          - os: macos-latest
-            artifact: anisync-torrent-engine-darwin-arm64
-            bin: anisync-torrent-engine
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -39,10 +36,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ libtorrent-rasterbar-dev libssl-dev libboost-system-dev
-
-      - name: Install libtorrent-rasterbar (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake libtorrent-rasterbar openssl
 
       - name: Install libtorrent-rasterbar via MSYS2 UCRT64 (Windows)
         if: runner.os == 'Windows'
@@ -81,4 +74,35 @@ jobs:
             .cache/download-engines/${{ matrix.bin }}
             .cache/download-engines/*.dll
             .cache/download-engines/${{ matrix.artifact }}.sha256
+          retention-days: 30
+
+  build-engine-macos:
+    name: Build libtorrent-rasterbar sidecar (macos-latest)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install libtorrent-rasterbar (macOS)
+        run: brew install cmake libtorrent-rasterbar openssl
+
+      - name: Compile anisync-torrent-engine
+        run: node scripts/build-torrent-engine.mjs
+
+      - name: Verify binary version output
+        shell: bash
+        run: |
+          BIN=".cache/download-engines/anisync-torrent-engine"
+          "$BIN" --version
+          sha256sum "$BIN" > ".cache/download-engines/anisync-torrent-engine-darwin-arm64.sha256"
+
+      - name: Upload sidecar artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: anisync-torrent-engine-darwin-arm64
+          path: |
+            .cache/download-engines/anisync-torrent-engine
+            .cache/download-engines/anisync-torrent-engine-darwin-arm64.sha256
           retention-days: 30

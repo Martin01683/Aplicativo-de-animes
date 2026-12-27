@@ -281,6 +281,15 @@ describe('.github/workflows/torrent-engine.yml - desktop sidecar build', () => {
   const raw = loadWorkflowRaw('torrent-engine.yml');
   const workflow = loadWorkflow('torrent-engine.yml');
   const buildJob = workflow.jobs['build-engine'];
+  const macosJob = workflow.jobs['build-engine-macos'];
+
+  it('runs only Linux and Windows automatically on push and keeps macOS manual-only', () => {
+    const matrix = (buildJob as { strategy?: { matrix?: { include?: Array<{ os: string }> } } }).strategy?.matrix;
+    const autoOses = (matrix?.include ?? []).map((entry) => entry.os);
+    assert.deepEqual(autoOses, ['ubuntu-latest', 'windows-latest']);
+    assert.ok(macosJob, 'macOS build must be defined as a separate manual-only job');
+    assert.equal(macosJob.if, "github.event_name == 'workflow_dispatch'");
+  });
 
   it('builds Windows sidecar with prebuilt MSYS2 UCRT64 packages and bundles runtime DLLs', () => {
     const steps = buildJob.steps ?? [];
